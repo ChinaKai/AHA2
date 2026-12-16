@@ -1462,8 +1462,10 @@ func (s *Service) completeTask(ctx context.Context, taskID string, decision *dom
 	if task.Status == domain.TaskCompleted {
 		return nil
 	}
-	// The store update is guarded by NOT EXISTS(active turn); a scheduler that
-	// wins the race makes it return ErrActiveTurn instead of completing.
+	// The store update is guarded in one statement against both an active Turn
+	// and runnable pending input in an open Round; a concurrent enqueue or
+	// scheduler that wins the race makes it return ErrPendingInbox or
+	// ErrActiveTurn instead of completing and stranding queued input.
 	now := s.now().UTC()
 	event, projection := s.taskEvent(task.ID, "task", task.ID, "task_completed", nil)
 	if err := s.store.CompleteTaskWithChannel(ctx, task.ID, task.Status, timeString(now), decision, source, projection); err != nil {

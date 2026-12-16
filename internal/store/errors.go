@@ -3,6 +3,12 @@ package store
 import "errors"
 
 var ErrActiveTurn = errors.New("task already has an active turn")
+
+// ErrPendingInbox rejects task completion while the Task still has queued or
+// unconfirmed live-claimed input waiting to run in an open Round. The check
+// runs inside the completion UPDATE statement so concurrent enqueue and
+// completion serialize strictly.
+var ErrPendingInbox = errors.New("task has pending inbox items")
 var ErrRuntimeConfigChanged = errors.New("agent runtime config changed concurrently")
 
 // ErrTaskNotRunnable rejects scheduling against a Task that was completed,

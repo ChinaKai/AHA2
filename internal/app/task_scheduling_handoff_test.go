@@ -18,7 +18,7 @@ import (
 // These tests fix how an ordinary owner message is handed from one Main Turn
 // to the next: who may start a Turn, which Turn owns each inbox row, and
 // which Round may change the Task. docs/architecture-task-scheduling.md
-// lists the owners and the two deviations pinned below as "known gap".
+// lists the owners and the remaining deviation pinned below as "known gap".
 
 // handoffGate stops one production goroutine at a named point until the test
 // lets it continue.
@@ -1052,37 +1052,75 @@ func TestSchedulingHandoffRestartAtTerminalCommit(t *testing.T) {
 	}
 }
 
-// Completing a Task is refused while a Turn runs and makes later input a
-// rejection that writes nothing. Reopening accepts input again.
-//
-// Known gap D4. Completion is accepted between a Turn's terminal row and
-// its callback even though a message is queued. That message is neither run
-// nor cancelled: it stays pending in an open Round of the completed Task,
-// still has no Turn after a reopen, and is delivered together with the next
-// message. When this is fixed, change the expectation and the document.
+// Completing a Task is refused while a Turn runs and while queued input is
+// still waiting to run in an open Round (including between a Turn's terminal
+// row and its callback). Queued input stays pending and runs when the callback
+// proceeds; only after it finishes is completion accepted, after which later
+// input is rejected without writing anything and reopening accepts input again.
+// (This was known gap D4: completion succeeded at the terminal commit and left
+// the queued input stranded.)
 func TestSchedulingHandoffCompleteAndReopen(t *testing.T) {
 	h := handoffStart(t, nil, "afterTurnTerminal", "")
 	if queued := h.submit(t, "second input"); queued.ID != "" {
 		t.Fatalf("queued input started Turn %s", queued.ID)
 	}
-	if err := h.service.CompleteTask(h.ctx, h.task.ID); err == nil {
-		t.Fatal("completed a Task with a running Turn")
+	if err := h.service.CompleteTask(h.ctx, h.task.ID); !errors.Is(err, store.ErrActiveTurn) {
+		t.Fatalf("completing a Task with a running Turn: err=%v, want ErrActiveTurn", err)
 	}
 	h.firstRun.finish()
 	h.gate.wait(t, "the first Turn's terminal callback")
-	if err := h.service.CompleteTask(h.ctx, h.task.ID); err != nil {
-		t.Fatalf("known gap D4 changed: completion at the terminal commit: %v", err)
+	if err := h.service.CompleteTask(h.ctx, h.task.ID); !errors.Is(err, store.ErrPendingInbox) {
+		t.Fatalf("completion at terminal commit with queued input: err=%v, want ErrPendingInbox", err)
 	}
-	h.gate.let()
-	handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
-	leftover := []string{
+	// Pet completion through the review-decision path hits the same guard and
+	// must neither complete the Task nor persist its audit declaration.
+	if _, err := h.service.UpdateOwnerPetSettings(h.ctx, PetSettingsInput{
+		Enabled: true, ChatModelID: h.model.ID, Actions: []string{"walk"},
+		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
+		AllowViewTasks: boolPointer(true), AllowCreateTasks: boolPointer(true),
+		AllowCreateWorkspaces: boolPointer(true), AllowMessageTasks: boolPointer(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.service.PetCompleteTaskWithDecision(h.ctx, h.task.ID, "skipped", "不得绕过待执行输入", ""); !errors.Is(err, store.ErrPendingInbox) {
+		t.Fatalf("pet completion with queued input: err=%v, want ErrPendingInbox", err)
+	}
+	if stored, err := h.database.Task(h.ctx, h.task.ID); err != nil || stored.Status != domain.TaskActive || stored.ReviewDecision != "" {
+		t.Fatalf("refused completion mutated Task: status=%s decision=%q err=%v", stored.Status, stored.ReviewDecision, err)
+	}
+	handoffWant(t, h.petDeskFixture, h.task.ID, "refused completion keeps queued input intact",
+		"task=active", "main=running",
 		`round1=running pending=""`,
 		"turn1=succeeded round1",
-		`inbox "first input"=processed round1 turn1`,
-		`inbox "second input"=pending round1 turn0`,
+		`inbox "first input"=claimed round1 turn1`,
+		`inbox "second input"=pending round1 turn0`)
+	secondRun := handoffNext(t, h.ex, "second reply", nil)
+	h.gate.let()
+	if id := petWorkStarted(t, secondRun.started, "second Turn"); id == "" {
+		t.Fatal("queued input did not start a second Turn after completion was refused")
 	}
-	handoffWant(t, h.petDeskFixture, h.task.ID, "known gap D4: queued input outlives completion",
-		append([]string{"task=completed", "main=idle"}, leftover...)...)
+	handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+	secondRun.finish()
+	waitForTask(t, h.database, h.task.ID, domain.TaskWaitingUser)
+	turns, err := h.database.ListTurns(h.ctx, h.task.ID)
+	if err != nil || len(turns) != 2 {
+		t.Fatalf("turns=%d err=%v, want 2", len(turns), err)
+	}
+	handoffCallbackDone(t, h.petDeskFixture, turns[1].ID)
+	settled := []string{
+		`round1=completed pending=""`,
+		"turn1=succeeded round1",
+		"turn2=succeeded round1",
+		`inbox "first input"=processed round1 turn1`,
+		`inbox "second input"=processed round1 turn2`,
+	}
+	handoffWant(t, h.petDeskFixture, h.task.ID, "queued input finished before completion",
+		append([]string{"task=waiting_user", "main=idle"}, settled...)...)
+	if err := h.service.CompleteTask(h.ctx, h.task.ID); err != nil {
+		t.Fatalf("completion after queued input finished: %v", err)
+	}
+	handoffWant(t, h.petDeskFixture, h.task.ID, "completed",
+		append([]string{"task=completed", "main=idle"}, settled...)...)
 	if turn, err := h.service.SubmitMessage(h.ctx, h.task.ID, "third input"); err == nil || !strings.Contains(err.Error(), "task is completed") {
 		t.Fatalf("input to a completed Task: turn=%q err=%v", turn.ID, err)
 	}
@@ -1092,28 +1130,158 @@ func TestSchedulingHandoffCompleteAndReopen(t *testing.T) {
 	}
 	handoffWant(t, h.petDeskFixture, draft.ID, "rejected draft input wrote nothing", "task=draft", "main=idle")
 	handoffWant(t, h.petDeskFixture, h.task.ID, "rejected input wrote nothing",
-		append([]string{"task=completed", "main=idle"}, leftover...)...)
+		append([]string{"task=completed", "main=idle"}, settled...)...)
 	if err := h.service.ReopenTask(h.ctx, h.task.ID); err != nil {
 		t.Fatal(err)
 	}
-	handoffWant(t, h.petDeskFixture, h.task.ID, "known gap D4: reopened, queued input still has no Turn",
-		append([]string{"task=waiting_user", "main=idle"}, leftover...)...)
+	handoffWant(t, h.petDeskFixture, h.task.ID, "reopened",
+		append([]string{"task=waiting_user", "main=idle"}, settled...)...)
+	fourthRun := handoffNext(t, h.ex, "fourth reply", nil)
 	fourth := h.submit(t, "fourth input")
-	if fourth.ID == "" || fourth.RoundID != h.first.RoundID {
-		t.Fatalf("input after reopen: turn=%q round=%q", fourth.ID, fourth.RoundID)
+	if fourth.ID == "" || fourth.RoundID == h.first.RoundID {
+		t.Fatalf("input after reopen: turn=%q round=%q (first round=%q)", fourth.ID, fourth.RoundID, h.first.RoundID)
 	}
+	if id := petWorkStarted(t, fourthRun.started, "fourth Turn"); id != fourth.ID {
+		t.Fatalf("executor ran %s, want %s", id, fourth.ID)
+	}
+	fourthRun.finish()
 	waitForTask(t, h.database, h.task.ID, domain.TaskWaitingUser)
 	handoffCallbackDone(t, h.petDeskFixture, fourth.ID)
 	handoffWant(t, h.petDeskFixture, h.task.ID, "final",
 		"task=waiting_user", "main=idle",
 		`round1=completed pending=""`,
+		`round2=completed pending=""`,
+		"turn1=succeeded round1",
+		"turn2=succeeded round1",
+		"turn3=succeeded round2",
+		`inbox "first input"=processed round1 turn1`,
+		`inbox "second input"=processed round1 turn2`,
+		`inbox "fourth input"=processed round2 turn3`)
+	if first, second, third, fourthCount := h.executions("first input"), h.executions("second input"), h.executions("third input"), h.executions("fourth input"); first != 1 || second != 1 || third != 0 || fourthCount != 1 {
+		t.Fatalf("executions first=%d second=%d third=%d fourth=%d, want 1, 1, 0 and 1", first, second, third, fourthCount)
+	}
+}
+
+// An unconfirmed live-inbox claim held by a Turn that has just written its
+// terminal row will be requeued by afterTurnTerminal in the same open Round.
+// Completion in that window must also be refused so the message is not
+// stranded after the callback returns it to pending.
+func TestSchedulingHandoffCompleteRefusesUnconfirmedLiveClaim(t *testing.T) {
+	h := handoffStart(t, nil, "afterTurnTerminal", "")
+	if queued := h.submit(t, "second input"); queued.ID != "" {
+		t.Fatalf("queued input started Turn %s", queued.ID)
+	}
+	h.handoffLiveClaim(t, "second input")
+	h.firstRun.finish()
+	h.gate.wait(t, "the first Turn's terminal callback")
+	if err := h.service.CompleteTask(h.ctx, h.task.ID); !errors.Is(err, store.ErrPendingInbox) {
+		t.Fatalf("completion with unconfirmed live claim: err=%v, want ErrPendingInbox", err)
+	}
+	secondRun := handoffNext(t, h.ex, "second reply", nil)
+	h.gate.let()
+	if id := petWorkStarted(t, secondRun.started, "second Turn"); id == "" {
+		t.Fatal("requeued live claim did not start a second Turn")
+	}
+	handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+	secondRun.finish()
+	waitForTask(t, h.database, h.task.ID, domain.TaskWaitingUser)
+	turns, err := h.database.ListTurns(h.ctx, h.task.ID)
+	if err != nil || len(turns) != 2 {
+		t.Fatalf("turns=%d err=%v, want 2", len(turns), err)
+	}
+	handoffCallbackDone(t, h.petDeskFixture, turns[1].ID)
+	if err := h.service.CompleteTask(h.ctx, h.task.ID); err != nil {
+		t.Fatalf("completion after requeued live claim finished: %v", err)
+	}
+	handoffWant(t, h.petDeskFixture, h.task.ID, "final",
+		"task=completed", "main=idle",
+		`round1=completed pending=""`,
 		"turn1=succeeded round1",
 		"turn2=succeeded round1",
 		`inbox "first input"=processed round1 turn1`,
-		`inbox "second input"=processed round1 turn2`,
-		`inbox "fourth input"=processed round1 turn2`)
-	if first, third, both := h.executions("first input"), h.executions("third input"), h.executions("second input", "fourth input"); first != 1 || third != 0 || both != 1 {
-		t.Fatalf("executions first=%d third=%d second+fourth=%d, want 1, 0 and 1", first, third, both)
+		`inbox "second input"=processed round1 turn2`)
+	if first, second := h.executions("first input"), h.executions("second input"); first != 1 || second != 1 {
+		t.Fatalf("executions first=%d second=%d, want 1 and 1", first, second)
+	}
+}
+
+// CompleteTask and SubmitMessage racing on a waiting_user Task must strictly
+// choose one outcome per round: either completion wins and the message is
+// rejected without writing anything, or the message wins, completion is
+// refused, and the message executes once.
+func TestSchedulingHandoffCompleteAndSubmitRace(t *testing.T) {
+	const iterations = 12
+	executor := &handoffCountingExecutor{taskID: "handoff"}
+	f := newPetDeskFixtureWithExecutor(t, executor)
+	waitForTask(t, f.database, petTaskID, domain.TaskWaitingUser)
+	task := f.task("handoff", domain.TaskWaitingUser, time.Hour)
+	for i := 0; i < iterations; i++ {
+		content := fmt.Sprintf("race-submit-%d", i)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var completeErr, submitErr error
+		var turn domain.Turn
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			completeErr = f.service.CompleteTask(f.ctx, task.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			turn, submitErr = f.service.SubmitMessage(f.ctx, task.ID, content)
+		}()
+		close(start)
+		wg.Wait()
+
+		switch {
+		case completeErr == nil:
+			if submitErr == nil || !strings.Contains(submitErr.Error(), "task is completed") {
+				t.Fatalf("iteration %d: complete won but submit turn=%q err=%v", i, turn.ID, submitErr)
+			}
+			stored, err := f.database.Task(f.ctx, task.ID)
+			if err != nil || stored.Status != domain.TaskCompleted {
+				t.Fatalf("iteration %d: complete won but status=%s err=%v", i, stored.Status, err)
+			}
+			if pending, err := f.database.PendingInboxCount(f.ctx, task.ID); err != nil || pending != 0 {
+				t.Fatalf("iteration %d: completed task has pending=%d err=%v", i, pending, err)
+			}
+			if err := f.service.ReopenTask(f.ctx, task.ID); err != nil {
+				t.Fatalf("iteration %d: reopen failed: %v", i, err)
+			}
+		case submitErr == nil:
+			if completeErr == nil {
+				t.Fatalf("iteration %d: both complete and submit succeeded", i)
+			}
+			if !errors.Is(completeErr, store.ErrPendingInbox) && !errors.Is(completeErr, store.ErrActiveTurn) && !strings.Contains(completeErr.Error(), "task status changed concurrently") {
+				t.Fatalf("iteration %d: unexpected complete error when submit won: %v", i, completeErr)
+			}
+			waitForTask(t, f.database, task.ID, domain.TaskWaitingUser)
+			if turn.ID != "" {
+				handoffCallbackDone(t, f, turn.ID)
+			}
+			stored, err := f.database.Task(f.ctx, task.ID)
+			if err != nil || stored.Status != domain.TaskWaitingUser {
+				t.Fatalf("iteration %d: after submit won, status=%s err=%v", i, stored.Status, err)
+			}
+			if pending, err := f.database.PendingInboxCount(f.ctx, task.ID); err != nil || pending != 0 {
+				t.Fatalf("iteration %d: pending=%d after submit finished, err=%v", i, pending, err)
+			}
+			prompts, _ := executor.requestHistory()
+			var executed int
+			for _, p := range prompts {
+				executed += strings.Count(p, content)
+			}
+			if executed != 1 {
+				t.Fatalf("iteration %d: message %q executed %d times, want 1", i, content, executed)
+			}
+		default:
+			t.Fatalf("iteration %d: both failed: completeErr=%v submitErr=%v", i, completeErr, submitErr)
+		}
+	}
+	if err := f.service.CompleteTask(f.ctx, task.ID); err != nil {
+		t.Fatalf("final CompleteTask after race loop: %v", err)
 	}
 }
 
