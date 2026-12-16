@@ -575,3 +575,112 @@ func TestEnvModelRepairCreatesDedicatedGroupInsteadOfUsingDifferentModel(t *test
 		t.Fatalf("unexpected repaired env group: %#v", envGroup)
 	}
 }
+
+func TestDefaultModelWireAPI(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		backend, wire, want, wantErr string
+	}{
+		{" CoDeX ", "", "responses", ""},
+		{"claude", " ", "anthropic_messages", ""},
+		{"dsh", "", "responses", ""},
+		{" DSH ", " CHAT_COMPLETIONS ", "chat", ""},
+		{"claude", " Anthropic_Messages ", "anthropic_messages", ""},
+		{"codex", " Future ", "", `Codex Backend does not support wire API "future"`},
+		{"dsh", " Future ", "", `DSH Backend does not support wire API "future"`},
+		{"claude", " Future ", "", "Claude Backend requires Anthropic Messages"},
+		{"auto", "chat", "", `unknown model backend "auto"`},
+		{"", "", "", `unknown model backend ""`},
+		{" Other ", "responses", "", `unknown model backend " Other "`},
+	} {
+		got, err := defaultModelWireAPI(tc.backend, tc.wire)
+		if got != tc.want || (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
+			t.Errorf("defaultModelWireAPI(%q, %q) = %q, %v; want %q, %q", tc.backend, tc.wire, got, err, tc.want, tc.wantErr)
+		}
+	}
+}
+
+// A backend without a compatible wire can still read or reuse an existing
+// group. Only an ambiguous or empty candidate set needs the wire check.
+func TestProviderDefaultGroupSelection(t *testing.T) {
+	t.Parallel()
+	t.Run("codex", func(t *testing.T) { checkDefaultGroupSelection(t, "codex", "") })
+	t.Run("paper", func(t *testing.T) { checkDefaultGroupSelection(t, "paper", `unknown model backend "paper"`) })
+}
+
+func checkDefaultGroupSelection(t *testing.T, backend, createErr string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name, ref string
+		groups    map[string]string // group ID to configured model
+		wantID    string            // empty means a new group is required
+	}{
+		{"referenced", "old", map[string]string{"old": "other", "exact": "demo"}, "old"},
+		{"missing", "missing", map[string]string{"exact": "demo"}, "missing"},
+		{"exact", "", map[string]string{"generic": "", "exact": "demo"}, "exact"},
+		{"generic", "", map[string]string{"generic": "", "other": "different"}, "generic"},
+		{"no_reusable", "", map[string]string{"other": "different"}, ""},
+		{"multiple_exact", "", map[string]string{"a": "demo", "b": "demo", "generic": ""}, ""},
+		{"multiple_generic", "", map[string]string{"a": "", "b": ""}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "groups.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			now := time.Now().UTC()
+			p := domain.Provider{ID: "p", Name: "Probe", BaseURL: "https://probe.invalid", CreatedAt: now, UpdatedAt: now}
+			if err := db.UpsertProvider(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			for id, wireModel := range tc.groups {
+				if err := db.UpsertEnvGroup(ctx, domain.EnvGroup{
+					ID: id, Name: id, ProviderID: p.ID, Backend: backend, Revision: 1,
+					Environment: map[string]string{"OPENAI_MODEL": wireModel}, CreatedAt: now, UpdatedAt: now,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := domain.Model{
+				ID: "model", DisplayName: "Demo", ProviderID: p.ID, Backend: backend, WireModel: "demo",
+				WireAPI: "responses", DefaultEnvGroupID: tc.ref, CreatedAt: now, UpdatedAt: now,
+			}
+			if err := db.UpsertModel(ctx, m); err != nil {
+				t.Fatal(err)
+			}
+			selected, group, _, selectionErr := NewService(db, nil, nil).resolveRuntimeSelection(ctx, runtimeSelectionInput{
+				ModelID: m.ID, ModelSource: domain.ModelSourceProvider, Backend: backend,
+			})
+			saved, err := db.Model(ctx, m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.ref == "missing" {
+				if selectionErr == nil || selectionErr.Error() != "env group: sql: no rows in result set" || saved.DefaultEnvGroupID != tc.ref {
+					t.Fatalf("missing reference: err=%v saved=%q", selectionErr, saved.DefaultEnvGroupID)
+				}
+				return
+			}
+			if tc.wantID == "" && createErr != "" {
+				if selectionErr == nil || selectionErr.Error() != createErr || saved.DefaultEnvGroupID != "" {
+					t.Fatalf("creation: err=%v saved=%q", selectionErr, saved.DefaultEnvGroupID)
+				}
+				return
+			}
+			if selectionErr != nil || group.ID == "" || selected.DefaultEnvGroupID != group.ID || saved.DefaultEnvGroupID != group.ID {
+				t.Fatalf("group=%q selected=%q saved=%q err=%v", group.ID, selected.DefaultEnvGroupID, saved.DefaultEnvGroupID, selectionErr)
+			}
+			if tc.wantID != "" {
+				if group.ID != tc.wantID {
+					t.Fatalf("reused %q, want %q", group.ID, tc.wantID)
+				}
+				return
+			}
+			if _, reused := tc.groups[group.ID]; reused || group.Backend != backend || group.Environment["CODEX_WIRE_API"] != "responses" || group.Environment["OPENAI_MODEL"] != m.WireModel {
+				t.Fatalf("expected new dedicated group, got %q", group.ID)
+			}
+		})
+	}
+}

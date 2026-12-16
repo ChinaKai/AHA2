@@ -33,3 +33,34 @@ func TestResolveModelBackend(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderWireNormalization(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		backend, wire, normalized, want string
+	}{
+		{"", "", "responses", "codex"},
+		{" AuTo ", " AnThRoPiC_MeSsAgEs ", "anthropic_messages", "claude"},
+		{"auto", "chat", "chat", "codex"},
+		{"auto", "responses", "responses", "codex"},
+		{" DSH ", " Chat_Completions ", "chat", "dsh"},
+		{" CoDeX ", " Future ", "responses", "codex"},
+	} {
+		wire := normalizeWireAPI(tc.wire)
+		got, err := resolveModelBackend(tc.backend, wire)
+		if wire != tc.normalized || got != tc.want || err != nil {
+			t.Errorf("backend=%q wire=%q: normalized=%q got=%q err=%v", tc.backend, tc.wire, wire, got, err)
+		}
+	}
+	for _, wire := range []string{"", "Future", "chat_completions", " ANTHROPIC_MESSAGES "} {
+		if got, err := resolveModelBackend("codex", wire); got != "codex" || err != nil {
+			t.Errorf("raw codex wire %q: %q, %v", wire, got, err)
+		}
+	}
+	if _, err := resolveModelBackend("dsh", " ChAt "); err == nil || err.Error() != `DSH Backend does not support wire API " ChAt "` {
+		t.Errorf("raw dsh wire: %v", err)
+	}
+	if _, err := resolveModelBackend(" Other ", "responses"); err == nil || err.Error() != `unknown model backend " Other "` {
+		t.Errorf("unknown backend: %v", err)
+	}
+}
