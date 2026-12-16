@@ -1,0 +1,117 @@
+# Web 命令面板架构治理试点记录（P1-5）
+
+本文记录 AHA2 Web 全局搜索命令面板（`web/src/main.ts` 与 `web/src/command_palette.ts`）的最小试点改造，按同一输入给出改前与改后对照。文中每项结论标清实测、源码判断或未测。
+
+## 背景
+
+- **用户入口与可见结果**：已登录用户通过 `Ctrl+K`/`Cmd+K`、侧栏搜索按钮或移动端浮动按钮（`[data-command-palette-open]`）打开居中模态命令面板 `#command-palette`，搜索任务、项目、Workspace、页面与动作；通过上下键或鼠标选择后执行一次导航或动作；按 `Escape`、关闭按钮、点击遮罩或再次 `Ctrl+K` 关闭并恢复焦点。
+- **基线与候选提交**：
+  - 基线：`7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a`（独立 worktree `/srv/build/users/kaikai/kk-workspace/.aha2-worktrees/task_1153_8d4f36`，分支 `aha/task_1153_8d4f36`）。
+  - 行为锁提交：`3dfe2437`（仅新增生产入口浏览器回归 `web/tests/command_palette.browser.mjs`，在基线 `7f1eafcf` 上实测通过）。
+  - 结构试点提交：`4ff9a7f0`（收拢交互状态与控制器至 `web/src/command_palette.ts`，更新 `web/src/main.ts` 与 `web/tests/command_palette.test.mjs`）。
+- **同类参考与隔离样例**：已有参考操作为 `action:open-onboarding`（打开首装引导并聚焦引导面板）、`page:pet-approval-history`（打开宠物工作台审批记录）及从任务输入框内经面板切换任务；隔离扩展样例为新增一条带自定义导航后聚焦的同类动作命令 `action:open-models-focus`，并附带一条未注册动作 `action:unknown-demo` 验证拒绝/无副作用。
+- **不改边界与排除项**：不改 UI 外观、DOM 结构/ARIA 属性、文案、快捷键、存储键与格式（`aha2.command-palette.recent-tasks`）、模型/渠道/任务调度逻辑、`scripts/build-web.mjs`、`web/package.json` 依赖和 `FIRST_SCREEN_GZIP_BUDGET = 304384`。不访问真实业务数据、不覆盖主树构建产物。
+
+## 从入口到结果
+
+| 步骤与代码位置 | 谁决定 | 谁写入 | 哪些写入必须一起成功 | 谁恢复或取消 |
+| --- | --- | --- | --- | --- |
+| 接收打开/关闭（`command_palette.ts:attach`、dialog `click`/`cancel`/`keydown`） | `canOpen()`（`state.auth?.authenticated`）、`isPaletteShortcut`、`paletteKeyAction` | 控制器私有状态（`root`、`openedFrom`、`composing`、`compositionEndedAt`、`debouncer`） | 首次打开时挂载单例 `#command-palette`、记录 `openedFrom`、重置瞬态（取消防抖/清 IME 状态）、重建索引并调用 `showModal()` + `input.focus()` | 再次 `Ctrl+K`、`Escape`、关闭按钮、遮罩点击、`destroy()`；IME 组合期间忽略 `cancel`/`Enter`/方向键，组合结束后 50ms 内吞掉 WebKit 上屏 `Enter` |
+| 搜索与列表刷新（`applyQuery`、`rebuildIfOpen`、`main.ts:performListRefresh`） | `buildCommandSections`、`resolveRecentCommandItems` | `allItems`、`recentItems`、`visible`、`activeIndex`、`#command-palette-listbox`、`#command-palette-count`、`aria-activedescendant` | 100ms 防抖到期或按 `Enter` 时 `debouncer.flush()` 先把当前输入刷进 `visible`，再读 `visible[activeIndex]`；SSE 触发 `performListRefresh` 时若面板打开则立即取消防抖并重建索引 | `close()` 或 `rebuildIfOpen()` 取消未到期防抖；存储读写异常或损坏 JSON 被 `readRecentTaskIDs`/`rememberRecentTaskID` 吞掉并退回空列表 |
+| 选择执行与焦点恢复（`command_palette.ts:execute`、`runPaletteSelection`、`main.ts:navigateCommandPaletteItem`） | `executing` 防重锁、条目自带 `item.run` 或 `select(item)`、`item.focusAfter` / `afterFocus` | `localStorage["aha2.command-palette.recent-tasks"]`（任务条目及 `main.ts:openTask`）、`main.ts` 视图/任务状态、焦点 | `runPaletteSelection` 必须同步按 `close(false) -> focusTrigger() -> navigate()` 顺序执行，在异步 `openTask` 开始前把焦点移出 `#message-form textarea`，避免 `render()` 延迟守卫把旧任务留在屏幕上 | 导航异常走 `onError`（`setMessage("error") + render()`）；`finally` 释放 `executing` 锁并按 `item.focusAfter -> afterFocus(focusPetWorkbenchTarget) -> focusTrigger` 落焦；普通关闭走 `close(true)` 恢复到 `openedFrom` 或回退触发按钮 |
+
+## 证据和选择
+
+### 历史取证（源码与 Git 实测）
+
+在基线 `7f1eafcf` 上运行：
+
+```sh
+python3 -B <architecture-governance>/scripts/change_history.py "$PWD" \
+  --ref 7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a --include 'web/*' \
+  --scan 500 --limit 200 --max-files 30 --depth 2
+```
+
+- 扫描窗口：最近 500 条非 merge 提交（跳过 1 条超 30 文件的大提交，命中 `web/*` 共 177 条，覆盖 `2026-11-26` 至 `2026-12-15`，非浅克隆）。
+- 分母与热点：`web/src/main.ts` 改动 67 次（`web/src` 第一高频），`web/src` 与 `web/tests` 同改 161/177 次。
+- 回看 `web/src/command_palette.ts` 全历史共 7 条提交（`51df2c44` 初始落地、`1268e201` 焦点延迟守卫与 WebKit 上屏回车修复、`966c0b1e` 审批页收敛、`73ef09ee` `Alt+P`、`776dca6c` 缩放、`8d4df2f7` 知识分诊、`7265b9a1` 居中去锚定）。其中 4 条只改了 `main.ts` + `command_palette.test.mjs` 的正则断言，原因是交互状态机全散在 `main.ts`，无法在 Node 里直接实例化验证。
+
+### 改前分散与重复的判断（源码判断 + 隔离实测）
+
+1. **13 个交互状态全局变量散在 `main.ts:2362-2374`**：`commandPaletteDebouncer`、`commandPaletteRoot`/`Input`/`Listbox`/`Count`、`commandPaletteItems`/`Recent`/`Sections`/`Visible`、`commandPaletteActiveIndex`、`commandPaletteComposing`、`commandPaletteCompositionEndedAt`、`commandPaletteOpenedFrom`。
+2. **瞬态重置与索引重建重复 3 处**：`openCommandPalette`、`closeCommandPalette`、`rebuildOpenCommandPaletteIndex` 各自手写 `debouncer.cancel()`、IME 标志清零或 `items`/`recent` 重算。
+3. **命令定义、分发、导航后聚焦拆成 3 处字符串匹配**：在基线 `main.ts` 中新增一条带自定义聚焦的同类动作命令，必须同时改 `commandPaletteActions()`（定义 `target` 字符串）、`runCommandPaletteAction()`（按 `target` 做 `if/else if` 分发，相距 318 行）和 `executeCommandPaletteItem()` 的 `finally`（按 `item.target === "onboarding"` 硬编码聚焦，相距 374 行）；普通页面与特殊页面（`pet-workbench`、`pet-approval-history`）也拆在 `commandPalettePages()` 和 `navigateCommandPaletteItem()` 两处。漏写分派分支能通过编译且执行时静默无反应。
+4. **生命周期绑定与执行防重缺收口**：触发器在每次 `render()` 后的 `bindEvents()` 里逐按钮绑定（`main.ts:8153`），全局 `Ctrl+K` 挂在 `main.ts` 顶层匿名监听器且无卸载句柄；快速重复触发选择时没有显式 `executing` 防重锁。
+
+### 必须保留在 `main.ts` 的协同部分
+
+- 应用数据组装：`state.tasks`、`state.projects`、`state.workspaces`、`statusLabel` 与 i18n 文案。
+- 应用导航与错误提示：`openTask`、`openCommandPaletteProject`、`switchView`、`openTaskCreateDialog`、`openOnboardingChecklist`、`openPetWorkbenchFor`、`focusPetWorkbenchTarget`、`setMessage + render`。
+- 应用生命周期挂接：启动时 `commandPalette.attach()`、`performListRefresh()` 中 `commandPalette.rebuildIfOpen()`、`openTask()` 中 `commandPalette.rememberTask(taskID)`。
+
+### 备选方案与选择理由
+
+- **方案 1（保留现状）**：继续把 13 个状态全局变量留在 1.1 万行的 `main.ts`，新增同类动作仍需跨 3 处同步魔法字符串，交互回归只能靠源码正则或整页浏览器。
+- **方案 2（动态 `import("./command_palette.js")` 懒加载控制器）**：实测可再省约 288 B 首屏 gzip，但会破坏 `Ctrl+K` 同步打开契约——现有 `web/tests/pet_desk.browser.mjs:2249` 按完 `Control+k` 后立即 `keyboard.type(...)` 不等待异步 chunk 加载，因此否决。
+- **方案 3（本次选用：静态收拢控制器 + 事件委托 + 自描述命令）**：在 `web/src/command_palette.ts` 新增无外部依赖的 `createCommandPaletteController`、`createCommandItem`、`resolveRecentCommandItems`、`paletteShortcutLabel`、`safeLocalStorage`；用单例挂载与 `attach()` 事件委托同时覆盖 `Ctrl+K` 与所有 `[data-command-palette-open]`（去除 `bindEvents()` 每次重绘逐按钮绑定），在 `execute()` 加 `executing` 防重锁，静态页面特例与动作条目通过 `run`/`focusAfter` 自描述。零新增导入、不动 `scripts/build-web.mjs` 和首屏预算阈值。
+
+## 改前与改后同口径对照
+
+### 隔离扩展样例实测（新增 `action:open-models-focus` + 拒绝 `action:unknown-demo`）
+
+在 `$TMPDIR/iso-ext` 中分别导出基线 `7f1eafcf`（`before`）与候选（`after`），只加一处目录条目并用同一无头浏览器脚本驱动 `Ctrl+K -> 输入 "models-focus" -> Enter`：
+
+- **改前（`7f1eafcf`，只改 `commandPaletteActions` 1 处）**：能编译、搜索可见，但回车后停留在 `"任务"` 页，焦点落回 `"搜索Ctrl K"` 按钮（`{"heading":"任务","activeTag":"BUTTON","activeText":"搜索Ctrl K"}`），必须再补改 `runCommandPaletteAction` 与 `executeCommandPaletteItem` 共 **3 处**。
+- **改后（`4ff9a7f0`，只改 `commandPaletteAllItems` 1 处）**：回车后直接切到 `"模型"` 页且焦点落到标题 `H1`（`{"heading":"模型","activeTag":"H1","activeText":"模型"}`）；同页再搜未注册动作 `"unknown-demo"` 回车，面板关闭、视图保持 `"模型"`、零 `pageerror`。
+
+### 同口径指标表
+
+| 同口径指标 | 改前（`7f1eafcf`） | 改后（`4ff9a7f0`） | 变化原因与依据 |
+| --- | --- | --- | --- |
+| 新增带自定义聚焦的同类动作命令需改的业务判断位置 | 3 处（目录定义 + `runCommandPaletteAction` + `executeCommandPaletteItem`） | 1 处（`commandPaletteAllItems` 单条自描述定义） | 实测：由隔离扩展样例验证；普通数据类（task/project/workspace）仍走 `navigateCommandPaletteItem` |
+| `main.ts` 顶层命令面板可变全局变量数 | 13 个 | 0 个（1 个 `commandPalette` 控制器实例） | 源码核对：`web/src/main.ts` 命令面板段净减 250+ 行 |
+| `main.ts` 必须协作的入口点 | 5 处（初始化、`keydown`、`bindEvents` 逐按钮绑、SSE 刷新、`openTask` 记录） | 3 处（`attach()`、SSE `rebuildIfOpen()`、`openTask` `rememberTask()`） | 源码核对：触发器点击改为 `attach()` 统一事件委托 |
+| `web/dist/app.<hash>.js` 原文体积 | `449,656 B`（`app.6f385223f837.js`） | `448,290 B`（`app.d59d6283b3e2.js`，`-1,366 B`） | 实测：`node scripts/build-web.mjs` |
+| 首屏 gzip（`FIRST_SCREEN_GZIP_BUDGET = 304,384 B`） | `304,322 B` | `304,384 B`（`+62 B`，未破预算） | 实测：`build.test.mjs`；新增防重锁、`attach`/`destroy` 和未压缩控制器接口键带来约 62 B 高熵 gzip 代价，虽原文缩小 1,366 B 但首屏余量降至 0 B |
+| `node scripts/build-web.mjs` 耗时 | `real 0.62s` | `real 0.65s` | 实测：单次冷/热构建基本持平 |
+| `command_palette.test.mjs` 用例数与耗时 | 14 项，`0.09s`（含 2 项源码正则） | 17 项，`0.10s`（含控制器可执行行为测试与 2 项反例） | 实测：`node --test --test-concurrency=2` |
+| 全量 Web 单测（`web/tests/*.test.mjs`） | 830 项 | 833 项全部通过，`real 4.49s` | 实测：`node --test --test-concurrency=2 web/tests/*.test.mjs` |
+| `command_palette.browser.mjs` 实测耗时 | `real 3.73s`（基线通过） | `real 3.77s`（候选通过） | 实测：同一输入覆盖 zh-CN + en-US 全流程 |
+| `app_shell.browser.mjs` 实测耗时 | `real 14.42s`（通过） | `real 14.58s`（通过） | 实测：居中几何、快捷键回焦与整壳导航无回归 |
+
+## 交给评审的验收单与真实命令
+
+以下命令均在 `GOMAXPROCS=2`、Web 并发 2、`TMPDIR`/`GOTMPDIR` 指向独享临时目录、清除 `NODE_OPTIONS`/`NODE_TEST_CONTEXT` 下实跑：
+
+```sh
+node scripts/build-web.mjs
+node --test --test-concurrency=2 web/tests/command_palette.test.mjs
+node --test --test-concurrency=2 web/tests/*.test.mjs
+node web/tests/command_palette.browser.mjs
+node web/tests/app_shell.browser.mjs
+```
+
+| 验收项 | 操作与预期 | 实现证据（实测） | 独立复核 |
+| --- | --- | --- | --- |
+| 打开关闭 / 单例挂载 / 防重绑定 | 按钮、Ctrl+K、Esc、关闭按钮、遮罩反复开关及切页重绘后始终只有 1 个 `#command-palette` 且单次 Ctrl+K 不互抵 | `command_palette.test.mjs` 控制器单测 + `command_palette.browser.mjs` + `app_shell.browser.mjs` 全部通过 | 待审 |
+| 搜索、空结果、100ms 防抖与回车刷新 | 空输入只显页面/动作/最近 5 条；无匹配清空 `aria-activedescendant` 且回车无操作；输入后未满 100ms 立即回车刷出最新结果 | `command_palette.test.mjs` + `command_palette.browser.mjs` 通过 | 待审 |
+| 选择与执行恰好一次 | 快速连按回车或鼠标点击仅发一次 `GET /api/v1/tasks/<id>`，异步执行期间防重锁生效且异常后释放 | `command_palette.test.mjs` 双回车锁测试 + `command_palette.browser.mjs` 计数断言通过 | 待审 |
+| 键盘导航、IME 组合与 WebKit 50ms 守卫 | 上下键循环包裹；组合期间吞掉 Enter/Arrow/cancel；`compositionend` 后 50ms 内吞 Enter，过期后正常选中 | `command_palette.test.mjs`（注入时钟）+ `command_palette.browser.mjs` 通过 | 待审 |
+| 焦点恢复与任务输入框防延迟守卫 | 普通关闭回焦原元素/触发器；焦点在 `#message-form textarea` 时切任务在接口返回前即移出焦点并立即渲染 `.task-detail-loading` | `command_palette.test.mjs` + `command_palette.browser.mjs`（挂起 `task-b` 响应验证）通过 | 待审 |
+| 最近任务与存储异常 | 去重、最新在前、上限 5、过滤已删任务；损坏 JSON 与 `localStorage` 抛错不阻断打开面板或切任务 | `command_palette.test.mjs` + `command_palette.browser.mjs` 通过 | 待审 |
+| 语言与可访问性 | zh-CN / en-US 文案与 `combobox`/`listbox`/`option`/`status`/`aria-activedescendant`/`aria-selected` 保持不变 | `command_palette.browser.mjs`（zh-CN + en-US 双上下文）通过 | 待审 |
+| 漏接与重复绑定反例 | 隔离副本删掉 `commandPalette.attach()` 或叠加未防重 `Ctrl+K` 监听，均能通过构建并由目标断言拦下 | Node 单测反例通过；隔离生产构建实测：漏接在 `command_palette.browser.mjs:275` 失败，重复绑定在 `:322` 失败 | 待审 |
+| 隔离扩展与未注册拒绝 | 只在 `commandPaletteAllItems` 加 1 条动作命令完成导航+自定义聚焦；未注册动作无副作用 | `$TMPDIR/iso-ext` 改前/改后浏览器对照通过 | 待审 |
+| 回退及原数据可用性 | `git revert 4ff9a7f0` 可无损回退；未改 `aha2.command-palette.recent-tasks` 键名与 JSON 数组格式 | 源码核对，未变更存储结构 | 待审 |
+
+## 额外代价、未测事项与适用边界
+
+- **额外代价**：
+  - 首屏 gzip 从 `304,322 B` 升至 `304,384 B`（`+62 B`，刚好贴齐 `FIRST_SCREEN_GZIP_BUDGET` 上限，无剩余余量；原文体积反而减少 `1,366 B`）。后续若继续在静态首屏包内给命令面板加功能，需另行评估拆分首屏其他冷代码或把命令面板改造成预热/异步加载（同时更新 `pet_desk.browser.mjs` 的同步键入假设）。
+  - 事件委托将 `[data-command-palette-open]` 点击挂在 `document` 上；如果未来有某个触发按钮所在容器主动调用 `event.stopPropagation()`，需留意不要截断冒泡。
+- **未测事项与既有无关失败**：
+  - **类型检查（未测 `tsc`）**：本仓 `web/package.json` 仅依赖 `esbuild`，无 `typescript` 依赖与 `tsconfig.json`，未运行 `tsc --noEmit`；TypeScript 语法剥离与模块打包已由 `node scripts/build-web.mjs`（Node `stripTypeScriptTypes` + `esbuild`）实测通过。
+  - **既有无关浏览器失败**：实跑 `task_detail_i18n.browser.mjs` 失败于与命令面板无关的 `任务带` 英文文案缺口；实跑 `onboarding_resume.browser.mjs` 通过其全部命令面板步骤（第 35–189 行）后，在末尾第 1056 行多标签竞态断言（`a stale tab wrote its step over the guide's new tab`）失败；未跑全仓 40+ 个 `*.browser.mjs` 与 Go 全量套件。
+- **可迁移经验与不适用反例**：
+  - **可迁移经验**：前端巨石入口文件（如 `main.ts`）里的独立浮层/交互组件，只要把“瞬态状态机 + 单例挂载 + 委托事件 + 执行防重”收拢为无外部模块依赖的控制器，把“目录元数据与动作/聚焦回调”同处声明，就能在 Node 侧直接跑行为单测与漏接/重复绑定反例，减少源码正则耦合，且不引入 `scripts/build-web.mjs` 的单例版本重写负担。
+  - **不适用反例**：与 `main.ts` 整页 `render()` 强耦合、深度读写多个共享视图状态且首屏必须同步参与局部 DOM 补丁的区块（例如任务列表行内编辑或对话虚拟滚动），强行抽成无依赖控制器会引入大量双向状态同步回调，既增加首屏 gzip 体积，也不会减少判断点，不适用本模式。
