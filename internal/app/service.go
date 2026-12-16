@@ -2864,7 +2864,7 @@ func (s *Service) failTurn(ctx context.Context, turn *domain.Turn, task domain.T
 		// its requeued live inbox are not left waiting on a Turn that never ran.
 		cleanupCtx, cleanupCancel := terminalWriteContext()
 		defer cleanupCancel()
-		_ = s.store.UpdateTaskAgentStatus(cleanupCtx, task.ID, turn.AgentID, "failed", s.now().UTC())
+		_, _ = s.store.UpdateTaskAgentStatusFromTurn(cleanupCtx, *turn, "failed", s.now().UTC())
 		s.settleRound(cleanupCtx, task.ID, turn.RoundID)
 		return
 	}

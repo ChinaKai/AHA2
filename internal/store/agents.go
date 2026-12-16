@@ -176,6 +176,36 @@ func (s *Store) UpdateTaskAgentStatus(ctx context.Context, taskID, agentID, stat
 	return err
 }
 
+// UpdateTaskAgentStatusFromTurn stores the status a Turn leaves its Agent in
+// when the Turn ends, and reports whether it was stored. The status belongs
+// to the Agent's latest Turn in the Task: once a later Turn of the same Agent
+// exists, the write changes nothing, whether that Turn is still running or
+// has already ended. A Turn's terminal callback can run after the next Turn
+// was created, and must not put idle, failed or interrupted over it.
+//
+// The check and the write are one statement, so no Turn can be created
+// between them. Turns of other Agents and of other Tasks do not count, and a
+// Turn that is not this Agent's own stores nothing.
+func (s *Store) UpdateTaskAgentStatusFromTurn(ctx context.Context, turn domain.Turn, status string, updatedAt time.Time) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE task_agents SET status=?,updated_at=?
+		WHERE task_id=? AND agent_id=? AND EXISTS (
+			SELECT 1 FROM turns own
+			WHERE own.id=? AND own.task_id=task_agents.task_id AND own.agent_id=task_agents.agent_id
+			  AND NOT EXISTS (
+				SELECT 1 FROM turns newer
+				WHERE newer.task_id=own.task_id AND newer.agent_id=own.agent_id AND newer.sequence>own.sequence
+			  )
+		)`,
+		status, timeString(updatedAt), turn.TaskID, turn.AgentID, turn.ID,
+	)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
 func (s *Store) UpdateTaskAgentSnapshot(
 	ctx context.Context,
 	taskID string,

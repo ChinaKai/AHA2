@@ -18,7 +18,7 @@ import (
 // These tests fix how an ordinary owner message is handed from one Main Turn
 // to the next: who may start a Turn, which Turn owns each inbox row, and
 // which Round may change the Task. docs/architecture-task-scheduling.md
-// lists the owners and the three deviations pinned below as "known gap".
+// lists the owners and the two deviations pinned below as "known gap".
 
 // handoffGate stops one production goroutine at a named point until the test
 // lets it continue.
@@ -129,7 +129,7 @@ func handoffState(t *testing.T, f *petDeskFixture, taskID string) string {
 }
 
 // handoffWant compares the whole state. A want without a "main=" line
-// ignores the Main Agent status, which is display-only (see known gap D1).
+// ignores the Main Agent status, which is display-only.
 func handoffWant(t *testing.T, f *petDeskFixture, taskID, at string, want ...string) {
 	t.Helper()
 	expected := strings.Join(want, "\n") + "\n"
@@ -241,10 +241,10 @@ func TestSchedulingHandoffInputOrder(t *testing.T) {
 		for _, at := range []string{"running", "terminal-commit", "closing", "closed", "settled"} {
 			t.Run(fmt.Sprintf("%s/%s", older, at), func(t *testing.T) {
 				var firstErr error
-				closedRound, settledTask := domain.RoundCompleted, domain.TaskWaitingUser
+				closedRound, settledTask, settledAgent := domain.RoundCompleted, domain.TaskWaitingUser, "idle"
 				if older == domain.TurnFailed {
 					firstErr = errors.New("first failure")
-					closedRound, settledTask = domain.RoundFailed, domain.TaskFailed
+					closedRound, settledTask, settledAgent = domain.RoundFailed, domain.TaskFailed, "failed"
 				}
 				clockMethod, stage := "", ""
 				switch at {
@@ -319,8 +319,10 @@ func TestSchedulingHandoffInputOrder(t *testing.T) {
 				case "settled":
 					h.firstRun.finish()
 					handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+					// With no later Turn, the first Turn's callback stores the
+					// Agent status of its own outcome.
 					handoffWant(t, h.petDeskFixture, h.task.ID, "first Round settled",
-						"task="+string(settledTask),
+						"task="+string(settledTask), "main="+settledAgent,
 						fmt.Sprintf(`round1=%s pending=""`, closedRound),
 						turn1,
 						`inbox "first input"=processed round1 turn1`)
@@ -335,10 +337,12 @@ func TestSchedulingHandoffInputOrder(t *testing.T) {
 				}
 				handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
 				// The first Turn's whole callback has run while the second Turn
-				// is executing: the Task must still be active.
+				// is executing: the Task must still be active, and the Main
+				// Agent status is the second Turn's, whichever of the two
+				// wrote last.
 				if sameRound {
 					handoffWant(t, h.petDeskFixture, h.task.ID, "second Turn running",
-						"task=active",
+						"task=active", "main=running",
 						`round1=running pending=""`,
 						turn1,
 						"turn2=running round1",
@@ -346,7 +350,7 @@ func TestSchedulingHandoffInputOrder(t *testing.T) {
 						`inbox "second input"=claimed round1 turn2`)
 				} else {
 					handoffWant(t, h.petDeskFixture, h.task.ID, "second Turn running",
-						"task=active",
+						"task=active", "main=running",
 						fmt.Sprintf(`round1=%s pending=""`, closedRound),
 						`round2=running pending=""`,
 						turn1,
@@ -385,45 +389,94 @@ func TestSchedulingHandoffInputOrder(t *testing.T) {
 	}
 }
 
-// Known gap D1 (display only). The first Turn's callback writes the Main
-// Agent status after the second Turn is already running, and nothing
-// rewrites it until that Turn ends. When this is fixed the middle state
-// reads main=running; change the expectation and the document together.
-func TestSchedulingHandoffKnownGapAgentStatus(t *testing.T) {
-	h := handoffStart(t, nil, "afterTurnTerminal", "")
-	h.firstRun.finish()
-	h.gate.wait(t, "the first Turn's terminal callback")
-	secondRun := handoffNext(t, h.ex, "second reply", nil)
-	second := h.submit(t, "second input")
-	if id := petWorkStarted(t, secondRun.started, "second Turn"); id != second.ID {
-		t.Fatalf("executor ran %s, want %s", id, second.ID)
+// The first Turn's terminal callback runs only after the same Agent's next
+// Turn was started. The Agent status then belongs to the newer Turn: the
+// late callback must not put idle, failed or interrupted over it, neither
+// while the newer Turn is running nor after it has ended with a different
+// outcome. (This was known gap D1: the callback wrote unconditionally.)
+func TestSchedulingHandoffLateCallbackKeepsAgentStatus(t *testing.T) {
+	for _, older := range []domain.TurnStatus{domain.TurnSucceeded, domain.TurnFailed, domain.TurnInterrupted} {
+		for _, newer := range []string{"running", "finished"} {
+			t.Run(fmt.Sprintf("%s/newer-%s", older, newer), func(t *testing.T) {
+				var firstErr error
+				if older == domain.TurnFailed {
+					firstErr = errors.New("first failure")
+				}
+				h := handoffStart(t, firstErr, "afterTurnTerminal", "")
+				turn1 := fmt.Sprintf("turn1=%s round1", older)
+				// The Round the second Turn runs in, and the first Round's row
+				// once the first callback is over.
+				secondRound, firstInput, firstDone := 1, "claimed", "processed"
+				var rounds func(open bool, second domain.RoundStatus) []string
+				if older == domain.TurnInterrupted {
+					secondRound, firstInput, firstDone = 2, "cancelled", "cancelled"
+					if err := h.service.InterruptRound(h.ctx, h.first.RoundID); err != nil {
+						t.Fatal(err)
+					}
+					rounds = func(open bool, second domain.RoundStatus) []string {
+						first := `round1=interrupted pending=""`
+						if open {
+							first = `round1=interrupted pending="interrupt"`
+						}
+						return []string{first, fmt.Sprintf(`round2=%s pending=""`, second)}
+					}
+				} else {
+					h.firstRun.finish()
+					rounds = func(_ bool, second domain.RoundStatus) []string {
+						return []string{fmt.Sprintf(`round1=%s pending=""`, second)}
+					}
+				}
+				h.gate.wait(t, "the first Turn's terminal callback")
+				// The newer Turn ends with a status the first Turn's callback
+				// would not write, so an overwrite after it ended is visible.
+				var secondErr error
+				secondTurn, secondAgent := domain.TurnSucceeded, "idle"
+				secondRoundEnd, secondTask := domain.RoundCompleted, domain.TaskWaitingUser
+				if newer == "finished" && older == domain.TurnSucceeded {
+					secondErr = errors.New("second failure")
+					secondTurn, secondAgent = domain.TurnFailed, "failed"
+					secondRoundEnd, secondTask = domain.RoundFailed, domain.TaskFailed
+				}
+				secondRun := handoffNext(t, h.ex, "second reply", secondErr)
+				second := h.submit(t, "second input")
+				if id := petWorkStarted(t, secondRun.started, "second Turn"); id != second.ID {
+					t.Fatalf("executor ran %s, want %s", id, second.ID)
+				}
+				state := func(openFirst bool, main string, task domain.TaskStatus, round domain.RoundStatus, turn2 domain.TurnStatus, first, secondInput string) []string {
+					want := []string{"task=" + string(task), "main=" + main}
+					want = append(want, rounds(openFirst, round)...)
+					return append(want, turn1,
+						fmt.Sprintf("turn2=%s round%d", turn2, secondRound),
+						fmt.Sprintf(`inbox "first input"=%s round1 turn1`, first),
+						fmt.Sprintf(`inbox "second input"=%s round%d turn2`, secondInput, secondRound))
+				}
+				handoffWant(t, h.petDeskFixture, h.task.ID, "second Turn running, first callback held",
+					state(true, "running", domain.TaskActive, domain.RoundRunning, domain.TurnRunning, firstInput, "claimed")...)
+				if newer == "running" {
+					h.gate.let()
+					handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+					handoffWant(t, h.petDeskFixture, h.task.ID, "first callback over while the second Turn runs",
+						state(false, "running", domain.TaskActive, domain.RoundRunning, domain.TurnRunning, firstDone, "claimed")...)
+					secondRun.finish()
+					waitForTask(t, h.database, h.task.ID, secondTask)
+					handoffCallbackDone(t, h.petDeskFixture, second.ID)
+				} else {
+					secondRun.finish()
+					waitForTask(t, h.database, h.task.ID, secondTask)
+					handoffCallbackDone(t, h.petDeskFixture, second.ID)
+					handoffWant(t, h.petDeskFixture, h.task.ID, "second Turn over, first callback held",
+						state(true, secondAgent, secondTask, secondRoundEnd, secondTurn, firstInput, "processed")...)
+					h.gate.let()
+					handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+				}
+				handoffWant(t, h.petDeskFixture, h.task.ID, "final",
+					state(false, secondAgent, secondTask, secondRoundEnd, secondTurn, firstDone, "processed")...)
+				if first, second := h.executions("first input"), h.executions("second input"); first != 1 || second != 1 {
+					t.Fatalf("executions first=%d second=%d, want 1 and 1", first, second)
+				}
+			})
+		}
 	}
-	handoffWant(t, h.petDeskFixture, h.task.ID, "second Turn running, first callback held",
-		"task=active", "main=running",
-		`round1=running pending=""`,
-		"turn1=succeeded round1",
-		"turn2=running round1",
-		`inbox "first input"=claimed round1 turn1`,
-		`inbox "second input"=claimed round1 turn2`)
-	h.gate.let()
-	handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
-	handoffWant(t, h.petDeskFixture, h.task.ID, "known gap D1: late callback overwrote the Main Agent status",
-		"task=active", "main=idle",
-		`round1=running pending=""`,
-		"turn1=succeeded round1",
-		"turn2=running round1",
-		`inbox "first input"=processed round1 turn1`,
-		`inbox "second input"=claimed round1 turn2`)
-	secondRun.finish()
-	waitForTask(t, h.database, h.task.ID, domain.TaskWaitingUser)
-	handoffCallbackDone(t, h.petDeskFixture, second.ID)
-	handoffWant(t, h.petDeskFixture, h.task.ID, "final",
-		"task=waiting_user", "main=idle",
-		`round1=completed pending=""`,
-		"turn1=succeeded round1",
-		"turn2=succeeded round1",
-		`inbox "first input"=processed round1 turn1`,
-		`inbox "second input"=processed round1 turn2`)
 }
 
 // handoffLiveClaim makes the running first Turn claim the queued message
