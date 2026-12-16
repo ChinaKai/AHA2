@@ -981,3 +981,23 @@ test("rejects a parent directory swapped after the bookmark path check", async (
     await host.close();
   }
 });
+
+test("unavailable window isolation never falls back to granting existing pages", async () => {
+  const host = await startHost();
+  const prefix = "/v1/profiles/browser_profile_1";
+  try {
+    const opened = await host.call("POST", prefix + "/session", {browser_kind: "edge"});
+    const result = await host.call("POST", prefix + "/windows", {
+      session_id: opened.body.session.id, action: "open", expected_fence: "",
+      grant_id: "browser_grant_test", task_id: "task_1", expires_at: 0,
+    });
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, "browser_window_unsupported");
+    assert.equal(host.page().closed, 0);
+    const current = await host.call("GET", prefix + "/session");
+    assert.deepEqual(current.body.session.window_grants, []);
+    assert.equal(current.body.session.fence, "");
+  } finally {
+    await host.close();
+  }
+});
