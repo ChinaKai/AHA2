@@ -135,6 +135,8 @@ worktree 隔离的 Task 完成后，收尾会先把任务分支合并回目标�
 
 ## 文档
 
+[文档导航](docs/README.md) · [版本说明](docs/releases/) · [历史评审材料](docs/review/README.md)
+
 - [核心设计](docs/core-design.md)
 - [部署说明](docs/deployment.md)
 - [Sync Center 部署](docs/sync-center.md)
