@@ -2472,15 +2472,19 @@ func waitForTask(t *testing.T, database *store.Store, taskID string, expected do
 func waitForTurn(t *testing.T, database *store.Store, turnID string, expected domain.TurnStatus) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
+	var last domain.Turn
 	for time.Now().Before(deadline) {
 		turn, err := database.Turn(context.Background(), turnID)
-		if err == nil && turn.Status == expected {
+		if err != nil {
+			t.Fatalf("read turn %q while waiting for %s: %v", turnID, expected, err)
+		}
+		if turn.Status == expected {
 			return
 		}
+		last = turn
 		time.Sleep(10 * time.Millisecond)
 	}
-	turn, _ := database.Turn(context.Background(), turnID)
-	t.Fatalf("turn did not reach %s: %#v", expected, turn)
+	t.Fatalf("turn %q did not reach %s: last status %q, error %q", turnID, expected, last.Status, last.Error)
 }
 
 func waitForRoundAgentTurn(
