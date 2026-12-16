@@ -276,3 +276,29 @@ go vet -p 8 ./internal/architecture ./internal/domain ./internal/httpapi ./inter
 ```
 
 **代价和反例。** 新增一种协议还要核对输入归一化、默认值、错误文案和环境格式。Web 清单仍可能漂移，完整 Backend 还要做探测、适配器装配和分派。迁移时只合并语义相同的判断。例如把新建校验前移到读组之前，会让原本可读的历史组失效。用同一条“未知协议一律拒绝”处理所有请求，也会让只改名称的 Codex 请求失败。
+
+## P1-1 执行分派基线
+
+基线 `8e88c884`，独立回归 `cdde5b52`。只考察普通 Task 已选定的 Provider 模型、显式 responses、单次答复、相同的超时与会话契约。保留现状可以省去注册 API，但每加一种带可配置命令的实现，要同步以下位置。
+
+| 位置 | 改动及不能丢的行为 |
+| --- | --- |
+| `cmd/aha/main.go:543` | `runControlPlane` 把四个适配器和 Store 交给 `assembly.NewService` → `app.NewService`。只有需要新配置时才加 serveOptions、flag 和赋值 |
+| `internal/execution/executor.go:21,68` | 加具体字段，扩展 `configuredAdapters` 的超时赋值、成功和失败返回元组，调用者和两个测试跟着改。每次执行读一次设置，读取失败优先于未知 ID |
+| 同文件 `Execute:29` 和 `BackendBinary:53` | 两处按 ID 判断。执行只认快照原值，先加进程作用域。命令查询只去命令两端空白，不读设置，未指定或未知返回空串。`app/agent_api_proxy.go` 用它给 SSH 辅助进程找解释器 |
+| 同文件 `runDSH:177` | 请求、事件、结果桥接可以复用，但参数写死了具体类型。通用请求带 Runner、工作目录、模型、工具、权限和转发。取消或报错仍要传回已有结果 |
+
+**不能合并的差异。** Codex 工作区登录可清空默认模型，SSE 参数独立于执行超时。Claude 运行模型、配置目录和旧会话恢复各有规则，Main 可逐条保存答复。DSH 的跨模型复用须由 `backendSessionShouldRotate` 和 `dshSessionCanReuse` 核对 Provider 边界。agy 用快照模型、独立 Profile 和 ACP 代理，写入前校验目录，退出未确认时禁止账号同步。
+
+**外层成本。** 显式建模和缺组新建还需在 `domain.SupportsProviderWireAPI` 加协议组合。HTTP 自动选择、别名、已有组复用和环境格式可保持。要在刷新后从 Web 选中，还需 `workspace.Detector.detectWithRunner` 的版本探测和 `web/src/backends.ts` 的 ID 与目录。普通运行不新增账号、会话目录或实时 stdin。`app.runTurn` 仍负责会话、事件和终态，普通成功答复由 `FinishTurnWithReply` 同事务保存 Turn、Session、用量和待写答复，`ResumePending` 恢复答复。只按源码核对恢复和 UI。
+
+**演练。** 在 Go overlay 内提取原装配表达式，扩展上述四处，给 paper 复用 DSH 桥接。通过 `parseServeOptions` 和 `Executor.Execute` 验证，不启动控制面或真实 CLI。快照为 paper、模型记录为 dsh，收到 demo/responses。默认空闲与总时限为 600/36000 秒，同实例依次读 1020/39600、661/36001，另用临时 SQLite 从默认改为 900/43200。核对命令、两次有序回调和答复。首事件取消只收到一次回调，同时返回取消错误、部分答复、退出码 23 和会话 ID。未知 ID 无事件。只测超时传值，未等待真实超时。
+
+Linux/amd64，Go 1.27.4，独享 TMPDIR 和 GOTMPDIR，GOMAXPROCS=2。定向 26 项和另加 `TestWiredPaper` 六个子用例的隔离版均退出 0。历史 `TestPaperDispatch` 仍拒绝未注册 ID。分别仅去掉装配、命令解析和动态空闲超时，编译通过，`default`、`binary`、`refresh` 各因目标断言退出 1。去掉 overlay 即回退。常驻基线可直接重跑。
+
+```sh
+go test -p 2 -parallel 2 -count=1 -race -run '^Test(Executor(DispatchUsesSnapshot|BackendBinary|RejectsUnregisteredBackend|SettingsErrorPrecedesDispatch)|ConfiguredAdapters.*)$' ./internal/execution
+go vet -p 2 ./internal/execution
+```
+
+**试点条件。** 用实例内固定注册同时提供命令和适配器工厂，按次传入超时。只有同类新增无需再改分派、解析和超时，且上述行为保持时才保留。全局 architecture-governance v1 的入口对照和可编译的漏装反例最有用。对内联装配还需要提取同一表达式，另测错误顺序、连续读设置和取消后的部分结果。历史脚本从基线扫 200 个非合并提交，仅取上述两个 Go 文件，3 个命中都只改到 main.go。窗口外的 `54829533` 才能看到加 agy 时两处同步修改。
