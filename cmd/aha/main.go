@@ -328,6 +328,18 @@ func deprecatedLiveInputSettings(flags *flag.FlagSet) []string {
 	return settings
 }
 
+func newExecutor(options serveOptions, settings execution.BackendSettingsProvider) (execution.Executor, error) {
+	executor := execution.Executor{
+		Codex:    backend.Codex{Binary: options.codexBinary},
+		Claude:   backend.Claude{Binary: options.claudeBinary},
+		DSH:      backend.DSH{Binary: options.dshBinary},
+		Agy:      backend.Agy{Binary: options.agyBinary},
+		Settings: settings,
+	}
+	// Add single-reply backends here. Specialized built-ins keep their own request handling.
+	return executor.WithAdapters()
+}
+
 func runControlPlane(ctx context.Context, options serveOptions, ready func()) error {
 	level := new(slog.LevelVar)
 	switch options.logLevel {
@@ -540,12 +552,9 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	}
 	codexAccounts := codexaccount.New(ctx, database, secretStore, absoluteDataDir, options.codexBinary)
 	codexAccounts.SetProxyRuntime(proxyRuntime)
-	executor := execution.Executor{
-		Codex:    backend.Codex{Binary: options.codexBinary},
-		Claude:   backend.Claude{Binary: options.claudeBinary},
-		DSH:      backend.DSH{Binary: options.dshBinary},
-		Agy:      backend.Agy{Binary: options.agyBinary},
-		Settings: database,
+	executor, err := newExecutor(options, database)
+	if err != nil {
+		return err
 	}
 	appService := assembly.NewService(database, secretStore, executor)
 	detectWorkspace := (workspace.Detector{AgyBinary: options.agyBinary}).Detect

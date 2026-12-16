@@ -30,27 +30,31 @@ func TestConfiguredAdaptersUsePersistedTimeouts(t *testing.T) {
 		IdleTimeoutSeconds: 17 * 60,
 		TurnTimeoutSeconds: 11 * 60 * 60,
 	}}}
-	codex, claude, dsh, agy, err := executor.configuredAdapters(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if codex.IdleTimeout != 17*time.Minute || claude.IdleTimeout != 17*time.Minute || dsh.IdleTimeout != 17*time.Minute || agy.IdleTimeout != 17*time.Minute {
-		t.Fatalf("idle timeouts differ: codex=%s claude=%s dsh=%s agy=%s", codex.IdleTimeout, claude.IdleTimeout, dsh.IdleTimeout, agy.IdleTimeout)
-	}
-	if codex.Timeout != 11*time.Hour || claude.Timeout != 11*time.Hour || dsh.Timeout != 11*time.Hour || agy.Timeout != 11*time.Hour {
-		t.Fatalf("turn timeouts differ: codex=%s claude=%s dsh=%s agy=%s", codex.Timeout, claude.Timeout, dsh.Timeout, agy.Timeout)
-	}
+	checkConfiguredAdapters(t, executor, 17*time.Minute, 11*time.Hour)
 }
 
 func TestConfiguredAdaptersUseTenMinuteAndTenHourDefaults(t *testing.T) {
 	t.Parallel()
-	codex, claude, dsh, agy, err := (Executor{}).configuredAdapters(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if codex.IdleTimeout != 10*time.Minute || claude.IdleTimeout != 10*time.Minute || dsh.IdleTimeout != 10*time.Minute || agy.IdleTimeout != 10*time.Minute ||
-		codex.Timeout != 10*time.Hour || claude.Timeout != 10*time.Hour || dsh.Timeout != 10*time.Hour || agy.Timeout != 10*time.Hour {
-		t.Fatalf("unexpected defaults: codex=%#v claude=%#v dsh=%#v agy=%#v", codex, claude, dsh, agy)
+	checkConfiguredAdapters(t, Executor{}, 10*time.Minute, 10*time.Hour)
+}
+
+func checkConfiguredAdapters(t *testing.T, executor Executor, idle, turn time.Duration) {
+	t.Helper()
+	// Also pin options that must survive per-Turn configuration.
+	executor.Codex.ModelsCachePath = "models"
+	executor.Claude.ExitGrace = time.Second
+	executor.DSH.Heartbeat = 2 * time.Second
+	executor.Agy.MessageFlushDelay = 3 * time.Second
+	for id, want := range map[string]backend.Adapter{
+		"codex":  backend.Codex{IdleTimeout: idle, Timeout: turn, ModelsCachePath: "models"},
+		"claude": backend.Claude{IdleTimeout: idle, Timeout: turn, ExitGrace: time.Second},
+		"dsh":    backend.DSH{IdleTimeout: idle, Timeout: turn, Heartbeat: 2 * time.Second},
+		"agy":    backend.Agy{IdleTimeout: idle, Timeout: turn, MessageFlushDelay: 3 * time.Second},
+	} {
+		_, got, err := executor.configuredAdapter(t.Context(), id)
+		if err != nil || got != want {
+			t.Errorf("%s adapter = %#v, %v, want %#v", id, got, err, want)
+		}
 	}
 }
 

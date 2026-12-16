@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path"
 	"strconv"
 	"strings"
@@ -18,54 +19,103 @@ type BackendSettingsProvider interface {
 	BackendSettings(context.Context) (domain.BackendSettings, error)
 }
 
+// AdapterConfig is resolved for one call. Factories must return an adapter
+// for that call, without mutating state shared with other Turns.
+type AdapterConfig struct {
+	Binary      string
+	IdleTimeout time.Duration
+	Timeout     time.Duration
+}
+
+// Registration adds a backend using the standard single-reply request and result.
+type Registration struct {
+	ID     string
+	Binary string
+	New    func(AdapterConfig) backend.Adapter
+}
+
 type Executor struct {
 	Codex    backend.Codex
 	Claude   backend.Claude
 	DSH      backend.DSH
 	Agy      backend.Agy
 	Settings BackendSettingsProvider
+	extra    map[string]binding
 }
 
-func (executor Executor) Execute(ctx context.Context, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
-	codex, claude, dsh, agy, err := executor.configuredAdapters(ctx)
-	if err != nil {
-		return app.ExecutionResult{}, err
+type binding struct {
+	binary string
+	build  func(AdapterConfig) backend.Adapter
+	run    func(context.Context, backend.Adapter, app.ExecutionRequest, func(app.ExecutionEvent)) (app.ExecutionResult, error)
+}
+
+// WithAdapters returns a copy. It never extends the receiver's map in place,
+// so independent services and in-flight Turns keep their original bindings.
+func (executor Executor) WithAdapters(entries ...Registration) (Executor, error) {
+	if len(entries) == 0 {
+		return executor, nil
 	}
-	ctx = workspace.WithTurnProcessScope(ctx, request.Task.ID, request.Turn.AgentID, taskWorkDir(request))
-	switch request.Snapshot.Backend {
+	bindings := make(map[string]binding, len(executor.extra)+len(entries))
+	maps.Copy(bindings, executor.extra)
+	executor.extra = bindings
+	for _, entry := range entries {
+		if entry.ID == "" || strings.TrimSpace(entry.ID) != entry.ID || entry.New == nil {
+			return Executor{}, fmt.Errorf("invalid backend registration %q", entry.ID)
+		}
+		if _, exists := executor.lookup(entry.ID); exists {
+			return Executor{}, fmt.Errorf("duplicate backend registration %q", entry.ID)
+		}
+		bindings[entry.ID] = binding{strings.TrimSpace(entry.Binary), entry.New, runStandard}
+	}
+	return executor, nil
+}
+
+// Keep the four built-ins available on the zero value. Each factory copies its
+// template before setting the two timeouts, retaining adapter-specific options.
+func (executor Executor) lookup(id string) (binding, bool) {
+	switch id {
 	case "codex":
-		return executor.runCodex(ctx, codex, request, emit)
+		template := executor.Codex
+		return binding{template.Binary, func(c AdapterConfig) backend.Adapter {
+			a := template
+			a.IdleTimeout, a.Timeout = c.IdleTimeout, c.Timeout
+			return a
+		}, runCodex}, true
 	case "claude":
-		return executor.runClaude(ctx, claude, request, emit)
+		template := executor.Claude
+		return binding{template.Binary, func(c AdapterConfig) backend.Adapter {
+			a := template
+			a.IdleTimeout, a.Timeout = c.IdleTimeout, c.Timeout
+			return a
+		}, runClaude}, true
 	case "dsh":
-		return executor.runDSH(ctx, dsh, request, emit)
+		template := executor.DSH
+		return binding{template.Binary, func(c AdapterConfig) backend.Adapter {
+			a := template
+			a.IdleTimeout, a.Timeout = c.IdleTimeout, c.Timeout
+			return a
+		}, runStandard}, true
 	case "agy":
-		return executor.runAgy(ctx, agy, request, emit)
-	default:
-		return app.ExecutionResult{}, fmt.Errorf("unsupported backend %q", request.Snapshot.Backend)
+		template := executor.Agy
+		return binding{template.Binary, func(c AdapterConfig) backend.Adapter {
+			a := template
+			a.IdleTimeout, a.Timeout = c.IdleTimeout, c.Timeout
+			return a
+		}, runAgy}, true
 	}
+	b, ok := executor.extra[id]
+	return b, ok
 }
 
-// BackendBinary reports the configured command for a backend, or an empty
-// string when the adapter was left at its PATH default. It satisfies the app's
-// BackendBinaryResolver so the SSH stdio helper can check a Node backend
-// script's shebang instead of assuming where node lives.
+// BackendBinary reports the configured command to the SSH stdio helper.
+// An empty command leaves discovery to PATH. Lookup never reads settings.
 func (executor Executor) BackendBinary(name string) string {
-	switch name {
-	case "codex":
-		return strings.TrimSpace(executor.Codex.Binary)
-	case "claude":
-		return strings.TrimSpace(executor.Claude.Binary)
-	case "dsh":
-		return strings.TrimSpace(executor.DSH.Binary)
-	case "agy":
-		return strings.TrimSpace(executor.Agy.Binary)
-	default:
-		return ""
-	}
+	b, _ := executor.lookup(name)
+	return strings.TrimSpace(b.binary)
 }
 
-func (executor Executor) configuredAdapters(ctx context.Context) (backend.Codex, backend.Claude, backend.DSH, backend.Agy, error) {
+func (executor Executor) configuredAdapter(ctx context.Context, id string) (binding, backend.Adapter, error) {
+	// A settings read failure takes precedence even for an unknown ID.
 	settings := domain.BackendSettings{
 		IdleTimeoutSeconds: domain.DefaultBackendIdleTimeoutSeconds,
 		TurnTimeoutSeconds: domain.DefaultBackendTurnTimeoutSeconds,
@@ -74,31 +124,37 @@ func (executor Executor) configuredAdapters(ctx context.Context) (backend.Codex,
 		var err error
 		settings, err = executor.Settings.BackendSettings(ctx)
 		if err != nil {
-			return backend.Codex{}, backend.Claude{}, backend.DSH{}, backend.Agy{}, fmt.Errorf("read backend timeout settings: %w", err)
+			return binding{}, nil, fmt.Errorf("read backend timeout settings: %w", err)
 		}
 	}
-	codex := executor.Codex
-	codex.IdleTimeout = time.Duration(settings.IdleTimeoutSeconds) * time.Second
-	codex.Timeout = time.Duration(settings.TurnTimeoutSeconds) * time.Second
-	claude := executor.Claude
-	claude.IdleTimeout = time.Duration(settings.IdleTimeoutSeconds) * time.Second
-	claude.Timeout = time.Duration(settings.TurnTimeoutSeconds) * time.Second
-	dsh := executor.DSH
-	dsh.IdleTimeout = time.Duration(settings.IdleTimeoutSeconds) * time.Second
-	dsh.Timeout = time.Duration(settings.TurnTimeoutSeconds) * time.Second
-	agy := executor.Agy
-	agy.IdleTimeout = time.Duration(settings.IdleTimeoutSeconds) * time.Second
-	agy.Timeout = time.Duration(settings.TurnTimeoutSeconds) * time.Second
-	return codex, claude, dsh, agy, nil
+	b, ok := executor.lookup(id)
+	if !ok {
+		return binding{}, nil, fmt.Errorf("unsupported backend %q", id)
+	}
+	adapter := b.build(AdapterConfig{
+		Binary:      b.binary,
+		IdleTimeout: time.Duration(settings.IdleTimeoutSeconds) * time.Second,
+		Timeout:     time.Duration(settings.TurnTimeoutSeconds) * time.Second,
+	})
+	if adapter == nil {
+		return binding{}, nil, fmt.Errorf("backend %q returned a nil adapter", id)
+	}
+	return b, adapter, nil
+}
+
+func (executor Executor) Execute(ctx context.Context, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+	b, adapter, err := executor.configuredAdapter(ctx, request.Snapshot.Backend)
+	if err != nil {
+		return app.ExecutionResult{}, err
+	}
+	ctx = workspace.WithTurnProcessScope(ctx, request.Task.ID, request.Turn.AgentID, taskWorkDir(request))
+	return b.run(ctx, adapter, request, emit)
 }
 
 // newBackendRequest fills the fields every backend shares.
 //
-// Both backends need the same set, and building them independently is how one
-// path silently loses a field: Claude was left without the Agent API forward, so
-// its Turns ran against an address only reachable through a tunnel that was never
-// established. Sharing the construction makes that class of omission impossible
-// rather than merely fixed.
+// Separate builders once dropped Claude's Agent API forward, leaving remote
+// Turns with an address reachable only through a tunnel that never opened.
 func newBackendRequest(request app.ExecutionRequest, model string, environment map[string]string) backend.Request {
 	return backend.Request{
 		Runner:  workspace.RunnerFor(request.Workspace),
@@ -135,7 +191,7 @@ func modelSupportsImageInput(model domain.Model) bool {
 	return value
 }
 
-func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+func runAgy(ctx context.Context, adapter backend.Adapter, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
 	environment := make(map[string]string, len(request.Environment)+1)
 	for name, value := range request.Environment {
 		environment[name] = value
@@ -174,8 +230,12 @@ func (executor Executor) runAgy(ctx context.Context, adapter backend.Agy, reques
 	}, err
 }
 
-func (executor Executor) runDSH(ctx context.Context, adapter backend.DSH, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
-	result, err := adapter.Execute(ctx, newBackendRequest(request, request.Model.WireModel, request.Environment), func(event backend.Event) {
+func runStandard(ctx context.Context, adapter backend.Adapter, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+	return executeAdapter(ctx, adapter, newBackendRequest(request, request.Model.WireModel, request.Environment), emit)
+}
+
+func executeAdapter(ctx context.Context, adapter backend.Adapter, request backend.Request, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+	result, err := adapter.Execute(ctx, request, func(event backend.Event) {
 		emit(app.ExecutionEvent{Type: event.Type, Data: event.Data})
 	})
 	return app.ExecutionResult{
@@ -183,7 +243,7 @@ func (executor Executor) runDSH(ctx context.Context, adapter backend.DSH, reques
 	}, err
 }
 
-func (executor Executor) runCodex(ctx context.Context, adapter backend.Codex, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+func runCodex(ctx context.Context, adapter backend.Adapter, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
 	backendRequest := newBackendRequest(request, request.Model.WireModel, request.Environment)
 	backendRequest.CodexWorkspaceLogin = request.Snapshot.UsesWorkspaceCodexLogin()
 	if backendRequest.CodexWorkspaceLogin && backendRequest.Model == domain.CodexDefaultWireModel {
@@ -191,15 +251,10 @@ func (executor Executor) runCodex(ctx context.Context, adapter backend.Codex, re
 	}
 	backendRequest.StreamIdleTimeoutMS = request.Snapshot.StreamIdleTimeoutMS
 	backendRequest.StreamMaxRetries = request.Snapshot.StreamMaxRetries
-	result, err := adapter.Execute(ctx, backendRequest, func(event backend.Event) {
-		emit(app.ExecutionEvent{Type: event.Type, Data: event.Data})
-	})
-	return app.ExecutionResult{
-		Reply: result.Reply, ExitCode: result.ExitCode, ProviderSessionID: result.ProviderSessionID,
-	}, err
+	return executeAdapter(ctx, adapter, backendRequest, emit)
 }
 
-func (executor Executor) runClaude(ctx context.Context, adapter backend.Claude, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
+func runClaude(ctx context.Context, adapter backend.Adapter, request app.ExecutionRequest, emit func(app.ExecutionEvent)) (app.ExecutionResult, error) {
 	environment, model := claudeExecutionRuntime(request)
 	environment = lendNativeClaudeCredential(ctx, request, environment)
 	if request.Model.ContextWindow > 0 && environment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "" {
@@ -242,12 +297,7 @@ func (executor Executor) runClaude(ctx context.Context, adapter backend.Claude, 
 	backendRequest := newBackendRequest(request, model, environment)
 	backendRequest.ClaudeConfigDir = configDir
 	backendRequest.ClaudeManagedAccount = request.Snapshot.ClaudeAccountID != ""
-	result, err := adapter.Execute(ctx, backendRequest, func(event backend.Event) {
-		emit(app.ExecutionEvent{Type: event.Type, Data: event.Data})
-	})
-	return app.ExecutionResult{
-		Reply: result.Reply, ExitCode: result.ExitCode, ProviderSessionID: result.ProviderSessionID,
-	}, err
+	return executeAdapter(ctx, adapter, backendRequest, emit)
 }
 
 // lendNativeClaudeCredential adds the operator's borrowed Claude credential to a
