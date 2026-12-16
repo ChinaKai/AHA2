@@ -280,16 +280,27 @@ const (
 // FinalizeTurnReply atomically replaces backend stream placeholders with one durable reply.
 // Repeating the call updates the same records, while identical text from different Turns remains distinct.
 func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, item domain.ConversationItem) (domain.ConversationItem, error) {
-	item = normalizeConversationItem(item)
-	item.RouteKind = "turn_result"
-	if message.TaskID == "" || message.TurnID == "" || message.Role != "assistant" || item.TaskID != message.TaskID || item.TurnID != message.TurnID {
-		return domain.ConversationItem{}, fmt.Errorf("final Turn reply scope is invalid")
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.ConversationItem{}, err
 	}
 	defer tx.Rollback()
+	item, err = finalizeTurnReplyTx(ctx, tx, message, item)
+	if err != nil {
+		return domain.ConversationItem{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.ConversationItem{}, err
+	}
+	return item, nil
+}
+
+func finalizeTurnReplyTx(ctx context.Context, tx *sql.Tx, message domain.Message, item domain.ConversationItem) (domain.ConversationItem, error) {
+	item = normalizeConversationItem(item)
+	item.RouteKind = "turn_result"
+	if message.TaskID == "" || message.TurnID == "" || message.Role != "assistant" || item.TaskID != message.TaskID || item.TurnID != message.TurnID {
+		return domain.ConversationItem{}, fmt.Errorf("final Turn reply scope is invalid")
+	}
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM conversation_items
 		WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
@@ -297,7 +308,7 @@ func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, i
 		return domain.ConversationItem{}, err
 	}
 	var messageID string
-	err = tx.QueryRowContext(ctx, finalReplyFindMessageSQL, message.TaskID, message.TurnID).Scan(&messageID)
+	err := tx.QueryRowContext(ctx, finalReplyFindMessageSQL, message.TaskID, message.TurnID).Scan(&messageID)
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO messages(id,task_id,turn_id,role,sender,content,created_at) VALUES(?,?,?,?,?,?,?)`,
 			message.ID, message.TaskID, message.TurnID, message.Role, message.Sender, message.Content, timeString(message.CreatedAt)); err != nil {
@@ -344,9 +355,6 @@ func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, i
 		DELETE FROM conversation_items
 		WHERE task_id=? AND turn_id=? AND id<>?
 		  AND (route_kind='turn_result' OR (route_kind='' AND kind IN ('agent_message','agent_result')))`, item.TaskID, item.TurnID, item.ID); err != nil {
-		return domain.ConversationItem{}, err
-	}
-	if err := tx.Commit(); err != nil {
 		return domain.ConversationItem{}, err
 	}
 	return item, nil

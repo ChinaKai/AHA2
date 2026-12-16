@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -163,6 +164,22 @@ func TestNoReplyAfterChannelCloseout(t *testing.T) {
 			turn, err = f.database.Turn(f.ctx, turn.ID)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if want == domain.TurnSucceeded {
+				waitForRoundSettled(t, f.database, round.ID)
+				raw, err := sql.Open("sqlite", f.databasePath+"?_pragma=busy_timeout(5000)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer raw.Close()
+				if m, i, n := replyCounts(t, raw, turn.ID); m != 1 || i != 1 || n != 0 {
+					t.Fatalf("web-only closeout: messages=%d items=%d channel replies=%d", m, i, n)
+				}
+				var webOnly bool
+				if err := raw.QueryRow(`SELECT json_extract(payload_json,'$.web_only') FROM conversation_items
+					WHERE turn_id=? AND route_kind='turn_result' AND category='chat'`, turn.ID).Scan(&webOnly); err != nil || !webOnly {
+					t.Fatalf("web-only payload: %v %v", webOnly, err)
+				}
 			}
 			switch result {
 			case "end":
