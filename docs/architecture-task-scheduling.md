@@ -7,11 +7,11 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 - 在所有试过的先后顺序、并发和重启下，这四条都成立：每条消息只执行一次；每条收信只归一个 Turn；同一时刻只有一个 Main Turn 在跑；旧一轮只在自己仍是最新一轮时才改 Task 状态。
 - 另外复现了四处偏差（D1–D4），目前四处均已修复。D2 会让 owner 的新消息一直排队不启动，已在提交 `3df4690b` 修掉，只改了 `scheduleAgent`。复审在这个修复里发现一处误报（M1），已在 `b9087982` 修掉。D1 会让旧一轮迟到的回调把 Main 的状态显示改错，已在 `384bac8e` 修掉（task-1167），改的是 store 里的一条写入和 app 里调用它的两处。D4 会让有排队输入时点“完成”被接受、把消息留在已完成的 Task 上，已在 `f4566df8` 和复审修复 `132c3310` 修掉（task-1167），在受守卫完成的同一条 UPDATE 里补上“未关闭 Round 无待执行输入”条件并映射 HTTP 409。D3 经实证并非纯记账，协作兜底唤醒的 Main Turn 终态崩溃会导致协作批次永久停在 fallback、Round 停在 running、Task 停在 active，已在 `67b47331` 修掉（task-1167），在 `RecoverInterrupted` 中精准补齐已终态 Turn 绑定的 `claimed` 行。
 
-本文分六个阶段写成。第一阶段（`8cb40206`、`c3c49914`）只加测试和文档。第二阶段（`3df4690b`）修 D2。第三阶段（`b9087982`）修复审指出的 M1。第四阶段（`384bac8e`，基线 `561db7a3`）修 D1。第五阶段（`f4566df8`、`132c3310`，基线 `4e1ff167`）修 D4。第六阶段（`67b47331`，基线 `6bc99f5c`）修 D3。凡是各阶段结果不同的地方，都分开写“改前”和“当前”。
+本文分七个阶段写成。第一阶段（`8cb40206`、`c3c49914`）只加测试和文档。第二阶段（`3df4690b`）修 D2。第三阶段（`b9087982`）修复审指出的 M1。第四阶段（`384bac8e`，基线 `561db7a3`）修 D1。第五阶段（`f4566df8`、`132c3310`、`3b795ddd`，基线 `4e1ff167`）修 D4。第六阶段（`67b47331`、`897b7f3d`，基线 `6bc99f5c`）修 D3。第七阶段（`c8b1a750`，基线 `39ee44a8`）补齐调度回调瞬态错误有界重试兜底。凡是各阶段结果不同的地方，都分开写“改前”和“当前”。
 
 没有做重构试点，原因见“重复判断和试点结论”。
 
-测试在 `internal/app/task_scheduling_handoff_test.go`，当前共 11 个测试、24 个子用例。D1 的条件写入另有 3 个 store 测试（18 个子用例），在 `internal/store/task_agent_status_test.go`；D4 的完成守卫另有 4 个 store 测试（23 个子用例）在 `internal/store/task_complete_pending_test.go`，以及 1 个 HTTP 409 用例在 `internal/httpapi/task_handlers_test.go`；D3 的恢复补账另有 2 个 store 测试（4 个终态子用例 + 查询计划）在 `internal/store/recovery_terminal_claimed_test.go`，以及协作崩溃回归用例 `TestResumePendingSettlesFallbackAfterTerminalWakeCrash` 在 `internal/app/recovery_collaboration_test.go`。只用临时 SQLite 和假执行器，没有碰真实库、真实后端和外部渠道。
+测试在 `internal/app/task_scheduling_handoff_test.go`，当前共 11 个测试、24 个子用例；调度回调瞬态错误重试另有 4 个测试在 `internal/app/schedule_retry_test.go`。D1 的条件写入另有 3 个 store 测试（18 个子用例），在 `internal/store/task_agent_status_test.go`；D4 的完成守卫另有 4 个 store 测试（23 个子用例）在 `internal/store/task_complete_pending_test.go`，以及 1 个 HTTP 409 用例在 `internal/httpapi/task_handlers_test.go`；D3 的恢复补账另有 2 个 store 测试（4 个终态子用例含重试批次与跨 Round 隔离 + 查询计划）在 `internal/store/recovery_terminal_claimed_test.go`，以及协作崩溃回归用例 `TestResumePendingSettlesFallbackAfterTerminalWakeCrash` 在 `internal/app/recovery_collaboration_test.go`。只用临时 SQLite 和假执行器，没有碰真实库、真实后端和外部渠道。
 
 ## 一轮结束和新消息各走哪几步
 
@@ -62,7 +62,7 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 | 收下输入 | app 预检，`store.activateMessageTaskTx` 在入队事务里复核 | `enqueueUserMessage` 一个事务：Task 激活、消息、Round、对话项、pending 收信 | pending 收信留在库里，`ResumePending → AllPendingAgents → scheduleAgent` | 提交后 `emit` 发 `round_started`、`agent_message_queued` |
 | 启动 Turn | 只有 `scheduleAgent`，持进程内唯一的 `scheduleMu`。app 里 14 处调用都只是触发，不各自判断。队首属于已关 Round 时，同一次调用里先取消该轮遗留项再重读队列 | `ClaimInboxAndCreateTurn` 一个事务：复核 Task 和活跃 Turn、领取收信、插入 Turn、关联消息、Agent 状态 queued。取消遗留项是事务之外单独的一条 UPDATE | `RecoverInterrupted` 把未结束的 Turn 记为中断，把它领取的批次退回 pending，`ResumePending` 再调度 | `turn_queued` |
 | Turn 终态 | 运行它的协程 | 成功时 `FinishTurnWithReply` 一个事务写 Turn、Session、用量和待写答复标记。失败和中断是一条按旧状态比较的 UPDATE | 已是终态的 Turn 不重跑。待写答复由 `resumeTurnReplies` 补 | `turn_succeeded`、`turn_failed`、`turn_interrupted`、`agent_reply` |
-| 收尾回调 | `afterTurnTerminal`，只存在于内存 | 五六条各自独立的写入，不在一个事务里 | 回调本身不重放。Round 由启动扫描关掉，pending 输入照常调度，已终态 Turn 绑定的 `claimed` 批次由 `RecoverInterrupted` 补成 `processed`（D3） | 无 |
+| 收尾回调 | `afterTurnTerminal`，只存在于内存 | 五六条各自独立的写入，不在一个事务里；调 `scheduleAgent` 遇到瞬态错误时挂起按 `(taskID, agentID)` 去重的有界退避重试（`c8b1a750`） | 回调本身不重放。Round 由启动扫描关掉，pending 输入照常调度，已终态 Turn 绑定的 `claimed` 批次由 `RecoverInterrupted` 补成 `processed`（D3） | 无 |
 | Turn 结束后的 Agent 状态 | `store.UpdateTaskAgentStatusFromTurn`：这个 Turn 仍是该 Agent 在这个 Task 里最新的 Turn 才写 | 一条带条件的 UPDATE，判断和写入是同一条语句 | `RecoverInterrupted` 把停在活跃状态的 Agent 统一改成 idle（未改） | 无 |
 | 关 Round | `closeRoundLocked` 持 `settleMu` 按 Turn 快照决定，`store.SettleRound` 复核 | 一条 UPDATE 同时写 Round 结局和回执。条件是状态没变、最后一个 Turn 没变、Task 没有 pending 收信、没有未消费的协作批次 | 启动时 `RoundsReadyToClose`。恢复扫描完成前入队走 `TaskRoundReadyToClose`。在线失败由 5 秒定时器重试 | 无 |
 | 改 Task 状态 | `store.finishRoundStatus`：只有最新一轮、且 Task 仍是 active 才改 | 一个事务：Task 状态、关注事件、回执、渠道投影 | `PendingRoundStatuses → resumeRoundStatuses` | 提交后调状态监听器（宠物通知），发 `round_<结局>` 事件 |
@@ -104,7 +104,7 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 调用方能看到的变化：
 
 - 以前拿到“没启动、没错误”的调用，现在可能直接拿到新一轮的 Turn。14 处调用里对结果有判断的几处（提交、首条消息、本地收信、计费恢复）拿到的是更准确的结果。
-- 取消失败现在是一个返回的错误。提交入口会把它连同已落库的消息 ID 一起返回；群消息维护循环每秒记一条告警并重试；启动恢复记日志后继续。`afterTurnTerminal` 仍然忽略调度的返回值，所以回调里遇到取消失败时，新消息还是会等下一次触发（子用例 `abort` 的中间状态就是这样）。这一处不在本次范围内，见“代价、没测的和回退”。
+- 取消失败现在是一个返回的错误。提交入口会把它连同已落库的消息 ID 一起返回；群消息维护循环每秒记一条告警并重试；启动恢复记日志后继续。`afterTurnTerminal` 在第二阶段仍忽略调度的返回值（见第七阶段 `c8b1a750`，已补齐有界在线重试兜底）。
 
 改前反例（一次性 overlay，把 `agents.go` 换回 `c3c49914` 的版本跑当前的测试文件，退出码 1）：
 
@@ -195,8 +195,8 @@ T1 的回调无条件写 `task_agents.status`：T1 成功写 idle，失败写 fa
 
 改了什么（只改 `store/recovery.go`）：
 
-- 在 `RecoverInterrupted` 中，紧跟在“将本次被中断活跃 Turn 的 `claimed` 行退回 `pending`”之后，执行一条带严格绑定条件的 `recoverTerminalClaimedInboxSQL`：仅当 `status='claimed' AND batch_id>''`，且在同一 `(round_id, task_id, agent_id, inbox_batch_id)` 上存在已终态 Turn（`succeeded`/`failed`/`interrupted`/`blocked`）且不存在同批次活跃 Turn 时，补齐 `status='processed', processed_at=finishedAt`。
-- 绝不无条件批量修改历史或孤儿 `claimed` 行：`batch_id=''`、无对应 Turn 的孤儿 `batch_id`、跨 Task/跨 Agent 碰撞的 `claimed` 行均保持原状（`TestRecoverInterruptedMarksTerminalTurnClaimedInboxProcessed` 实测）。
+- 在 `RecoverInterrupted` 中，紧跟在“将本次被中断活跃 Turn 的 `claimed` 行退回 `pending`”之后，执行一条带严格绑定条件的 `recoverTerminalClaimedInboxSQL`：仅当 `status='claimed' AND batch_id>''`，且在同一 `(round_id, task_id, agent_id, inbox_batch_id)` 上存在已终态 Turn（`succeeded`/`failed`/`interrupted`/`blocked`）且不存在同批次活跃 Turn 时，补齐 `status='processed', processed_at=finishedAt`。其中 `NOT EXISTS (active)` 在 `RecoverInterrupted` 内属于防御性守卫（前序语句已中断所有活跃 Turn 并将本次中断的批次退回 `pending`）。
+- 绝不无条件批量修改历史或孤儿 `claimed` 行：`batch_id=''`、无对应 Turn 的孤儿 `batch_id`、跨 Task/跨 Agent/跨 Round 碰撞的 `claimed` 行均保持原状；同一批次存在前次 `failed` 尝试加在跑重试 Turn 时仍中断并退回 `pending`（`TestRecoverInterruptedMarksTerminalTurnClaimedInboxProcessed`、`897b7f3d` 实测）。
 - 不新增表、列或索引，复用 `idx_agent_inbox_batch`、`idx_turns_agent` 与 `idx_turns_one_active_agent`（查询计划见“命令和结果”）。
 
 ### D4 终态落库到回调之间点“完成”会被接受，排队消息被留下（已修复，`f4566df8`、`132c3310`）
@@ -547,12 +547,43 @@ CORRELATED SCALAR SUBQUERY 2
 
 未跑整仓测试、组合测试、`./internal/channel`、`./internal/httpapi`、前端测试及真实后端测试。
 
+### 第七阶段（调度回调瞬态错误兜底，`c8b1a750` 的内容）
+
+`afterTurnTerminal` 和 `scheduleMainAfterAgentResult` 过去忽略 `scheduleAgent` 的报错，一旦回调期发生瞬态数据库或取消 UPDATE 失败，排队新消息只能等下一次外部触发或重启。`c8b1a750` 在 `internal/app/schedule_retry.go` 补齐有界、去重、可取消、无泄漏的在线重试兜底：
+
+- 仅当 `afterTurnTerminal` 或 `scheduleMainAfterAgentResult` 调 `scheduleAgent` 返回瞬态错误时触发；确定性错误（`ErrTaskNotRunnable`、`sql.ErrNoRows`、`context.Canceled`）不重试。
+- 退避与预算：默认基准 1 秒，指数退避（1s、2s、4s、8s、16s），最多重试 5 次（总退避预算 31 秒），测试可通过 `scheduleRetryDelay` 调整基准延迟。
+- 去重与防重入：按 `(taskID, agentID)` 在 `Service.mu` 下维护 `scheduleRetries`，同一 key 同一时刻最多一个挂起定时器或一个在途重试，不堆积定时器、不并发重入。
+- 立即停止与关服清理：每次触发先查 `closing`/`runContext`、Task 终态/不可运行、队列已空、已有活跃 Turn 接手；任意后续成功的 `scheduleAgent` 调用也会清除该 key 的挂起重试；在途重试纳入 `runWG` 并绑定可取消的 `retryCtx`（15 秒超时），`Shutdown` 立即停止全部定时器、取消在途上下文并等待 `runWG` 退出。
+- 预算耗尽后打印明确日志并清理退出，保留重启恢复兜底，不改表结构与权限。
+
+bu2，`GOMAXPROCS=4`，每条命令带 `go test -p 4 -parallel 4 -count=1 -v`，`TMPDIR`/`GOTMPDIR` 指向本轮独享临时目录（`/srv/build/users/kaikai/tmp-for-build/t1167f`），收尾核对后删除：
+
+| 命令 | 退出码 | 通过 / 失败 | 用时 |
+| --- | --- | --- | --- |
+| 改前反例：overlay 把 `app/agents.go` 换回 `897b7f3d` 跑 `TestSchedulingHandoffCallbackTransientErrorRecoversWithoutNewInput` (`./internal/app`) | 1 | 0 / 1（撤除故障后无新消息、不重启，排队消息一直不启动） | 3.5 秒 |
+| `-run '^TestSchedulingHandoff' ./internal/app`（含 2 个回调重试交接用例） | 0 | 13 / 0（共 37 项 PASS） | 14 秒 |
+| `-run '^TestScheduleCallbackRetry' ./internal/app`（并发去重 + 关服/终态取消） | 0 | 2 / 0（共 4 项 PASS） | 2 秒 |
+| `-run "$INT" ./internal/app` | 0 | 21 / 0 | 5 秒 |
+| `-run "$REC" ./internal/app` | 0 | 17 / 0 | 5 秒 |
+| `-run "$NEAR" ./internal/app` | 0 | 13 / 0 | 4 秒 |
+| `-run '^Test(Recover.*\|CompleteTask.*)$' ./internal/store`（含 D3 S1 护栏与 D4 单快照修复） | 0 | 12 / 0（共 43 项 PASS） | 9 秒 |
+| `-race -timeout 20m -run '^TestSchedulingHandoff' ./internal/app` | 0 | 13 / 0（0 数据竞争） | 82 秒 |
+| `-race -timeout 20m -run '^TestScheduleCallbackRetry' ./internal/app` | 0 | 2 / 0（0 数据竞争） | 17 秒 |
+| `-race -timeout 20m -run '^TestCompleteTaskAndScheduleAgentRace$' ./internal/app` | 0 | 1 / 0（0 数据竞争） | 15 秒 |
+| `-race -timeout 20m -run '^Test(Recover.*\|CompleteTask.*)$' ./internal/store` | 0 | 12 / 0（0 数据竞争） | 109 秒 |
+| `go vet ./internal/store ./internal/app` | 0 | | |
+| `gofmt -l`（本阶段改动 Go 文件输出为空） | 0 | | |
+| `git diff --check 39ee44a8..HEAD` | 0 | | |
+
+未跑整仓测试、组合测试、`./internal/channel`、`./internal/httpapi`、前端测试及真实后端测试。
+
 ## 代价、没测的和回退
 
 - D2/M1 阶段：生产代码只改了 `scheduleAgent` 一个函数（两次修复合计，`agents.go` 相对改前增 55 行、减 16 行）。测试文件当前 11 个测试，app 包的测试时间多约 8 秒，带竞态检测时每遍约 90 秒。
 - `scheduleMu` 是所有 Task 共用的。现在遇到已关 Round 的遗留项时，同一次调用会多读几遍库：每清掉一轮遗留多一遍。每条队首最多取消两次，所以遍数不超过队列里排在前面的已关 Round 数的两倍，正常情况是 0 或 1。持锁时间对吞吐的影响没有测。
 - 测试用的 `scheduleSnapshotHook` 现在每一遍都会被调用一次。现有 5 个用到它的测试都在“相邻用例”那一组里，全部通过。
-- 回调里的取消失败仍然会让新消息等下一次触发。`afterTurnTerminal` 不看调度的返回值，也没有重试。要补上得改回调（加重试或定时器），不在“只改 `scheduleAgent`”的范围内。触发条件是那一条 UPDATE 恰好失败，测试里靠触发器注入，真实环境下没有观察到。
+- D2/M1 阶段（历史备注）：当时回调里的取消失败仍会让新消息等下一次触发，`afterTurnTerminal` 不看调度的返回值；这一处已在第七阶段 `c8b1a750` 补齐有界在线重试兜底。
 - M1 的复现用例借用了 store 的语句观察器。它是进程级的开关，只对安装期间打开的库生效；用例在建好夹具后立刻摘掉，并且不并行运行。另外它按 SQL 文本和调用栈里的 `scheduleAgentOnce` 认出“调度在读队列”，这条查询的写法或函数名变了，用例会在 10 秒后报 `was not reached`。
 - M1 的判断依赖一条没有单独测试的前提：第二次取消时，队首那条收信不会再被实时领走。源码核对了三点：实时领取只取 Turn 自己那一轮的收信（`store/live_inbox.go:379`）；调度只在查不到这个 Agent 的活跃 Turn 之后才取消；已关闭的 Round 不会再建 Turn（`TestRetryTurnRejectsRoundClosedBeforeInsert`）。如果以后出现打破它的路径，同一条收信可能合法地出现第三次，结果是一次调度返回错误、新消息等下一次触发，不会空转。
 - 测试没有给生产代码加探针。停点靠“哪个方法在读服务时钟”来识别，依赖 `afterTurnTerminal`、`closeRoundLocked`、`interruptTurn` 这三个方法名，以及它们在当前位置读时钟。方法改名或挪走读时钟的位置后，用例会在 10 秒后报 `was not reached`，需要跟着改停点。这类失败是等待超时，不说明行为变了。
@@ -579,7 +610,7 @@ D1 修复（`384bac8e`）另外有这些。
 
 D4 修复（`f4566df8`、`132c3310`）另外有这些。
 
-- 生产代码：`store/errors.go` 新增 `ErrPendingInbox`、`store/tasks.go` 在受守卫完成的单条 UPDATE 里追加 `runnablePendingInboxSQL`（覆盖未关闭 Round 的 `pending`、Main 的 `pending_collaboration`、未确认实时领取及未消费子 Agent 结果，二值 `IS NOT 1` + `json_valid` 防御空串/非法 JSON）并在 0 行受影响时区分 `ErrActiveTurn` 与 `ErrPendingInbox`、`httpapi/task_handlers.go` 增加 409 `pending_inbox_exists` 映射。不改表结构与索引，多出的子查询均命中现有索引（查询计划见“命令和结果”）。
+- 生产代码：`store/errors.go` 新增 `ErrPendingInbox`、`store/tasks.go` 在受守卫完成的单条 UPDATE 里追加 `runnablePendingInboxSQL`（覆盖未关闭 Round 的 `pending`、Main 的 `pending_collaboration`、未确认实时领取及未消费子 Agent 结果，二值 `IS NOT 1` + `json_valid` 防御空串/非法 JSON）并在 0 行受影响时在单条 SQLite 读快照（`3b795ddd`）中区分 `ErrActiveTurn` 与 `ErrPendingInbox`、`httpapi/task_handlers.go` 增加 409 `pending_inbox_exists` 映射。不改表结构与索引，多出的子查询均命中现有索引（查询计划见“命令和结果”）。
 - 既有并发测试 `TestCompleteTaskAndScheduleAgentRace` 原本允许 `CompleteTask` 越过已入队消息并由测试手工取消该 Round；D4 修复后收紧为：`CompleteTask` 必须返回 `ErrPendingInbox` 或 `ErrActiveTurn`，排队消息必须由 `scheduleAgent` 正常启动并跑完。
 - 被拒绝的完成不写 `review_decision_json`、不发 `task_completed` 事件、不清理 task scratch，也不取消或删除任何用户输入。
 - 没测：渠道侧 `status_change(complete)` 在有 pending 收信时的端到端重试表现；前端 Web UI 展示 `pending_inbox_exists` 文案；多 Agent 协作派发给子 Agent 的 pending `assignment` 及 350ms 合并窗口内 `pending_collaboration` 在 app 层的完成交错（store 规则覆盖相关行并已单测）；两个进程开同一个库；真实后端。
@@ -590,7 +621,14 @@ D3 修复（`67b47331`）另外有这些。
 - 生产代码：只在 `store/recovery.go` 的 `RecoverInterrupted` 里增加一条受严格绑定条件约束的 `UPDATE`（`recoverTerminalClaimedInboxSQL`），仅补齐已终态 Turn 绑定且无同批次活跃 Turn 的 `claimed` 行。不改 schema、不新增索引、不碰无终态关联的历史 `claimed` 行。
 - 该语句排在“重排本次被中断活跃 Turn 的 `claimed` 行”之后，避免吞掉重启后需要重跑的输入（`mut2` 变异已验证）。
 - 没测：子 Agent `agent_result` 经 `claimed` 后崩溃（非 `collaboration_fallback` 唤醒路径）的端到端 app 恢复、宠物工作区切换取消排队唤醒（`pet_workspace_wake.go:47`）与崩溃残留 `claimed` 的组合、多进程同库及真实后端。
-- 回退：撤销 `67b47331`，`TestSchedulingHandoffRestartAtTerminalCommit` 的 D3 期望同步回到现状断言。不涉及数据和结构。
+- 回退：撤销 `67b47331`（及护栏测试 `897b7f3d`），`TestSchedulingHandoffRestartAtTerminalCommit` 的 D3 期望同步回到现状断言。不涉及数据和结构。
+
+第七阶段调度回调瞬态错误兜底（`c8b1a750`）另外有这些。
+
+- 生产代码：新增 `app/schedule_retry.go`，在 `app/service.go` 接入 `scheduleRetries` 与 `Shutdown` 清理，在 `app/agents.go` 接入 `afterTurnTerminal`、`scheduleMainAfterAgentResult` 失败入队与 `scheduleAgent` 成功清理。不改表结构、不改权限。
+- 若持续故障超过 5 次退避预算（总计约 31 秒），在线重试会记录日志后退出，由后续外部输入或进程重启 `ResumePending` 兜底。
+- 没测：`scheduleMainAfterAgentResult` 路径上的子 Agent 扇入瞬态失败恢复（代码与 `afterTurnTerminal` 复用同一 `scheduleCallbackRetry` 机制，但故障注入用例只测了 `afterTurnTerminal`）；真实 SQLite 磁盘满/I/O 错误；多进程同库及真实后端。
+- 回退：撤销 `c8b1a750` 即可回到无回调在线重试状态；若需连同本阶段其他小提交一起回退，按逆序撤销至 `39ee44a8`（不涉及表结构或数据迁移）。
 
 ## 可以带到别处的做法
 
