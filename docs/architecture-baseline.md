@@ -24,7 +24,10 @@ domain       → 仅标准库
 
 - **装配和调用方向不同。** `cmd/aha/main.go:542–632` 把 `execution.Executor` 传给 `app.NewService`，把 channel、硬件管理器接回 app。运行时 `app.runTurn` 调用执行器，编译时 execution 引用 app 的请求、结果和事件类型。`execution/workspace.go` 准备工作区，`workspace/detect.go:RunnerFor` 选本地、WSL 或 SSH。`httpapi/agent_hardware_mcp.go` 另走设备管理器，`store/hardware_io.go` 接 hardwareio 文件存储。
 - **控制面有多条入口。** Web 的 `web/src/api.ts:1032` 经 `httpapi/task_handlers.go:1584` 提交输入。Agent HTTP 和 MCP 在 `agent_state_handlers.go`、`agent_core_mcp.go` 汇入 `app.WaitAgentInbox`，`AgentCallContext` 核对 Task、Agent、Turn。渠道由 `channel/service.go:processInbound` 消费带租约的回执。宠物委派带独立来源。审批经 `httpapi/pet_workbench_handlers.go` 到 `app/pet_delegate.go:resolvePetApproval`，只有批准才走执行分支。
-- **同一个判断会出现多次。** 模型与协议组合分别在 Web 目录、HTTP 建模和 app 修补环境组时出现。渠道另在 `channel/model_fallback.go` 筛选可用候选。知识也有不同入口，`app/service.go:1722–1774` 对渠道调用 `channelAllowedKnowledge`，普通任务按 `vault_knowledge.go` 分别选项目和全局读源。读错时对应块留空。这里必须保留来源和可见性差异。
+- **模型和协议的兼容性有多处判断。** Web 目录、HTTP 建模和 app 新建默认环境组都涉及协议选择。复用已有组时跳过这次协议校验，见路径二。渠道另在 `channel/model_fallback.go` 筛选可用候选。
+- **知识范围取决于路由。** 以下是对 `app/service.go:1725–1774,2583` 的静态核对。
+  - 只有 `channelContext` 非空且 `route.mode` 不等于 `task_route` 时，才强制启用知识并调用 `channelAllowedKnowledge`。助手私聊可读全局和符合条件的项目，群聊按渠道绑定或授权选取，见 `app/channel_knowledge.go:105,231`。
+  - `task_route` 和没有渠道上下文的输入都遵循 `knowledgeEnabled(project, task)`。关闭时不加载知识块，启用时按 `app/vault_knowledge.go:504,548` 分别选项目和全局读源。读取报错时对应块留空。
 - **例外可以精确定位。** [渠道设计](channel-plugin-v1-design.md) 把插件进程放在外侧。文档工具仍从 app 直连飞书子模块，`channel_document.go` 构造 Reader，`channel_document_media.go` 解析媒体和块 ID，`channel_document_write.go` 还把写入参数和返回类型带进接口。`domain/feishu_groups.go` 也有平台概念，单查 import 看不见。
 
 目标仍是模块化单体。入口 → 应用用例 → 领域规则，执行、插件适配器 → 用例所需的接口，`cmd/aha` 负责装配。先守住领域依赖方向、插件边界和执行底层的方向。保留能保证一致性的 SQLite 事务，沿实际变更逐个收回分散的判断。
@@ -45,14 +48,22 @@ domain       → 仅标准库
 
 ## 路径二：增加一个兼容 Backend
 
-以显式选择 Provider 模型、沿用 responses 协议为例。`web/src/backends.ts` 给出可选项 → `httpapi/provider_handlers.go:resolveModelBackend` 校验并经 Store 保存环境组和模型 → `app.resolveRuntimeSelection` 核对来源和模型，缺默认组时 `defaultModelWireAPI` 再校验 → `CreateTaskWithSnapshot` 保存任务和快照 → `runTurn` 选择会话、准备权限和环境 → `execution/executor.go:Execute` 选适配器 → `backend.Adapter.Execute` 返回事件和结果。探测由 `workspace.Detector` 独立完成。未知执行目标返回错误，执行后的写入和恢复沿用上表。[兼容 Backend 演练](architecture-backend.md) 用三个可重跑的隔离测试区分了建模、运行时选择和分派。
+以显式选择 Provider 模型、沿用 responses 协议为例。`web/src/backends.ts` 给出可选项，`httpapi/provider_handlers.go:resolveModelBackend` 校验后经 Store 保存环境组和模型。创建 Task 时，`app.resolveRuntimeSelection` 核对来源和模型，再按 `app/runtime_selection.go:100–114,251–300` 选择环境组。
+
+| 模型的 DefaultEnvGroupID | 服务如何选择 | 依据 |
+| --- | --- | --- |
+| 非空 | 按 ID 读取。若所指组不存在，直接返回读取错误，不进入空引用修补 | 已有组由 TestPaperTask 实测，引用失效分支为静态核对 |
+| 为空，能唯一选定 | 只考虑同 Provider、同 Backend 的组。优先选唯一精确匹配，精确匹配为零且通用组仅一个时才选通用组。把选中的 ID 写回模型 | TestPaperDefaultEnvGroup 的 exact、generic 均重新读库确认 |
+| 为空，无法唯一选定 | 转 `createDefaultEnvGroup`，读到 Provider 后才调 `defaultModelWireAPI`。多个精确匹配也走新建，不退到通用组 | no_reusable 实测 paper 被拒且引用仍空，候选冲突为静态核对 |
+
+选择成功后，`CreateTaskWithSnapshot` 保存任务和快照，`runTurn` 准备会话、权限和环境，`execution/executor.go:Execute` 选适配器，`backend.Adapter.Execute` 返回事件和结果。探测由 `workspace.Detector` 独立完成。未知执行目标返回错误，执行后的写入和恢复见路径一。[兼容 Backend 演练](architecture-backend.md) 分别验证直接校验、服务选组和执行分派。
 
 ## 先改哪三处
 
 按已复现的用户影响、独立决策点和暴露的具体类型排序，不推断线上发生率。
 
 1. **补回成功 Turn 的答复。** 优先在终态事务中存待完成的答复意图，保留发布范围，用 Turn 身份幂等补写。直接合并两次写入也可行，但要评估事务长度和多次答复路径。退出条件是写错、重启、重复恢复后普通答复恰好一份，执行一次，进度和中间结果不误发。事件投影另测。
-2. **统一兼容性判断。** 先让 HTTP 建模与 app 修补共用一份协议规则，保留各自输入归一化。备选是只加一致性测试，代价小，仍需双写。退出时已支持组合和拒绝组合两入口一致，新增兼容项不再改两份策略，特殊账户与会话测试仍过。
+2. **统一兼容性判断。** 先让 HTTP 建模与 app 新建默认环境组共用协议规则，保留各自输入归一化。备选是只加一致性测试，代价小，仍需双写。退出条件是两个校验点对相同的规范化输入给出一致结果，原有按 ID 读取、选组顺序与回填保持不变，特殊账户和会话测试仍过。
 3. **移出飞书文档实现。** 分读、媒体、写三步收回上述依赖，app 保留回执、授权和审计，外层映射参数和错误。直接走插件 RPC 可加强隔离，会增加版本和失败处理成本。退出时三条导入及例外清零，假提供方可测，原有拒绝、审计和大小限制不变。
 
 ## 哪些增量会让测试失败
