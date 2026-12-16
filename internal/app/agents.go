@@ -877,6 +877,9 @@ func (s *Service) deriveModelSelection(
 				"wire_model=%s 与模型 %q 的 wire_model=%s 不一致", wireModel, modelID, selectedModel.WireModel,
 			)
 		}
+		if (accountMode == "" || accountMode == domain.AccountModeManaged) && accountID == "" && modelFound && strings.TrimSpace(selectedModel.CodexAccountID) != "" {
+			accountID = strings.TrimSpace(selectedModel.CodexAccountID)
+		}
 		if accountMode == "" && accountID == "" && baseSource == domain.ModelSourceOfficial {
 			accountID = base.CodexAccountID
 		}

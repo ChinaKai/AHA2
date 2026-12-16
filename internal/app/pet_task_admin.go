@@ -325,6 +325,16 @@ func (s *Service) PetApplyTaskAgent(ctx context.Context, callerTaskID string, in
 		AccountMode:     strings.TrimSpace(input.AccountMode),
 		ReasoningEffort: strings.TrimSpace(input.ReasoningEffort), FastMode: input.FastMode,
 	}
+	// Preserve a workspace-default Codex catalog row's intent on the pet update
+	// path when the caller did not explicitly pick an account or mode.
+	if config.ModelID != "" && config.AccountMode == "" && config.CodexAccountID == "" {
+		if normalizedSource, ok := domain.NormalizeModelSource(config.ModelSource); ok &&
+			(normalizedSource == "" || normalizedSource == domain.ModelSourceOfficial) {
+			if model, modelErr := s.store.Model(ctx, config.ModelID); modelErr == nil && isWorkspaceCodexModelRow(model) {
+				config.AccountMode = domain.AccountModeWorkspace
+			}
+		}
+	}
 	if agentID == "main" {
 		if input.inheritMainPresent || input.InheritMain != nil {
 			return AgentConfigUpdateResult{}, codedErrorf(ErrCodeAgentConfigForbidden, http.StatusBadRequest, "inherit_main 仅适用于子 Agent")
