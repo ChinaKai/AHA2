@@ -1,8 +1,6 @@
 import {bindAgyAccounts, loadAgyAccounts, renderAgyAccounts} from "./agy_accounts.js";
 import {api, setAPIRequestObserver, workspaceViewerEndpoints} from "./api.js";
 import type {APIRequestSample} from "./api.js";
-import {COMMAND_PALETTE_COMPOSITION_GUARD_MS, COMMAND_PALETTE_DEBOUNCE_MS, buildCommandSections, createDebouncer, flattenCommandSections, isPaletteShortcut, isPetWorkbenchShortcut, paletteKeyAction, petWorkbenchShortcutLabel, readRecentTaskIDs, rememberRecentTaskID, runPaletteSelection} from "./command_palette.js";
-import type {CommandItem, CommandSection, CommandSectionID} from "./command_palette.js";
 import type {OnboardingChecklist} from "./onboarding.js";
 import {assistantTaskID, handlePetStreamEvent, mountAssistant, showPetSettings, notifyPetTaskIdle, notifyPetTaskReply, notifyPetTaskThinking, resumePetNavigation, setAssistantVisible} from "./assistant.js";
 import {backendSelectOptionsHTML, backendsPanelHTML, modelBackendBadge, modelWireOptions, persistedWireValue, resolveBackendOptions} from "./backends.js";
@@ -31,6 +29,8 @@ import {MODEL_PAGE_SIZE, buildModelPage, modelBatchBarHTML, modelSelectionIndica
 import type {DataRetentionViewState} from "./data_retention.js";
 import {bindRuntimeFields, modelEditEffortOptions, proxyEnabledFrom, proxyOptionsHTML, runtimeAccountPayload, runtimeBackendChoices, runtimeEffortChoices, runtimeFieldsHTML, runtimeWorkspaceLoginSource, setAgyOfficialCatalog, setClaudeOfficialCatalog, setCodexWorkspaceCatalog, setRuntimeBackends, setRuntimeWorkspaceDetection, syncRuntimeFields} from "./runtime_picker.js";
 import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
+import {createCommandItem, createCommandPaletteController, createDebouncer, isPetWorkbenchShortcut, paletteShortcutLabel, petWorkbenchShortcutLabel, safeLocalStorage} from "./command_palette.js";
+import type {CommandItem} from "./command_palette.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
@@ -2317,7 +2317,7 @@ const recentTaskProjectKey = "aha2.recentTaskProject";
 function defaultTaskProject(projects: Project[]): string {
   let recent: string | null | undefined;
   try {
-    recent = commandPaletteStorage()?.getItem(recentTaskProjectKey);
+    recent = safeLocalStorage()?.getItem(recentTaskProjectKey);
   } catch {
     // The first available project is the fallback when storage is unavailable.
   }
@@ -2359,314 +2359,60 @@ async function showTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boole
 
 /* Global command palette -------------------------------------------------- */
 
-const commandPaletteDebouncer = createDebouncer(COMMAND_PALETTE_DEBOUNCE_MS, query => applyCommandPaletteQuery(query));
-let commandPaletteRoot: HTMLDialogElement | null = null;
-let commandPaletteInput: HTMLInputElement | null = null;
-let commandPaletteListbox: HTMLElement | null = null;
-let commandPaletteCount: HTMLElement | null = null;
-let commandPaletteItems: CommandItem[] = [];
-let commandPaletteRecent: CommandItem[] = [];
-let commandPaletteSections: CommandSection[] = [];
-let commandPaletteVisible: CommandItem[] = [];
-let commandPaletteActiveIndex = 0;
-let commandPaletteComposing = false;
-let commandPaletteCompositionEndedAt = 0;
-let commandPaletteOpenedFrom: HTMLElement | null = null;
-
-function commandPaletteStorage(): Storage | null {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
-function commandPaletteShortcutLabel(): string {
-  return /Mac|iPhone|iPad/.test(navigator.platform || "") ? "⌘K" : "Ctrl K";
-}
-
-function commandPaletteTaskItems(): CommandItem[] {
-  return state.tasks.map(task => {
-    const project = state.projects.find(item => item.id === task.project_id);
-    const workspace = state.workspaces.find(item => item.id === task.workspace_id);
-    const status = statusLabel(task.status);
-    const code = task.code || "";
-    return {
-      id: `task:${task.id}`,
-      kind: "task" as const,
-      label: task.title,
-      detail: [code, project?.name, workspace?.name, status].filter(Boolean).join(" · "),
-      keywords: [code, code.replace(/^task-/, ""), task.status, status, project?.name || "", workspace?.name || "", task.current_goal || ""],
-      target: task.id,
-    };
-  });
-}
-
-function commandPalettePages(): CommandItem[] {
-  return [
-    {id: "page:models", kind: "page", label: t("nav.models"), detail: t("palette.page.modelsDetail"), keywords: ["model", "models", "模型"], target: "models"},
-    {id: "page:pet-workbench", kind: "page", label: t("palette.petApprovalsPage"), detail: t("palette.page.approvalsDetail"), keywords: ["approval", "approvals", "审批", "pet", "宠物"], target: "pet-workbench"},
-    {id: "page:pet-approval-history", kind: "page", label: t("palette.petApprovalHistory"), detail: t("palette.page.approvalHistoryDetail"), keywords: ["approval", "approvals", "history", "审批", "记录", "历史"], target: "pet-approval-history"},
-    {id: "page:knowledge", kind: "page", label: t("nav.knowledge"), detail: t("palette.page.knowledgeDetail"), keywords: ["knowledge", "doc", "知识", "文档"], target: "knowledge"},
-    {id: "page:channels", kind: "page", label: t("nav.channels"), detail: t("palette.page.channelsDetail"), keywords: ["channel", "channels", "bot", "渠道"], target: "channels"},
-    {id: "page:mcp", kind: "page", label: "MCP", detail: t("palette.page.mcpDetail"), keywords: ["mcp", "tool", "工具"], target: "mcp"},
-    {id: "page:advanced", kind: "page", label: t("nav.advancedSettings"), detail: t("palette.page.advancedDetail"), keywords: ["settings", "advanced", "设置", "高级"], target: "advanced"},
-    {id: "page:data", kind: "page", label: t("advanced.data.title"), detail: t("palette.page.dataDetail"), keywords: ["data", "storage", "数据", "清理"], target: "data"},
-  ];
-}
-
-function commandPaletteActions(): CommandItem[] {
-  return [
-    {id: "action:new-task", kind: "action", label: t("palette.newTask"), detail: t("palette.newTaskDetail"), keywords: ["new", "create", "task", "新建", "任务"], target: "new-task"},
-    {id: "action:open-models", kind: "action", label: t("palette.openModels"), detail: t("nav.models"), keywords: ["model", "models", "模型"], target: "models"},
-    {id: "action:open-onboarding", kind: "action", label: t("onboarding.open"), detail: t("onboarding.openDetail"), keywords: ["onboarding", "setup", "guide", "getting started", "首装", "引导"], target: "onboarding"},
-    {id: "action:open-approvals", kind: "action", label: t("palette.openApprovals"), detail: t("palette.page.approvalsDetail"), keywords: ["approval", "approvals", "审批"], target: "approvals"},
-    {id: "action:open-pet-workbench", kind: "action", label: t("palette.openPetWorkbench"), detail: `${t("petWorkbench.title")} · ${petWorkbenchShortcutText()}`, keywords: ["pet", "workbench", "宠物", "工作台", "alt+p"], target: "pet-workbench"},
-  ];
-}
-
-function commandPaletteGroupLabels(): Partial<Record<CommandSectionID, string>> {
-  return {
-    tasks: t("nav.tasks"),
-    projects: t("nav.projects"),
-    workspaces: "Workspace",
-    pages: t("palette.group.pages"),
-    actions: t("palette.group.actions"),
-    recent: t("palette.group.recent"),
-  };
-}
-
 function commandPaletteAllItems(): CommandItem[] {
-  const items = [...commandPaletteTaskItems()];
-  for (const project of state.projects) {
-    items.push({id: `project:${project.id}`, kind: "project", label: project.name, detail: t("palette.projectDetail"), keywords: [project.name, "project", "项目"], target: project.id});
-  }
-  for (const workspace of state.workspaces) {
-    const project = state.projects.find(item => item.id === workspace.project_id);
-    items.push({
-      id: `workspace:${workspace.id}`,
-      kind: "workspace",
-      label: workspace.name,
-      detail: ["Workspace", project?.name, workspace.root_path].filter(Boolean).join(" · "),
-      keywords: [workspace.name, workspace.root_path, project?.name || "", "workspace"],
-      target: workspace.project_id,
-    });
-  }
-  items.push(...commandPalettePages(), ...commandPaletteActions());
-  return items;
-}
-
-// Recents are resolved against the loaded Task store on every open, so a Task
-// deleted (or no longer visible) since it was opened cannot come back from
-// localStorage. The store is already the server's filtered view.
-function commandPaletteRecentItems(items: CommandItem[]): CommandItem[] {
-  const tasks = new Map(items.filter(item => item.kind === "task").map(item => [item.target, item]));
-  return readRecentTaskIDs(commandPaletteStorage())
-    .map(taskID => tasks.get(taskID))
-    .filter((item): item is CommandItem => Boolean(item));
-}
-
-function rememberCommandPaletteTask(taskID: string): void {
-  rememberRecentTaskID(commandPaletteStorage(), taskID);
-}
-
-// A background list refresh may add, rename or delete Tasks while the panel is
-// open. Rebuild the index from the new store so a removed Task cannot be
-// selected; the current query is applied immediately instead of waiting.
-function rebuildOpenCommandPaletteIndex(): void {
-  if (!commandPaletteRoot?.open) return;
-  commandPaletteDebouncer.cancel();
-  commandPaletteItems = commandPaletteAllItems();
-  commandPaletteRecent = commandPaletteRecentItems(commandPaletteItems);
-  applyCommandPaletteQuery(commandPaletteInput?.value || "");
-}
-
-function ensureCommandPalette(): HTMLDialogElement | null {
-  if (commandPaletteRoot) return commandPaletteRoot;
-  if (!document.body) return null;
-  const root = document.createElement("dialog");
-  root.id = "command-palette";
-  root.className = "command-palette";
-  root.setAttribute("aria-label", t("palette.ariaLabel"));
-  root.innerHTML = `<div class="command-palette-box">
-    <div class="command-palette-field">
-      ${icon("search")}
-      <input id="command-palette-input" type="text" role="combobox" aria-expanded="true" aria-controls="command-palette-listbox" aria-autocomplete="list" aria-label="${t("palette.placeholder")}" placeholder="${t("palette.placeholder")}" autocomplete="off" spellcheck="false">
-      <kbd class="command-palette-key">${commandPaletteShortcutLabel()}</kbd>
-      <button type="button" class="icon-button" data-command-palette-close aria-label="${t("palette.close")}" title="${t("palette.close")}">${icon("close")}</button>
-    </div>
-    <p id="command-palette-count" class="command-palette-count" role="status" aria-live="polite"></p>
-    <div id="command-palette-listbox" class="command-palette-results" role="listbox" aria-label="${t("palette.ariaLabel")}"></div>
-    <footer class="command-palette-help"><span>${t("palette.selectHint")}</span><span>${t("palette.openHint")}</span><span>${t("palette.closeHint")}</span></footer>
-  </div>`;
-  document.body.appendChild(root);
-  commandPaletteRoot = root;
-  commandPaletteInput = root.querySelector<HTMLInputElement>("#command-palette-input");
-  commandPaletteListbox = root.querySelector<HTMLElement>("#command-palette-listbox");
-  commandPaletteCount = root.querySelector<HTMLElement>("#command-palette-count");
-  bindCommandPalette();
-  return root;
-}
-
-function bindCommandPalette(): void {
-  const root = commandPaletteRoot;
-  const input = commandPaletteInput;
-  const listbox = commandPaletteListbox;
-  if (!root || !input || !listbox) return;
-  input.addEventListener("input", () => {
-    if (commandPaletteComposing) return;
-    commandPaletteDebouncer.schedule(input.value);
-  });
-  input.addEventListener("compositionstart", () => {
-    commandPaletteComposing = true;
-    commandPaletteCompositionEndedAt = 0;
-  });
-  input.addEventListener("compositionend", () => {
-    commandPaletteComposing = false;
-    // WebKit fires this before the keydown that commits the composition with
-    // Enter, so remember when composition ended to swallow that Enter.
-    commandPaletteCompositionEndedAt = performance.now();
-    commandPaletteDebouncer.schedule(input.value);
-  });
-  input.addEventListener("keydown", event => {
-    const justComposed = commandPaletteCompositionEndedAt > 0
-      && performance.now() - commandPaletteCompositionEndedAt <= COMMAND_PALETTE_COMPOSITION_GUARD_MS;
-    const result = paletteKeyAction(event, {
-      count: commandPaletteVisible.length,
-      activeIndex: commandPaletteActiveIndex,
-      composing: commandPaletteComposing,
-      justComposed,
-    });
-    if (!result.handled) return;
-    event.preventDefault();
-    if (result.action === "close") {
-      closeCommandPalette();
-      return;
-    }
-    if (result.action === "up" || result.action === "down") {
-      setCommandPaletteActive(result.activeIndex ?? 0);
-      return;
-    }
-    if (result.action === "select") {
-      // Enter right after typing must search the text on screen, not the
-      // section from before the 100ms debounce fired.
-      commandPaletteDebouncer.flush();
-      const item = commandPaletteVisible[commandPaletteActiveIndex];
-      if (item) void executeCommandPaletteItem(item);
-    }
-  });
-  listbox.addEventListener("click", event => {
-    const option = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-command-index]") : null;
-    const index = Number(option?.dataset.commandIndex);
-    const item = Number.isInteger(index) ? commandPaletteVisible[index] : undefined;
-    if (item) void executeCommandPaletteItem(item);
-  });
-  root.querySelector<HTMLElement>("[data-command-palette-close]")?.addEventListener("click", () => closeCommandPalette());
-  // Clicking the backdrop is outside .command-palette-box.
-  root.addEventListener("click", event => {
-    if (event.target === root) closeCommandPalette();
-  });
-  root.addEventListener("cancel", event => {
-    event.preventDefault();
-    if (!commandPaletteComposing) closeCommandPalette();
-  });
-}
-
-function applyCommandPaletteQuery(query: string): void {
-  commandPaletteSections = buildCommandSections({query, items: commandPaletteItems, recent: commandPaletteRecent, labels: commandPaletteGroupLabels()});
-  commandPaletteVisible = flattenCommandSections(commandPaletteSections);
-  commandPaletteActiveIndex = 0;
-  renderCommandPaletteResults();
-  updateCommandPaletteActive();
-}
-
-function renderCommandPaletteResults(): void {
-  const listbox = commandPaletteListbox;
-  const count = commandPaletteCount;
-  if (!listbox || !count) return;
-  let index = 0;
-  const groups = commandPaletteSections.map(section => {
-    const options = section.items.map(item => {
-      const optionIndex = index++;
-      return `<div role="option" id="command-palette-option-${optionIndex}" data-command-index="${optionIndex}" class="command-palette-option" aria-selected="false">
-        <span class="command-palette-option-label">${escapeHTML(item.label)}</span>
-        <small class="command-palette-option-detail">${escapeHTML(item.detail)}</small>
-      </div>`;
-    }).join("");
-    return `<section class="command-palette-group" role="group" aria-labelledby="command-palette-group-${section.id}"><h3 id="command-palette-group-${section.id}">${escapeHTML(section.label)}</h3>${options}</section>`;
-  }).join("");
-  listbox.innerHTML = groups || `<div class="command-palette-empty">${t("palette.noResults")}</div>`;
-  count.textContent = commandPaletteVisible.length ? t("palette.resultCount", {count: commandPaletteVisible.length}) : t("palette.noResults");
-  commandPaletteInput?.removeAttribute("aria-activedescendant");
-}
-
-function setCommandPaletteActive(index: number): void {
-  if (!commandPaletteVisible.length) {
-    commandPaletteActiveIndex = 0;
-    updateCommandPaletteActive();
-    return;
-  }
-  commandPaletteActiveIndex = Math.min(Math.max(0, index), commandPaletteVisible.length - 1);
-  updateCommandPaletteActive();
-}
-
-function updateCommandPaletteActive(): void {
-  const options = commandPaletteListbox?.querySelectorAll<HTMLElement>("[data-command-index]") || [];
-  const activeOption = commandPaletteActiveIndex >= 0 && commandPaletteActiveIndex < options.length ? options[commandPaletteActiveIndex] : null;
-  options.forEach(option => {
-    const active = option === activeOption;
-    option.setAttribute("aria-selected", String(active));
-    option.classList.toggle("active", active);
-  });
-  if (activeOption) {
-    commandPaletteInput?.setAttribute("aria-activedescendant", activeOption.id);
-    activeOption.scrollIntoView({block: "nearest"});
-  } else {
-    commandPaletteInput?.removeAttribute("aria-activedescendant");
-  }
-}
-
-function openCommandPalette(): void {
-  if (!state.auth?.authenticated) return;
-  const root = ensureCommandPalette();
-  const input = commandPaletteInput;
-  if (!root || !input) return;
-  commandPaletteOpenedFrom = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  // Rebuild from the live stores on every open: a refresh may have added,
-  // renamed or removed Tasks since the palette was last used.
-  commandPaletteItems = commandPaletteAllItems();
-  commandPaletteRecent = commandPaletteRecentItems(commandPaletteItems);
-  commandPaletteComposing = false;
-  commandPaletteCompositionEndedAt = 0;
-  commandPaletteDebouncer.cancel();
-  input.value = "";
-  applyCommandPaletteQuery("");
-  // The palette is a global search, not a popover of its trigger: it always
-  // opens centered. Anchoring it to the sidebar button also kept it there for
-  // Ctrl+K, because closing returns focus to that button.
-  if (!root.open) root.showModal();
-  input.focus();
-}
-
-// Dismissing the palette returns focus where it was. Executing an item does
-// not: that focus may be a Task composer whose render guard would keep the old
-// Task on screen while the selected Task loads underneath.
-function closeCommandPalette(restoreFocus = true): void {
-  commandPaletteDebouncer.cancel();
-  commandPaletteComposing = false;
-  commandPaletteCompositionEndedAt = 0;
-  if (commandPaletteRoot?.open) commandPaletteRoot.close();
-  const previous = commandPaletteOpenedFrom;
-  commandPaletteOpenedFrom = null;
-  if (!restoreFocus) return;
-  if (previous?.isConnected) previous.focus();
-  else focusCommandPaletteTrigger();
-}
-
-function focusCommandPaletteTrigger(): void {
-  const triggers = Array.from(document.querySelectorAll<HTMLElement>("[data-command-palette-open]"));
-  const visible = triggers.find(trigger => trigger.getClientRects().length > 0);
-  (visible || triggers[0])?.focus();
+  const page = (id: string, label: string, detailKey: string, keywords: string[], run?: () => void) =>
+    createCommandItem("page", id, label, t(`palette.page.${detailKey}Detail`), keywords, id, run);
+  const action = (id: string, label: string, detail: string, keywords: string[], target: string, run: () => unknown, focusAfter?: () => boolean | void) =>
+    createCommandItem("action", id, label, detail, keywords, target, run, focusAfter);
+  const projectByID = (id: string) => state.projects.find(item => item.id === id);
+  const openPendingApprovals = () => openPetWorkbenchFor("handle-pending");
+  const approvalsDetail = t("palette.page.approvalsDetail");
+  const modelsLabel = t("nav.models");
+  return [
+    ...state.tasks.map(task => {
+      const project = projectByID(task.project_id);
+      const workspace = state.workspaces.find(item => item.id === task.workspace_id);
+      const status = statusLabel(task.status);
+      const code = task.code || "";
+      return createCommandItem(
+        "task",
+        task.id,
+        task.title,
+        [code, project?.name, workspace?.name, status].filter(Boolean).join(" · "),
+        [code, code.replace(/^task-/, ""), task.status, status, project?.name || "", workspace?.name || "", task.current_goal || ""],
+      );
+    }),
+    ...state.projects.map(project =>
+      createCommandItem("project", project.id, project.name, t("palette.projectDetail"), [project.name, "project", "项目"]),
+    ),
+    ...state.workspaces.map(workspace => {
+      const project = projectByID(workspace.project_id);
+      return createCommandItem(
+        "workspace",
+        workspace.id,
+        workspace.name,
+        ["Workspace", project?.name, workspace.root_path].filter(Boolean).join(" · "),
+        [workspace.name, workspace.root_path, project?.name || "", "workspace"],
+        workspace.project_id,
+      );
+    }),
+    page("models", modelsLabel, "models", ["model", "models", "模型"]),
+    // The workbench page entry is "Approvals (Pet workbench)": pending
+    // approvals are on the overview.
+    page("pet-workbench", t("palette.petApprovalsPage"), "approvals", ["approval", "approvals", "审批", "pet", "宠物"], openPendingApprovals),
+    page("pet-approval-history", t("palette.petApprovalHistory"), "approvalHistory", ["approval", "approvals", "history", "审批", "记录", "历史"], () => openPetWorkbenchFor("approval-history")),
+    page("knowledge", t("nav.knowledge"), "knowledge", ["knowledge", "doc", "知识", "文档"]),
+    page("channels", t("nav.channels"), "channels", ["channel", "channels", "bot", "渠道"]),
+    page("mcp", "MCP", "mcp", ["mcp", "tool", "工具"]),
+    page("advanced", t("nav.advancedSettings"), "advanced", ["settings", "advanced", "设置", "高级"]),
+    page("data", t("advanced.data.title"), "data", ["data", "storage", "数据", "清理"]),
+    action("new-task", t("palette.newTask"), t("palette.newTaskDetail"), ["new", "create", "task", "新建", "任务"], "new-task", openTaskCreateDialog),
+    action("open-models", t("palette.openModels"), modelsLabel, ["model", "models", "模型"], "models", () => switchView("models")),
+    action("open-onboarding", t("onboarding.open"), t("onboarding.openDetail"), ["onboarding", "setup", "guide", "getting started", "首装", "引导"], "onboarding", openOnboardingChecklist, () => { onboarding?.focus(); return true; }),
+    // "Open approvals" means handle what is pending: the overview's "for you".
+    action("open-approvals", t("palette.openApprovals"), approvalsDetail, ["approval", "approvals", "审批"], "approvals", openPendingApprovals),
+    action("open-pet-workbench", t("palette.openPetWorkbench"), `${t("petWorkbench.title")} · ${petWorkbenchShortcutText()}`, ["pet", "workbench", "宠物", "工作台", "alt+p"], "pet-workbench", () => openPetWorkbenchFor("overview")),
+  ];
 }
 
 function openCommandPaletteProject(projectID: string): void {
@@ -2733,66 +2479,28 @@ function openPetWorkbenchFor(intent: PetWorkbenchIntent | "overview"): void {
   switchView("pet-workbench");
 }
 
-async function runCommandPaletteAction(action: string): Promise<void> {
-  if (action === "new-task") {
-    await openTaskCreateDialog();
-  } else if (action === "models") {
-    switchView("models");
-  } else if (action === "onboarding") {
-    await openOnboardingChecklist();
-  } else if (action === "approvals") {
-    // "Open approvals" means handle what is pending: the overview's "for you".
-    openPetWorkbenchFor("handle-pending");
-  } else if (action === "pet-workbench") {
-    openPetWorkbenchFor("overview");
-  }
-}
-
-async function navigateCommandPaletteItem(item: CommandItem): Promise<void> {
-  if (item.kind === "task") {
-    rememberCommandPaletteTask(item.target);
-    await openTask(item.target);
-  } else if (item.kind === "project" || item.kind === "workspace") {
-    openCommandPaletteProject(item.target);
-  } else if (item.kind === "page") {
-    if (item.target === "pet-approval-history") {
-      openPetWorkbenchFor("approval-history");
-      return;
-    }
+function navigateCommandPaletteItem(item: CommandItem): void | Promise<void> {
+  if (item.kind === "task") return openTask(item.target);
+  if (item.kind === "project" || item.kind === "workspace") openCommandPaletteProject(item.target);
+  else if (item.kind === "page") {
     const view = viewFromName(item.target);
-    if (!view) return;
-    // The workbench page entry is "Approvals (Pet workbench)": pending
-    // approvals are on the overview.
-    if (view === "pet-workbench") {
-      openPetWorkbenchFor("handle-pending");
-      return;
-    }
-    switchView(view);
-  } else {
-    await runCommandPaletteAction(item.target);
+    if (view) switchView(view);
   }
 }
 
-async function executeCommandPaletteItem(item: CommandItem): Promise<void> {
-  try {
-    // runPaletteSelection closes without restoring focus and focuses the
-    // trigger before navigation; otherwise a focused Task composer makes
-    // render() defer and the old Task stays on screen while the new one loads.
-    await runPaletteSelection({
-      closePalette: restoreFocus => closeCommandPalette(restoreFocus),
-      focusTrigger: () => focusCommandPaletteTrigger(),
-      navigate: () => navigateCommandPaletteItem(item),
-    });
-  } catch (error) {
+const commandPalette = createCommandPaletteController({
+  canOpen: () => Boolean(state.auth?.authenticated),
+  items: commandPaletteAllItems,
+  select: navigateCommandPaletteItem,
+  afterFocus: focusPetWorkbenchTarget,
+  onError: error => {
     setMessage("error", error instanceof Error ? error.message : String(error));
     render();
-  } finally {
-    // The navigation replaced the shell, so the element that opened the
-    // palette may be detached; put focus on the freshly rendered trigger.
-    if (item.target === "onboarding") onboarding?.focus();
-    else if (!focusPetWorkbenchTarget()) focusCommandPaletteTrigger();
-  }
-}
+  },
+  t,
+  icon,
+  escape: escapeHTML,
+});
 
 async function openOnboardingChecklist(fromBar = false): Promise<void> {
   const guide = await loadOnboarding();
@@ -2801,12 +2509,7 @@ async function openOnboardingChecklist(fromBar = false): Promise<void> {
   guide.focus();
 }
 
-document.addEventListener("keydown", event => {
-  if (event.defaultPrevented || !isPaletteShortcut(event)) return;
-  event.preventDefault();
-  if (commandPaletteRoot?.open) closeCommandPalette();
-  else openCommandPalette();
-});
+commandPalette.attach();
 
 // Alt+P opens the pet workbench's overview from anywhere, including a text
 // field (like Ctrl+K). It waits while a dialog or the command palette is
@@ -3930,7 +3633,7 @@ async function openTask(taskID: string): Promise<void> {
     // read-only Tasks render approvals only, so a pinned channel stays open.
     state.taskTool = state.taskToolPinned;
     state.taskDetailLoading = false;
-    rememberCommandPaletteTask(taskID);
+    commandPalette.rememberTask(taskID);
     requestConversationBottom();
     if (detail.task.read_only || detail.task.status === "draft") closeEvents();
     else openEvents(taskID, state.taskEventCursor);
@@ -4305,7 +4008,7 @@ function petPendingApprovalLabel(): string {
 }
 
 function petWorkbenchShortcutText(): string {
-  return petWorkbenchShortcutLabel(navigator.platform || "");
+  return petWorkbenchShortcutLabel();
 }
 
 // The pet nav button's name carries the shortcut so it can be discovered
@@ -4371,7 +4074,7 @@ function shell(content: string, options: {taskShell?: boolean; taskBand?: string
   return `<div class="${shellClass}">
     <aside class="sidebar">
       <div class="brand-lockup"><span class="brand-mark"><img src="/assets/aha-logo.svg" alt=""></span><div><strong>AHA</strong><small>${t("brand.tagline")}</small></div></div>
-      <button type="button" class="command-palette-trigger" data-command-palette-open aria-label="${t("palette.ariaLabel")}（${commandPaletteShortcutLabel()}）" title="${t("palette.placeholder")}">${icon("search")}<span>${t("palette.search")}</span><kbd>${commandPaletteShortcutLabel()}</kbd></button>
+      <button type="button" class="command-palette-trigger" data-command-palette-open aria-label="${t("palette.ariaLabel")}（${paletteShortcutLabel()}）" title="${t("palette.placeholder")}">${icon("search")}<span>${t("palette.search")}</span><kbd>${paletteShortcutLabel()}</kbd></button>
       <nav>${nav.map(([view, glyph, label]) => navButton(view, glyph, label)).join("")}</nav>
       <section class="sidebar-memo ${state.sidebarMemoCollapsed ? "collapsed" : ""}">
         <header><strong>${icon("edit")}便签</strong><button id="toggle-sidebar-memo" class="icon-button" type="button" aria-label="${state.sidebarMemoCollapsed ? "展开便签" : "折叠便签"}" title="${state.sidebarMemoCollapsed ? "展开便签" : "折叠便签"}">${icon(state.sidebarMemoCollapsed ? "chevron-up" : "chevron-down")}</button></header>
@@ -4385,7 +4088,7 @@ function shell(content: string, options: {taskShell?: boolean; taskBand?: string
     ${taskShell ? (options.taskBand || "") : ""}
     <header class="mobile-header"><div class="brand-lockup"><span class="brand-mark"><img src="/assets/aha-logo.svg" alt=""></span><strong>AHA</strong></div><button id="mobile-context" class="icon-button">${icon("menu")}</button></header>
     <main class="workspace">${resourceStatusHTML()}${onboarding?.bar(state.view, state.selectedTask?.task.id) || ""}${banner()}${content}</main>
-    <button type="button" class="command-palette-fab" data-command-palette-open aria-label="${t("palette.ariaLabel")}（${commandPaletteShortcutLabel()}）" title="${t("palette.placeholder")}">${icon("search")}</button>
+    <button type="button" class="command-palette-fab" data-command-palette-open aria-label="${t("palette.ariaLabel")}（${paletteShortcutLabel()}）" title="${t("palette.placeholder")}">${icon("search")}</button>
     <nav class="bottom-nav">${mobileNav.map(([view, glyph, label]) => navButton(view, glyph, label)).join("")}</nav>
   </div>`;
 }
@@ -8150,7 +7853,6 @@ function bindCommon(): void {
   document.querySelectorAll<HTMLElement>("[data-view]").forEach(button => button.addEventListener("click", () => {
     switchView(button.dataset.view as View);
   }));
-  document.querySelectorAll<HTMLElement>("[data-command-palette-open]").forEach(button => button.addEventListener("click", () => openCommandPalette()));
   document.querySelectorAll("[data-onboarding-return]").forEach(button => button.addEventListener("click", () => {
     void openOnboardingChecklist(Boolean(button.closest(".onboarding-return-bar"))).catch(() => {
       setMessage("error", t("onboarding.loadFailed"));
@@ -8624,7 +8326,7 @@ function bindCommon(): void {
       throw error;
     });
     try {
-      commandPaletteStorage()?.setItem(recentTaskProjectKey, payload.project_id);
+      safeLocalStorage()?.setItem(recentTaskProjectKey, payload.project_id);
     } catch {
       // A storage quota or browser preference must not interrupt task creation.
     }
@@ -9742,7 +9444,7 @@ async function performListRefresh(): Promise<void> {
     state.workspaces = workspaces.workspaces || [];
     listPages.projects = {cursor: projects.next_cursor || "", hasMore: Boolean(projects.has_more), loadingMore: false};
     listPages.tasks = {cursor: tasks.next_cursor || "", hasMore: Boolean(tasks.has_more), loadingMore: false};
-    rebuildOpenCommandPaletteIndex();
+    commandPalette.rebuildIfOpen();
     if (state.view === "tasks" && taskSearchQuery.trim()) void refreshTaskSearch();
     const listPageVisible = state.view === "projects" || state.view === "tasks" || Boolean(state.selectedProject);
     if (state.selectedTask || openingTaskID) {
