@@ -55,39 +55,34 @@ func NormalizeModelHealthWireAPI(backend, wireAPI string) (string, error) {
 	if wire == "chat_completions" {
 		wire = "chat"
 	}
-	switch strings.ToLower(strings.TrimSpace(backend)) {
+	// Only backends with a health check can reach the shared compatibility
+	// rule. Adding a Provider pair alone must not enable a new backend here.
+	name := strings.ToLower(strings.TrimSpace(backend))
+	switch name {
 	case "claude":
 		if wire == "" {
 			wire = "anthropic_messages"
 		}
-		if wire != "anthropic_messages" {
-			return "", fmt.Errorf("Claude Backend 只支持 anthropic_messages")
-		}
-	case "codex":
+	case "codex", "dsh":
 		if wire == "" {
 			wire = "responses"
-		}
-		if wire != "responses" && wire != "chat" {
-			return "", fmt.Errorf("Codex Backend 不支持 wire_api %q", wireAPI)
-		}
-	case "dsh":
-		if wire == "" {
-			wire = "responses"
-		}
-		switch wire {
-		case "responses", "chat", "anthropic_messages":
-		default:
-			return "", fmt.Errorf("DSH Backend 不支持 wire_api %q", wireAPI)
 		}
 	case "":
 		return "", fmt.Errorf("模型没有配置 backend")
 	default:
-		// runtime_selection.go rejects an unknown backend before any request,
-		// so a health check that assumed Responses would report a false ok for
-		// a Task that can never start.
 		return "", fmt.Errorf("不支持的 backend：%q", backend)
 	}
-	return wire, nil
+	if domain.SupportsProviderWireAPI(name, wire) && modelHealthPath(wire) != "" {
+		return wire, nil
+	}
+	switch name {
+	case "claude":
+		return "", fmt.Errorf("Claude Backend 只支持 anthropic_messages")
+	case "codex":
+		return "", fmt.Errorf("Codex Backend 不支持 wire_api %q", wireAPI)
+	default:
+		return "", fmt.Errorf("DSH Backend 不支持 wire_api %q", wireAPI)
+	}
 }
 
 // CheckModelHealth sends one minimal request on the endpoint the runtime would
@@ -137,7 +132,7 @@ func CheckModelHealth(ctx context.Context, client *http.Client, baseURL, anthrop
 		result.Detail = "Provider 没有配置 Base URL"
 		return result
 	}
-	endpoint := modelHealthEndpoint(base, wire)
+	endpoint := base + modelHealthPath(wire)
 	normalizedAuth := strings.ToLower(strings.TrimSpace(authStyle))
 	if normalizedAuth == "" {
 		normalizedAuth = "auto"
@@ -181,17 +176,17 @@ func CheckModelHealth(ctx context.Context, client *http.Client, baseURL, anthrop
 	return checkModelHealthEndpoint(ctx, client, endpoint, modelHealthHeaders(wire, auth, key), body, wire, modelID, key)
 }
 
-// modelHealthEndpoint is the exact path the backend appends to its configured
+// modelHealthPath is the exact path the backend appends to its configured
 // base URL. Do not add probe-style variants here: the health check must
 // predict what a real Task request will do.
-func modelHealthEndpoint(base, wireAPI string) string {
+func modelHealthPath(wireAPI string) string {
 	switch wireAPI {
 	case "responses":
-		return base + "/responses"
+		return "/responses"
 	case "chat":
-		return base + "/chat/completions"
+		return "/chat/completions"
 	case "anthropic_messages":
-		return base + "/v1/messages"
+		return "/v1/messages"
 	default:
 		return ""
 	}
