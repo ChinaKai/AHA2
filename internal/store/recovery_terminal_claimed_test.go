@@ -57,6 +57,21 @@ func TestRecoverInterruptedMarksTerminalTurnClaimedInboxProcessed(t *testing.T) 
 				t.Fatal(err)
 			}
 			wrongTaskInbox := insertClaimedInboxForRecoveryTest(t, database, otherTask.ID, otherRound.ID, "main", turn.InboxBatchID, "other task same batch id", at)
+			// Another Round in the same Task sharing the same batch_id must not match
+			// the terminal Turn in round.ID.
+			otherRoundInSameTask := domain.TaskRound{
+				ID: domain.NewID("round"), TaskID: task.ID, Sequence: 2,
+				InputMessageID: turn.InputMessageID, Status: domain.RoundCompleted, CreatedAt: at, StartedAt: at, FinishedAt: at,
+			}
+			if _, err := database.db.ExecContext(ctx, `
+				INSERT INTO task_rounds(id,task_id,sequence,input_message_id,status,created_at,started_at,finished_at)
+				VALUES(?,?,?,?,?,?,?,?)`,
+				otherRoundInSameTask.ID, otherRoundInSameTask.TaskID, otherRoundInSameTask.Sequence,
+				otherRoundInSameTask.InputMessageID, otherRoundInSameTask.Status, timeString(at), timeString(at), timeString(at),
+			); err != nil {
+				t.Fatal(err)
+			}
+			wrongRoundInbox := insertClaimedInboxForRecoveryTest(t, database, task.ID, otherRoundInSameTask.ID, "main", turn.InboxBatchID, "other round same batch id", at)
 
 			// 3. Active Turn in another Task (with its own batch ID): must be requeued to pending, not marked processed.
 			activeTask, activeRound, activeTurn := completePendingTestSeed(t, database, domain.TaskActive, domain.RoundRunning, domain.TurnRunning)
@@ -66,13 +81,33 @@ func TestRecoverInterruptedMarksTerminalTurnClaimedInboxProcessed(t *testing.T) 
 			}
 			activeInbox := insertClaimedInboxForRecoveryTest(t, database, activeTask.ID, activeRound.ID, "main", activeBatchID, "active turn input", at)
 
+			// 4. Same batch sharing a prior failed attempt and an active retry Turn:
+			// recovery must interrupt the retry and requeue the claimed row to pending,
+			// never mark it processed via the earlier failed attempt.
+			retryTask, retryRound, failedAttempt := completePendingTestSeed(t, database, domain.TaskActive, domain.RoundRunning, domain.TurnFailed)
+			retryBatchID := domain.NewID("inbox_batch")
+			if _, err := database.db.ExecContext(ctx, `UPDATE turns SET inbox_batch_id=? WHERE id=?`, retryBatchID, failedAttempt.ID); err != nil {
+				t.Fatal(err)
+			}
+			retryTurn := failedAttempt
+			retryTurn.ID = domain.NewID("turn")
+			retryTurn.ParentTurnID = failedAttempt.ID
+			retryTurn.InboxBatchID = retryBatchID
+			retryTurn.Attempt = 2
+			retryTurn.Status = domain.TurnRunning
+			retryTurn.FinishedAt = time.Time{}
+			if _, err := database.CreateAgentTurn(ctx, retryTurn); err != nil {
+				t.Fatal(err)
+			}
+			retryInbox := insertClaimedInboxForRecoveryTest(t, database, retryTask.ID, retryRound.ID, "main", retryBatchID, "retried turn input", at)
+
 			recoverAt := at.Add(time.Minute)
 			recovered, err := database.RecoverInterrupted(ctx, recoverAt)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if recovered.Turns != 1 || recovered.RequeuedInboxItems != 1 {
-				t.Fatalf("RecoverInterrupted=%+v, want Turns=1 RequeuedInboxItems=1", recovered)
+			if recovered.Turns != 2 || recovered.RequeuedInboxItems != 2 {
+				t.Fatalf("RecoverInterrupted=%+v, want Turns=2 RequeuedInboxItems=2", recovered)
 			}
 
 			var status, processedAt string
@@ -88,11 +123,13 @@ func TestRecoverInterruptedMarksTerminalTurnClaimedInboxProcessed(t *testing.T) 
 				"orphan":      orphanBatchInbox,
 				"wrong-agent": wrongAgentInbox,
 				"wrong-task":  wrongTaskInbox,
+				"wrong-round": wrongRoundInbox,
 			} {
 				assertInboxRowStatus(t, database, id, "claimed")
 				_ = name
 			}
 			assertInboxRowStatus(t, database, activeInbox, "pending")
+			assertInboxRowStatus(t, database, retryInbox, "pending")
 
 			// Repeating RecoverInterrupted must be idempotent and keep processed_at intact.
 			recoveredAgain, err := database.RecoverInterrupted(ctx, recoverAt.Add(time.Minute))
