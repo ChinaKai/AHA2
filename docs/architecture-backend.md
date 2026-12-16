@@ -302,3 +302,40 @@ go vet -p 2 ./internal/execution
 ```
 
 **试点条件。** 用实例内固定注册同时提供命令和适配器工厂，按次传入超时。只有同类新增无需再改分派、解析和超时，且上述行为保持时才保留。全局 architecture-governance v1 的入口对照和可编译的漏装反例最有用。对内联装配还需要提取同一表达式，另测错误顺序、连续读设置和取消后的部分结果。历史脚本从基线扫 200 个非合并提交，仅取上述两个 Go 文件，3 个命中都只改到 main.go。窗口外的 `54829533` 才能看到加 agy 时两处同步修改。
+
+## P1-1 局部注册结果
+
+实施 `090543fa`，回归 `783f761d`。对符合上述契约的新实现，除了写 `backend.Adapter`，现在只在 `cmd/aha/main.go:newExecutor` 的 `WithAdapters` 里加一个 `execution.Registration`。填 ID、命令和工厂。工厂把 `AdapterConfig` 的命令、空闲超时和总时限传给本次调用的适配器。工厂要能并发调用，不能把本次设置写回共享对象。
+
+| 新增同类实现 | 改前 | 改后 |
+| --- | --- | --- |
+| 声明与装配 | 具体字段，控制面构造，扩展超时元组和两个测试 | 控制面一次注册。执行器按调用读设置，只构造选中的适配器 |
+| 选择与执行 | 两个 ID 分支，另写桥接或改 DSH 参数类型 | `lookup` 同时服务执行和命令查询。新适配器与 DSH 共用 `runStandard` |
+| 仍需协同 | 协议兼容、Workspace 探测、Web 目录 | 同左。单独注册不会让 Web 可选，也不会让 Provider 接受新组合 |
+
+内置四项保留在一个分支表中，兼容零值和已有选项。额外注册复制私有映射，拒绝空 ID、首尾空白、重复和空工厂。构造成本随注册数增加，执行时多一次工厂调用。没有全局注册表、数据库迁移或新启动参数。二进制查询不调用工厂。新协议、账号、实时输入和会话身份变化仍需另行设计。
+
+**前后对照。** 两个隔离副本用相同的假适配器和 `TestWiredPaper`，各 27 个顶层用例通过，包含该测试的 6 个子用例。改后生产侧只增加适配器和一条注册，执行器文件无须覆盖。去掉注册，默认用例因 `unsupported backend "paper"` 退出 1。另用本地子进程核对 Task、Agent 和工作目录生成的进程作用域。未做真实 CLI、SSH、Web 或整仓联验。
+
+**复核装配。** 常规 `TestSingleReplyRegistration` 在测试内注册。要单测生产接线，在独立副本中把 `cmd/aha/executor_test.go` 的 `paperAdapter`、`paperRegistration` 和方法移到同包新文件，移去测试里的 `e.WithAdapters` 和对应错误检查，整理导入。在 `main.go` 只把 `executor.WithAdapters()` 改成 `executor.WithAdapters(paperRegistration())`。分别运行下表两个用例。撤掉这一条注册再跑，保留测试适配器。两种状态都应编译通过。
+
+| `go test -p 2 -parallel 2 -count=1 -run` 的用例名，包为 `./cmd/aha` | 注册 | 漏装 |
+| --- | --- | --- |
+| `^TestSingleReplyRegistration$` | 0 | 1，未知 Backend |
+| `^TestControlPlaneRejectsUnregisteredBackend$` | 1，意外收到事件 | 0 |
+
+常规定向 43 项、架构包 3 项、竞态 18 项和 vet 均退出 0。以下各组有重叠。进入独享构建临时目录和隔离 HOME 的环境后，在仓库根执行。
+
+```sh
+export GOMAXPROCS=2
+focus='ControlPlane(Executor|RejectsUnregisteredBackend)|SingleReplyRegistration|BuiltinAdapterBindings|Adapter(RegistrationIsolation|FactoryFailure)|ConcurrentAdapterConfiguration|Executor(DispatchUsesSnapshot|BackendBinary|RejectsUnregisteredBackend|SettingsErrorPrecedesDispatch)|ConfiguredAdapters.*|BackendRequest.*|AgyRejectsUnpreparedWriteTurns|AgyInplaceRejectsMismatchedTaskPath'
+runtime='DeprecatedStreamInputSnapshotFieldIsInert|NewBackendRequestDropsFastForModelWithoutFastTier|Claude(GatewayRuntime.*|NativeRuntimeUsesCLIAccountAndDefaultModel|OfficialRuntimesAreNeverMarked|ProviderModelWithoutBaseURLIsStillMarked)|Codex(ArgumentsInjectConfiguredStreamRecovery|WorkspaceLoginUsesHostEnvironmentAndChecksAuth)|AgyACPReportsUnconfirmedProcessShutdown|MarkCommandOnlyTagsKillTreeCommandsAndCopiesEnv'
+service='PrepareAgentAPIForTurn(PassesBackendBinary|UsesDedicatedAgyMCPProxy)|BackendSessionIdentityChangedIgnoresPerTurnSettings|DSH(Session.*|ReusesProviderSessionAcrossModelAndWireProtocolChange|TurnHasNoLiveInbox|StreamBuffersCommentaryAndDropsFinalDuplicate|ArgumentsResumeAndStdin)|DefaultModelWireAPI|ProviderWireCompatibility|ResolveModelBackend|DetectDistinguishesRepositoryAndBackendResults|DependencyBoundaries'
+go test -p 2 -parallel 2 -count=1 -v -run "^Test($focus|$runtime|$service)$" ./cmd/aha ./internal/execution ./internal/app ./internal/httpapi ./internal/workspace ./internal/backend ./internal/architecture
+go test -p 2 -parallel 2 -count=1 -v ./internal/architecture
+go test -p 2 -parallel 2 -count=1 -v -race -run "^Test($focus)$" ./cmd/aha ./internal/execution
+go vet -p 2 ./cmd/aha ./internal/execution ./internal/architecture
+git diff --check 8e88c884 HEAD
+```
+
+如新增实现再次需要改分派、查询或超时分支，或内置行为和错误顺序发生变化，停止推广。回退时按逆序撤销候选文档、`783f761d` 和 `090543fa`，保留基线测试与记录，再跑基线命令。无需处理旧数据。
