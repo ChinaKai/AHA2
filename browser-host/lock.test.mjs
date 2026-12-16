@@ -154,7 +154,7 @@ test("uncertain ownership, inconsistent clocks, and legacy same-boot locks stay 
     ["unknown process error", {}, old, {check() { throw new Error("unknown"); }}],
     ["access denied", {}, old, {check: denied, inspect: denied}],
     ["creation query failed", {}, old, {inspect: denied}],
-    ["missing process stamp", {process_start: null}],
+    ["unknown startup", {process_start: null}, old, {inspect: async () => ({id: current.id})}],
     ["invalid process stamp", {process_start: "win32:0"}],
     ["different platforms", {process_start: "linux:00112233-4455-6677-8899-aabbccddeeff:123"}],
   ]) {
@@ -168,7 +168,7 @@ test("uncertain ownership, inconsistent clocks, and legacy same-boot locks stay 
 test("an unavailable process stamp still permits exclusive creation and safe release", async () => {
   const locks = createProfileLocks(await root(), {...probe, inspect: async () => { throw new Error("unavailable"); }});
   const lock = await locks.acquire("p");
-  assert.equal(JSON.parse(await readFile(lock.lockPath, "utf8")).process_start, null);
+  assert.equal(JSON.parse(await readFile(lock.lockPath, "utf8")).process_start, undefined);
   await assert.rejects(locks.acquire("p"), {code: "browser_profile_locked"});
   await locks.release(lock);
 });
@@ -189,10 +189,9 @@ test("a recent empty file or live reclaim guard cannot be taken", async () => {
 
 test("a live replacement during reclaim arbitration survives the second check", async () => {
   const replacement = {...legacy, token: "new", process_start: current.id};
-  let sawStale = false;
+  let reads = 0;
   const {path, locks} = await fixture(legacy, old, {...probe, async inspect(pid, isLegacy) {
-    if (isLegacy) sawStale = true;
-    else if (sawStale) await seed(path, replacement);
+    if (isLegacy && ++reads === 2) await seed(path, replacement);
     return current;
   }});
   await assert.rejects(locks.acquire("p"), {code: "browser_profile_locked"});
@@ -219,5 +218,53 @@ test("Windows reads native process and boot evidence for a pre-boot legacy fixtu
   }, time);
   const lock = await createInstanceLock(base);
   await assert.rejects(createInstanceLock(base), {code: "browser_host_already_running"});
+  await lock.release();
+});
+
+test("Windows service PID reuse needs a readable stamp beyond CIM rounding uncertainty", async () => {
+  const check = () => { throw Object.assign(new Error("denied"), {code: "EPERM"}); };
+  const ticks = BigInt(current.id.split(":")[1]);
+  for (const diff of [0n, 1n, -1n, 9n, -10n]) {
+    const record = {...legacy, process_start: "win32:" + (ticks + diff)};
+    const {locks} = await fixture(record, old, {...probe, check});
+    await assert.rejects(locks.acquire("p"), {code: "browser_profile_locked"});
+  }
+  const stale = {...legacy, process_start: windowsID(boot)};
+  const {locks, path} = await fixture(stale, old, {...probe, check});
+  await seed(path + ".reclaim", {...stale, kind: "reclaim"});
+  const lock = await locks.acquire("p");
+  await locks.release(lock);
+  for (const inspect of [check, async () => ({}), async () => ({id: "win32:bad"})]) {
+    const failed = await fixture(stale, old, {...probe, check, inspect});
+    await assert.rejects(failed.locks.acquire("p"), {code: "browser_profile_locked"});
+  }
+});
+
+test("own stamp retries failures, shares a concurrent query and caches only valid results", async () => {
+  for (const fail of [async () => { throw new Error("timeout"); }, async () => ({id: "win32:NaN"})]) {
+    const base = await root();
+    let calls = 0;
+    const system = {...probe, inspect: async () => ++calls === 1 ? fail() : current};
+    const first = await createInstanceLock(base, system);
+    assert.equal(JSON.parse(await readFile(first.path, "utf8")).process_start, undefined);
+    const locks = createProfileLocks(base, system);
+    const acquired = await Promise.all(["a", "b", "c"].map(id => locks.acquire(id)));
+    for (const lock of acquired) {
+      assert.equal(JSON.parse(await readFile(lock.lockPath, "utf8")).process_start, current.id);
+      await locks.release(lock);
+    }
+    assert.equal(calls, 2);
+    await first.release();
+  }
+});
+
+test("null stamp needs the same pre-boot proof as legacy records, including root locks", async () => {
+  const base = await root();
+  const path = join(base, ".aha2-host.instance");
+  const unknown = {...legacy, kind: "instance", process_start: null};
+  await seed(path, {...unknown, started_at: new Date(boot + 500).toISOString()}, boot + 500);
+  await assert.rejects(createInstanceLock(base, probe), {code: "browser_host_already_running"});
+  await seed(path, unknown);
+  const lock = await createInstanceLock(base, probe);
   await lock.release();
 });

@@ -54,7 +54,7 @@ test("workers distinguish the parent's real process stamp from a reused PID", {
   assert.match(stale.process_start, process.platform === "win32" ? /^win32:\d{18}$/ : /^linux:[a-f0-9-]{36}:\d+$/);
   // Keep a live PID but substitute a different process instance.
   const last = stale.process_start.lastIndexOf(":") + 1;
-  stale.process_start = stale.process_start.slice(0, last) + (BigInt(stale.process_start.slice(last)) + 1n);
+  stale.process_start = stale.process_start.slice(0, last) + (BigInt(stale.process_start.slice(last)) + 10000n);
   await writeFile(path, JSON.stringify(stale));
   await writeFile(`${path}.reclaim`, JSON.stringify({...stale, kind: "reclaim"}));
   await race(root, path);

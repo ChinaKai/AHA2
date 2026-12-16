@@ -53,13 +53,13 @@ async function inspectProcess(pid, legacy) {
   if (process.platform !== "win32") return {};
 
   const shell = win32.join(process.env.SystemRoot || "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe");
-  // Only a validated integer goes into this local query. Keep FILETIME as
-  // decimal text: rounding to a JS number would lose low bits.
+  // Use the same local, read-only provider for both writers and readers.
+  // Process.StartTime can be unavailable for service PIDs. Keep FILETIME
+  // as decimal text to avoid losing precision in a JavaScript number.
   const script = `
     $ErrorActionPreference = 'Stop'
-    $created = ${legacy
-      ? `(Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}' -Property CreationDate).CreationDate`
-      : `[Diagnostics.Process]::GetProcessById(${pid}).StartTime`}
+    $created = (Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}' -Property CreationDate).CreationDate
+    if ($null -eq $created -or [TimeZoneInfo]::Local.IsAmbiguousTime($created)) { throw 'uncertain process time' }
     [Console]::WriteLine($created.ToFileTimeUtc())
   `;
   // Legacy locks have no process stamp. Read the boot event in record order,
@@ -84,7 +84,8 @@ async function inspectProcess(pid, legacy) {
   `;
   const {stdout} = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script + (legacy ? history : "")],
     {windowsHide: true, timeout: 4000});
-  const [created, boot] = stdout.trim().split(/\r?\n/);
+  const [created, boot, extra] = stdout.trim().split(/\r?\n/);
+  if (extra !== undefined || (!legacy && boot !== undefined)) return {};
   return {id: `win32:${created}`, boot: fileTimeMs(boot)};
 }
 
@@ -95,17 +96,40 @@ function fileTimeMs(value) {
   return /^[1-9]\d{17}$/.test(value) ? Number(BigInt(value) / 10000n) - 11644473600000 : NaN;
 }
 
-let ownStamp;
-const system = {
-  platform: process.platform,
-  check: pid => process.kill(pid, 0),
-  uptime,
-  async inspect(pid, legacy) {
-    if (pid !== process.pid || legacy) return inspectProcess(pid, legacy);
-    // One PowerShell startup per host, outside the wx -> JSON write window.
-    return ownStamp ??= inspectProcess(pid, false);
-  },
-};
+const system = {platform: process.platform, check: pid => process.kill(pid, 0), uptime, inspect: inspectProcess};
+
+// A single in-flight query per probe. Failures and malformed replies fall
+// back to the legacy format and must not poison later lock acquisitions.
+const ownStamps = new WeakMap();
+async function ownStamp(probe) {
+  let pending = ownStamps.get(probe);
+  if (!pending) {
+    pending = Promise.resolve().then(() => probe.inspect(process.pid, false));
+    ownStamps.set(probe, pending);
+  }
+  try {
+    const {id} = await pending;
+    if (typeof id === "string" && (windowsStamp.test(id) || linuxStamp.test(id))) return id;
+  } catch {
+    // A later acquisition can retry without blocking exclusive creation.
+  }
+  if (ownStamps.get(probe) === pending) ownStamps.delete(probe);
+  return undefined;
+}
+
+function sameProcess(recorded, current) {
+  if (typeof recorded !== "string" || typeof current !== "string") return true;
+  const before = windowsStamp.exec(recorded);
+  const after = windowsStamp.exec(current);
+  if (before && after) {
+    // Earlier hosts wrote 100 ns StartTime ticks. CIM encodes microseconds.
+    // Treat even a rounding difference across a microsecond boundary as live.
+    const delta = BigInt(before[1]) - BigInt(after[1]);
+    return delta >= -10n && delta <= 10n;
+  }
+  if (linuxStamp.test(recorded) && linuxStamp.test(current)) return recorded === current;
+  return true;
+}
 
 async function predatesBoot(path, lock, current, probe) {
   const started = Date.parse(lock.started_at);
@@ -156,15 +180,12 @@ async function ownerAlive(path, probe) {
     if (probe.platform !== "win32" || error?.code !== "EPERM") return true;
   }
   try {
-    const legacy = !Object.hasOwn(lock, "process_start");
+    const legacy = lock.process_start == null;
     const current = await probe.inspect(pid, legacy);
     if (legacy) {
       if (!await predatesBoot(path, lock, current, probe)) return true;
-    } else {
-      const recorded = lock.process_start;
-      if (typeof recorded !== "string" || typeof current.id !== "string" || recorded === current.id) return true;
-      if (!(windowsStamp.test(recorded) && windowsStamp.test(current.id)) &&
-          !(linuxStamp.test(recorded) && linuxStamp.test(current.id))) return true;
+    } else if (sameProcess(lock.process_start, current.id)) {
+      return true;
     }
     // An OS query can be slow. Its result only applies to the record we read.
     return await fs.readFile(path, "utf8") !== raw;
@@ -175,17 +196,12 @@ async function ownerAlive(path, probe) {
 }
 
 async function createOwned(path, token, kind, probe) {
-  let stamp;
-  try {
-    stamp = (await probe.inspect(process.pid, false)).id;
-  } catch {
-    // Explicit null distinguishes a failed query from the old lock format.
-  }
+  const stamp = await ownStamp(probe);
   const handle = await fs.open(path, "wx", 0o600);
   try {
     await handle.writeFile(JSON.stringify({
       pid: process.pid,
-      process_start: stamp ?? null,
+      process_start: stamp,
       token,
       kind,
       started_at: new Date().toISOString(),
