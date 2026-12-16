@@ -434,8 +434,8 @@ POST /api/v1/tasks/{id}/agents/{agent}/messages	httpapi	internal/httpapi/server.
 POST /api/v1/tasks/{id}/agents/{agent}/session/compact	httpapi	internal/httpapi/server.go	compactAgentSession	owner_session	v2:bcd9debb54db	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/reset	httpapi	internal/httpapi/server.go	resetAgentSession	owner_session	v2:f71c034cdbd0	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/attachments	httpapi	internal/httpapi/server.go	uploadTaskAttachment	owner_session	v2:d0e0aeabd5de	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:0912cdfed2d4	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:0912cdfed2d4	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:58c646d7bd47	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:58c646d7bd47	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/channel-members:refresh	httpapi	internal/httpapi/server.go	refreshTaskChannelMembers	owner_session	v2:28c8751922ce	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	bindTaskChannelRoute	owner_session	v2:74f3228f8e47	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/complete	httpapi	internal/httpapi/server.go	completeTask	owner_session	v2:ea0f1a160576	pending	pending	pending	pending	pending
