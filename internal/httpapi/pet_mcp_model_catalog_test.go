@@ -452,3 +452,398 @@ func TestPetMCPModelCatalogIDsRouteToCreateAndUpdateWithoutCrossWiring(t *testin
 		t.Fatalf("unavailable agy account was accepted: %+v", res)
 	}
 }
+
+func TestPetMCPWorkspaceDefaultCodexModelConsistencyAndWireModelOnlyRouting(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	vault, err := secrets.Open(filepath.Join(t.TempDir(), "secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	project := domain.Project{
+		ID: "project-ws-m1", Name: "Workspace M1", ProjectType: "folder",
+		KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now,
+	}
+	wsReady := domain.Workspace{
+		ID: "ws-m1-ready", ProjectID: project.ID, Name: "WS Ready", Locality: "local",
+		Transport: "native", RootPath: t.TempDir(), SSHPort: 22, Health: "ready",
+		Capabilities: map[string]any{
+			"codex": map[string]any{
+				"status": "ready", "auth_status": "logged_in",
+				"models": []domain.CodexModelOption{{
+					WireModel: "gpt-6.3-astra", DisplayName: "GPT-6.3-Astra",
+					ReasoningEfforts: []string{"medium", "high"},
+				}},
+			},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	wsNoLogin := domain.Workspace{
+		ID: "ws-m1-nologin", ProjectID: project.ID, Name: "WS NoLogin", Locality: "local",
+		Transport: "native", RootPath: t.TempDir(), SSHPort: 22, Health: "ready",
+		Capabilities: map[string]any{
+			"codex": map[string]any{"status": "ready", "auth_status": "not_logged_in"},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	wsMissingModel := domain.Workspace{
+		ID: "ws-m1-nomodel", ProjectID: project.ID, Name: "WS NoModel", Locality: "local",
+		Transport: "native", RootPath: t.TempDir(), SSHPort: 22, Health: "ready",
+		Capabilities: map[string]any{
+			"codex": map[string]any{
+				"status": "ready", "auth_status": "logged_in",
+				"models": []domain.CodexModelOption{{WireModel: "gpt-other", DisplayName: "Other"}},
+			},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	provider := domain.Provider{
+		ID: "provider-m1", Name: "Gateway", BaseURL: "https://gateway.test/v1",
+		AuthStyle: "bearer", CredentialRef: "provider/m1", CredentialConfigured: true,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	envGroup := domain.EnvGroup{
+		ID: "env-m1", Name: "Gateway / env", ProviderID: provider.ID, Backend: "codex", Revision: 1,
+		Environment: map[string]string{"OPENAI_MODEL": "gpt-env"}, SecretRefs: map[string]string{},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	baseModel := domain.Model{
+		ID: "model-m1-base", DisplayName: "Env Base", ProviderID: provider.ID, Source: domain.ModelSourceProvider,
+		Backend: "codex", WireModel: "gpt-env", WireAPI: "responses", DefaultEnvGroupID: envGroup.ID,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	wsModel := domain.Model{
+		ID: domain.WorkspaceCodexModelID(wsReady.ID, "gpt-6.3-astra"), DisplayName: "GPT-6.3-Astra",
+		ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
+		CodexAccountID: "", Backend: "codex", WireModel: "gpt-6.3-astra", WireAPI: "responses",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	unscopedModel := domain.Model{
+		ID: "model-m1-unscoped-official", DisplayName: "GPT-6.3-Astra Unscoped",
+		ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
+		CodexAccountID: "", Backend: "codex", WireModel: "gpt-6.3-astra", WireAPI: "responses",
+		CreatedAt: now, UpdatedAt: now,
+	}
+
+	for _, op := range []func() error{
+		func() error { return database.CreateProject(ctx, project) },
+		func() error { return database.CreateWorkspace(ctx, wsReady) },
+		func() error { return database.CreateWorkspace(ctx, wsNoLogin) },
+		func() error { return database.CreateWorkspace(ctx, wsMissingModel) },
+		func() error { return database.UpsertProvider(ctx, provider) },
+		func() error { return database.UpsertEnvGroup(ctx, envGroup) },
+		func() error { return database.UpsertModel(ctx, baseModel) },
+		func() error { return database.UpsertModel(ctx, wsModel) },
+		func() error { return database.UpsertModel(ctx, unscopedModel) },
+	} {
+		if err := op(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	service := app.NewService(database, vault, catalogTestNoopExecutor{})
+	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
+	service.SetCodexAccountManager(codexaccount.New(ctx, database, vault, "", "codex"))
+
+	allow := true
+	if _, err := service.UpdateOwnerPetSettings(ctx, app.PetSettingsInput{
+		Enabled: true, ChatModelID: baseModel.ID, Actions: []string{"walk"},
+		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
+		AllowViewTasks: &allow, AllowCreateTasks: &allow, AllowManageModels: &allow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	capabilities := agentapi.NewCapabilities()
+	petToken, err := capabilities.Issue(domain.PetTaskID, "main", "turn-pet-m1", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := New(Config{Store: database, App: service, AgentCapabilities: capabilities})
+
+	snapshotFor := func(taskID string) domain.RuntimeConfigSnapshot {
+		t.Helper()
+		task, err := database.Task(ctx, taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := database.RuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+	taskCount := func() int {
+		t.Helper()
+		items, err := database.ListTasks(ctx, project.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(items)
+	}
+
+	// Verify catalog marks wsModel as workspace_default and unscopedModel as account_pool_or_workspace.
+	catRes := callPetMCPTool(t, server, petToken, "aha_model", `{"action":"catalog"}`)
+	if catRes.Status != 200 || catRes.IsError {
+		t.Fatalf("catalog failed: %+v", catRes)
+	}
+	var cat struct {
+		Models []struct {
+			ID           string `json:"id"`
+			AccountMode  string `json:"account_mode"`
+			AccountScope string `json:"account_scope"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal([]byte(catRes.Text), &cat); err != nil {
+		t.Fatal(err)
+	}
+	seenWS, seenUnscoped := false, false
+	for _, m := range cat.Models {
+		if m.ID == wsModel.ID {
+			seenWS = true
+			if m.AccountMode != domain.AccountModeWorkspace || m.AccountScope != "workspace_default" {
+				t.Fatalf("wsModel catalog entry = %+v", m)
+			}
+		}
+		if m.ID == unscopedModel.ID {
+			seenUnscoped = true
+			if m.AccountMode != "" || m.AccountScope != "account_pool_or_workspace" {
+				t.Fatalf("unscopedModel catalog entry = %+v, must not guess workspace", m)
+			}
+		}
+	}
+	if !seenWS || !seenUnscoped {
+		t.Fatalf("missing catalog entries: ws=%v unscoped=%v", seenWS, seenUnscoped)
+	}
+
+	createWithWSModel := func(title, wsID string, extra map[string]any) petMCPAgentCallResult {
+		t.Helper()
+		body := map[string]any{
+			"project_id": project.ID, "workspace_id": wsID,
+			"title": title, "request": "test workspace default",
+			"model_id": wsModel.ID, "start": false,
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		raw, _ := json.Marshal(body)
+		return callPetMCPTool(t, server, petToken, "aha_create_task", string(raw))
+	}
+
+	// Case 1: 0 managed Codex accounts -> wsModel creates task on workspace default login.
+	res := createWithWSModel("WS 0 accounts", wsReady.ID, nil)
+	if res.Status != 200 || res.IsError {
+		t.Fatalf("0 managed accounts wsModel create failed: %+v", res)
+	}
+	var task0 domain.Task
+	if err := json.Unmarshal([]byte(res.Text), &task0); err != nil || task0.ID == "" {
+		t.Fatalf("decode task0: %v (%s)", err, res.Text)
+	}
+	if snap := snapshotFor(task0.ID); snap.AccountMode != domain.AccountModeWorkspace || snap.CodexAccountID != "" || snap.WireModel != "gpt-6.3-astra" {
+		t.Fatalf("0 accounts snapshot = %+v, want workspace default", snap)
+	}
+
+	// Case 2: 1 managed Codex account A -> wsModel must STILL stay on workspace default login, not fall onto A.
+	codexA := domain.CodexAccount{
+		ID: "codex-m1-a", Label: "Codex A", Status: "ready", CredentialConfigured: true,
+		AvailableModels: []domain.CodexModelOption{
+			{WireModel: "gpt-6.3-astra", DisplayName: "GPT-6.3-Astra", ReasoningEfforts: []string{"medium", "high"}},
+			{WireModel: "gpt-solo-wire", DisplayName: "GPT Solo", ReasoningEfforts: []string{"high"}},
+		},
+		CreatedAt: now, UpdatedAt: now, LastUsedAt: now,
+	}
+	codexDisabled := domain.CodexAccount{
+		ID: "codex-m1-disabled", Label: "Codex Disabled", Status: "disabled", CredentialConfigured: true,
+		AvailableModels: []domain.CodexModelOption{
+			{WireModel: "gpt-solo-wire", DisplayName: "GPT Solo"},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.UpsertCodexAccount(ctx, codexA); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpsertCodexAccount(ctx, codexDisabled); err != nil {
+		t.Fatal(err)
+	}
+
+	res = createWithWSModel("WS 1 account", wsReady.ID, nil)
+	if res.Status != 200 || res.IsError {
+		t.Fatalf("1 managed account wsModel create failed: %+v", res)
+	}
+	var task1 domain.Task
+	if err := json.Unmarshal([]byte(res.Text), &task1); err != nil || task1.ID == "" {
+		t.Fatalf("decode task1: %v (%s)", err, res.Text)
+	}
+	if snap := snapshotFor(task1.ID); snap.AccountMode != domain.AccountModeWorkspace || snap.CodexAccountID != "" {
+		t.Fatalf("1 account wsModel fell onto managed account: %+v", snap)
+	}
+
+	// M3 single candidate via real MCP route: official + wire_model only (no model_id, no codex_account_id).
+	soloArgs, _ := json.Marshal(map[string]any{
+		"project_id": project.ID, "workspace_id": wsReady.ID,
+		"title": "Official Solo Wire", "request": "single candidate",
+		"model_source": "official", "wire_model": "gpt-solo-wire", "start": false,
+	})
+	res = callPetMCPTool(t, server, petToken, "aha_create_task", string(soloArgs))
+	if res.Status != 200 || res.IsError {
+		t.Fatalf("official wire_model-only single candidate failed: %+v", res)
+	}
+	var taskSolo domain.Task
+	if err := json.Unmarshal([]byte(res.Text), &taskSolo); err != nil || taskSolo.ID == "" {
+		t.Fatalf("decode taskSolo: %v (%s)", err, res.Text)
+	}
+	if snap := snapshotFor(taskSolo.ID); snap.AccountMode != domain.AccountModeManaged || snap.CodexAccountID != codexA.ID || snap.WireModel != "gpt-solo-wire" {
+		t.Fatalf("solo wire snapshot = %+v, want codexA", snap)
+	}
+
+	// Case 3: 2 managed Codex accounts A and B -> wsModel must STILL succeed on workspace default login (no ambiguity).
+	codexB := domain.CodexAccount{
+		ID: "codex-m1-b", Label: "Codex B", Status: "ready", CredentialConfigured: true,
+		AvailableModels: []domain.CodexModelOption{
+			{WireModel: "gpt-6.3-astra", DisplayName: "GPT-6.3-Astra", ReasoningEfforts: []string{"medium", "high"}},
+		},
+		CreatedAt: now, UpdatedAt: now, LastUsedAt: now.Add(-time.Minute),
+	}
+	if err := database.UpsertCodexAccount(ctx, codexB); err != nil {
+		t.Fatal(err)
+	}
+
+	res = createWithWSModel("WS 2 accounts", wsReady.ID, nil)
+	if res.Status != 200 || res.IsError {
+		t.Fatalf("2 managed accounts wsModel create failed: %+v", res)
+	}
+	var task2 domain.Task
+	if err := json.Unmarshal([]byte(res.Text), &task2); err != nil || task2.ID == "" {
+		t.Fatalf("decode task2: %v (%s)", err, res.Text)
+	}
+	if snap := snapshotFor(task2.ID); snap.AccountMode != domain.AccountModeWorkspace || snap.CodexAccountID != "" {
+		t.Fatalf("2 accounts wsModel snapshot = %+v, want workspace default", snap)
+	}
+
+	// M3 ambiguous via real MCP route: official + wire_model only (no model_id, no codex_account_id) with 2 ready accounts -> must reject without creating Task.
+	beforeAmbiguous := taskCount()
+	ambigArgs, _ := json.Marshal(map[string]any{
+		"project_id": project.ID, "workspace_id": wsReady.ID,
+		"title": "Official Ambiguous Wire", "request": "two candidates",
+		"model_source": "official", "wire_model": "gpt-6.3-astra", "start": false,
+	})
+	if res := callPetMCPTool(t, server, petToken, "aha_create_task", string(ambigArgs)); res.Status != 200 || !res.IsError || !strings.Contains(res.Text, "多个") {
+		t.Fatalf("official wire_model-only ambiguous must fail explicitly: %+v", res)
+	}
+	if got := taskCount(); got != beforeAmbiguous {
+		t.Fatalf("ambiguous wire_model-only created a task: before=%d after=%d", beforeAmbiguous, got)
+	}
+
+	// Unscoped non-workspace official row must NOT be guessed as workspace default -> still rejected as ambiguous.
+	unscopedArgs, _ := json.Marshal(map[string]any{
+		"project_id": project.ID, "workspace_id": wsReady.ID,
+		"title": "Unscoped Ambiguous", "request": "unscoped row",
+		"model_id": unscopedModel.ID, "start": false,
+	})
+	if res := callPetMCPTool(t, server, petToken, "aha_create_task", string(unscopedArgs)); res.Status != 200 || !res.IsError || !strings.Contains(res.Text, "多个") {
+		t.Fatalf("unscoped official row must remain ambiguous: %+v", res)
+	}
+	if got := taskCount(); got != beforeAmbiguous {
+		t.Fatalf("unscoped ambiguous created a task: before=%d after=%d", beforeAmbiguous, got)
+	}
+
+	// Case 4: Switch from managed Codex B to wsModel via aha_task_config(update_agent) -> must become workspace default, not stay B.
+	createBArgs, _ := json.Marshal(map[string]any{
+		"project_id": project.ID, "workspace_id": wsReady.ID,
+		"title": "Start On B", "request": "managed B",
+		"model_source": "official", "wire_model": "gpt-6.3-astra",
+		"codex_account_id": codexB.ID, "start": false,
+	})
+	res = callPetMCPTool(t, server, petToken, "aha_create_task", string(createBArgs))
+	if res.Status != 200 || res.IsError {
+		t.Fatalf("create task on B failed: %+v", res)
+	}
+	var taskFromB domain.Task
+	if err := json.Unmarshal([]byte(res.Text), &taskFromB); err != nil || taskFromB.ID == "" {
+		t.Fatal(res.Text)
+	}
+	if snap := snapshotFor(taskFromB.ID); snap.CodexAccountID != codexB.ID || snap.AccountMode != domain.AccountModeManaged {
+		t.Fatalf("initial B snapshot = %+v", snap)
+	}
+
+	switchToWSArgs, _ := json.Marshal(map[string]any{
+		"action": "update_agent",
+		"input":  map[string]any{"task_id": taskFromB.ID, "model_id": wsModel.ID},
+	})
+	if res := callPetMCPTool(t, server, petToken, "aha_task_config", string(switchToWSArgs)); res.Status != 200 || res.IsError {
+		t.Fatalf("update_agent from B to wsModel failed: %+v", res)
+	}
+	if snap := snapshotFor(taskFromB.ID); snap.AccountMode != domain.AccountModeWorkspace || snap.CodexAccountID != "" || snap.WireModel != "gpt-6.3-astra" {
+		t.Fatalf("update_agent from B to wsModel stayed on managed account: %+v", snap)
+	}
+
+	// Case 5: Effort-only update on workspace task preserves workspace mode and updates effort.
+	effortOnlyArgs, _ := json.Marshal(map[string]any{
+		"action": "update_agent",
+		"input":  map[string]any{"task_id": taskFromB.ID, "reasoning_effort": "medium"},
+	})
+	if res := callPetMCPTool(t, server, petToken, "aha_task_config", string(effortOnlyArgs)); res.Status != 200 || res.IsError {
+		t.Fatalf("effort-only update on workspace task failed: %+v", res)
+	}
+	if snap := snapshotFor(taskFromB.ID); snap.AccountMode != domain.AccountModeWorkspace || snap.CodexAccountID != "" || snap.ReasoningEffort != "medium" {
+		t.Fatalf("effort-only snapshot = %+v, want workspace + medium", snap)
+	}
+
+	// Case 6: Explicit codex_account_id alongside wsModel honors explicit account (both create and update).
+	res = createWithWSModel("WS Explicit A", wsReady.ID, map[string]any{"codex_account_id": codexA.ID})
+	if res.Status != 200 || res.IsError {
+		t.Fatalf("wsModel + explicit codexA create failed: %+v", res)
+	}
+	var taskExplicit domain.Task
+	if err := json.Unmarshal([]byte(res.Text), &taskExplicit); err != nil || taskExplicit.ID == "" {
+		t.Fatal(res.Text)
+	}
+	if snap := snapshotFor(taskExplicit.ID); snap.AccountMode != domain.AccountModeManaged || snap.CodexAccountID != codexA.ID {
+		t.Fatalf("explicit codexA create snapshot = %+v", snap)
+	}
+
+	explicitUpdateArgs, _ := json.Marshal(map[string]any{
+		"action": "update_agent",
+		"input":  map[string]any{"task_id": taskFromB.ID, "model_id": wsModel.ID, "codex_account_id": codexA.ID},
+	})
+	if res := callPetMCPTool(t, server, petToken, "aha_task_config", string(explicitUpdateArgs)); res.Status != 200 || res.IsError {
+		t.Fatalf("wsModel + explicit codexA update failed: %+v", res)
+	}
+	if snap := snapshotFor(taskFromB.ID); snap.AccountMode != domain.AccountModeManaged || snap.CodexAccountID != codexA.ID {
+		t.Fatalf("explicit codexA update snapshot = %+v", snap)
+	}
+
+	// Case 7: Explicit account_mode=managed conflict without codex_account_id on wsModel is rejected without mutating snapshot.
+	// Move taskFromB back to workspace first, then attempt managed without account_id.
+	if res := callPetMCPTool(t, server, petToken, "aha_task_config", string(switchToWSArgs)); res.Status != 200 || res.IsError {
+		t.Fatalf("restore workspace failed: %+v", res)
+	}
+	conflictArgs, _ := json.Marshal(map[string]any{
+		"action": "update_agent",
+		"input":  map[string]any{"task_id": taskFromB.ID, "model_id": wsModel.ID, "account_mode": "managed"},
+	})
+	if res := callPetMCPTool(t, server, petToken, "aha_task_config", string(conflictArgs)); res.Status != 200 || !res.IsError {
+		t.Fatalf("explicit managed without account_id on wsModel should fail: %+v", res)
+	}
+	if snap := snapshotFor(taskFromB.ID); snap.AccountMode != domain.AccountModeWorkspace || snap.CodexAccountID != "" {
+		t.Fatalf("rejected conflict mutated snapshot: %+v", snap)
+	}
+
+	// Case 8: Unavailable workspace login / missing workspace model must reject and must not fall back to managed accounts.
+	beforeUnavail := taskCount()
+	if res := createWithWSModel("WS NoLogin", wsNoLogin.ID, nil); res.Status != 200 || !res.IsError {
+		t.Fatalf("not_logged_in workspace should fail: %+v", res)
+	}
+	if res := createWithWSModel("WS MissingModel", wsMissingModel.ID, nil); res.Status != 200 || !res.IsError {
+		t.Fatalf("workspace missing model should fail: %+v", res)
+	}
+	if got := taskCount(); got != beforeUnavail {
+		t.Fatalf("unavailable workspace still created task: before=%d after=%d", beforeUnavail, got)
+	}
+}

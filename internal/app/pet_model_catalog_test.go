@@ -991,3 +991,377 @@ func TestDeriveModelSelectionPreservesExplicitAccountAndWorkspacePriority(t *tes
 		t.Fatalf("non-pet explicit account switch snapshot = %+v", snap)
 	}
 }
+
+func TestPetModelCatalogCodexQuotaWindowAttributionAndAdditionalIsolation(t *testing.T) {
+	fixture := newPetTaskFixture(t)
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	fixture.service.now = func() time.Time { return now }
+	if _, err := fixture.service.OwnerAssistant(fixture.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, PetSettingsInput{
+		Enabled: true, ChatModelID: fixture.model.ID, Actions: []string{"walk"},
+		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
+		AllowViewTasks: boolPointer(true), AllowManageModels: boolPointer(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reset1h := now.Add(1 * time.Hour)
+	reset5d := now.Add(5 * 24 * time.Hour)
+	reset7d := now.Add(7 * 24 * time.Hour)
+	past5m := now.Add(-5 * time.Minute)
+
+	accounts := []domain.CodexAccount{
+		{
+			ID: "codex-m2-primary-only", Label: "Primary Blocked", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{{
+				ID: "codex", Name: "Codex", Allowed: false, LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: reset1h.Unix()},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 30, ResetAt: reset5d.Unix()},
+			}}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-m2-secondary-only", Label: "Secondary Blocked", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{{
+				ID: "codex", Name: "Codex", Allowed: false, LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 20, ResetAt: reset1h.Unix()},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: reset5d.Unix()},
+			}}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-m2-both", Label: "Both Blocked", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{{
+				ID: "codex", Name: "Codex", Allowed: false, LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: reset1h.Unix()},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: reset5d.Unix()},
+			}}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-m2-blocked-expired", Label: "Blocked Expired", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{{
+				ID: "codex", Name: "Codex", Allowed: false, LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: past5m.Unix()},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 30, ResetAt: reset5d.Unix()},
+			}}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-m2-blocked-missing-reset", Label: "Blocked Missing Reset", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{{
+				ID: "codex", Name: "Codex", Allowed: false, LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: 0},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 30, ResetAt: reset5d.Unix()},
+			}}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-m2-unattributed", Label: "Unattributed Limit", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{{
+				ID: "codex", Name: "Codex", Allowed: false, LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 30, ResetAt: reset1h.Unix()},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 40, ResetAt: reset5d.Unix()},
+			}}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-m2-additional-does-not-pollute-ok", Label: "Additional Limited Only", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{
+				{
+					ID: "codex", Name: "Codex", Allowed: true, LimitReached: false,
+					PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 20, ResetAt: reset1h.Unix()},
+				},
+				{
+					ID: "code_review", Name: "Code Review", Allowed: false, LimitReached: true,
+					PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: reset5d.Unix()},
+				},
+				{
+					ID: "extra_feature", Name: "Extra", Allowed: false, LimitReached: true,
+					PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: reset7d.Unix()},
+				},
+			}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-m2-additional-does-not-pollute-reset", Label: "Additional Longer Reset", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{
+				{
+					ID: "codex", Name: "Codex", Allowed: false, LimitReached: true,
+					PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: reset1h.Unix()},
+					SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 30, ResetAt: reset5d.Unix()},
+				},
+				{
+					ID: "extra_feature", Name: "Extra", Allowed: false, LimitReached: true,
+					PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: reset7d.Unix()},
+				},
+			}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-m2-only-additional", Label: "Only Additional", Status: "ready", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{RateLimits: []domain.CodexRateLimit{
+				{
+					ID: "code_review", Name: "Code Review", Allowed: true, LimitReached: false,
+					PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 10, ResetAt: reset1h.Unix()},
+				},
+			}},
+			CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	for _, acc := range accounts {
+		if err := fixture.database.UpsertCodexAccount(fixture.ctx, acc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	raw, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded petCatalogResponseExpect
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]petCatalogCodexAccountExpect{}
+	for _, acc := range decoded.CodexAccounts {
+		byID[acc.ID] = acc
+	}
+	findWin := func(q *petCatalogQuotaExpect, scope string) petCatalogQuotaWindowExpect {
+		t.Helper()
+		for _, w := range q.Windows {
+			if w.Scope == scope {
+				return w
+			}
+		}
+		t.Fatalf("missing window %q in %+v", scope, q)
+		return petCatalogQuotaWindowExpect{}
+	}
+
+	// 1. Primary blocked (1h), secondary 30% (5d) -> recovery must be 1h, secondary not rate_limited.
+	q := byID["codex-m2-primary-only"].Quota
+	if q == nil || q.Status != "rate_limited" || !q.RateLimited || q.RateLimitResetAt != reset1h.Format(time.RFC3339) {
+		t.Fatalf("primary-only quota = %+v, want rate_limited reset=%s", q, reset1h.Format(time.RFC3339))
+	}
+	if w := findWin(q, "codex:primary"); !w.RateLimited || w.RemainingPercent == nil || *w.RemainingPercent != 0 {
+		t.Fatalf("primary-only codex:primary = %+v", w)
+	}
+	if w := findWin(q, "codex:secondary"); w.RateLimited || w.RemainingPercent == nil || *w.RemainingPercent != 70 {
+		t.Fatalf("primary-only codex:secondary = %+v, want not rate_limited remaining=70", w)
+	}
+
+	// 2. Reverse: primary 20% (1h), secondary blocked (5d) -> recovery must be 5d, primary not rate_limited.
+	q = byID["codex-m2-secondary-only"].Quota
+	if q == nil || q.Status != "rate_limited" || !q.RateLimited || q.RateLimitResetAt != reset5d.Format(time.RFC3339) {
+		t.Fatalf("secondary-only quota = %+v, want rate_limited reset=%s", q, reset5d.Format(time.RFC3339))
+	}
+	if w := findWin(q, "codex:primary"); w.RateLimited || w.RemainingPercent == nil || *w.RemainingPercent != 80 {
+		t.Fatalf("secondary-only codex:primary = %+v, want not rate_limited remaining=80", w)
+	}
+	if w := findWin(q, "codex:secondary"); !w.RateLimited || w.RemainingPercent == nil || *w.RemainingPercent != 0 {
+		t.Fatalf("secondary-only codex:secondary = %+v", w)
+	}
+
+	// 3. Both blocked -> recovery must be 5d, both rate_limited.
+	q = byID["codex-m2-both"].Quota
+	if q == nil || q.Status != "rate_limited" || !q.RateLimited || q.RateLimitResetAt != reset5d.Format(time.RFC3339) {
+		t.Fatalf("both-blocked quota = %+v, want rate_limited reset=%s", q, reset5d.Format(time.RFC3339))
+	}
+	if !findWin(q, "codex:primary").RateLimited || !findWin(q, "codex:secondary").RateLimited {
+		t.Fatalf("both-blocked windows = %+v", q.Windows)
+	}
+
+	// 4. Blocked primary already past reset_at -> unknown/expired, never misreport available.
+	q = byID["codex-m2-blocked-expired"].Quota
+	if q == nil || q.Status != "unknown" || q.Freshness != "expired" || q.RateLimited {
+		t.Fatalf("blocked-expired quota = %+v, want unknown/expired", q)
+	}
+
+	// 5. Blocked primary missing reset_at -> rate_limited with empty reset (must not borrow secondary's 5d).
+	q = byID["codex-m2-blocked-missing-reset"].Quota
+	if q == nil || q.Status != "rate_limited" || !q.RateLimited || q.RateLimitResetAt != "" {
+		t.Fatalf("blocked-missing-reset quota = %+v, want rate_limited with unknown reset", q)
+	}
+	if findWin(q, "codex:secondary").RateLimited {
+		t.Fatalf("blocked-missing-reset secondary wrongly marked rate_limited: %+v", q.Windows)
+	}
+
+	// 6. Unattributed limit_reached=true (neither window exhausted) -> rate_limited with empty reset, never available.
+	q = byID["codex-m2-unattributed"].Quota
+	if q == nil || q.Status != "rate_limited" || !q.RateLimited || q.RateLimitResetAt != "" {
+		t.Fatalf("unattributed quota = %+v, want rate_limited with unknown reset", q)
+	}
+	if findWin(q, "codex:primary").RateLimited || findWin(q, "codex:secondary").RateLimited {
+		t.Fatalf("unattributed limit wrongly blamed windows: %+v", q.Windows)
+	}
+
+	// 7. Additional limits do not pollute normal codex status or reset time.
+	q = byID["codex-m2-additional-does-not-pollute-ok"].Quota
+	if q == nil || q.Status != "available" || q.RateLimited || q.RateLimitResetAt != "" {
+		t.Fatalf("additional-only-limited polluted codex quota = %+v, want available", q)
+	}
+	if findWin(q, "codex:primary").RateLimited {
+		t.Fatalf("additional limit polluted codex:primary window: %+v", q.Windows)
+	}
+	if !findWin(q, "code_review:primary").RateLimited || !findWin(q, "additional_1:primary").RateLimited {
+		t.Fatalf("expected additional windows to retain own rate_limited flags: %+v", q.Windows)
+	}
+
+	q = byID["codex-m2-additional-does-not-pollute-reset"].Quota
+	if q == nil || q.Status != "rate_limited" || !q.RateLimited || q.RateLimitResetAt != reset1h.Format(time.RFC3339) {
+		t.Fatalf("additional 7d polluted codex 1h reset = %+v", q)
+	}
+
+	// 8. Only additional limit present without normal codex limit -> unknown (never misreport available).
+	q = byID["codex-m2-only-additional"].Quota
+	if q == nil || q.Status != "unknown" {
+		t.Fatalf("only-additional quota = %+v, want unknown", q)
+	}
+}
+
+func TestPetModelCatalogReadinessAndModelBindingQualification(t *testing.T) {
+	fixture := newPetTaskFixture(t)
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	fixture.service.now = func() time.Time { return now }
+	vault, err := secrets.Open(filepath.Join(t.TempDir(), "qual-secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyMgr := agyaccount.New(fixture.database, vault, nil)
+	agyMgr.SetLocalTokenReader(func() ([]byte, error) { return nil, agyaccount.ErrLocalUnavailable })
+	fixture.service.SetAgyAccountManager(agyMgr)
+	if _, err := fixture.service.OwnerAssistant(fixture.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, PetSettingsInput{
+		Enabled: true, ChatModelID: fixture.model.ID, Actions: []string{"walk"},
+		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
+		AllowViewTasks: boolPointer(true), AllowManageModels: boolPointer(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, acc := range []domain.CodexAccount{
+		{
+			ID: "codex-empty-status", Label: "Empty Status", Status: "", CredentialConfigured: true,
+			AvailableModels: []domain.CodexModelOption{{WireModel: "gpt-6.3-astra"}}, CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-dropped-model", Label: "Dropped Model", Status: "ready", CredentialConfigured: true,
+			AvailableModels: []domain.CodexModelOption{{WireModel: "gpt-other"}}, ModelsUpdatedAt: now,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-missing-list", Label: "Missing List", Status: "ready", CredentialConfigured: true,
+			AvailableModels: nil, CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-refreshed-empty", Label: "Refreshed Empty", Status: "ready", CredentialConfigured: true,
+			AvailableModels: []domain.CodexModelOption{}, ModelsUpdatedAt: now, CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := fixture.database.UpsertCodexAccount(fixture.ctx, acc); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.database.UpsertModel(fixture.ctx, domain.Model{
+			ID: domain.OfficialCodexModelID(acc.ID, "gpt-6.3-astra"), DisplayName: "GPT-6.3-Astra",
+			ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
+			CodexAccountID: acc.ID, Backend: "codex", WireModel: "gpt-6.3-astra", WireAPI: "responses",
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Agy accounts: only status="active" passes the SQLite trigger; status="ready" or "" must not be reported ready.
+	for _, tc := range []struct{ id, status string }{
+		{"agy-nonactive-ready", "ready"},
+		{"agy-active-ok", domain.AgyAccountActive},
+	} {
+		ref := "agy-account/" + tc.id + "/token"
+		tok := fmt.Sprintf(`{"token":{"access_token":"tok-%s","refresh_token":"ref","token_type":"Bearer","expiry":"2027-12-04T10:00:00Z"},"auth_method":"oauth-personal","id_token_email":"%s@corp.test"}`, tc.id, tc.id)
+		if err := vault.PutAgyCredential(ref, tok); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.database.InsertAgyAccount(fixture.ctx, domain.AgyAccount{
+			ID: tc.id, Label: tc.id, Email: tc.id + "@corp.test", Status: tc.status,
+			CredentialRef: ref, CredentialConfigured: true, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	raw, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded petCatalogResponseExpect
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	codexByID := map[string]petCatalogCodexAccountExpect{}
+	for _, acc := range decoded.CodexAccounts {
+		codexByID[acc.ID] = acc
+	}
+	if codexByID["codex-empty-status"].Ready || codexByID["codex-empty-status"].Status != "unavailable" {
+		t.Fatalf("codex empty status reported ready: %+v", codexByID["codex-empty-status"])
+	}
+
+	modelByID := map[string]petCatalogModelExpect{}
+	for _, m := range decoded.Models {
+		modelByID[m.ID] = m
+	}
+	wantBindings := map[string]string{
+		"codex-empty-status":    "unavailable",
+		"codex-dropped-model":   "unavailable",
+		"codex-missing-list":    "unknown",
+		"codex-refreshed-empty": "unavailable",
+	}
+	for accID, want := range wantBindings {
+		got := modelByID[domain.OfficialCodexModelID(accID, "gpt-6.3-astra")].AccountBindingStatus
+		if got != want {
+			t.Fatalf("binding status for %s = %q, want %q", accID, got, want)
+		}
+	}
+
+	agyByID := map[string]petCatalogAgyAccountExpect{}
+	for _, acc := range decoded.AgyAccounts {
+		agyByID[acc.ID] = acc
+	}
+	if agyByID["agy-nonactive-ready"].Ready || agyByID["agy-nonactive-ready"].Status != "unavailable" {
+		t.Fatalf("agy non-active status reported ready: %+v", agyByID["agy-nonactive-ready"])
+	}
+	if !agyByID["agy-active-ok"].Ready || agyByID["agy-active-ok"].Status != "ready" {
+		t.Fatalf("agy active status not ready: %+v", agyByID["agy-active-ok"])
+	}
+}
+
+func TestPetCreateTaskClaudeNativeWireModelOnlyKeepsBaselineBehavior(t *testing.T) {
+	fixture, project, workspace := petReviewFixture(t)
+	// Baseline 7f1eafcf: claude_native without model_id and without claude_account_id
+	// still defaults modelID to assistant.ModelID (a provider model) and fails with
+	// model_source_mismatch instead of widening default selection.
+	_, err := fixture.service.PetCreateTask(fixture.ctx, PetCreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "Claude baseline",
+		Request: "baseline check", ModelSource: domain.ModelSourceClaudeNative,
+		WireModel: "sonnet", Start: boolPointer(false),
+	})
+	coded, ok := AsCodedError(err)
+	if !ok || coded.Code != ErrCodeModelSourceMismatch {
+		t.Fatalf("claude_native wire_model-only error = %v, want baseline code %s", err, ErrCodeModelSourceMismatch)
+	}
+	if !taskTitleMissing(t, fixture, "Claude baseline") {
+		t.Fatal("claude_native baseline mismatch unexpectedly created a Task")
+	}
+}
