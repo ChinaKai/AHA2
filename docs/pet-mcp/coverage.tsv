@@ -438,7 +438,7 @@ POST /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers
 POST /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:58c646d7bd47	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/channel-members:refresh	httpapi	internal/httpapi/server.go	refreshTaskChannelMembers	owner_session	v2:28c8751922ce	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	bindTaskChannelRoute	owner_session	v2:74f3228f8e47	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/complete	httpapi	internal/httpapi/server.go	completeTask	owner_session	v2:ea0f1a160576	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/complete	httpapi	internal/httpapi/server.go	completeTask	owner_session	v2:6e38ba6f4482	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/desktop/actions	httpapi	internal/httpapi/desktop_handlers.go	desktopAct	owner_session	v2:cefe4281291d	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/desktop/control	httpapi	internal/httpapi/desktop_handlers.go	desktopControl	owner_session	v2:2faee5399408	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/desktop/session	httpapi	internal/httpapi/desktop_handlers.go	desktopOpen	owner_session	v2:2d6f06935d83	pending	pending	pending	pending	pending
