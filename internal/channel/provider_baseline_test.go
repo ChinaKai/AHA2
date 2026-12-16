@@ -60,9 +60,9 @@ func installSyntheticPlugin(t *testing.T, pluginsRoot, providerKey, displayName 
 }
 
 type providerTestEnv struct {
-	ctx         context.Context
-	dataDir     string
-	pluginsRoot string
+	ctx           context.Context
+	dataDir       string
+	pluginsRoot   string
 	db            *store.Store
 	secrets       *secrets.FileStore
 	app           *app.Service

@@ -139,12 +139,12 @@ type Config struct {
 	// a non-nil empty slice to disable built-in adapters in wiring tests.
 	DeliveryProviders []DeliveryProvider
 	Store             *store.Store
-	App                    *app.Service
-	Secrets                SecretStore
-	DataDir                string
-	PluginsRoot            string
-	Logger                 *slog.Logger
-	RuntimeDevice          string
+	App               *app.Service
+	Secrets           SecretStore
+	DataDir           string
+	PluginsRoot       string
+	Logger            *slog.Logger
+	RuntimeDevice     string
 	// ClaudeNativeAuth reports whether workspaceID can authenticate the Claude
 	// Code native runtime right now. It is injected so the channel service can
 	// reuse the workspace login probe without importing the workspace package.
