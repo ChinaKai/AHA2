@@ -275,3 +275,80 @@ func taskStatusPath(from, to domain.TaskStatus) []taskStatusStep {
 	}
 	return nil
 }
+
+func TestCompleteTaskEndpointReturnsConflictOnPendingInbox(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	now := time.Now().UTC()
+	project := domain.Project{ID: "pending-project", Name: "Pending", ProjectType: "folder", KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now}
+	if err := database.CreateProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	workspace := domain.Workspace{ID: "pending-workspace", ProjectID: project.ID, Name: "Pending", Locality: "local", Transport: "native", RootPath: t.TempDir(), Health: "ready", CreatedAt: now, UpdatedAt: now, AgentAPIMode: "global", AgentAPIStatus: "unknown"}
+	if err := database.CreateWorkspace(ctx, workspace); err != nil {
+		t.Fatal(err)
+	}
+	env := domain.EnvGroup{ID: "pending-env", Name: "Env", ProviderID: "stub", Backend: "stub", Revision: 1, Environment: map[string]string{}, SecretRefs: map[string]string{}, CreatedAt: now, UpdatedAt: now}
+	if err := database.UpsertEnvGroup(ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	model := domain.Model{ID: "pending-model", DisplayName: "Model", ProviderID: "stub", Backend: "stub", WireModel: "stub", DefaultEnvGroupID: env.ID, CreatedAt: now, UpdatedAt: now}
+	if err := database.UpsertModel(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	appService := app.NewService(database, nil, app.StubExecutor{})
+	server := httptest.NewServer(New(Config{Store: database, Auth: authServiceForTest(database), App: appService, Secrets: &fakeSecretStore{}, AgentCapabilities: agentapi.NewCapabilities()}).Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	csrf := registerOwner(t, client, server.URL)
+
+	task, err := appService.CreateTask(ctx, app.CreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "Pending inbox task", Request: "initial",
+		Isolation: "inplace", Backend: model.Backend, ModelSource: model.Source, ModelID: model.ID, WireModel: model.WireModel,
+		Filesystem: "workspace-write", Approval: "never", CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "inherit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enqueue a pending message directly into an open Round without starting a Turn.
+	round, _, _, err := database.EnqueueOwnerMessage(ctx, domain.Message{
+		ID: domain.NewID("message"), TaskID: task.ID, Role: "user", Sender: "owner",
+		Content: "queued user message", CreatedAt: now,
+	}, "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/tasks/"+task.ID+"/complete", map[string]any{}, csrf)
+	var payload struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	decodeResponse(t, response, &payload)
+	if response.StatusCode != http.StatusConflict || payload.Error != "pending_inbox_exists" {
+		t.Fatalf("complete with pending inbox status=%d payload=%+v, want 409 pending_inbox_exists", response.StatusCode, payload)
+	}
+	// The Task stays active and the queued message remains pending untouched.
+	stored, err := database.Task(ctx, task.ID)
+	if err != nil || stored.Status != domain.TaskActive {
+		t.Fatalf("task status=%s err=%v, want active", stored.Status, err)
+	}
+	if pending, err := database.PendingInboxCount(ctx, task.ID); err != nil || pending != 1 {
+		t.Fatalf("pending=%d err=%v, want 1", pending, err)
+	}
+	// Once that Round is terminal, a leftover pending row does not block completion.
+	round.Status = domain.RoundInterrupted
+	round.FinishedAt = now
+	if err := database.UpdateRound(ctx, round, domain.RoundRunning); err != nil {
+		t.Fatal(err)
+	}
+	response = requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/tasks/"+task.ID+"/complete", map[string]any{}, csrf)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("complete after round terminal status=%d, want 200", response.StatusCode)
+	}
+	response.Body.Close()
+}

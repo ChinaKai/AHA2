@@ -32,8 +32,9 @@ func (s *Store) migrateTaskReviewDecision(ctx context.Context) error {
 
 // CompleteTaskWithReviewDecision writes the completion and its audit declaration
 // in the same status update. Owner completion (nil) clears any old declaration.
-// The update is guarded by NOT EXISTS(active turn), so it cannot commit while a
-// scheduler is creating a Turn for the same Task.
+// The update is guarded in the same statement by NOT EXISTS(active turn) and
+// no runnable pending input in an open Round, so completion cannot race a
+// scheduler creating a Turn or leave queued input stranded on a completed Task.
 func (s *Store) CompleteTaskWithReviewDecision(ctx context.Context, id string, from domain.TaskStatus, at string, decision *domain.TaskReviewDecision) error {
 	return s.CompleteTaskWithSource(ctx, id, from, at, decision, TaskStatusSourceDefault)
 }

@@ -1902,9 +1902,13 @@ func (s *Server) completeTask(writer http.ResponseWriter, request *http.Request)
 	if err := s.app.CompleteTask(request.Context(), taskID); err != nil {
 		status := http.StatusBadRequest
 		code := "complete_task_failed"
-		if errors.Is(err, store.ErrActiveTurn) {
+		switch {
+		case errors.Is(err, store.ErrActiveTurn):
 			status = http.StatusConflict
 			code = "active_turn_exists"
+		case errors.Is(err, store.ErrPendingInbox):
+			status = http.StatusConflict
+			code = "pending_inbox_exists"
 		}
 		writeJSON(writer, status, map[string]any{"ok": false, "error": code, "message": err.Error()})
 		return

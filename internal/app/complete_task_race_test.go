@@ -87,31 +87,7 @@ func waitForRoundSettled(t *testing.T, database *store.Store, roundID string) do
 	}
 }
 
-// closeUnprocessedRound finishes the Round for a message the scheduler did not
-// turn into a Turn. The scheduler may already have closed it (the round-terminal
-// no-op path), so a terminal Round is accepted as-is.
-func closeUnprocessedRound(t *testing.T, database *store.Store, roundID string) {
-	t.Helper()
-	ctx := context.Background()
-	round, err := database.Round(ctx, roundID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if round.Status.Terminal() {
-		return
-	}
-	if err := database.CancelPendingInboxForRound(ctx, round.ID, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	previous := round.Status
-	round.Status = domain.RoundCompleted
-	round.FinishedAt = time.Now().UTC()
-	if err := database.UpdateRound(ctx, round, previous); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// assertInboxNotPending proves the completed Task did not leave the message
+// assertInboxNotPending proves the settled Round did not leave the message
 // queued for a later scheduler to pick up behind the test's back.
 func assertInboxNotPending(t *testing.T, database *store.Store, taskID, agentID, inboxID string) {
 	t.Helper()
@@ -215,55 +191,33 @@ func TestCompleteTaskAndScheduleAgentRace(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		switch {
-		case scheduleErr == nil && started:
-			if !errors.Is(completeErr, store.ErrActiveTurn) {
-				t.Fatalf("iteration %d: claim won but complete err=%v", iteration, completeErr)
-			}
-			if afterTurns != beforeTurns+1 {
-				t.Fatalf("iteration %d: turns %d -> %d", iteration, beforeTurns, afterTurns)
-			}
-			close(release)
-			// Wait for the whole settlement, not only the Turn status: the Round
-			// closes after afterTurnTerminal has already run its own scheduler.
-			settled := waitForRoundSettled(t, fixture.database, round.ID)
-			if settled.Status != domain.RoundCompleted {
-				t.Fatalf("iteration %d: round settled as %s", iteration, settled.Status)
-			}
-			waitForTask(t, fixture.database, petTaskID, domain.TaskWaitingUser)
-			reloaded, err := fixture.database.Task(ctx, petTaskID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if reloaded.Status == domain.TaskCompleted {
-				t.Fatalf("iteration %d: completed task with a Turn", iteration)
-			}
-		case completeErr == nil && !started &&
-			(errors.Is(scheduleErr, store.ErrTaskNotRunnable) || scheduleErr == nil):
-			// CompleteTask won. The scheduler can observe that either as a refused
-			// claim (ErrTaskNotRunnable) or as a no-op when the Round it read was
-			// already closed around the message. Both are the same terminal state:
-			// the Task is completed, no Turn was started for this message, and the
-			// message must not stay pending for a later scheduler.
-			if afterTurns != beforeTurns {
-				t.Fatalf("iteration %d: turns %d -> %d after complete won", iteration, beforeTurns, afterTurns)
-			}
-			close(release)
-			closeUnprocessedRound(t, fixture.database, round.ID)
-			assertInboxNotPending(t, fixture.database, petTaskID, "main", inbox.ID)
-			waitForNoActiveTurn(t, fixture.database, petTaskID)
-			reloaded, err := fixture.database.Task(ctx, petTaskID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if reloaded.Status != domain.TaskCompleted {
-				t.Fatalf("iteration %d: complete won but status=%s", iteration, reloaded.Status)
-			}
-			if err := fixture.database.UpdateTaskStatus(ctx, petTaskID, domain.TaskCompleted, domain.TaskWaitingUser, time.Now().UTC().Format(time.RFC3339Nano), ""); err != nil {
-				t.Fatal(err)
-			}
-		default:
-			t.Fatalf("iteration %d: schedule err=%v started=%t complete err=%v", iteration, scheduleErr, started, completeErr)
+		// The message is already queued in an open Round, so CompleteTask must
+		// never win: it sees either ErrPendingInbox (before claim) or
+		// ErrActiveTurn (after claim), while the scheduler runs the message.
+		if scheduleErr != nil || !started {
+			t.Fatalf("iteration %d: queued message did not start: scheduleErr=%v started=%t completeErr=%v", iteration, scheduleErr, started, completeErr)
+		}
+		if !errors.Is(completeErr, store.ErrActiveTurn) && !errors.Is(completeErr, store.ErrPendingInbox) {
+			t.Fatalf("iteration %d: complete err=%v, want ErrActiveTurn or ErrPendingInbox", iteration, completeErr)
+		}
+		if afterTurns != beforeTurns+1 {
+			t.Fatalf("iteration %d: turns %d -> %d", iteration, beforeTurns, afterTurns)
+		}
+		close(release)
+		// Wait for the whole settlement, not only the Turn status: the Round
+		// closes after afterTurnTerminal has already run its own scheduler.
+		settled := waitForRoundSettled(t, fixture.database, round.ID)
+		if settled.Status != domain.RoundCompleted {
+			t.Fatalf("iteration %d: round settled as %s", iteration, settled.Status)
+		}
+		assertInboxNotPending(t, fixture.database, petTaskID, "main", inbox.ID)
+		waitForTask(t, fixture.database, petTaskID, domain.TaskWaitingUser)
+		reloaded, err := fixture.database.Task(ctx, petTaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.Status == domain.TaskCompleted {
+			t.Fatalf("iteration %d: completed task with a Turn", iteration)
 		}
 	}
 }

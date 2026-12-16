@@ -378,6 +378,8 @@ type Service struct {
 	billingRetryRound   string            // protected by mu, only after a failed return
 	roundRetry          *time.Timer       // guarded by mu
 	roundCloses         map[string]string // failed first writes, round ID to Task ID, guarded by mu
+	scheduleRetryDelay  time.Duration
+	scheduleRetries     map[scheduleRetryKey]*scheduleRetryState // guarded by mu
 	scheduleMu          sync.Mutex
 	worktreeLifecycleMu sync.Mutex
 	preparationRetries  map[string]failedPreparation // guarded by worktreeLifecycleMu
@@ -622,6 +624,7 @@ func NewService(database *store.Store, secretStore *secrets.FileStore, executor 
 		mergeDelay:           time.Second,
 		mergeTimers:          map[string]*time.Timer{},
 		mergeReadFailures:    map[string]int{},
+		scheduleRetries:      map[scheduleRetryKey]*scheduleRetryState{},
 		collaborationDelay:   350 * time.Millisecond,
 		collaborationTimers:  map[string]*time.Timer{},
 		sharedContexts:       map[string]*sharedContextState{},
@@ -653,7 +656,17 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if s.roundRetry != nil {
 		s.roundRetry.Stop()
 	}
-	cancels := make([]context.CancelFunc, 0, len(s.cancels))
+	cancels := make([]context.CancelFunc, 0, len(s.cancels)+len(s.scheduleRetries))
+	for key, retry := range s.scheduleRetries {
+		if retry.timer != nil {
+			retry.timer.Stop()
+			retry.timer = nil
+		}
+		if retry.cancel != nil {
+			cancels = append(cancels, retry.cancel)
+		}
+		delete(s.scheduleRetries, key)
+	}
 	for _, cancel := range s.cancels {
 		cancels = append(cancels, cancel)
 	}
@@ -1462,8 +1475,10 @@ func (s *Service) completeTask(ctx context.Context, taskID string, decision *dom
 	if task.Status == domain.TaskCompleted {
 		return nil
 	}
-	// The store update is guarded by NOT EXISTS(active turn); a scheduler that
-	// wins the race makes it return ErrActiveTurn instead of completing.
+	// The store update is guarded in one statement against both an active Turn
+	// and runnable pending input in an open Round; a concurrent enqueue or
+	// scheduler that wins the race makes it return ErrPendingInbox or
+	// ErrActiveTurn instead of completing and stranding queued input.
 	now := s.now().UTC()
 	event, projection := s.taskEvent(task.ID, "task", task.ID, "task_completed", nil)
 	if err := s.store.CompleteTaskWithChannel(ctx, task.ID, task.Status, timeString(now), decision, source, projection); err != nil {
@@ -2864,7 +2879,7 @@ func (s *Service) failTurn(ctx context.Context, turn *domain.Turn, task domain.T
 		// its requeued live inbox are not left waiting on a Turn that never ran.
 		cleanupCtx, cleanupCancel := terminalWriteContext()
 		defer cleanupCancel()
-		_ = s.store.UpdateTaskAgentStatus(cleanupCtx, task.ID, turn.AgentID, "failed", s.now().UTC())
+		_, _ = s.store.UpdateTaskAgentStatusFromTurn(cleanupCtx, *turn, "failed", s.now().UTC())
 		s.settleRound(cleanupCtx, task.ID, turn.RoundID)
 		return
 	}

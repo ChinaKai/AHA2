@@ -48,6 +48,33 @@ const requeueLiveInboxFields = `
 	batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
 	recovery_attempts=recovery_attempts+1`
 
+// recoverTerminalClaimedInboxSQL closes claimed inbox batches whose owning
+// Turn already reached a terminal status before a crash skipped
+// afterTurnTerminal. It runs after interrupted active Turns have had their
+// own claimed rows requeued to pending, and strictly requires a matching
+// terminal Turn on the same (round_id, task_id, agent_id, batch_id) so
+// orphan or unlinked claimed rows are left untouched.
+const recoverTerminalClaimedInboxSQL = `
+	UPDATE agent_inbox
+	SET status='processed',processed_at=?
+	WHERE status='claimed' AND batch_id>''
+	  AND EXISTS (
+		SELECT 1 FROM turns finished
+		WHERE finished.round_id=agent_inbox.round_id
+		  AND finished.task_id=agent_inbox.task_id
+		  AND finished.agent_id=agent_inbox.target_agent_id
+		  AND finished.inbox_batch_id=agent_inbox.batch_id
+		  AND finished.status IN ('succeeded','failed','interrupted','blocked')
+	  )
+	  AND NOT EXISTS (
+		SELECT 1 FROM turns active
+		WHERE active.round_id=agent_inbox.round_id
+		  AND active.task_id=agent_inbox.task_id
+		  AND active.agent_id=agent_inbox.target_agent_id
+		  AND active.inbox_batch_id=agent_inbox.batch_id
+		  AND active.status IN ('queued','preparing','starting','running','waiting')
+	  )`
+
 // An unresolved claim cancelled by the Owner is retired, not requeued.
 // Count only the entries actually returned to a queue.
 func countLiveRequeues(rows *sql.Rows, err error) (int, error) {
@@ -195,6 +222,9 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 	)
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover inbox: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, recoverTerminalClaimedInboxSQL, finishedAt); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover terminal claimed inbox: %w", err)
 	}
 	// Finish confirmed notifications before replaying interrupted input.
 	// The unconfirmed path below still obeys cancel_on_rollback.

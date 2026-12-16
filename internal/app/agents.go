@@ -1028,6 +1028,14 @@ func validateCodexStreamSettings(idleTimeoutMS, maxRetries int) error {
 }
 
 func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (domain.Turn, bool, error) {
+	turn, started, err := s.scheduleAgentLocked(ctx, taskID, agentID)
+	if err == nil {
+		s.clearScheduleCallbackRetry(taskID, agentID)
+	}
+	return turn, started, err
+}
+
+func (s *Service) scheduleAgentLocked(ctx context.Context, taskID, agentID string) (domain.Turn, bool, error) {
 	s.scheduleMu.Lock()
 	defer s.scheduleMu.Unlock()
 	// Leftovers of a closed Round can sit in front of input for a newer
@@ -1756,7 +1764,9 @@ func (s *Service) scheduleMainAfterAgentResult(ctx context.Context, taskID, roun
 	}
 	if active == 0 && terminalUnrouted == 0 {
 		s.cancelMainResultMerge(taskID)
-		_, _, _ = s.scheduleAgent(ctx, taskID, "main")
+		if _, _, err := s.scheduleAgent(ctx, taskID, "main"); err != nil {
+			s.scheduleCallbackRetry(taskID, "main", err)
+		}
 		return
 	}
 	s.armMainResultMerge(taskID, roundID)
@@ -2114,7 +2124,9 @@ func (s *Service) afterTurnTerminal(ctx context.Context, task domain.Task, turn 
 	if turn.Status == domain.TurnInterrupted {
 		status = "interrupted"
 	}
-	_ = s.store.UpdateTaskAgentStatus(ctx, task.ID, turn.AgentID, status, s.now().UTC())
+	// The Agent's next Turn may already exist when this callback runs. Its
+	// status then belongs to that Turn, so the store keeps this write out.
+	_, _ = s.store.UpdateTaskAgentStatusFromTurn(ctx, turn, status, s.now().UTC())
 	if task.ID == petTaskID && turn.AgentID == "main" {
 		// Settle tracked wakes now; the next inspection does it again if this fails.
 		if err := s.reconcilePetWorkWakes(ctx, task.ID); err != nil {
@@ -2127,7 +2139,9 @@ func (s *Service) afterTurnTerminal(ctx context.Context, task domain.Task, turn 
 	} else {
 		s.finalizeMainCollaboration(ctx, turn)
 	}
-	_, _, _ = s.scheduleAgent(ctx, task.ID, turn.AgentID)
+	if _, _, err := s.scheduleAgent(ctx, task.ID, turn.AgentID); err != nil {
+		s.scheduleCallbackRetry(task.ID, turn.AgentID, err)
+	}
 	if routedOutcome {
 		s.scheduleMainAfterAgentResult(ctx, task.ID, turn.RoundID)
 	}

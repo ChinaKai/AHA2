@@ -543,6 +543,79 @@ func TestResumePendingReplaysInterruptedFallbackWake(t *testing.T) {
 	}
 }
 
+// A fallback-wake Main Turn committed its terminal status right before a crash
+// skipped afterTurnTerminal. Previously the wake inbox row stayed claimed, so
+// outstandingFallbackWake stayed true and kept the collaboration batch in
+// fallback, the Round running, and the Task active across restarts.
+func TestResumePendingSettlesFallbackAfterTerminalWakeCrash(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		wakeState domain.TurnStatus
+		wantRound domain.RoundStatus
+		wantTask  domain.TaskStatus
+	}{
+		{name: "succeeded", wakeState: domain.TurnSucceeded, wantRound: domain.RoundCompleted, wantTask: domain.TaskWaitingUser},
+		{name: "failed", wakeState: domain.TurnFailed, wantRound: domain.RoundFailed, wantTask: domain.TaskFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			state := newCollaborationRecoveryState(t, collaborationRecoveryInput{
+				MainStatus: domain.TurnSucceeded, ChildStatus: domain.TurnSucceeded, Linked: true,
+				BatchStatus:        domain.CollaborationBatchFallback,
+				CollaborationDelay: 2 * time.Millisecond,
+			})
+			wake, inboxID := claimRecoveryFallbackWake(t, state, true, false)
+			wake.Status, wake.FinishedAt = tc.wakeState, time.Now().UTC()
+			if tc.wakeState == domain.TurnFailed {
+				wake.Error = "backend error after fallback wake"
+			}
+			if err := state.database.UpdateTurn(ctx, wake, domain.TurnRunning); err != nil {
+				t.Fatal(err)
+			}
+			turnsBefore, err := state.database.TaskTurnCount(ctx, state.task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for start := 1; start <= 2; start++ {
+				recovery, err := state.database.RecoverInterrupted(ctx, time.Now().UTC())
+				if err != nil || recovery.Turns != 0 || recovery.RequeuedInboxItems != 0 {
+					t.Fatalf("start %d RecoverInterrupted=%#v err=%v", start, recovery, err)
+				}
+				if err := state.service.ResumePending(ctx); err != nil {
+					t.Fatalf("start %d ResumePending: %v", start, err)
+				}
+				batch, err := state.database.CollaborationBatch(ctx, state.batchID)
+				if err != nil || batch.Status != domain.CollaborationBatchConsumed {
+					t.Fatalf("start %d batch=%#v err=%v", start, batch, err)
+				}
+				round, err := state.database.Round(ctx, state.round.ID)
+				if err != nil || round.Status != tc.wantRound {
+					t.Fatalf("start %d round=%#v err=%v, want %s", start, round, err, tc.wantRound)
+				}
+				task, err := state.database.Task(ctx, state.task.ID)
+				if err != nil || task.Status != tc.wantTask {
+					t.Fatalf("start %d task=%q err=%v, want %s", start, task.Status, err, tc.wantTask)
+				}
+				if turnsAfter, err := state.database.TaskTurnCount(ctx, state.task.ID); err != nil || turnsAfter != turnsBefore {
+					t.Fatalf("start %d recovery created a Turn: before=%d after=%d err=%v", start, turnsBefore, turnsAfter, err)
+				}
+				raw, err := sql.Open("sqlite", state.databasePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var inboxStatus string
+				err = raw.QueryRowContext(ctx, `SELECT status FROM agent_inbox WHERE id=?`, inboxID).Scan(&inboxStatus)
+				raw.Close()
+				if err != nil || inboxStatus != "processed" {
+					t.Fatalf("start %d wake inbox status=%q err=%v, want processed", start, inboxStatus, err)
+				}
+			}
+		})
+	}
+}
+
 func TestResumePendingDeliversRemainingResultAfterIncrementalFallbackWake(t *testing.T) {
 	t.Parallel()
 	for _, coalesced := range []bool{false, true} {

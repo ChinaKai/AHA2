@@ -556,14 +556,51 @@ func (s *Store) ReopenTaskWithWorkspace(ctx context.Context, task domain.Task, w
 	return s.updateTaskStatus(ctx, task.ID, task.Status, domain.TaskWaitingUser, updatedAt, "", nil, workspace, true, source, nil)
 }
 
+// runnablePendingInboxSQL matches input that is still owed execution in an
+// open Round of the Task: pending inbox rows and Main's pending_collaboration
+// results whose Round has not reached a terminal status, plus unconfirmed
+// live-inbox claims or unconsumed child results whose Turn callback will
+// requeue them in that open Round. Terminal Rounds' leftover rows and
+// already-claimed/processed/cancelled rows are excluded so completion is never
+// blocked by retired work.
+const runnablePendingInboxSQL = `
+	EXISTS (
+		SELECT 1 FROM agent_inbox inbox
+		JOIN task_rounds round ON round.id=inbox.round_id
+		WHERE inbox.task_id=? AND inbox.status='pending'
+		  AND round.status NOT IN ('completed','failed','interrupted')
+	) OR EXISTS (
+		SELECT 1 FROM agent_inbox inbox
+		JOIN task_rounds round ON round.id=inbox.round_id
+		WHERE inbox.task_id=? AND inbox.target_agent_id='main' AND inbox.status='pending_collaboration'
+		  AND round.status NOT IN ('completed','failed','interrupted')
+	) OR EXISTS (
+		SELECT 1 FROM task_rounds round
+		JOIN turns turn ON turn.round_id=round.id
+		JOIN agent_inbox inbox ON inbox.delivered_turn_id=turn.id
+		WHERE round.task_id=?
+		  AND round.status NOT IN ('completed','failed','interrupted')
+		  AND inbox.delivered_turn_id<>''
+		  AND (
+			(inbox.status='claimed_in_turn' AND (
+				inbox.source_kind<>'pet_wake'
+				OR CASE WHEN json_valid(inbox.payload_json) THEN json_extract(inbox.payload_json,'$.cancel_on_rollback') END IS NOT 1
+			))
+			OR (inbox.status='delivered_in_turn' AND inbox.source_kind IN (` + liveInboxResultSources + `))
+		  )
+	)`
+
 // updateTaskStatus writes the status with a compare-and-set on the current
 // value. guardNoActiveTurn additionally makes the write conditional on there
-// being no queued/active Turn in the same statement, so task completion cannot
-// race a scheduler that just created a Turn.
+// being no queued/active Turn in the same statement, so guarded transitions
+// (completion and reopen) cannot race a scheduler that just created a Turn.
+// Guarded completion (guardNoActiveTurn && to == TaskCompleted) also checks
+// that no runnable pending input remains in an open Round in the same statement.
 func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, workspace *domain.Task, guardNoActiveTurn bool, source TaskStatusSource, projection *ChannelProjection) error {
 	if err := domain.ValidateTaskTransition(from, to); err != nil {
 		return err
 	}
+	guardNoPendingInbox := guardNoActiveTurn && to == domain.TaskCompleted
 	query := `UPDATE tasks SET status=?,updated_at=?,completed_at=?`
 	args := []any{to, updatedAt, completedAt}
 	if from == domain.TaskPreparing && to == domain.TaskBlocked {
@@ -590,6 +627,10 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 		)`
 		args = append(args, id)
 	}
+	if guardNoPendingInbox {
+		query += ` AND NOT (` + runnablePendingInboxSQL + `)`
+		args = append(args, id, id, id)
+	}
 	s.statusMu.RLock()
 	listener := s.statusListener
 	s.statusMu.RUnlock()
@@ -608,7 +649,25 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	count, _ := result.RowsAffected()
 	if count != 1 {
 		if guardNoActiveTurn {
-			if _, activeErr := s.ActiveTurn(ctx, id); activeErr == nil {
+			if guardNoPendingInbox {
+				// Read both refusal causes in one snapshot so a concurrent
+				// ClaimInboxAndCreateTurn turning pending inbox into a queued
+				// Turn cannot slip between two separate queries.
+				var hasActive, hasPending bool
+				if diagErr := s.db.QueryRowContext(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM turns
+						WHERE turns.task_id=? AND turns.status IN ('queued','preparing','starting','running','waiting')
+					), (`+runnablePendingInboxSQL+`)`, id, id, id, id,
+				).Scan(&hasActive, &hasPending); diagErr == nil {
+					if hasActive {
+						return ErrActiveTurn
+					}
+					if hasPending {
+						return ErrPendingInbox
+					}
+				}
+			} else if _, activeErr := s.ActiveTurn(ctx, id); activeErr == nil {
 				return ErrActiveTurn
 			}
 		}
