@@ -689,6 +689,14 @@ func TestBrowserWindowMigrationPreservesExclusiveRowsAndSharedSiblings(t *testin
 	if _, err := db.UpsertBrowserTabForActiveGrant(ctx, tab, now); err != nil {
 		t.Fatal(err)
 	}
+	for _, stale := range []string{right.ID, old.ID} {
+		if err := db.DeleteMissingBrowserTab(ctx, tab, stale, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.BrowserTab(ctx, tab.ID); err != nil {
+			t.Fatalf("foreign reconcile deleted live tab: %v", err)
+		}
+	}
 	tab.TaskID, tab.GrantID, tab.ID = b.ID, right.ID, "two"
 	if _, err := db.UpsertBrowserTabForActiveGrant(ctx, tab, now); !errors.Is(err, ErrBrowserAccessInactive) {
 		t.Fatalf("cross-window upsert: %v", err)

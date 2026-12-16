@@ -139,8 +139,8 @@ function attachPage(session, page, id = "") {
     // Downloads are captured into the per-session controlled directory. The
     // suggested name is metadata only; the file on disk uses an opaque id.
     page.on("download", async download => {
-      if (session.fence === "shared" || session.closing ||
-          (session.window && !await session.window.owns(page))) return;
+      if (session.fence === "shared" || session.retired ||
+          (session.window && (!await session.window.owns(page) || session.retired))) return;
       session.downloads.capture(download, session.fence).catch(error => {
         // Do not log the suggested name or any path: a download name can carry
         // task content. Only the stable error code belongs in the host log.
@@ -532,7 +532,7 @@ function sessionPayload(session, reused = false) {
       error: session.error || "",
       fence: session.fence || "",
       display_mode: session.displayMode,
-      window_grants: [...session.windows.values()].filter(scope => !scope.closing).map(scope => scope.grant),
+      window_grants: [...session.windows.values()].filter(scope => !scope.retired).map(scope => scope.grant),
       window_tasks: Object.fromEntries([...session.windows.values()].map(scope => [scope.grant, scope.task])),
       reused,
     },
@@ -587,6 +587,7 @@ export function createHostServer(options) {
   const dropWindow = async (session, scope) => {
     if (scope.closing) return scope.closing;
     clearTimeout(scope.timer);
+    scope.retired = true;
     scope.fence = "released:" + scope.grant;
     scope.closing = withSessionGate(scope, "write", fenceWaitTimeoutMs, async () => {
       await scope.window?.close();
@@ -603,7 +604,7 @@ export function createHostServer(options) {
 
   const manageWindow = async (session, body, response) => {
     const {session_id, grant_id, task_id, expires_at, action} = body;
-    if (session_id !== session.id || !/^browser_grant_[A-Za-z0-9_-]{1,128}$/.test(grant_id) ||
+    if (session_id !== session.id || typeof grant_id !== "string" || !/^browser_grant_[A-Za-z0-9_-]{1,128}$/.test(grant_id) ||
         typeof task_id !== "string" || !task_id) return fenceFailure(response, "browser_fence_invalid");
     const id = session.id + "#" + grant_id;
     let scope = session.windows.get(id);
@@ -614,7 +615,7 @@ export function createHostServer(options) {
     }
     if (action !== "open" || !Number.isSafeInteger(expires_at) || expires_at < 0 ||
         (expires_at && expires_at <= Date.now())) return fenceFailure(response, "browser_fence_invalid");
-    if (session.fence !== body.expected_fence || scope?.closing || session.state !== "ready") {
+    if (session.fence !== body.expected_fence || scope?.retired || session.state !== "ready") {
       return fenceFailure(response, "browser_fence_stale");
     }
     if (!scope) {
@@ -884,7 +885,7 @@ export function createHostServer(options) {
     if (suppliedSession && suppliedSession !== session.id) {
       return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
     }
-    if (session.fence === "shared" || session.switching || session.closing || (session.expiry && session.expiry <= Date.now()) ||
+    if (session.fence === "shared" || session.switching || session.retired || (session.expiry && session.expiry <= Date.now()) ||
         (session.window && !["tabs", "downloads"].includes(parts[3]))) {
       return fenceFailure(response, "browser_fence_stale");
     }
@@ -1034,8 +1035,11 @@ export function createHostServer(options) {
           ((session.window || session.fence.startsWith("browser_login_")) && !validateURL(tab.page.url()))) {
         return json(response, 404, fail(404, "browser_tab_not_found", "tab not found").body);
       }
+      // A page may have moved while this request waited behind the gate.
+      const stillOwned = async () => await session.window.owns(tab.page) && !session.retired && validateURL(tab.page.url());
       if (parts.length === 5 && request.method === "DELETE") {
         return runMutation(response, session, url.searchParams.get("fence") || "", beforeMutation, failLeaseHold, async () => {
+          if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           await tab.page.close().catch(() => {});
           session.tabs.delete(tab.id);
           return json(response, 200, {ok: true});
@@ -1045,6 +1049,7 @@ export function createHostServer(options) {
         const target = validateURL(body.url);
         if (!target) return json(response, 400, fail(400, "browser_url_invalid", "only http/https URLs are accepted").body);
         return runMutation(response, session, body.fence, beforeMutation, failLeaseHold, async () => {
+          if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           try {
             const navigated = await navigatePage(tab.page, target);
             tab.url = navigated.url;
@@ -1064,6 +1069,7 @@ export function createHostServer(options) {
       }
       if (parts.length === 6 && parts[5] === "activate" && request.method === "POST") {
         return runMutation(response, session, body.fence, beforeMutation, failLeaseHold, async () => {
+          if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           try {
             await tab.page.bringToFront();
             return json(response, 200, tabPayload(tab));
@@ -1182,7 +1188,7 @@ export function createHostServer(options) {
           return session.inputSlot.run(async () => {
             // The fence may have changed while this request waited in the
             // slot; re-check before touching the page.
-            if (session.window && !await session.window.owns(tab.page)) return fenceFailure(response, "browser_fence_stale");
+            if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
             const fenceCode = fenceStatus(session, body.fence, hold);
             if (fenceCode) return fenceFailure(response, fenceCode);
             try {
@@ -1204,7 +1210,7 @@ export function createHostServer(options) {
       if (parts.length === 6 && parts[5] === "uploads" && request.method === "POST") {
         return runMutation(response, session, body.fence, beforeMutation, failLeaseHold, async hold => {
           return session.inputSlot.run(async () => {
-            if (session.window && !await session.window.owns(tab.page)) return fenceFailure(response, "browser_fence_stale");
+            if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
             const fenceCode = fenceStatus(session, body.fence, hold);
             if (fenceCode) return fenceFailure(response, fenceCode);
             try {

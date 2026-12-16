@@ -871,3 +871,18 @@ func (s *Store) DeleteBrowserTabsForGrant(ctx context.Context, grantID string) e
 	_, err := s.db.ExecContext(ctx, `DELETE FROM browser_tabs WHERE grant_id=?`, grantID)
 	return err
 }
+
+// DeleteMissingBrowserTab applies a negative list result only if the lease
+// that requested the list is still active and the row has not changed owners.
+// An exclusive list that arrived after switching modes cannot prune a window.
+func (s *Store) DeleteMissingBrowserTab(ctx context.Context, tab domain.BrowserTab, grantID string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+    DELETE FROM browser_tabs WHERE id=? AND grant_id=? AND EXISTS(
+      SELECT 1 FROM browser_task_grants current
+      JOIN browser_task_grants previous ON previous.id=browser_tabs.grant_id
+      WHERE current.id=? AND current.session_id=browser_tabs.session_id
+        AND current.revoked_at='' AND (current.expires_at='' OR current.expires_at>?)
+        AND (current.id=previous.id OR (current.shared_window=0 AND previous.shared_window=0))
+    )`, tab.ID, tab.GrantID, grantID, timeString(now))
+	return err
+}

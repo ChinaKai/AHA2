@@ -703,7 +703,7 @@ func (s *Service) CreateGrantWithWindow(ctx context.Context, actor, taskID, prof
 		}
 		return GrantView{}, err
 	}
-	if shared && ended(task) {
+	if shared && task.Status.Terminal() {
 		return GrantView{}, conflict("browser_task_ended", "已结束的任务不能开启分窗共享")
 	}
 	if shared && slices.ContainsFunc(capabilities, func(value string) bool { return strings.TrimSpace(value) == domain.BrowserCapabilityCookies }) {
@@ -1231,7 +1231,7 @@ func (s *Service) authorize(ctx context.Context, grantID, capability, tabID stri
 	}
 	if grant.SharedWindow {
 		task, err := s.store.Task(ctx, grant.TaskID)
-		if err != nil || ended(task) {
+		if err != nil || task.Status.Terminal() {
 			return domain.BrowserTaskGrant{}, nil, forbidden("browser_grant_revoked", "任务已结束")
 		}
 		if capability == domain.BrowserCapabilityCookies {
@@ -1635,15 +1635,17 @@ func (s *Service) syncSessionTabs(ctx context.Context, grant domain.BrowserTaskG
 	}
 	for _, tab := range existing {
 		if tab.HostTabID != "" && !seen[tab.HostTabID] {
-			_ = s.store.DeleteBrowserTab(ctx, tab.ID)
+			if err := s.store.DeleteMissingBrowserTab(ctx, tab, grant.ID, s.now()); err != nil {
+				return nil, err
+			}
 		}
 	}
 	s.touchSession(ctx, session)
 	return result, nil
 }
 
-// SyncTabs returns every http(s) tab currently open in the exclusively
-// controlled Profile, including pages the Owner opened manually.
+// SyncTabs lists only this window's pages for a shared grant. Exclusive
+// grants also include the pages the Owner opened manually.
 func (s *Service) SyncTabs(ctx context.Context, grantID string) ([]domain.BrowserTab, error) {
 	grant, _, err := s.authorize(ctx, grantID, domain.BrowserCapabilitySnapshot, "")
 	if err != nil {

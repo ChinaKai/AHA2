@@ -151,6 +151,9 @@ async function startRealHost({downloadOptions = null} = {}) {
       headers: {Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json"},
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    if (response.headers.get("Content-Type") === "image/jpeg") {
+      return {status: response.status, body: Buffer.from(await response.arrayBuffer())};
+    }
     const payload = await response.json();
     return {status: response.status, body: payload};
   };
@@ -533,6 +536,29 @@ test("real chromium: shared windows isolate two grants and the owner across focu
       }
       assert.equal((await a.call("DELETE", "/tabs/" + foreign)).status, 404);
     }
+    await pageA.bringToFront();
+    const frame = await a.call("GET", "/tabs/" + left + "/frame");
+    assert.equal(frame.status, 200);
+    assert.equal(frame.body.readUInt16BE(0), 0xffd8);
+    await pageA.evaluate(() => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.id = "upload-only-a";
+      input.setAttribute("aria-label", "Choose file");
+      document.body.append(input);
+    });
+    const capture = await a.call("GET", "/tabs/" + left + "/snapshot");
+    const ref = capture.body.snapshot.elements.find(item => item.name === "Choose file").ref;
+    const upload = await a.call("POST", "/tabs/" + left + "/uploads", {
+      ref, files: [{filename: "local.txt", content_base64: Buffer.from("fixture").toString("base64")}],
+    });
+    assert.equal(upload.status, 200);
+    assert.equal(await pageA.locator("#upload-only-a").evaluate(input => input.files.length), 1);
+    // An unowned native page is not claimed, even with this task in front.
+    const native = await session.context.newPage();
+    await native.goto(host.origin + "/blank");
+    assert.equal((await a.list()).length, 2);
+    assert.equal((await b.list()).length, 2);
     const popup = pageA.waitForEvent("popup");
     await pageA.evaluate(() => { window.open("/downloads", "_blank"); });
     const child = await popup;
@@ -550,6 +576,7 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     assert.deepEqual((await b.call("GET", "/downloads")).body.downloads, []);
     assert.equal((await b.call("GET", "/downloads/" + downloads[0].id)).status, 404);
     assert.equal((await configure("a", "release")).status, 200);
+    assert.equal(native.isClosed(), false);
     assert.equal(pageA.isClosed(), true);
     assert.equal(child.isClosed(), true);
     assert.equal((await a.call("GET", "/tabs")).status, 409);

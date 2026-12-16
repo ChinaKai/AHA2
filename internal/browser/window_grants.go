@@ -127,10 +127,6 @@ func (s *Service) releaseWindow(ctx context.Context, actor string, grant domain.
 	return s.revokeWindow(ctx, actor, grant, "released")
 }
 
-func ended(task domain.Task) bool {
-	return task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled
-}
-
 // Refresh against a fresh host snapshot under grantMu so an earlier poll
 // cannot revoke a sibling whose window was created while that poll ran.
 func (s *Service) reconcileWindows(ctx context.Context, session domain.BrowserSession) error {
@@ -156,7 +152,7 @@ func (s *Service) reconcileWindows(ctx context.Context, session domain.BrowserSe
 		if err != nil {
 			return err
 		}
-		if g.Active(s.now()) && !ended(task) && slices.Contains(current.WindowGrants, g.ID) && current.WindowTasks[g.ID] == g.TaskID {
+		if g.Active(s.now()) && !task.Status.Terminal() && slices.Contains(current.WindowGrants, g.ID) && current.WindowTasks[g.ID] == g.TaskID {
 			live[g.ID] = true
 			continue
 		}
