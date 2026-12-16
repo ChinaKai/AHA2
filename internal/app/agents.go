@@ -1028,6 +1028,14 @@ func validateCodexStreamSettings(idleTimeoutMS, maxRetries int) error {
 }
 
 func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (domain.Turn, bool, error) {
+	turn, started, err := s.scheduleAgentLocked(ctx, taskID, agentID)
+	if err == nil {
+		s.clearScheduleCallbackRetry(taskID, agentID)
+	}
+	return turn, started, err
+}
+
+func (s *Service) scheduleAgentLocked(ctx context.Context, taskID, agentID string) (domain.Turn, bool, error) {
 	s.scheduleMu.Lock()
 	defer s.scheduleMu.Unlock()
 	// Leftovers of a closed Round can sit in front of input for a newer
@@ -1756,7 +1764,9 @@ func (s *Service) scheduleMainAfterAgentResult(ctx context.Context, taskID, roun
 	}
 	if active == 0 && terminalUnrouted == 0 {
 		s.cancelMainResultMerge(taskID)
-		_, _, _ = s.scheduleAgent(ctx, taskID, "main")
+		if _, _, err := s.scheduleAgent(ctx, taskID, "main"); err != nil {
+			s.scheduleCallbackRetry(taskID, "main", err)
+		}
 		return
 	}
 	s.armMainResultMerge(taskID, roundID)
@@ -2129,7 +2139,9 @@ func (s *Service) afterTurnTerminal(ctx context.Context, task domain.Task, turn 
 	} else {
 		s.finalizeMainCollaboration(ctx, turn)
 	}
-	_, _, _ = s.scheduleAgent(ctx, task.ID, turn.AgentID)
+	if _, _, err := s.scheduleAgent(ctx, task.ID, turn.AgentID); err != nil {
+		s.scheduleCallbackRetry(task.ID, turn.AgentID, err)
+	}
 	if routedOutcome {
 		s.scheduleMainAfterAgentResult(ctx, task.ID, turn.RoundID)
 	}

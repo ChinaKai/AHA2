@@ -378,6 +378,8 @@ type Service struct {
 	billingRetryRound   string            // protected by mu, only after a failed return
 	roundRetry          *time.Timer       // guarded by mu
 	roundCloses         map[string]string // failed first writes, round ID to Task ID, guarded by mu
+	scheduleRetryDelay  time.Duration
+	scheduleRetries     map[scheduleRetryKey]*scheduleRetryState // guarded by mu
 	scheduleMu          sync.Mutex
 	worktreeLifecycleMu sync.Mutex
 	preparationRetries  map[string]failedPreparation // guarded by worktreeLifecycleMu
@@ -622,6 +624,7 @@ func NewService(database *store.Store, secretStore *secrets.FileStore, executor 
 		mergeDelay:           time.Second,
 		mergeTimers:          map[string]*time.Timer{},
 		mergeReadFailures:    map[string]int{},
+		scheduleRetries:      map[scheduleRetryKey]*scheduleRetryState{},
 		collaborationDelay:   350 * time.Millisecond,
 		collaborationTimers:  map[string]*time.Timer{},
 		sharedContexts:       map[string]*sharedContextState{},
@@ -653,7 +656,17 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if s.roundRetry != nil {
 		s.roundRetry.Stop()
 	}
-	cancels := make([]context.CancelFunc, 0, len(s.cancels))
+	cancels := make([]context.CancelFunc, 0, len(s.cancels)+len(s.scheduleRetries))
+	for key, retry := range s.scheduleRetries {
+		if retry.timer != nil {
+			retry.timer.Stop()
+			retry.timer = nil
+		}
+		if retry.cancel != nil {
+			cancels = append(cancels, retry.cancel)
+		}
+		delete(s.scheduleRetries, key)
+	}
 	for _, cancel := range s.cancels {
 		cancels = append(cancels, cancel)
 	}
