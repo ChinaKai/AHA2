@@ -260,3 +260,90 @@ func TestChannelProjectionOnlineRetry(t *testing.T) {
 		t.Fatalf("received=%d updates=%d executions=%d", n, u, len(after)-len(before))
 	}
 }
+
+// Let the first publisher exhaust its real timers. A later publication is
+// the only online trigger left. No ResumePending until after the assertion.
+func TestChannelProjectionAfterRetryExhaustion(t *testing.T) {
+	f, ex, task, db := projectionFixture(t, true)
+	other := f.task("other-host", domain.TaskWaitingUser, time.Hour)
+	if err := f.database.CreateChannelConversation(f.ctx, domain.ChannelConversation{
+		ID: "second", InstanceID: "inst", EndpointID: "end", ScopeKeyVersion: 1, ScopeKey: "second",
+		HostTaskID: other.ID, ExternalChatID: "other-dm", Status: "active", CreatedAt: f.now, UpdatedAt: f.now,
+	}, domain.ChannelSession{ID: "second-session", Generation: 1, Mode: "assistant", Status: "active", StartedAt: f.now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.EnsureConversationHostSubscription(f.ctx, "inst", "second", other.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := ex.requestHistory()
+	emit := func(taskID, text string) {
+		f.service.emit(f.ctx, taskID, "turn", "turn-"+text, "agent_progress", map[string]any{
+			"agent_id": "main", "turn_id": "turn-" + text, "round_id": "round-" + text, "message": text,
+		})
+	}
+	pending := func() int {
+		t.Helper()
+		ids, err := f.database.PendingChannelProjectionIDs(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ids)
+	}
+	receive := func(conversation, address, text string, sequence int64) {
+		t.Helper()
+		now := f.now.Add(time.Hour)
+		rows, err := f.database.ClaimChannelDeliveries(f.ctx, "inst", 10, now, time.Minute)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("claim %s: got %d, err=%v", text, len(rows), err)
+		}
+		d := rows[0]
+		if d.ConversationID != conversation || d.Target["receive_id"] != address || d.SemanticPayload["text"] != text || d.StreamSequence != sequence || d.Attempts != 1 {
+			t.Fatalf("claim %s: unexpected conversation, payload, order or attempts: %+v", text, d)
+		}
+		if err := f.database.AckChannelDelivery(f.ctx, "inst", d.ID, d.LeaseID, "accepted-"+text, "", nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	projectionFaults.Store(0)
+	replySQL(t, db, `CREATE TRIGGER deny_first BEFORE INSERT ON channel_source_events
+		WHEN NEW.task_id='channel-gap' AND json_extract(NEW.semantic_payload_json,'$.text')='p1'
+		BEGIN SELECT count_projection_fault(); SELECT RAISE(ABORT,'blocked p1'); END`)
+	emit(task.ID, "p1")
+	emit(other.ID, "independent")
+	receive("second", "other-dm", "independent", 1)
+	waitRoundReceipt(t, "last p1 retry", func() bool { return projectionFaults.Load() >= 4 })
+	replySQL(t, db, "DROP TRIGGER deny_first")
+	emit(other.ID, "unrelated")
+	receive("second", "other-dm", "unrelated", 2)
+	if n := pending(); n != 1 || projectionFaults.Load() != 4 {
+		t.Fatalf("pending=%d faults=%d", n, projectionFaults.Load())
+	}
+
+	emit(task.ID, "p2")
+	deadline := time.Now().Add(8 * time.Second)
+	for pending() != 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	var sources, queued int
+	if err := db.QueryRow(`SELECT count(DISTINCT e.id),count(d.id) FROM channel_source_events e
+		LEFT JOIN channel_delivery_outbox d ON d.source_event_sequence=e.sequence WHERE e.task_id=?`, task.ID).Scan(&sources, &queued); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("before restart: faults=%d pending=%d sources=%d queued=%d independent ACKs=2", projectionFaults.Load(), pending(), sources, queued)
+	if n := pending(); n != 0 || sources != 2 || queued != 2 {
+		t.Fatalf("same conversation stranded: pending=%d sources=%d queued=%d", n, sources, queued)
+	}
+	db.Close()
+	receive("conv", "synthetic-dm", "p1", 1)
+	receive("conv", "synthetic-dm", "p2", 2)
+	for range 2 {
+		restartRoundService(t, f, ex)
+	}
+	if rows, err := f.database.ClaimChannelDeliveries(f.ctx, "inst", 10, f.now.Add(2*time.Hour), time.Minute); err != nil || len(rows) != 0 {
+		t.Fatalf("extra delivery: %d %v", len(rows), err)
+	}
+	after, _ := ex.requestHistory()
+	if len(after) != len(before) || pending() != 0 {
+		t.Fatal("unexpected execution or pending work")
+	}
+}

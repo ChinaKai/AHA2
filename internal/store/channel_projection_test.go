@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -310,4 +311,65 @@ func TestChannelProjectionGroupScope(t *testing.T) {
 	if err != nil || len(claimed) != 1 || claimed[0].SemanticPayload["text"] != "current" || claimed[0].Target["thread_id"] != "topic-two" || claimed[0].Target["reply_message_id"] != "message-topic-two" {
 		t.Fatalf("wrong group reply=%v err=%v", claimed, err)
 	}
+}
+
+func TestChannelProjectionRetryBounded(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	ctx, db := f.ctx, f.database
+	for _, binding := range []struct {
+		dm   domain.ChannelConversation
+		task string
+	}{
+		{f.privateA, f.taskOne.ID}, {f.privateB, f.taskTwo.ID},
+	} {
+		if err := db.EnsureConversationHostSubscription(ctx, binding.dm.InstanceID, binding.dm.ID, binding.task, f.now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage := func(task, id string) {
+		stageProjection(t, db, domain.ChannelSourceEvent{
+			ID: id, SourceKey: id, TaskID: task, EventClass: "update", EventType: "agent_progress", OccurredAt: f.now,
+			SemanticPayload: map[string]any{"task_id": task, "text": id},
+		})
+	}
+	// An older unrelated row must not be consumed, even on a successful pass.
+	stage(f.taskTwo.ID, "peer")
+	for i := 1; i <= 10; i++ {
+		stage(f.taskOne.ID, fmt.Sprintf("p%d", i))
+	}
+	projectionSQL(t, db, `CREATE TRIGGER deny_first BEFORE INSERT ON channel_source_events
+		WHEN NEW.id='p1' BEGIN SELECT RAISE(ABORT,'p1 still blocked'); END`)
+	if err := db.RetryPendingChannel(ctx, "p10"); err == nil || !strings.Contains(err.Error(), "p1 still blocked") {
+		t.Fatalf("blocked retry: %v", err)
+	}
+	projectionCount(t, db, 11, "SELECT count(*) FROM pending_channel_projections")
+	projectionCount(t, db, 0, "SELECT count(*) FROM channel_delivery_outbox")
+	projectionSQL(t, db, "DROP TRIGGER deny_first")
+	if err := db.RetryPendingChannel(ctx, "p10"); err == nil || !strings.Contains(err.Error(), "step limit") {
+		t.Fatalf("unbounded pass: %v", err)
+	}
+	projectionCount(t, db, 8, "SELECT count(*) FROM channel_delivery_outbox")
+	projectionCount(t, db, 3, "SELECT count(*) FROM pending_channel_projections WHERE id IN ('p9','p10','peer')")
+
+	// Two retries and a startup-style single projection race the same head.
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if err := db.RetryPendingChannel(ctx, "p10"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Go(func() {
+		if err := db.ProjectPendingChannel(ctx, "p9"); err != nil {
+			t.Error(err)
+		}
+	})
+	wg.Wait()
+	projectionCount(t, db, 1, "SELECT count(*) FROM pending_channel_projections")
+	projectionCount(t, db, 1, "SELECT count(*) FROM pending_channel_projections WHERE id='peer'")
+	projectionCount(t, db, 10, "SELECT count(*) FROM channel_source_events")
+	projectionCount(t, db, 10, `SELECT count(*) FROM channel_delivery_outbox d
+		JOIN channel_source_events e ON e.sequence=d.source_event_sequence
+		WHERE d.conversation_id=? AND e.id='p'||d.stream_sequence AND d.state='pending'`, f.privateA.ID)
 }

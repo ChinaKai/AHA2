@@ -47,7 +47,7 @@ func (s *Service) publishCommittedEvent(ctx context.Context, event domain.Event,
 		id := projection.Source.ID
 		if err := s.store.ProjectPendingChannel(ctx, id); err != nil {
 			log.Printf("project channel source %s: %v", id, err)
-			s.retryPendingWrites([]string{id}, 0, "channel projection", s.store.ProjectPendingChannel)
+			s.retryPendingWrites([]string{id}, 0, "channel projection", s.store.RetryPendingChannel)
 		}
 	}
 	if event.Sequence != 0 {

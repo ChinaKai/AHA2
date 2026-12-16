@@ -25,8 +25,47 @@ task-1145 在 `73272dc01c94eb3a9dee417087d155220108e6ec` 复现了两种漏发�
 2. `afterTurnTerminal` 处理 Inbox、重试或协作，再由 `settleRound → SettleRound` 留下 v199 状态回执。只有 `FinishRoundStatusWithChannel` 实际消费原回执时才一并留存状态通知，宠物通知重试不再产生一份。完成 Task 时 `CompleteTaskWithChannel` 同事务记录终态通知。
 3. 基线在这些事务返回后才调用 `emit → AppendEvent → channelSemanticEvent → AppendChannelSourceAndProject`。最后一个事务包含源、路由卡、队列和游标。失败时 Web 事件仍可能存在，启动时没有按游标回放的消费者。新实现先复用语义白名单。上述业务提交后，Web 写入和渠道投影分别执行。其余允许推送的进度、中间更新、错误、Claude 收尾和非零退出带正文的路径从 `AppendEventWithChannel` 提交时开始保护。
 4. `ProjectPendingChannel` 在 SQLite 写事务内重读标记，复用 `projectChannelTx` 完成投影和删除标记。任一步报错都回滚，重复调用找不到标记就结束。先前同一源或会话仍在等待时，后项暂缓。只有同一订阅、会话和合并键的 pending 行可更新，已领取的行不变。附件沿用独立幂等键。
-5. `cmd/aha` 启动先做 `RecoverInterrupted`，成功 Turn 不重新排队。`ResumePending` 按提交顺序先消费 v204，再走 v202 和 Round 恢复。只读标记，不扫描历史 events、Turn 或已投递记录。首投失败复用原有退避，250 毫秒、1 秒、4 秒，各轮共用 5 秒超时。持续拒写状态源 6 秒时触发器累计命中 4 次，剩 1 条标记，关服务、撤故障再重启后收到 1 次。用尽后日志有 `channel projection retries exhausted`，等下次恢复。加载列表失败也等下次恢复。
+5. `cmd/aha` 启动先做 `RecoverInterrupted`，成功 Turn 不重新排队。`ResumePending` 按提交顺序先消费 v204，再走 v202 和 Round 恢复。只读标记，不扫描历史 events、Turn 或已投递记录。首投失败复用原有退避，250 毫秒、1 秒、4 秒，各轮共用 5 秒超时。持续拒写状态源 6 秒时触发器累计命中 4 次，剩 1 条标记，关服务、撤故障再重启后收到 1 次。日志出现 `channel projection retries exhausted` 后，这次发布不再启动定时器。后续相关通知的在线重试和下次 `ResumePending` 仍能处理标记。加载列表失败时等下次恢复。
 6. 显式回复走 `SendAgentChannelReplyOnce → EnqueueAgentChannelReplyFrom`，按运行中 Turn、原回执、绑定和请求键校验并事务入队。普通 task_route 不转发最终正文或进度。入队后由插件领取，Store 回收过期租约、处理 ACK/NACK、退避和死信。ACK 仅表明提供方接受。未重试任何现有死信，无法保证外部恰好送达一次。
+
+## 在线重试用尽后，同一会话又来了新通知
+
+在 `9fff489b9439ac80157af3af00204c91d038b877` 上，用临时 SQLite 拒写私聊进度 `p1`。首次写入和三次重试均失败后撤销触发器，不重启，再给同一会话发 `p2`。两条通知的源键不同，不参与合并。另一私聊在故障期间和撤销后各发一条作为对照。
+
+| 重启前 | 原实现 | 修复后 |
+| --- | --- | --- |
+| 同一会话的待投影标记、源事件、出站行 | 2、0、0 | 0、2、2 |
+| 同一会话的模拟接收 | 领不到 | 依次确认 p1、p2，各一次 |
+| 另一会话的模拟接收 | 2 次 | 2 次 |
+
+原来 `p2` 的重试只检查自己，每次都被 `p1` 挡住。现在原有顺序查询直接返回同一源键或会话中最早阻塞的标记 ID。首投仍只尝试当前项。只有在线延迟重试进入 `RetryPendingChannel`，遇到顺序阻塞时才转去处理前项，成功后重新检查当前项。每次都通过 `ProjectPendingChannel` 的独立事务，重读原受众并校验现有绑定。不重新发布 Web 事件，不重跑执行器。
+
+- 每轮沿用 5 秒截止时间，最多调用 17 次单条投影，足够处理 8 个直接前项和当前项。写入失败或达到上限就结束本轮。后续只用原来三次退避中剩余的次数，不给前项另起定时器。间接阻塞共用上限。持续故障时每个新的受阻通知仍可能带来有限次尝试。长积压可能需要后续相关发布或重启才能处理完，没有新触发时不保证自行恢复。
+- 常规路径没有新增 SQL。实测 SQLite 顺序查询使用 `SEARCH p USING INTEGER PRIMARY KEY (rowid<?)`，无临时排序。匹配仍可能检查多条较早标记的目标列表。未测生产积压、锁等待或外部渠道。
+- 保持拒写到 `p2` 的重试也耗尽，计数为 7（原 4 次加后续 3 次），标记为 2，解除故障重启后按序确认。另用 10 条同会话通知和一条更早的独立通知，验证首轮只推进前 8 条。两次重试与单条恢复并发后，原会话恰有 10 条有序出站记录，独立标记仍在。
+- 此次增量可单独回退，不涉及迁移。回退后旧标记仍可由启动恢复处理。下方原 P0-6 的成本和联验记录对应当时版本。
+
+### 在线恢复复核命令
+
+`TestChannelProjectionAfterRetryExhaustion` 使用真实退避定时器和假接收端，重启前核对两条 ACK，随后重开两次确认没有重发。`TestChannelProjectionRetryBounded` 覆盖持续拒写、步数上限和并发。bu2 使用 Go 1.27.4、CPU 0–7、`GOMAXPROCS=8`，`TMPDIR` 和 `GOTMPDIR` 同为 `/srv/build/users/kaikai/tmp-for-build/task-1145-recovery.wXMgyZkQ`。架构 3 项、三包定向 36 项、竞态 17 项、vet 和差异检查均退出 0。
+
+```sh
+# 只加回归的基线退出 1，修复后退出 0
+go test -p 8 -parallel 8 -count=1 -v -run '^TestChannelProjectionAfterRetryExhaustion$' ./internal/app
+# 一次性 overlay，before 恢复基线实现，退出 1。persistent 延长拒写，退出 0
+go test -p 8 -parallel 8 -count=1 -v -overlay "$S/$mode.json" -run '^TestChannelProjectionAfterRetryExhaustion$' ./internal/app
+# SQLite 查询计划检查退出 0
+go test -p 8 -parallel 8 -count=1 -v -overlay "$S/plan.json" -run '^TestTask1145PendingPlan$' ./internal/store
+go test -p 8 -parallel 8 -count=1 -v ./internal/architecture
+go test -p 8 -parallel 8 -count=1 -v -run '^Test(ChannelProjection.*|OrdinaryTurnReply.*|PendingTurnReply.*|ChannelSemanticEvent.*|NoReplyAfterChannelCloseout|ClaudeResultHistoryAndInbox|Channel(Delivery.*|RouteCard.*|Subscription.*|Topic.*|RoundRecovery.*|StatusOutcome)|AgentChannelReply.*|MediaDeliveriesAreOrderedScopedAndDurable|FeishuGroupHostBotDialogue.*|InboundOwnerAndGroupScopes.*|UnboundFeishuTopicMention.*|DatabaseCatalogCoversSchemaOnce)$' ./internal/app ./internal/store ./internal/channel
+go test -p 8 -parallel 8 -count=1 -race -v -run '^Test(ChannelProjection(AfterRetryExhaustion|RetryBounded|OrderAndRollback|AfterCommit|OnlineRetry|Recovery|GroupScope)|OrdinaryTurnReplyRecovery|ChannelSemanticEvent.*|NoReplyAfterChannelCloseout|Channel(DeliveryRetry.*|Subscription.*|RoundRecovery.*)|AgentChannelReplyIsReceiptBoundAndIdempotent|MediaDeliveriesAreOrderedScopedAndDurable|UnboundFeishuTopicMention.*)$' ./internal/app ./internal/store ./internal/channel
+go vet -p 8 ./internal/app ./internal/store ./internal/channel ./internal/architecture
+# 从本次暂存树干净导出后，另在导出目录执行
+go vet -p 8 ./...
+# 回到原工作树
+git diff --check
+git diff --check 9fff489b HEAD
+```
 
 ## 受众、成本和回退
 

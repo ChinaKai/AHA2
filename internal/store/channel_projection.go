@@ -98,6 +98,37 @@ func (s *Store) PendingChannelProjectionIDs(ctx context.Context) ([]string, erro
 	return ids, rows.Err()
 }
 
+type channelProjectionBlocked struct {
+	priorID  string
+	sequence int64
+}
+
+func (e *channelProjectionBlocked) Error() string {
+	return fmt.Sprintf("earlier channel projection pending before %d", e.sequence)
+}
+
+// RetryPendingChannel lets a delayed live retry advance its own blockers,
+// even after their independent timers ran out. Each check releases the
+// writer before the next attempt. A failed write ends this pass immediately.
+func (s *Store) RetryPendingChannel(ctx context.Context, id string) error {
+	// Allow eight direct predecessors (a check and a write each) and the
+	// requested item. Indirect blockers share the same budget and deadline.
+	const maxSteps = 2*8 + 1
+	next := id
+	for range maxSteps {
+		err := s.ProjectPendingChannel(ctx, next)
+		if blocked, ok := err.(*channelProjectionBlocked); ok {
+			next = blocked.priorID
+			continue
+		}
+		if err != nil || next == id {
+			return err
+		}
+		next = id
+	}
+	return errors.New("channel projection retry step limit reached")
+}
+
 // ProjectPendingChannel consumes one snapshot. BEGIN IMMEDIATE serializes a
 // live publisher, online retries and startup. The delete commits with all
 // parts, route cards and cursors, or none of them do.
@@ -126,17 +157,17 @@ func (s *Store) ProjectPendingChannel(ctx context.Context, id string) error {
 	}
 	// A slow write must not patch an older payload onto a newer pending
 	// message. Distinct conversations with unrelated streams can progress.
-	var prior bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-        SELECT 1 FROM pending_channel_projections p WHERE p.sequence<? AND
-        (p.source_key=? OR EXISTS(
-            SELECT 1 FROM json_each(p.targets_json) a JOIN json_each(?) b
-              ON json_extract(a.value,'$.ConversationID')=json_extract(b.value,'$.ConversationID')
-        )))`, seq, source.SourceKey, raw).Scan(&prior); err != nil {
+	var prior sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT (
+		SELECT p.id FROM pending_channel_projections p WHERE p.sequence<? AND
+		(p.source_key=? OR EXISTS(
+			SELECT 1 FROM json_each(p.targets_json) a JOIN json_each(?) b
+			  ON json_extract(a.value,'$.ConversationID')=json_extract(b.value,'$.ConversationID')
+		)) ORDER BY p.sequence LIMIT 1)`, seq, source.SourceKey, raw).Scan(&prior); err != nil {
 		return err
 	}
-	if prior {
-		return fmt.Errorf("earlier channel projection pending before %d", seq)
+	if prior.Valid {
+		return &channelProjectionBlocked{priorID: prior.String, sequence: seq}
 	}
 	if len(frozen) > 0 {
 		current, err := channelTargetsTx(ctx, tx, source, raw)
