@@ -135,7 +135,7 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 	modelID := strings.TrimSpace(input.ModelID)
 	modelSource, _ := domain.NormalizeModelSource(input.ModelSource)
 	if modelID == "" && modelSource != domain.ModelSourceAgyNative &&
-		(modelSource != domain.ModelSourceClaudeNative || (strings.TrimSpace(input.ClaudeAccountID) == "" && strings.TrimSpace(input.WireModel) == "")) &&
+		(modelSource != domain.ModelSourceClaudeNative || strings.TrimSpace(input.ClaudeAccountID) == "") &&
 		(modelSource != domain.ModelSourceOfficial || (strings.TrimSpace(input.CodexAccountID) == "" && strings.TrimSpace(input.WireModel) == "")) {
 		modelID = assistant.ModelID
 	}
@@ -200,7 +200,7 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 		ProjectID: projectID, WorkspaceID: workspaceID, Title: title, Request: request,
 		Backend: selection.Backend, ModelSource: selection.ModelSource, ModelID: selection.ModelID,
 		WireModel: selection.WireModel, CodexAccountID: selection.CodexAccountID, AgyAccountID: input.AgyAccountID, ClaudeAccountID: input.ClaudeAccountID,
-		ReasoningEffort: reasoningEffort, Filesystem: filesystem, Approval: approval,
+		AccountMode: selection.AccountMode, ReasoningEffort: reasoningEffort, Filesystem: filesystem, Approval: approval,
 		Isolation: isolation, BaseRef: input.BaseRef, CollaborationMode: "single", MaxAgents: 1, KnowledgePolicy: "enabled",
 		StartMode: "manual", SkillIDs: input.SkillIDs,
 	})
@@ -239,6 +239,7 @@ func (s *Service) petCreateTaskModelSelection(
 ) (runtimeSelectionInput, error) {
 	accountID = strings.TrimSpace(accountID)
 	wireModel = strings.TrimSpace(wireModel)
+	accountMode := ""
 	if modelID = strings.TrimSpace(modelID); modelID != "" {
 		if model, err := s.store.Model(ctx, modelID); err == nil {
 			catalogSource := strings.TrimSpace(model.Source)
@@ -258,21 +259,25 @@ func (s *Service) petCreateTaskModelSelection(
 			// deriveModelSelection so it fails with the mismatch error instead of
 			// silently resolving an account for the wrong source.
 			if effectiveSource == domain.ModelSourceOfficial && catalogSource == domain.ModelSourceOfficial {
-				if accountID == "" {
-					accountID = strings.TrimSpace(model.CodexAccountID)
-				}
-				wire := wireModel
-				if wire == "" {
-					wire = strings.TrimSpace(model.WireModel)
-				}
-				if accountID == "" && wire != "" {
-					resolved, resolveErr := s.petCodexAccountForWireModel(ctx, wire)
-					if resolveErr != nil {
-						return runtimeSelectionInput{}, codedErrorf(
-							ErrCodeCodexAccountUnavailable, http.StatusConflict, "%s", resolveErr.Error(),
-						)
+				if accountID == "" && isWorkspaceCodexModelRow(model) {
+					accountMode = domain.AccountModeWorkspace
+				} else {
+					if accountID == "" {
+						accountID = strings.TrimSpace(model.CodexAccountID)
 					}
-					accountID = resolved
+					wire := wireModel
+					if wire == "" {
+						wire = strings.TrimSpace(model.WireModel)
+					}
+					if accountID == "" && wire != "" {
+						resolved, resolveErr := s.petCodexAccountForWireModel(ctx, wire)
+						if resolveErr != nil {
+							return runtimeSelectionInput{}, codedErrorf(
+								ErrCodeCodexAccountUnavailable, http.StatusConflict, "%s", resolveErr.Error(),
+							)
+						}
+						accountID = resolved
+					}
 				}
 			}
 		}
@@ -287,7 +292,7 @@ func (s *Service) petCreateTaskModelSelection(
 		accountID = resolved
 	}
 	return s.deriveModelSelection(
-		ctx, requestedSource, modelID, "", wireModel, accountID, "", domain.RuntimeConfigSnapshot{},
+		ctx, requestedSource, modelID, "", wireModel, accountID, accountMode, domain.RuntimeConfigSnapshot{},
 	)
 }
 
