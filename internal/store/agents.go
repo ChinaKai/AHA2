@@ -1497,6 +1497,32 @@ func (s *Store) LatestBackendTurnResult(ctx context.Context, taskID, agentID str
 	return turn, err
 }
 
+// RecentBackendTurnResults returns an Agent's latest finished backend results,
+// newest first. Like LatestBackendTurnResult it ignores interruptions, and it
+// loads only the fields needed to tell which runtime a Turn ran on and how it
+// ended. The limit keeps the read bounded on a long-lived Task.
+func (s *Store) RecentBackendTurnResults(ctx context.Context, taskID, agentID string, limit int) ([]domain.Turn, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id,status,error,runtime_config_snapshot_id,finished_at
+		FROM turns WHERE task_id=? AND agent_id=? AND status IN ('succeeded','failed')
+		ORDER BY sequence DESC LIMIT ?`, taskID, agentID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []domain.Turn
+	for rows.Next() {
+		var turn domain.Turn
+		var finished string
+		if err := rows.Scan(&turn.ID, &turn.Status, &turn.Error, &turn.RuntimeConfigSnapshotID, &finished); err != nil {
+			return nil, err
+		}
+		turn.FinishedAt = parseTime(finished)
+		result = append(result, turn)
+	}
+	return result, rows.Err()
+}
+
 // ExplicitOwnerMessageAfter checks direct Owner messages and authenticated
 // Owner channel messages. Other participants and automatic wakes cannot reset
 // a billing pause. Dropping the UTC suffix keeps fractional timestamps ordered.
