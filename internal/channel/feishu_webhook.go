@@ -18,8 +18,35 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
+
+type feishuDeliveryProvider struct{}
+
+func (feishuDeliveryProvider) ProviderKey() string { return "feishu" }
+
+func (feishuDeliveryProvider) TryClaimFallback(ctx context.Context, s *Service, instance domain.ChannelInstance, item domain.ChannelDelivery) (bool, error) {
+	if !item.CheckFeishuWebhook {
+		return false, nil
+	}
+	return s.deliverFeishuHook(ctx, instance.ID, item.ID, item.LeaseID, false, "")
+}
+
+func (feishuDeliveryProvider) HandleDeliveryNack(ctx context.Context, s *Service, instance domain.ChannelInstance, id, leaseID, errorCode, certainty, providerRequestID string) (DeliveryFallbackResult, error) {
+	if !isFeishuQuotaExhausted(errorCode, certainty) {
+		return DeliveryFallbackResult{}, nil
+	}
+	handled, err := s.deliverFeishuHook(ctx, instance.ID, id, leaseID, true, providerRequestID)
+	if err != nil || handled {
+		return DeliveryFallbackResult{Handled: handled}, err
+	}
+	return DeliveryFallbackResult{ForcePermanent: true}, nil
+}
+
+func isFeishuQuotaExhausted(errorCode, certainty string) bool {
+	return errorCode == store.FeishuMonthLimit && certainty == "confirmed_failure"
+}
 
 var (
 	feishuWebhookAddress = regexp.MustCompile(`^https://open\.feishu\.cn/open-apis/bot/v2/hook/[a-zA-Z0-9_-]{8,128}$`)
@@ -269,6 +296,12 @@ func (s *Service) postFeishuHook(ctx context.Context, h store.FeishuWebhook, id,
 	req.Header.Set("Content-Type", "application/json")
 	client := http.Client{Transport: s.hookTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
+	return classifyFeishuWebhookResponse(resp, err)
+}
+
+// classifyFeishuWebhookResponse maps a Feishu custom-bot HTTP/JSON outcome to a
+// stable error code and whether delivery certainty is unknown.
+func classifyFeishuWebhookResponse(resp *http.Response, err error) (string, bool) {
 	if err != nil {
 		return "feishu_webhook_unknown", true
 	}
@@ -289,8 +322,8 @@ func (s *Service) postFeishuHook(ctx context.Context, h store.FeishuWebhook, id,
 		Code   *int `json:"code"`
 		Legacy *int `json:"StatusCode"`
 	}
-	reply, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if err != nil || len(reply) > 65536 || json.Unmarshal(reply, &result) != nil || (result.Code == nil && result.Legacy == nil) {
+	reply, readErr := io.ReadAll(io.LimitReader(resp.Body, 65537))
+	if readErr != nil || len(reply) > 65536 || json.Unmarshal(reply, &result) != nil || (result.Code == nil && result.Legacy == nil) {
 		return "feishu_webhook_unknown", true
 	}
 	if result.Code != nil && *result.Code == 11232 {
