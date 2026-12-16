@@ -4211,7 +4211,10 @@ test("production web splits route chunks and keeps the first-screen budget", asy
   // budget stays.
   // With the Feishu group webhook styles, v0.5.677 measured 304,292 bytes
   // in Windows packaging. Round up to the next 256-byte boundary.
-  const FIRST_SCREEN_GZIP_BUDGET = 304384;
+  // task-1172: raise the budget to 400 KiB (409,600 B) per owner request.
+  // Baseline sits at ~304,381 B, leaving ~105 KB of headroom so release hash
+  // fluctuations and normal feature growth do not repeatedly trip the gate.
+  const FIRST_SCREEN_GZIP_BUDGET = 409600;
   // The version query parameter is a content hash and its hex digits change
   // how the same code gzips: main already sits exactly on the budget, so a
   // hash-only change could trip it without growing the payload. Mask the
