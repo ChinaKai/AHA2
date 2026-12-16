@@ -5,13 +5,13 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 结论分两部分。
 
 - 在所有试过的先后顺序、并发和重启下，这四条都成立：每条消息只执行一次；每条收信只归一个 Turn；同一时刻只有一个 Main Turn 在跑；旧一轮只在自己仍是最新一轮时才改 Task 状态。
-- 另外复现了四处偏差（D1–D4）。D2 会让 owner 的新消息一直排队不启动，已在提交 `3df4690b` 修掉，只改了 `scheduleAgent`。复审在这个修复里发现一处误报（M1），已在 `b9087982` 修掉。D1 会让旧一轮迟到的回调把 Main 的状态显示改错，已在 `384bac8e` 修掉（task-1167），改的是 store 里的一条写入和 app 里调用它的两处。D3、D4 没有改生产代码，仍按现状写在测试里并标注。
+- 另外复现了四处偏差（D1–D4）。D2 会让 owner 的新消息一直排队不启动，已在提交 `3df4690b` 修掉，只改了 `scheduleAgent`。复审在这个修复里发现一处误报（M1），已在 `b9087982` 修掉。D1 会让旧一轮迟到的回调把 Main 的状态显示改错，已在 `384bac8e` 修掉（task-1167），改的是 store 里的一条写入和 app 里调用它的两处。D4 会让有排队输入时点“完成”被接受、把消息留在已完成的 Task 上，已在 `f4566df8` 修掉（task-1167），在受守卫完成的同一条 UPDATE 里补上“未关闭 Round 无待执行输入”条件并映射 HTTP 409。D3 没有改生产代码，仍按现状写在测试里并标注。
 
-本文分四个阶段写成。第一阶段（`8cb40206`、`c3c49914`）只加测试和文档。第二阶段（`3df4690b`）修 D2。第三阶段（`b9087982`）修复审指出的 M1。第四阶段（`384bac8e`，基线 `561db7a3`）修 D1。凡是各阶段结果不同的地方，都分开写“改前”和“当前”。
+本文分五个阶段写成。第一阶段（`8cb40206`、`c3c49914`）只加测试和文档。第二阶段（`3df4690b`）修 D2。第三阶段（`b9087982`）修复审指出的 M1。第四阶段（`384bac8e`，基线 `561db7a3`）修 D1。第五阶段（`f4566df8`，基线 `4e1ff167`）修 D4。凡是各阶段结果不同的地方，都分开写“改前”和“当前”。
 
 没有做重构试点，原因见“重复判断和试点结论”。
 
-测试在 `internal/app/task_scheduling_handoff_test.go`，当前共 9 个测试、24 个子用例。D1 的条件写入另有 3 个 store 测试（18 个子用例），在 `internal/store/task_agent_status_test.go`。只用临时 SQLite 和假执行器，没有碰真实库、真实后端和外部渠道。
+测试在 `internal/app/task_scheduling_handoff_test.go`，当前共 11 个测试、24 个子用例。D1 的条件写入另有 3 个 store 测试（18 个子用例），在 `internal/store/task_agent_status_test.go`；D4 的完成守卫另有 4 个 store 测试（15 个子用例）在 `internal/store/task_complete_pending_test.go`，以及 1 个 HTTP 409 用例在 `internal/httpapi/task_handlers_test.go`。只用临时 SQLite 和假执行器，没有碰真实库、真实后端和外部渠道。
 
 ## 一轮结束和新消息各走哪几步
 
@@ -53,7 +53,7 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 - **取消失败**（`TestSchedulingHandoffLeftoverCancelFailure`，2 个子用例）。用数据库触发器让“取消遗留项”报错，或者不报错但没有生效。两种情况下调度都返回错误，不启动 Turn，两条收信保持原样；再调一次结果相同，不会空转。不报错但没生效的那种，每次调度恰好尝试取消两次（触发器记数），不会有第三次。群消息的调度入口 `ScheduleChannelGroupInbox` 拿到同样的错误。去掉触发器后，6 个调度同时进来（一半走群入口），只启动一个 Turn，新消息执行一次。全部结束后再调度一次，状态不变。
 - **调度读完队列后，消息才被实时领取**（`TestSchedulingHandoffLiveClaimReturnsBetweenCancels`）。一次调度先读到排队的消息，这时它那一轮的 Turn 还在跑。调度去查活跃 Turn 之前，Turn 实时领取了这条消息，owner 停止本轮，Turn 写入终态，owner 又发了新消息。调度第一次取消时这条消息还挂在被停的 Turn 名下，取消没有改到任何行；随后回调把它退回排队，调度第二次读到它仍在队首。第二次取消把它取消掉，同一次调度接着启动新消息。新消息执行一次，旧消息不执行。改前这次调度会误报错误，见 D2 一节的 M1。
 - **重启**（`TestSchedulingHandoffRestartAtTerminalCommit`）。在 T1 终态刚落库、回调还没跑时复制数据库，当作进程在这里崩溃。用副本连续启动两次：T1 的输入没有重跑，排在后面的消息恰好执行一次，第二次启动什么都不变。收信记账见偏差 D3。
-- **完成、拒绝、重开**（`TestSchedulingHandoffCompleteAndReopen`）。Turn 运行中点完成被拒。已完成和草稿 Task 拒收新消息，库里不留任何行。重开后可以再收消息。完成的时机见偏差 D4。
+- **完成、拒绝、重开**（`TestSchedulingHandoffCompleteAndReopen`、`TestSchedulingHandoffCompleteRefusesUnconfirmedLiveClaim`、`TestSchedulingHandoffCompleteAndSubmitRace`）。Turn 运行中点完成被拒（`ErrActiveTurn`）；终态落库到回调之间有未关闭 Round 的排队输入或未确认实时领取时点完成也被拒（`ErrPendingInbox`，宠物审核完成路径同样被拒且不写审核声明），排队输入原样保留并由后续 Turn 执行完，之后完成才成功。并发“完成”与“提交消息”严格二选一。已完成和草稿 Task 拒收新消息，库里不留任何行。重开后可以再收消息。改前终态窗口会接受完成，见 D4。
 
 ## 谁决定、谁原子写入、谁恢复、谁通知
 
@@ -67,15 +67,15 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 | 关 Round | `closeRoundLocked` 持 `settleMu` 按 Turn 快照决定，`store.SettleRound` 复核 | 一条 UPDATE 同时写 Round 结局和回执。条件是状态没变、最后一个 Turn 没变、Task 没有 pending 收信、没有未消费的协作批次 | 启动时 `RoundsReadyToClose`。恢复扫描完成前入队走 `TaskRoundReadyToClose`。在线失败由 5 秒定时器重试 | 无 |
 | 改 Task 状态 | `store.finishRoundStatus`：只有最新一轮、且 Task 仍是 active 才改 | 一个事务：Task 状态、关注事件、回执、渠道投影 | `PendingRoundStatuses → resumeRoundStatuses` | 提交后调状态监听器（宠物通知），发 `round_<结局>` 事件 |
 | 停止本轮 | `interruptRound`：先关 Round，再取消排队输入和 Turn | `store.InterruptRound` 一条按旧状态比较的 UPDATE，带回执 `interrupt` | 回执重放，`RecoverInterrupted` | 同上一行 |
-| 完成和重开 | `completeTask`、`reopenTask` | 一条 UPDATE，按旧状态比较，且要求没有活跃 Turn | 不需要 | `task_completed`、`task_reopened` |
+| 完成和重开 | `completeTask`、`reopenTask` | 一条 UPDATE，按旧状态比较，要求没有活跃 Turn；受守卫完成（`CompleteTask*`）在同一条语句里同时要求未关闭 Round 没有待执行输入（`pending` 或会被回调退回的未确认实时领取/未消费子 Agent 结果） | 不需要 | `task_completed`、`task_reopened` |
 
 两把进程内的锁分工不同。`settleMu` 让“入队”和“关 Round”互斥，子用例 closing 直接核对了关 Round 期间这把锁被持有。`scheduleMu` 让所有 Task 的调度排成一队，持锁期间包含读库、取模板和领取事务。它对吞吐的影响没有测。
 
 `TaskCancelled` 这个状态在 app 和 store 里只有判断，没有任何写入点（源码检索），所以“取消 Task”没有可测的入口。
 
-## 四处偏差：D1、D2 已修，D3、D4 仍在
+## 四处偏差：D1、D2、D4 已修，D3 仍在
 
-D3、D4 按现状固定在测试里，注释和失败信息以 `known gap D<n>` 开头。修复时把对应期望改掉，测试就变成回归用例。D2 和 D1 已经这样做过。
+D3 按现状固定在测试里，注释和失败信息以 `known gap D3` 开头。修复时把对应期望改掉，测试就变成回归用例。D2、D1 和 D4 已经这样做过。
 
 ### D2 停止后发的新消息一直不启动（已修复，`3df4690b`）
 
@@ -187,13 +187,38 @@ T1 的回调无条件写 `task_agents.status`：T1 成功写 idle，失败写 fa
 
 已定方向（同上）：先查协作唤醒在这种崩溃下有没有漏跑或重跑的证据，再决定要不要改。不直接批量改历史上的 `claimed` 行。尚未开始。
 
-### D4 终态落库到回调之间点“完成”会被接受，排队消息被留下
+### D4 终态落库到回调之间点“完成”会被接受，排队消息被留下（已修复，`f4566df8`）
 
-Turn 运行中点完成会被拒，这是对的。但在 T1 终态已落库、回调还没调度时，库里没有活跃 Turn，完成被接受。此时如果有消息排在 T1 后面，它既不执行也不取消：Task 是 completed，Round 还是 running，收信还是 pending。重开后它仍然没有 Turn，要等下一条消息才一起送达（实测）。每次重启会为它打一条 `resume pending agent inbox` 日志（源码判断）。
+Turn 运行中点完成会被拒，这是对的。改前，在 T1 终态已落库、回调还没调度时，库里没有活跃 Turn，完成被接受。此时如果有消息排在 T1 后面（或 T1 刚实时领取、尚未确认的消息即将被回调退回排队），它既不执行也不取消：Task 变成 completed，Round 还是 running，收信还是 pending。重开后它仍然没有 Turn，要等下一条消息才一起送达（实测）。每次重启会为它打一条 `resume pending agent inbox` 日志（源码判断）。
 
-窗口是毫秒级的。怎么改属于状态规则：有排队输入时拒绝完成，或者完成时取消排队输入。
+同一组输入，改前和当前的结果（实测，`TestSchedulingHandoffCompleteAndReopen`、`TestSchedulingHandoffCompleteRefusesUnconfirmedLiveClaim`）：
 
-已定方向（同上）：有待执行的输入时拒绝完成，排队的输入保留，不静默取消。动手前先核实两件事：哪些情况必须仍然允许完成，以及这个检查和完成的写入怎样放进同一个事务。尚未实施。
+| T1 终态已落库、回调被卡住时点完成 | 改前（`4e1ff167`） | 当前（`f4566df8`） |
+| --- | --- | --- |
+| 普通排队消息在未关闭 Round | 返回 nil，Task 变 completed，消息停在 pending | 返回 `store.ErrPendingInbox`（HTTP 409 `pending_inbox_exists`），Task 仍 active，消息保持 pending |
+| 未确认实时领取（`claimed_in_turn`）在未关闭 Round | 返回 nil，回调后退回 pending 滞留 | 返回 `store.ErrPendingInbox`，回调退回 pending 后由 T2 执行 1 次 |
+| 宠物审核完成入口（`PetCompleteTaskWithDecision`） | 返回 nil，写入 `review_decision_json` | 返回 `store.ErrPendingInbox`，状态和 `review_decision_json` 均不变 |
+| 放行回调、T2 执行完后再点完成 | N/A | 成功，Task 变 completed，两条消息各执行 1 次 |
+
+改了什么：
+
+- `store/errors.go` 新增 `ErrPendingInbox`。
+- `store/tasks.go` 新增 `runnablePendingInboxSQL`，把“未关闭 Round 的待执行输入”直接拼进受守卫完成（`guardNoActiveTurn && to == domain.TaskCompleted`）的那条 `UPDATE tasks` 语句里：
+  - 未关闭 Round（`round.status NOT IN ('completed','failed','interrupted')`）中 `status='pending'` 的收信；
+  - 未关闭 Round 中 `delivered_turn_id<>''` 且会被 `RequeueClaimedInboxForTurn` 退回排队的行：`status='claimed_in_turn'`（排除已标 `cancel_on_rollback=1` 的 `pet_wake`）或 `status='delivered_in_turn' AND source_kind IN ('agent_result','agent_error')`。
+  - 语句改到 0 行时，先查是否有活跃 Turn（有则返回 `ErrActiveTurn`），再查是否仍有上述待执行输入（有则返回 `ErrPendingInbox`），否则返回并发状态变化错误。
+  - 无守卫的底层 `UpdateTaskStatus`（`guardNoActiveTurn=false`，生产代码中无任何置 `completed` 的调用）保持原行为，让 `TestClaimInboxAndCreateTurnRejectsTerminalTask` 和 `TestClaimInboxAndCreateTurnRacesTerminalTransition` 继续独立验证 `ClaimInboxAndCreateTurn` 的兜底防线。
+- `httpapi/task_handlers.go` 的 `completeTask` 将 `store.ErrPendingInbox` 映射为 HTTP `409 Conflict` + `pending_inbox_exists`。
+- 所有生产完成入口（Web HTTP、Channel `status_change`、Pet `PetCompleteTask*`、store `CompleteTask*`）都汇流到 `CompleteTaskWithChannel`，不改 schema、不新增索引、不静默取消或删除任何用户输入。
+
+哪些情况仍然允许完成（`TestCompleteTaskAllowsRetiredAndClosedRoundInbox`、10 个子用例实测）：
+
+- 正常 `waiting_user` / `failed` 关单（无收信或仅有 `processed` 收信）；
+- 仅有 `cancelled` 收信、`claimed` 收信（含 D3 崩溃恢复后已完成 Turn 滞留的 `claimed` 行）、已确认投递的普通 `delivered_in_turn` 收信、已标记取消回滚的 `pet_wake` `claimed_in_turn`；
+- 已关闭 Round（`completed`、`failed`、`interrupted`）里的 `pending` 或 `claimed_in_turn` 遗留项；
+- 其他 Task 有 pending 收信不影响本 Task 完成。
+
+为什么不会出现“先查再写”竞态：检查和 `UPDATE tasks` 在同一条语句内执行，与 `enqueueUserMessage` 的写事务严格串行化。`TestCompleteTaskDecidesAfterAConcurrentPendingInboxInsert` 在未提交的写事务中向 `active` Task 的未关闭 Round 插入 `pending` 收信，并发调用完成会等到提交后才判定并返回 `ErrPendingInbox`；`TestSchedulingHandoffCompleteAndSubmitRace` 并发提交与完成 12 轮严格二选一。
 
 ## 重复判断和试点结论
 
@@ -266,6 +291,16 @@ Turn 运行中点完成会被拒，这是对的。但在 T1 终态已落库、�
 | `app/agents.go`、`app/service.go` 换回基线 `561db7a3`（回调无条件写） | `TestSchedulingHandoffLateCallbackKeepsAgentStatus` 全部 6 个子用例均失败在 `main=` 状态行，其余 8 个交接测试通过 |
 | 条件从“没有更新的 Turn”改为“没有活跃的更新 Turn”（`s2-active-newer-only`） | `TestSchedulingHandoffLateCallbackKeepsAgentStatus` 的 3 个 `newer-finished` 子用例与 `TestUpdateTaskAgentStatusFromTurnBelongsToLatestTurn` 的 9 个终态新 Turn 子用例全部失败 |
 | 拆成“先查是否最新、再无条件写”两条语句（`s7-check-then-write`） | `TestUpdateTaskAgentStatusFromTurnDecidesAfterAConcurrentTurnInsert` 失败：在未提交的新 Turn 事务之前查到自己仍是最新，随后把 `queued` 覆写成 `idle` |
+
+第五张表在 `f4566df8` 上做，针对 D4 的原子完成守卫和边界过滤。每个变异都是一次性 overlay，均编译通过、退出码为 1。
+
+| 对 `f4566df8` 的变异 | 由哪里发现 |
+| --- | --- |
+| `store/tasks.go`、`httpapi/task_handlers.go` 换回基线 `4e1ff167`（去掉完成时的待执行输入检查与 409 映射） | `TestSchedulingHandoffCompleteAndReopen`、`TestSchedulingHandoffCompleteRefusesUnconfirmedLiveClaim` 失败（返回 nil 而非 `ErrPendingInbox`）；`TestCompleteTaskEndpointReturnsConflictOnPendingInbox` 失败（返回 200 而非 409）；其余 9 个交接测试通过 |
+| 只做 `app/service.go` 预检（`PendingInboxCount`），去掉 `store/tasks.go` 的事务内守卫（`mut4clean`） | `TestCompleteTaskRefusesPendingAndLiveClaimInOpenRound` 4 个子用例与 `TestCompleteTaskDecidesAfterAConcurrentPendingInboxInsert` 失败；`TestSchedulingHandoffCompleteAndReopen` 在运行中误报 `ErrPendingInbox` 而非 `ErrActiveTurn`；`TestSchedulingHandoffCompleteRefusesUnconfirmedLiveClaim` 失败；HTTP 测试在 Round 关闭后仍返回 409 |
+| 在 `store/tasks.go` 拆成“先查 `hasRunnablePendingInbox`，再无条件 UPDATE”（`mut1`） | `TestCompleteTaskDecidesAfterAConcurrentPendingInboxInsert` 失败：在未提交的入队事务提交前查到无 pending，随后仍把 Task 写成 completed |
+| 去掉 `round.status NOT IN ('completed','failed','interrupted')` 过滤（`mut2`） | `TestCompleteTaskAllowsRetiredAndClosedRoundInbox` 的 3 个已关闭 Round 遗留项子用例（`completed`/`failed`/`interrupted`）全部失败 |
+| 去掉未确认实时领取分支，只查 `status='pending'`（`mut3`） | `TestSchedulingHandoffCompleteRefusesUnconfirmedLiveClaim` 失败（返回 nil 而非 `ErrPendingInbox`） |
 
 ## 命令和结果
 
@@ -409,9 +444,51 @@ CORRELATED SCALAR SUBQUERY 2
 
 未跑整仓测试、组合测试、`./internal/channel`、前端测试及真实后端测试。
 
+### 第五阶段（D4 修复，`f4566df8` 的内容）
+
+bu2，`GOMAXPROCS=4`，每条命令都带 `go test -p 4 -parallel 4 -count=1 -v`，串行执行。`TMPDIR` 和 `GOTMPDIR` 指向本轮独享临时目录（`/srv/build/users/kaikai/tmp-for-build/t1167c`），收尾核对后删除。
+
+| 命令 | 退出码 | 通过 / 失败 | 用时 |
+| --- | --- | --- | --- |
+| 改前反例：overlay 把 `store/tasks.go`、`httpapi/task_handlers.go` 换回 `4e1ff167` 跑 `-run '^TestSchedulingHandoff' ./internal/app` | 1 | 9 / 2（`CompleteAndReopen`、`CompleteRefusesUnconfirmedLiveClaim` 均返回 nil 而非 `ErrPendingInbox`） | 6 秒 |
+| 改前反例：同上 overlay 跑 `-run '^TestCompleteTaskEndpointReturnsConflictOnPendingInbox$' ./internal/httpapi` | 1 | 0 / 1（返回 200 而非 409） | 1 秒 |
+| `-run '^TestSchedulingHandoff' ./internal/app` | 0 | 11 / 0（含 24 个子用例，共 35 项 PASS） | 8 秒 |
+| `-timeout 20m -run "$COMPLETE" ./internal/app`（含 `CompleteTask*`、Pet 审核完成门禁、`MessagesQueueWhileAgentIsBusy`） | 0 | 12 / 0（共 24 项 PASS） | 6 秒 |
+| `-run "$INT" ./internal/app` | 0 | 21 / 0 | 4 秒 |
+| `-run "$REC" ./internal/app` | 0 | 13 / 0 | 2 秒 |
+| `-run "$NEAR" ./internal/app` | 0 | 13 / 0 | 4 秒 |
+| `-timeout 20m -run "$STORE" ./internal/store`（含 `CompleteTask*`、`TaskReviewDecision*`、`ClaimInboxAndCreateTurn*`、`UpdateTaskAgentStatusFromTurn*`、`RecoverInterrupted*`、`ChannelProjection*` 等） | 0 | 31 / 0（共 85 项 PASS） | 24 秒 |
+| `-timeout 20m -run "$HTTPAPI" ./internal/httpapi`（含 `CompleteTaskEndpoint`、`CompletedTaskRejectsEdits`、`TaskLifecycle`、`PetMCPTaskStatus`、`ChannelMultiSourceFinished`） | 0 | 5 / 0 | 15 秒 |
+| `-race -timeout 20m -run '^TestSchedulingHandoff' ./internal/app` | 0 | 11 / 0（0 数据竞争） | 94 秒 |
+| `-race -timeout 20m -run '^TestCompleteTask' ./internal/app` | 0 | 2 / 0（0 数据竞争） | 18 秒 |
+| `-race -timeout 20m -run '^TestCompleteTask' ./internal/store` | 0 | 4 / 0（0 数据竞争） | 33 秒 |
+| `-race -timeout 20m -run "$INT" ./internal/app` | 0 | 21 / 0（0 数据竞争） | 31 秒 |
+| `-race -timeout 20m -run "$REC" ./internal/app` | 0 | 13 / 0（0 数据竞争） | 18 秒 |
+| `-race -timeout 20m -run '^TestCompleteTaskEndpointReturnsConflictOnPendingInbox$' ./internal/httpapi` | 0 | 1 / 0（0 数据竞争） | 30 秒 |
+| `go vet ./internal/store ./internal/app ./internal/httpapi` | 0 | | |
+| `gofmt -l`（本阶段全部 9 个改动 Go 文件，输出为空） | 0 | | |
+| `git diff --check 4e1ff167..HEAD` | 0 | | |
+
+查询计划实测（固化在 `TestCompleteTaskPendingGuardQueryPlanUsesIndexes`，无全表 `SCAN`）：
+
+```text
+SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 (id=?)
+SCALAR SUBQUERY 1
+  SEARCH turns USING INDEX idx_turns_agent (task_id=?)
+SCALAR SUBQUERY 2
+  SEARCH inbox USING INDEX idx_agent_inbox_pending_task (task_id=?)
+  SEARCH round USING INDEX sqlite_autoindex_task_rounds_1 (id=?)
+SCALAR SUBQUERY 3
+  SEARCH round USING INDEX idx_rounds_task (task_id=?)
+  SEARCH turn USING INDEX idx_turns_round (round_id=?)
+  SEARCH inbox USING INDEX idx_agent_inbox_injected (delivered_turn_id=?)
+```
+
+未跑整仓测试、组合测试、`./internal/channel`、前端测试及真实后端测试。
+
 ## 代价、没测的和回退
 
-- 生产代码只改了 `scheduleAgent` 一个函数（两次修复合计，`agents.go` 相对改前增 55 行、减 16 行）。测试文件当前 9 个测试，app 包的测试时间多约 5 秒，带竞态检测时每遍约 40 秒。
+- D2/M1 阶段：生产代码只改了 `scheduleAgent` 一个函数（两次修复合计，`agents.go` 相对改前增 55 行、减 16 行）。测试文件当前 11 个测试，app 包的测试时间多约 8 秒，带竞态检测时每遍约 90 秒。
 - `scheduleMu` 是所有 Task 共用的。现在遇到已关 Round 的遗留项时，同一次调用会多读几遍库：每清掉一轮遗留多一遍。每条队首最多取消两次，所以遍数不超过队列里排在前面的已关 Round 数的两倍，正常情况是 0 或 1。持锁时间对吞吐的影响没有测。
 - 测试用的 `scheduleSnapshotHook` 现在每一遍都会被调用一次。现有 5 个用到它的测试都在“相邻用例”那一组里，全部通过。
 - 回调里的取消失败仍然会让新消息等下一次触发。`afterTurnTerminal` 不看调度的返回值，也没有重试。要补上得改回调（加重试或定时器），不在“只改 `scheduleAgent`”的范围内。触发条件是那一条 UPDATE 恰好失败，测试里靠触发器注入，真实环境下没有观察到。
@@ -438,6 +515,14 @@ D1 修复（`384bac8e`）另外有这些。
 - store 的并发用例在提交前等 200 毫秒，让 T1 的写入先到库前。对当前实现，早到晚到结果都一样，不会误报；对“先查再写”的变异（`s7-check-then-write`），实测抓住了竞态并失败。
 - 没测：子 Agent 的迟到回调在 app 层的交错（规则和隔离只在 store 层测了）；两个进程开同一个库；真实后端。
 - 回退：撤销 `384bac8e`，D1 的测试期望一起回到现状断言。不涉及数据和结构。
+
+D4 修复（`f4566df8`）另外有这些。
+
+- 生产代码：`store/errors.go` 新增 `ErrPendingInbox`、`store/tasks.go` 在受守卫完成的单条 UPDATE 里追加 `runnablePendingInboxSQL` 并在 0 行受影响时区分 `ErrActiveTurn` 与 `ErrPendingInbox`、`httpapi/task_handlers.go` 增加 409 `pending_inbox_exists` 映射。不改表结构与索引，多出的两个子查询均命中现有索引（查询计划见“命令和结果”）。
+- 既有并发测试 `TestCompleteTaskAndScheduleAgentRace` 原本允许 `CompleteTask` 越过已入队消息并由测试手工取消该 Round；D4 修复后收紧为：`CompleteTask` 必须返回 `ErrPendingInbox` 或 `ErrActiveTurn`，排队消息必须由 `scheduleAgent` 正常启动并跑完。
+- 被拒绝的完成不写 `review_decision_json`、不发 `task_completed` 事件、不清理 task scratch，也不取消或删除任何用户输入。
+- 没测：渠道侧 `status_change(complete)` 在有 pending 收信时的端到端重试表现；前端 Web UI 展示 `pending_inbox_exists` 文案；多 Agent 协作派发给子 Agent 的 pending `assignment` 在 app 层的完成交错（store 规则按 `task_id` 覆盖全部 Agent，但未单独写子 Agent 交错用例）；两个进程开同一个库；真实后端。
+- 回退：撤销 `f4566df8`，D4 的测试期望同步回到现状断言。不涉及数据和结构。
 
 ## 可以带到别处的做法
 
