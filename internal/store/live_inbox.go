@@ -307,6 +307,13 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 		}
 		for _, item := range candidates {
 			after = item.Sequence
+			// A pet Main whose backend cannot stream input (Agy) sees live
+			// input only through inbox_wait, so a status note eligible for
+			// injection is eligible here too. Approval results and other
+			// wakes keep the streaming claim or the next Turn.
+			if wait && item.SourceKind == domain.PetWakeSourceKind && liveWakeKind(item) != domain.PetWakeTaskStatus {
+				continue
+			}
 			reason, err := eligibility.deferReason(ctx, tx, item)
 			if err != nil {
 				return nil, err
@@ -368,7 +375,8 @@ func liveInboxCandidates(ctx context.Context, tx *sql.Tx, taskID, agentID string
 	sources := `'owner_message','peer_task_message','channel_group_message'`
 	statuses := `'pending'`
 	if wait && agentID == "main" {
-		sources += `,` + liveInboxResultSources
+		// pet_wake: claimLiveInbox keeps only the pet's status notes.
+		sources += `,` + liveInboxResultSources + `,'pet_wake'`
 		statuses += `,'pending_collaboration'`
 	} else if !wait {
 		sources += `,'pet_delegate_message','pet_wake'`

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -185,6 +186,65 @@ func TestPetLiveInboxNotificationSources(t *testing.T) {
 	if !strings.Contains(claim.InjectionText, "watched task status note") || !strings.Contains(claim.InjectionText, "approval resolved note") ||
 		strings.Contains(claim.InjectionText, "autonomous note") || strings.Contains(claim.InjectionText, "authority=owner") {
 		t.Fatalf("live notification text: %s", claim.InjectionText)
+	}
+	if pending, err := database.PendingAgentInbox(ctx, task.ID, "main"); err != nil || len(pending) != 1 || pending[0].Payload["wake_kind"] != domain.PetWakeAutonomous {
+		t.Fatalf("pending=%+v, err=%v", pending, err)
+	}
+}
+
+// A pet Main whose backend cannot stream input (Agy) only sees live input
+// through inbox_wait. A watched Task's status note queued in the same Round
+// while the Turn runs must reach it there, in order with the Owner's message,
+// as a system notification without Owner authority. Approval results and
+// autonomous wakes keep their rules, and the streaming claim cannot take the
+// note a second time.
+func TestPetInboxWaitTakesTaskStatusInTurn(t *testing.T) {
+	block := make(chan struct{})
+	fixture := newPetTaskFixtureWithExecutor(t, &stubExecutor{block: block})
+	defer close(block)
+	ctx, service, database := fixture.ctx, fixture.service, fixture.database
+	if _, err := service.OwnerAssistant(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := database.ActiveTurn(ctx, petTaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForTurn(t, database, turn.ID, domain.TurnRunning)
+	task := fixture.petTask(t)
+	if err := database.UpsertPetTaskWatch(ctx, task.ID, "test watch", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SubmitMessage(ctx, task.ID, "owner asks while the pet works"); err != nil {
+		t.Fatal(err)
+	}
+	service.deliverPetTaskStatusMessage(task.ID, service.petTaskStatusWake(context.Background(), task.ID, "watched task status note"), false)
+	if err := service.submitTaskApprovalWake(ctx, task.ID, "approval resolved note"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.submitPetWake(ctx, "autonomous note", domain.PetWakeAutonomous); err != nil {
+		t.Fatal(err)
+	}
+	claims := agentapi.Claims{TaskID: task.ID, AgentID: "main", TurnID: turn.ID}
+	messages, next, err := service.WaitAgentInbox(ctx, claims, 0, time.Second)
+	if err != nil || len(messages) != 2 || messages[0].SourceKind != "owner_message" ||
+		messages[1].SourceKind != domain.PetWakeSourceKind || messages[1].Payload["wake_kind"] != domain.PetWakeTaskStatus ||
+		!strings.Contains(messages[1].Content, "watched task status note") || messages[1].RoundID != turn.RoundID {
+		t.Fatalf("inbox_wait messages=%+v, err=%v", messages, err)
+	}
+	if source := messages[1].Source; source.Kind != "aha" || source.Authority != "system_notification" {
+		t.Fatalf("status note source=%+v, want a system notification without Owner authority", source)
+	}
+	if next != messages[1].Sequence {
+		t.Fatalf("next cursor=%d, want %d", next, messages[1].Sequence)
+	}
+	// The streaming claim takes only what inbox_wait left: the approval.
+	claim, err := service.claimLiveInbox(ctx, task, turn, 20)
+	if err != nil || len(claim.Messages) != 1 || claim.Messages[0].Payload["wake_kind"] != domain.PetWakeApprovalResult {
+		t.Fatalf("live claim after inbox_wait=%+v, err=%v", claim.Messages, err)
+	}
+	if again, _, err := service.WaitAgentInbox(ctx, claims, next, 200*time.Millisecond); err != nil || len(again) != 0 {
+		t.Fatalf("second inbox_wait=%+v, err=%v", again, err)
 	}
 	if pending, err := database.PendingAgentInbox(ctx, task.ID, "main"); err != nil || len(pending) != 1 || pending[0].Payload["wake_kind"] != domain.PetWakeAutonomous {
 		t.Fatalf("pending=%+v, err=%v", pending, err)
