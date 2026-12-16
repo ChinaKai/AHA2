@@ -1118,6 +1118,7 @@ export interface BrowserSession {
 }
 
 export interface BrowserProfile {
+  shared_windows?: number;
   id: string;
   name: string;
   browser_kind: "edge" | "chrome" | "chromium";
@@ -1185,6 +1186,7 @@ export interface BrowserPageAction {
 }
 
 export interface BrowserTaskGrant {
+  shared_window?: boolean;
   id: string;
   task_id: string;
   profile_id: string;
@@ -1212,6 +1214,7 @@ export interface BrowserHostView {
 }
 
 export interface TaskBrowserState {
+  supports_windows?: boolean;
   task_id: string;
   profiles: BrowserProfile[];
   grants: BrowserTaskGrant[];

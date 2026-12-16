@@ -1190,7 +1190,7 @@ class APIClient {
     });
   }
 
-  createTaskBrowserGrant(taskID: string, payload: {profile_id: string; capabilities?: string[]; expires_in_seconds?: number}): Promise<{grant: BrowserTaskGrant; session: BrowserSession | null}> {
+  createTaskBrowserGrant(taskID: string, payload: {profile_id: string; shared_window?: boolean; capabilities?: string[]; expires_in_seconds?: number}): Promise<{grant: BrowserTaskGrant; session: BrowserSession | null}> {
     return this.request(`/api/v1/tasks/${encodeURIComponent(taskID)}/browser-sessions`, {
       method: "POST", body: JSON.stringify(payload),
     });

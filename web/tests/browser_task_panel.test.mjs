@@ -231,3 +231,13 @@ test("scroll steps stay inside the host's per-action budget without dropping dis
   assert.equal(panel.browserScrollStep(Number.NaN), 0);
   assert.equal(panel.browserScrollStep(12.9), 12);
 });
+
+test("the owner must opt into window sharing on each grant", () => {
+  assert.deepEqual(panel.browserGrantRequest("work"), {
+    profile_id: "work", capabilities: ["open_tab", "navigate", "snapshot", "interact", "files", "cookies"],
+  });
+  assert.deepEqual(panel.browserGrantRequest("work", true), {
+    profile_id: "work", shared_window: true, capabilities: ["open_tab", "navigate", "snapshot", "interact", "files"],
+  });
+  assert.equal(panel.browserGrantRequest("work", false).shared_window, undefined);
+});
