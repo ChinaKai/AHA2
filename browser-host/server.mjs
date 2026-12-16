@@ -8,6 +8,7 @@ import {timingSafeEqual} from "node:crypto";
 import {constants as fsConstants, promises as fs} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {createProfileLocks, profileDir, safeProfileID} from "./lock.mjs";
+import {createTaskWindow} from "./windows.mjs";
 import {navigatePage, openTabPage} from "./tabs.mjs";
 import {
   captureElements, performAction, performUpload, normalizeAction, MAX_UPLOAD_BODY_BYTES,
@@ -137,7 +138,9 @@ function attachPage(session, page, id = "") {
   try {
     // Downloads are captured into the per-session controlled directory. The
     // suggested name is metadata only; the file on disk uses an opaque id.
-    page.on("download", download => {
+    page.on("download", async download => {
+      if (session.fence === "shared" || session.retired ||
+          (session.window && (!await session.window.owns(page) || session.retired))) return;
       session.downloads.capture(download, session.fence).catch(error => {
         // Do not log the suggested name or any path: a download name can carry
         // task content. Only the stable error code belongs in the host log.
@@ -202,8 +205,10 @@ async function listSessionPages(session) {
   // Page events attach downloads promptly. Reconcile against the live
   // context too, so a missed event cannot permanently hide a native tab.
   const registered = new Set([...session.tabs.values()].map(tab => tab.page));
-  for (const page of session.context.pages()) {
-    if (!registered.has(page)) attachPage(session, page);
+  if (!session.window) {
+    for (const page of session.context.pages()) {
+      if (!registered.has(page)) attachPage(session, page);
+    }
   }
   const tabs = [...session.tabs.values()];
   const result = new Array(tabs.length);
@@ -212,7 +217,9 @@ async function listSessionPages(session) {
     while (true) {
       const index = next++;
       if (index >= tabs.length) return;
-      result[index] = await describePage(tabs[index]);
+      if (!session.window || await session.window.owns(tabs[index].page)) {
+        result[index] = await describePage(tabs[index]);
+      }
     }
   };
   const workers = Math.min(8, Math.max(1, tabs.length));
@@ -525,6 +532,8 @@ function sessionPayload(session, reused = false) {
       error: session.error || "",
       fence: session.fence || "",
       display_mode: session.displayMode,
+      window_grants: [...session.windows.values()].filter(scope => !scope.retired).map(scope => scope.grant),
+      window_tasks: Object.fromEntries([...session.windows.values()].map(scope => [scope.grant, scope.task])),
       reused,
     },
   };
@@ -573,11 +582,80 @@ export function createHostServer(options) {
     return timingSafeEqual(supplied, expected);
   };
 
+  // A scoped session ID is understood only by this host instance. All tab,
+  // frame and download routes, including reads, must resolve the same scope.
+  const dropWindow = async (session, scope) => {
+    if (scope.closing) return scope.closing;
+    clearTimeout(scope.timer);
+    scope.retired = true;
+    scope.fence = "released:" + scope.grant;
+    scope.closing = withSessionGate(scope, "write", fenceWaitTimeoutMs, async () => {
+      await scope.window?.close();
+      await scope.downloads.close();
+      session.windows.delete(scope.id);
+    }).catch(error => {
+      scope.closing = null;
+      scope.timer = setTimeout(() => void dropWindow(session, scope).catch(() => {}), 1000);
+      scope.timer.unref();
+      throw error;
+    });
+    return scope.closing;
+  };
+
+  const manageWindow = async (session, body, response) => {
+    const {session_id, grant_id, task_id, expires_at, action} = body;
+    if (session_id !== session.id || typeof grant_id !== "string" || !/^browser_grant_[A-Za-z0-9_-]{1,128}$/.test(grant_id) ||
+        typeof task_id !== "string" || !task_id) return fenceFailure(response, "browser_fence_invalid");
+    const id = session.id + "#" + grant_id;
+    let scope = session.windows.get(id);
+    if (scope && scope.task !== task_id) return fenceFailure(response, "browser_fence_stale");
+    if (action === "release") {
+      if (scope) await dropWindow(session, scope);
+      return json(response, 200, {ok: true});
+    }
+    if (action !== "open" || !Number.isSafeInteger(expires_at) || expires_at < 0 ||
+        (expires_at && expires_at <= Date.now())) return fenceFailure(response, "browser_fence_invalid");
+    if (session.fence !== body.expected_fence || scope?.retired || session.state !== "ready") {
+      return fenceFailure(response, "browser_fence_stale");
+    }
+    if (!scope) {
+      const previous = session.fence;
+      session.fence = "shared";
+      scope = {
+        id, profileID: session.profileID, grant: grant_id, task: task_id,
+        tabs: new Map(), gate: createSessionGate(), inputSlot: session.inputSlot, fence: grant_id,
+        downloads: createDownloadStore(root, session.profileID, session.id + "-" + grant_id),
+      };
+      const empty = () => void session.windowOps.run(() => dropWindow(session, scope)).catch(() => {});
+      try {
+        scope.window = await createTaskWindow(session.context, page => attachPage(scope, page), empty);
+        if (session.state !== "ready") throw new Error("session closed");
+        scope.context = scope.window;
+        session.windows.set(id, scope);
+      } catch {
+        session.fence = previous;
+        await scope.window?.close();
+        await scope.downloads.close();
+        return json(response, 409, fail(409, "browser_window_unsupported", "cannot verify a separate window").body);
+      }
+    }
+    clearTimeout(scope.timer);
+    scope.expiry = expires_at;
+    if (expires_at) {
+      scope.timer = setTimeout(() => {
+        if (scope.expiry === expires_at) void dropWindow(session, scope).catch(() => {});
+      }, Math.max(0, expires_at - Date.now()));
+      scope.timer.unref();
+    }
+    return json(response, 200, {ok: true});
+  };
+
   const closeSession = async (profileID, reason) => {
     const session = state.get(profileID);
     if (!session) return false;
     session.state = "closed";
     state.sessions.delete(profileID);
+    await Promise.allSettled([...session.windows.values()].map(scope => dropWindow(session, scope)));
     try {
       await session.context.close();
     } catch {
@@ -689,7 +767,9 @@ export function createHostServer(options) {
           await fs.mkdir(rawDownloads, {recursive: true, mode: 0o700});
           const {context, displayMode} = await launchBrowser(chromium, directory, {
             executablePath: binary, downloadsPath: rawDownloads,
-            args: browserKind === "edge" ? ["--disable-features=msEdgeSidebar"] : [],
+            // Edge's download flyout creates a transient target that can
+            // crash Playwright 1.49 when its parent window closes.
+            args: browserKind === "edge" ? ["--disable-features=msEdgeSidebar,msDownloadsHub"] : [],
           }, await canDisplay());
           const session = {
             browserKind, displayMode,
@@ -698,6 +778,8 @@ export function createHostServer(options) {
             state: "ready",
             context,
             tabs: new Map(),
+            windows: new Map(),
+            windowOps: createSerialSlot(),
             downloads: createDownloadStore(root, profileID, sessionID,
               {...(downloadOptions || {}), rawDir: rawDownloads}),
             lock,
@@ -721,6 +803,8 @@ export function createHostServer(options) {
           context.on("close", () => {
             if (state.get(profileID) === session) {
               state.sessions.delete(profileID);
+              session.state = "closed";
+              for (const scope of session.windows.values()) void dropWindow(session, scope).catch(() => {});
               void state.locks.release(lock);
               void session.downloads.close().catch(() => {});
               console.log(`browser window closed profile=${profileID}`);
@@ -749,6 +833,21 @@ export function createHostServer(options) {
       }
     }
 
+    if (parts[3] === "windows" && parts.length === 4 && request.method === "POST") {
+      const session = state.get(profileID);
+      if (!session) return json(response, 404, fail(404, "browser_session_not_found", "no active session").body);
+      return session.windowOps.run(async () => {
+        session.switching = true;
+        try {
+          return await withSessionGate(session, "write", fenceWaitTimeoutMs, () => manageWindow(session, body, response));
+        } catch {
+          return fenceFailure(response, "browser_fence_timeout");
+        } finally {
+          session.switching = false;
+        }
+      });
+    }
+
     // /v1/profiles/{id}/fence
     if (parts[3] === "fence" && parts.length === 4 && request.method === "POST") {
       const session = state.get(profileID);
@@ -757,6 +856,7 @@ export function createHostServer(options) {
       if (suppliedSession && suppliedSession !== session.id) {
         return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
       }
+      if (session.switching || session.windows.size) return fenceFailure(response, "browser_fence_stale");
       const expected = String(body.expected_fence || "");
       const nextFence = String(body.fence || "");
       if ((session.fence || "") !== expected) return fenceFailure(response, "browser_fence_stale");
@@ -778,14 +878,20 @@ export function createHostServer(options) {
       }
     }
 
+    const parent = state.get(profileID);
+    if (!parent) return json(response, 404, fail(404, "browser_session_not_found", "no active session").body);
+    const suppliedSession = String(body.session_id || url.searchParams.get("session_id") || "");
+    const session = parent.windows.get(suppliedSession) || parent;
+    if (suppliedSession && suppliedSession !== session.id) {
+      return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
+    }
+    if (session.fence === "shared" || session.switching || session.retired || (session.expiry && session.expiry <= Date.now()) ||
+        (session.window && !["tabs", "downloads"].includes(parts[3]))) {
+      return fenceFailure(response, "browser_fence_stale");
+    }
+
     // /v1/profiles/{id}/bookmarks
     if (parts[3] === "bookmarks" && parts.length === 4 && request.method === "GET") {
-      const session = state.get(profileID);
-      if (!session) return json(response, 404, fail(404, "browser_session_not_found", "no active session").body);
-      const suppliedSession = String(url.searchParams.get("session_id") || "");
-      if (suppliedSession && suppliedSession !== session.id) {
-        return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
-      }
       try {
         return json(response, 200, {bookmarks: await readProfileBookmarks(root, profileID, directory, beforeBookmarkOpen)});
       } catch (error) {
@@ -796,12 +902,6 @@ export function createHostServer(options) {
 
     // /v1/profiles/{id}/downloads[/{download}]
     if (parts[3] === "downloads" && parts.length >= 4 && parts.length <= 5) {
-      const session = state.get(profileID);
-      if (!session) return json(response, 404, fail(404, "browser_session_not_found", "no active session").body);
-      const suppliedSession = String(url.searchParams.get("session_id") || "");
-      if (suppliedSession && suppliedSession !== session.id) {
-        return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
-      }
       if (parts.length === 4 && request.method === "GET") {
         try {
           return json(response, 200, {downloads: await session.downloads.list(session.fence)});
@@ -847,12 +947,6 @@ export function createHostServer(options) {
 
     // /v1/profiles/{id}/cookies
     if (parts[3] === "cookies" && parts.length === 4) {
-      const session = state.get(profileID);
-      if (!session) return json(response, 404, fail(404, "browser_session_not_found", "no active session").body);
-      const suppliedSession = String(body.session_id || url.searchParams.get("session_id") || "");
-      if (suppliedSession && suppliedSession !== session.id) {
-        return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
-      }
       if (request.method === "GET") {
         const targetURL = validateURL(url.searchParams.get("url") || "");
         const rawDomain = String(url.searchParams.get("domain") || "").trim();
@@ -907,12 +1001,6 @@ export function createHostServer(options) {
 
     // /v1/profiles/{id}/tabs and /v1/profiles/{id}/tabs/{tab}[/...]
     if (parts[3] === "tabs") {
-      const session = state.get(profileID);
-      if (!session) return json(response, 404, fail(404, "browser_session_not_found", "no active session").body);
-      const suppliedSession = String(body.session_id || url.searchParams.get("session_id") || "");
-      if (suppliedSession && suppliedSession !== session.id) {
-        return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
-      }
       if (parts.length === 4 && request.method === "GET") {
         try {
           return json(response, 200, {tabs: await listSessionPages(session)});
@@ -943,11 +1031,15 @@ export function createHostServer(options) {
         });
       }
       const tab = parts[4] ? session.tabs.get(parts[4]) : null;
-      if (!tab || (session.fence.startsWith("browser_login_") && !validateURL(tab.page.url()))) {
+      if (!tab || (session.window && !await session.window.owns(tab.page)) ||
+          ((session.window || session.fence.startsWith("browser_login_")) && !validateURL(tab.page.url()))) {
         return json(response, 404, fail(404, "browser_tab_not_found", "tab not found").body);
       }
+      // A page may have moved while this request waited behind the gate.
+      const stillOwned = async () => await session.window.owns(tab.page) && !session.retired && validateURL(tab.page.url());
       if (parts.length === 5 && request.method === "DELETE") {
         return runMutation(response, session, url.searchParams.get("fence") || "", beforeMutation, failLeaseHold, async () => {
+          if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           await tab.page.close().catch(() => {});
           session.tabs.delete(tab.id);
           return json(response, 200, {ok: true});
@@ -957,6 +1049,7 @@ export function createHostServer(options) {
         const target = validateURL(body.url);
         if (!target) return json(response, 400, fail(400, "browser_url_invalid", "only http/https URLs are accepted").body);
         return runMutation(response, session, body.fence, beforeMutation, failLeaseHold, async () => {
+          if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           try {
             const navigated = await navigatePage(tab.page, target);
             tab.url = navigated.url;
@@ -976,6 +1069,7 @@ export function createHostServer(options) {
       }
       if (parts.length === 6 && parts[5] === "activate" && request.method === "POST") {
         return runMutation(response, session, body.fence, beforeMutation, failLeaseHold, async () => {
+          if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           try {
             await tab.page.bringToFront();
             return json(response, 200, tabPayload(tab));
@@ -1094,6 +1188,7 @@ export function createHostServer(options) {
           return session.inputSlot.run(async () => {
             // The fence may have changed while this request waited in the
             // slot; re-check before touching the page.
+            if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
             const fenceCode = fenceStatus(session, body.fence, hold);
             if (fenceCode) return fenceFailure(response, fenceCode);
             try {
@@ -1115,6 +1210,7 @@ export function createHostServer(options) {
       if (parts.length === 6 && parts[5] === "uploads" && request.method === "POST") {
         return runMutation(response, session, body.fence, beforeMutation, failLeaseHold, async hold => {
           return session.inputSlot.run(async () => {
+            if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
             const fenceCode = fenceStatus(session, body.fence, hold);
             if (fenceCode) return fenceFailure(response, fenceCode);
             try {

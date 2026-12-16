@@ -18,6 +18,7 @@ import {START_PAGE_URL} from "./tabs.mjs";
 
 const playwrightModule = process.env.AHA2_PLAYWRIGHT_MODULE || "";
 const chromiumExecutable = process.env.AHA2_CHROMIUM_EXECUTABLE || "";
+const kind = /msedge(?:\.exe)?$/i.test(chromiumExecutable) ? "edge" : "chromium";
 const enabled = Boolean(playwrightModule && chromiumExecutable);
 const chromium = enabled ? (await import(playwrightModule)).chromium : null;
 const PROFILE = "browser_profile_real";
@@ -132,8 +133,13 @@ async function startRealHost({downloadOptions = null} = {}) {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const root = await mkdtemp(join(tmpdir(), "aha2-real-chromium-"));
   const host = createHostServer({
-    root, token: TOKEN, hostID: "real", chromium,
-    browserExecutable: kind => kind === "chromium" ? chromiumExecutable : "",
+    root, token: TOKEN, hostID: "real",
+    chromium: {launchPersistentContext: (dir, options) => chromium.launchPersistentContext(dir, {
+      ...options, args: [...options.args, "--disable-background-networking",
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+        "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=127.0.0.1"],
+    })},
+    browserExecutable: name => name === kind ? chromiumExecutable : "",
     displayAvailable: () => false,
     downloadOptions,
   });
@@ -145,6 +151,9 @@ async function startRealHost({downloadOptions = null} = {}) {
       headers: {Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json"},
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    if (response.headers.get("Content-Type") === "image/jpeg") {
+      return {status: response.status, body: Buffer.from(await response.arrayBuffer())};
+    }
     const payload = await response.json();
     return {status: response.status, body: payload};
   };
@@ -157,7 +166,7 @@ async function startRealHost({downloadOptions = null} = {}) {
 }
 
 async function openTab(host, url, fence = "") {
-  const opened = await host.call("POST", `/v1/profiles/${PROFILE}/session`, {browser_kind: "chromium"});
+  const opened = await host.call("POST", `/v1/profiles/${PROFILE}/session`, {browser_kind: kind});
   assert.equal(opened.status, 200);
   if (fence) {
     const fenced = await host.call("POST", `/v1/profiles/${PROFILE}/fence`,
@@ -327,6 +336,9 @@ test("real chromium: 25 downloads exceed the old 20-file cap and clear removes t
     // Trigger more downloads than the removed 20-file cap. Every download
     // must be accepted and retained.
     for (let index = 1; index <= 25; index++) {
+      // Keep the sequential retention test below Chromium's burst limit.
+      // The separate concurrent case still exercises simultaneous captures.
+      if (index % 8 === 0) await sleep(1100);
       await page.click(`#d${index}`);
     }
     let listed = [];
@@ -462,6 +474,121 @@ test("real chromium: downloads stay available until release clear", {
     assert.equal(cleared.status, 200);
     assert.deepEqual((await host.call("GET", `/v1/profiles/${PROFILE}/downloads`)).body.downloads, []);
     assert.equal((await host.call("GET", "/v1/health")).status, 200);
+  } finally {
+    await host.close();
+  }
+});
+
+test("real chromium: shared windows isolate two grants and the owner across focus and release", {
+  skip: !enabled, timeout: 45_000,
+}, async () => {
+  const host = await startRealHost();
+  const prefix = `/v1/profiles/${PROFILE}`;
+  try {
+    const ownerID = await openTab(host, host.origin + "/two");
+    const owner = pageFor(host, ownerID);
+    const session = host.host.state.get(PROFILE);
+    const configure = (name, action, expires_at = 0) => host.call("POST", prefix + "/windows", {
+      session_id: session.id, grant_id: "browser_grant_" + name, task_id: name, action,
+      expected_fence: session.fence, expires_at,
+    });
+    const api = name => {
+      const session_id = session.id + "#browser_grant_" + name;
+      const fence = "browser_grant_" + name + "|" + (Date.now() + 60000);
+      const call = (method, path, body) => host.call(method,
+        prefix + path + "?session_id=" + encodeURIComponent(session_id) + "&fence=" + encodeURIComponent(fence),
+        body && {...body, session_id, fence});
+      return {scope: session.windows.get(session_id), call,
+        list: async () => (await call("GET", "/tabs")).body.tabs};
+    };
+    assert.equal((await configure("a", "open")).status, 200);
+    assert.equal((await configure("b", "open")).status, 200);
+    const a = api("a"), b = api("b");
+    const cdp = await session.context.newCDPSession(owner);
+    const {windowId} = await cdp.send("Browser.getWindowForTarget");
+    await cdp.detach();
+    assert.equal(new Set([windowId, a.scope.window.windowId, b.scope.window.windowId]).size, 3);
+    assert.equal((await host.call("GET", prefix + "/tabs")).status, 409);
+    assert.equal((await host.call("POST", prefix + "/fence", {expected_fence: "shared", fence: "other"})).status, 409);
+    await owner.bringToFront();
+    await owner.fill("#alpha", "owner");
+    await owner.evaluate(() => localStorage.setItem("synthetic", "same-profile"));
+    const open = async client => {
+      const result = await client.call("POST", "/tabs", {url: host.origin + "/two"});
+      assert.equal(result.status, 201);
+      return result.body.tab.id;
+    };
+    const [left, right] = await Promise.all([open(a), open(b)]);
+    const pageA = a.scope.tabs.get(left).page, pageB = b.scope.tabs.get(right).page;
+    for (const [client, id, page, text] of [[a, left, pageA, "first"], [b, right, pageB, "second"]]) {
+      assert.equal(await page.evaluate(() => localStorage.getItem("synthetic")), "same-profile");
+      const snapshot = await client.call("GET", "/tabs/" + id + "/snapshot");
+      const ref = snapshot.body.snapshot.elements.find(item => item.role === "textbox").ref;
+      await owner.bringToFront();
+      assert.equal((await client.call("POST", "/tabs/" + id + "/actions", {kind: "type", ref, text})).status, 200);
+      assert.equal(await page.inputValue("#alpha"), text);
+    }
+    assert.equal(await owner.inputValue("#alpha"), "owner");
+    for (const foreign of [right, ownerID]) {
+      for (const suffix of ["/snapshot", "/frame"]) assert.equal((await a.call("GET", "/tabs/" + foreign + suffix)).status, 404);
+      for (const suffix of ["/activate", "/navigate", "/uploads", "/actions"]) {
+        assert.equal((await a.call("POST", "/tabs/" + foreign + suffix, {})).status, 404);
+      }
+      assert.equal((await a.call("DELETE", "/tabs/" + foreign)).status, 404);
+    }
+    await pageA.bringToFront();
+    const frame = await a.call("GET", "/tabs/" + left + "/frame");
+    assert.equal(frame.status, 200);
+    assert.equal(frame.body.readUInt16BE(0), 0xffd8);
+    await pageA.evaluate(() => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.id = "upload-only-a";
+      input.setAttribute("aria-label", "Choose file");
+      document.body.append(input);
+    });
+    const capture = await a.call("GET", "/tabs/" + left + "/snapshot");
+    const ref = capture.body.snapshot.elements.find(item => item.name === "Choose file").ref;
+    const upload = await a.call("POST", "/tabs/" + left + "/uploads", {
+      ref, files: [{filename: "local.txt", content_base64: Buffer.from("fixture").toString("base64")}],
+    });
+    assert.equal(upload.status, 200);
+    assert.equal(await pageA.locator("#upload-only-a").evaluate(input => input.files.length), 1);
+    // An unowned native page is not claimed, even with this task in front.
+    const native = await session.context.newPage();
+    await native.goto(host.origin + "/blank");
+    assert.equal((await a.list()).length, 2);
+    assert.equal((await b.list()).length, 2);
+    const popup = pageA.waitForEvent("popup");
+    await pageA.evaluate(() => { window.open("/downloads", "_blank"); });
+    const child = await popup;
+    await child.waitForLoadState();
+    for (let i = 0; i < 50 && (await a.list()).length < 3; i++) await child.waitForTimeout(20);
+    assert.equal((await a.list()).length, 3);
+    assert.equal((await b.list()).length, 2);
+    await child.click("#d1");
+    let downloads = [];
+    for (let i = 0; i < 50 && !downloads.length; i++) {
+      await child.waitForTimeout(30);
+      downloads = (await a.call("GET", "/downloads")).body.downloads;
+    }
+    assert.equal(downloads.length, 1);
+    assert.deepEqual((await b.call("GET", "/downloads")).body.downloads, []);
+    assert.equal((await b.call("GET", "/downloads/" + downloads[0].id)).status, 404);
+    assert.equal((await configure("a", "release")).status, 200);
+    assert.equal(native.isClosed(), false);
+    assert.equal(pageA.isClosed(), true);
+    assert.equal(child.isClosed(), true);
+    assert.equal((await a.call("GET", "/tabs")).status, 409);
+    assert.equal((await b.call("POST", "/tabs/" + right + "/navigate", {url: host.origin + "/blank"})).status, 200);
+    assert.equal(await owner.inputValue("#alpha"), "owner");
+    for (const tab of [...b.scope.tabs.values()]) await tab.page.close();
+    for (let i = 0; i < 50 && session.windows.size; i++) await owner.waitForTimeout(20);
+    assert.equal(session.windows.size, 0);
+    assert.equal((await configure("c", "open", Date.now() + 1200)).status, 200);
+    for (let i = 0; i < 100 && session.windows.size; i++) await owner.waitForTimeout(30);
+    assert.equal(session.windows.size, 0);
+    assert.equal(owner.isClosed(), false);
   } finally {
     await host.close();
   }

@@ -12,7 +12,9 @@ const tools = resolve(root, ".tools/web-validation");
 const playwrightModule = process.env.AHA_PLAYWRIGHT_MODULE || resolve(tools, "node_modules/playwright/index.mjs");
 const {chromium} = await import(pathToFileURL(playwrightModule));
 const launchOptions = process.env.AHA_BROWSER_EXECUTABLE
-  ? {executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]}
+  ? {executablePath: process.env.AHA_BROWSER_EXECUTABLE, chromiumSandbox: true, ignoreDefaultArgs: ["--headless"],
+      args: ["--headless=new", "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+        "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=127.0.0.1"]}
   : {};
 const csp = (await readFile(resolve(root, "internal/httpapi/server.go"), "utf8")).match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
 
@@ -42,7 +44,7 @@ const HOST = ${JSON.stringify(host)};
 const profiles = [{id: "browser_profile_1", name: "工作浏览器", browser_kind: "edge", host_id: "local",
   state: "ready", host_available: true, created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)},
   session: GRANT.session}];
-const browserState = () => ({task_id: "task-1", profiles, grants: window.__granted ? [GRANT] : [],
+const browserState = () => ({task_id: "task-1", supports_windows: true, profiles, grants: window.__granted ? [window.__granted] : [],
   tabs: window.__granted ? [TAB] : [], host: HOST});
 window.fetch = async (input, init = {}) => {
   const url = new URL(typeof input === "string" ? input : input.url, location.origin);
@@ -57,8 +59,9 @@ window.fetch = async (input, init = {}) => {
   }
   if (path === "/api/v1/tasks/task-1/browser") return json({ok: true, browser: browserState()});
   if (path === "/api/v1/tasks/task-1/browser-sessions" && method === "POST") {
-    window.__granted = GRANT;
-    return json({ok: true, grant: GRANT, session: GRANT.session});
+    window.__request = JSON.parse(init.body);
+    window.__granted = {...GRANT, shared_window: window.__request.shared_window};
+    return json({ok: true, grant: window.__granted, session: GRANT.session});
   }
   if (path === "/api/v1/browser-grants/browser_grant_1" && method === "DELETE") {
     window.__granted = null;
@@ -147,6 +150,7 @@ try {
     assert.equal(await popover.locator(forbidden).count(), 0, `popover must not contain ${forbidden}`);
   }
 
+  assert.equal(await page.isChecked("#desktop-browser-window"), false);
   // Attach closes the popover and hands the main panel to the browser.
   await page.click("#desktop-browser-attach");
   await waitFor(page, () => document.querySelector("#desktop-targets-popover").hidden);
@@ -155,6 +159,7 @@ try {
   assert.equal(await page.locator("#desktop-browser-control").isVisible(), true);
   assert.equal(await page.locator("#desktop-browser-tabs [data-browser-tab]").count(), 1);
   assert.equal(await page.locator("#desktop-browser-bookmarkbar").isVisible(), true);
+  assert.equal(await page.evaluate(() => window.__request.shared_window), undefined);
   assert.equal(await page.locator(".desktop-browser-preview").isVisible(), true);
   assert.equal(await page.locator("#desktop-stop").isEnabled(), true);
 
@@ -181,6 +186,19 @@ try {
   assert.equal(await page.locator("#desktop-browser-attach").count(), 1);
   assert.equal(await popover.locator("#desktop-browser-frame").count(), 0);
   assert.equal(await popover.locator("#desktop-browser-bookmarks").count(), 0);
+
+  await page.check("#desktop-browser-window");
+  assert.match(await page.innerText("#desktop-browser-status"), /共用登录状态.*退出账号/);
+  await page.click("#desktop-browser-attach");
+  await waitFor(page, () => window.__granted?.shared_window === true);
+  assert.equal(await page.evaluate(() => window.__request.capabilities.includes("cookies")), false);
+  await page.waitForSelector("#desktop-browser-tabs");
+  assert.equal(await page.locator("#desktop-browser-bookmarkbar").isVisible(), false);
+  await page.click("#desktop-stop");
+  await waitFor(page, () => window.__granted === null);
+  await page.click('[data-desktop-popover="targets"]');
+  await page.waitForSelector("#desktop-browser-window");
+  assert.equal(await page.isChecked("#desktop-browser-window"), false);
 
   // Accepted stop survives a mode switch: start a delayed open, click the
   // header stop while it is in flight, then leave browser mode. The pending

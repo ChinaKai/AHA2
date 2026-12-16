@@ -4093,7 +4093,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	_ = s.db.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_browser_task_grants_one_active')`).
 		Scan(&hasBrowserPerTaskUnique)
-	if !hasV151 || !hasBrowserProfileUnique || hasBrowserPerTaskUnique {
+		// v203 permits sibling task windows. Never replay the old profile-wide
+	// deduplication on those rows when repairing a missing index.
+	if !hasV151 || ((!hasBrowserProfileUnique || hasBrowserPerTaskUnique) && !s.tableHasColumn(ctx, "browser_task_grants", "shared_window")) {
 		// profile_exclusive: one active Task grant owns the whole visible
 		// browser. An older database can have several active grants on the same
 		// Profile (one per Task); keep the newest and revoke the rest before the
@@ -4521,6 +4523,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		INSERT OR IGNORE INTO schema_migrations(version,applied_at)
 		VALUES(202,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
 		return fmt.Errorf("apply schema v202 pending turn replies: %w", err)
+	}
+	if err := s.migrateBrowserWindows(ctx); err != nil {
+		return fmt.Errorf("apply schema v203 browser task windows: %w", err)
 	}
 	if err := s.migrateChannelProjections(ctx); err != nil {
 		return fmt.Errorf("apply schema v204 pending channel projections: %w", err)

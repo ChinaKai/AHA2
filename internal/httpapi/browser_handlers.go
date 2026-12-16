@@ -325,6 +325,7 @@ func (s *Server) createTaskBrowserGrant(writer http.ResponseWriter, request *htt
 		return
 	}
 	var payload struct {
+		SharedWindow  bool     `json:"shared_window"`
 		ProfileID     string   `json:"profile_id"`
 		Capabilities  []string `json:"capabilities"`
 		ExpiresInSecs int      `json:"expires_in_seconds"`
@@ -343,8 +344,8 @@ func (s *Server) createTaskBrowserGrant(writer http.ResponseWriter, request *htt
 	if payload.ExpiresInSecs > 0 {
 		ttl = time.Duration(payload.ExpiresInSecs) * time.Second
 	}
-	grant, err := service.CreateGrant(request.Context(), browserActor(request), request.PathValue("id"),
-		payload.ProfileID, payload.Capabilities, ttl)
+	grant, err := service.CreateGrantWithWindow(request.Context(), browserActor(request), request.PathValue("id"),
+		payload.ProfileID, payload.Capabilities, ttl, payload.SharedWindow)
 	if err != nil {
 		writeBrowserFailure(writer, err)
 		return

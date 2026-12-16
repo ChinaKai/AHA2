@@ -139,6 +139,7 @@ func (s *Service) HostStatus(ctx context.Context) HostView {
 }
 
 type ProfileView struct {
+	SharedWindows int `json:"shared_windows,omitempty"`
 	domain.BrowserProfile
 	Session       *domain.BrowserSession `json:"session,omitempty"`
 	HostAvailable bool                   `json:"host_available"`
@@ -163,14 +164,15 @@ type GrantView struct {
 }
 
 type TaskBrowserView struct {
-	TaskID        string                 `json:"task_id"`
-	Profiles      []ProfileView          `json:"profiles"`
-	Grants        []GrantView            `json:"grants"`
-	Tabs          []domain.BrowserTab    `json:"tabs"`
-	TabsError     string                 `json:"tabs_error,omitempty"`
-	Session       *domain.BrowserSession `json:"session,omitempty"`
-	HostAvailable bool                   `json:"host_available"`
-	Host          HostView               `json:"host"`
+	SupportsWindows bool                   `json:"supports_windows,omitempty"`
+	TaskID          string                 `json:"task_id"`
+	Profiles        []ProfileView          `json:"profiles"`
+	Grants          []GrantView            `json:"grants"`
+	Tabs            []domain.BrowserTab    `json:"tabs"`
+	TabsError       string                 `json:"tabs_error,omitempty"`
+	Session         *domain.BrowserSession `json:"session,omitempty"`
+	HostAvailable   bool                   `json:"host_available"`
+	Host            HostView               `json:"host"`
 }
 
 func (s *Service) profileView(ctx context.Context, profile domain.BrowserProfile, includeSession bool) ProfileView {
@@ -203,9 +205,13 @@ func (s *Service) Profiles(ctx context.Context) ([]ProfileView, error) {
 		}
 		view := s.profileView(ctx, profile, true)
 		if holders, err := s.store.BrowserTaskGrantsForProfileActive(ctx, profile.ID, s.now()); err == nil && len(holders) > 0 {
-			view.LeaseTaskID = holders[0].TaskID
-			if task, err := s.store.Task(ctx, holders[0].TaskID); err == nil {
-				view.LeaseTaskTitle = task.Title
+			if holders[0].SharedWindow {
+				view.SharedWindows = len(holders)
+			} else {
+				view.LeaseTaskID = holders[0].TaskID
+				if task, err := s.store.Task(ctx, holders[0].TaskID); err == nil {
+					view.LeaseTaskTitle = task.Title
+				}
 			}
 		}
 		result = append(result, view)
@@ -361,7 +367,7 @@ func (s *Service) ensureSession(ctx context.Context, actor, profileID string) (d
 		hostSession, hostErr := s.host.Session(ctx, profile.ID)
 		switch {
 		case hostErr == nil:
-			if hostSession.State == domain.BrowserSessionStateClosed {
+			if hostSession.State == domain.BrowserSessionStateClosed || (active.HostSessionID != "" && active.HostSessionID != hostSession.ID) {
 				s.closeSessionLocked(ctx, actor, active, "宿主报告会话已关闭")
 				break
 			}
@@ -524,11 +530,16 @@ func (s *Service) RefreshSession(ctx context.Context, profileID string) (*Sessio
 		}
 		return nil, sanitizeHostError(hostErr)
 	}
-	if hostSession.State == domain.BrowserSessionStateClosed {
+	if hostSession.State == domain.BrowserSessionStateClosed || (session.HostSessionID != "" && session.HostSessionID != hostSession.ID) {
 		s.mu.Lock()
 		s.closeSessionLocked(ctx, "system", session, "宿主报告会话已关闭")
 		s.mu.Unlock()
 		return nil, nil
+	}
+	if hostSession.Fence == "shared" {
+		if err := s.reconcileWindows(ctx, session); err != nil {
+			return nil, err
+		}
 	}
 	s.mu.Lock()
 	s.adoptHostSession(ctx, &session, hostSession)
@@ -676,16 +687,27 @@ func normalizeCapabilities(values []string) ([]string, error) {
 }
 
 func (s *Service) CreateGrant(ctx context.Context, actor, taskID, profileID string, capabilities []string, ttl time.Duration) (GrantView, error) {
+	return s.CreateGrantWithWindow(ctx, actor, taskID, profileID, capabilities, ttl, false)
+}
+
+func (s *Service) CreateGrantWithWindow(ctx context.Context, actor, taskID, profileID string, capabilities []string, ttl time.Duration, shared bool) (GrantView, error) {
 	taskID = strings.TrimSpace(taskID)
 	profileID = strings.TrimSpace(profileID)
 	if taskID == "" {
 		return GrantView{}, badRequest("browser_grant_invalid", "缺少 Task")
 	}
-	if _, err := s.store.Task(ctx, taskID); err != nil {
+	task, err := s.store.Task(ctx, taskID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return GrantView{}, notFound("browser_task_not_found", "Task 不存在")
 		}
 		return GrantView{}, err
+	}
+	if shared && task.Status.Terminal() {
+		return GrantView{}, conflict("browser_task_ended", "已结束的任务不能开启分窗共享")
+	}
+	if shared && slices.ContainsFunc(capabilities, func(value string) bool { return strings.TrimSpace(value) == domain.BrowserCapabilityCookies }) {
+		return GrantView{}, badRequest("browser_capability_denied", "分窗共享不支持导入导出 Cookie")
 	}
 	caps, err := normalizeCapabilities(capabilities)
 	if err != nil {
@@ -727,14 +749,10 @@ func (s *Service) CreateGrant(ctx context.Context, actor, taskID, profileID stri
 		return GrantView{}, conflict("browser_session_not_ready", "浏览器会话当前不可用（%s）", session.State)
 	}
 
-	// One active grant per Profile is the profile_exclusive lease. The service
-	// lock serializes creates/revokes in this process; the store transaction
-	// plus the profile_id unique index is the cross-process backstop. The host
-	// fence is CAS-installed before the DB write so in-flight old operations are
-	// rejected instead of producing a page side effect after transfer/release.
-	now := s.now()
+	// Serialize the host reservation and the corresponding grant transaction.
 	s.grantMu.Lock()
 	defer s.grantMu.Unlock()
+	now := s.now()
 	current, err := s.store.BrowserSession(ctx, session.ID)
 	if err != nil || current.State == domain.BrowserSessionStateClosed {
 		return GrantView{}, conflict("browser_session_changed", "浏览器会话已关闭，请重新附加")
@@ -748,6 +766,12 @@ func (s *Service) CreateGrant(ctx context.Context, actor, taskID, profileID stri
 		return GrantView{}, err
 	}
 	for _, holder := range holders {
+		if holder.SharedWindow != shared || holder.SessionID != session.ID {
+			return GrantView{}, conflict("browser_profile_in_use", "请先结束当前授权，再切换独占或分窗模式")
+		}
+		if holder.TaskID != taskID && shared {
+			continue
+		}
 		if holder.TaskID == taskID {
 			// Re-selecting the same Profile reuses the lease row and fence; only
 			// capabilities/TTL are refreshed. No revoke/rebuild churn.
@@ -758,6 +782,13 @@ func (s *Service) CreateGrant(ctx context.Context, actor, taskID, profileID stri
 			expiresAt := time.Time{}
 			if ttl > 0 {
 				expiresAt = now.Add(ttl)
+			}
+			if shared {
+				if hostSession.ID != session.HostSessionID {
+					return GrantView{}, conflict("browser_session_changed", "浏览器会话已切换")
+				}
+				holder.Capabilities, holder.ExpiresAt = caps, expiresAt
+				return s.acquireWindow(ctx, actor, hostSession, holder, true)
 			}
 			// Fence identity is the lease ID; the refreshed expiry is not part
 			// of it, so a later operation hold cannot make concurrent requests
@@ -806,6 +837,13 @@ func (s *Service) CreateGrant(ctx context.Context, actor, taskID, profileID stri
 		ID: domain.NewID("browser_grant"), TaskID: taskID, ProfileID: profile.ID,
 		SessionID: session.ID, Capabilities: caps, ExpiresAt: grantExpiry,
 		CreatedAt: now, UpdatedAt: now,
+	}
+	if shared {
+		if hostSession.ID != session.HostSessionID {
+			return GrantView{}, conflict("browser_session_changed", "浏览器会话已切换")
+		}
+		grant.SharedWindow = true
+		return s.acquireWindow(ctx, actor, hostSession, grant, false)
 	}
 	if err := s.host.SetFence(ctx, profile.ID, session.HostSessionID, hostSession.Fence, s.fenceToken(grant)); err != nil {
 		return GrantView{}, s.fenceError(ctx, err)
@@ -925,6 +963,9 @@ func (s *Service) TransferProfileControl(ctx context.Context, actor, profileID, 
 	if err != nil {
 		return GrantView{}, err
 	}
+	if len(active) > 0 && active[0].SharedWindow {
+		return GrantView{}, conflict("browser_profile_in_use", "请先结束所有分窗共享，再转交独占控制")
+	}
 	if len(active) > 0 && active[0].TaskID == targetTaskID {
 		return s.grantView(ctx, active[0]), nil
 	}
@@ -1041,6 +1082,9 @@ func (s *Service) RevokeGrant(ctx context.Context, actor, id string) (GrantView,
 	if err != nil {
 		return GrantView{}, err
 	}
+	if grant.RevokedAt.IsZero() && grant.SharedWindow {
+		return s.releaseWindow(ctx, actor, grant)
+	}
 	if grant.RevokedAt.IsZero() {
 		// Releasing the lease only revokes AHA's control. Install a released
 		// fence first so an in-flight old operation cannot mutate a page after
@@ -1058,7 +1102,7 @@ func (s *Service) RevokeGrant(ctx context.Context, actor, id string) (GrantView,
 			switch {
 			case hostErr == nil:
 				hostFence = hostSession.Fence
-				if strings.HasPrefix(hostFence, "browser_login_") {
+				if hostFence == "shared" || strings.HasPrefix(hostFence, "browser_login_") {
 					// The expired Task lease no longer owns this session. Revoke
 					// its database row without replacing the Owner's login fence.
 					break
@@ -1096,7 +1140,7 @@ func (s *Service) RevokeGrant(ctx context.Context, actor, id string) (GrantView,
 			// release so a later holder cannot address an earlier Task's files by
 			// guessing an id. Best-effort: the host also expires/removes them on
 			// session close, and a failure here must not resurrect the lease.
-			if sessionErr == nil && s.host != nil && !strings.HasPrefix(hostFence, "browser_login_") {
+			if sessionErr == nil && s.host != nil && hostFence != "shared" && !strings.HasPrefix(hostFence, "browser_login_") {
 				_ = s.host.ClearDownloads(context.WithoutCancel(ctx), grant.ProfileID, session.HostSessionID)
 			}
 		}
@@ -1123,7 +1167,8 @@ func (s *Service) TaskBrowserState(ctx context.Context, taskID string) (TaskBrow
 	if err != nil {
 		return TaskBrowserView{}, err
 	}
-	view := TaskBrowserView{
+	_, supportsWindows := s.host.(windowHost)
+	view := TaskBrowserView{SupportsWindows: supportsWindows,
 		TaskID: taskID, Profiles: profiles, Grants: grants, Tabs: []domain.BrowserTab{},
 		HostAvailable: s.host != nil, Host: s.hostView(ctx),
 	}
@@ -1137,8 +1182,8 @@ func (s *Service) TaskBrowserState(ctx context.Context, taskID string) (TaskBrow
 		if view.Session == nil {
 			session := *grant.Session
 			view.Session = &session
-			// Sync every visible page under the exclusive lease so an
-			// Owner-opened tab appears without a separate bind step.
+			// The host lists only the selected grant's scope. A shared
+			// window must never fall back to the unscoped session.
 			tabs, err := s.syncSessionTabs(ctx, grant.BrowserTaskGrant)
 			if err != nil {
 				view.TabsError = "读取浏览器标签页失败，正在重试"
@@ -1184,6 +1229,15 @@ func (s *Service) authorize(ctx context.Context, grantID, capability, tabID stri
 	case domain.BrowserGrantStatusExpired:
 		return domain.BrowserTaskGrant{}, nil, forbidden("browser_grant_expired", "浏览器授权已过期")
 	}
+	if grant.SharedWindow {
+		task, err := s.store.Task(ctx, grant.TaskID)
+		if err != nil || task.Status.Terminal() {
+			return domain.BrowserTaskGrant{}, nil, forbidden("browser_grant_revoked", "任务已结束")
+		}
+		if capability == domain.BrowserCapabilityCookies {
+			return domain.BrowserTaskGrant{}, nil, forbidden("browser_capability_denied", "分窗共享不支持 Cookie 管理")
+		}
+	}
 	if !grant.Has(capability) {
 		return domain.BrowserTaskGrant{}, nil, forbidden("browser_capability_denied",
 			"当前授权不包含能力：%s", capability)
@@ -1206,14 +1260,16 @@ func (s *Service) authorize(ctx context.Context, grantID, capability, tabID stri
 	if err != nil || active.ID != grant.SessionID {
 		return domain.BrowserTaskGrant{}, nil, conflict("browser_session_changed", "Profile 已切换到新的会话，请重新授权")
 	}
-	// The Task must still be the Profile's single exclusive holder. A legacy
-	// duplicate or a transferred lease fails closed here even if this grant row
-	// itself was not revoked yet.
+	// Shared leases coexist only within the same live session.
 	holders, err := s.store.BrowserTaskGrantsForProfileActive(ctx, grant.ProfileID, s.now())
 	if err != nil {
 		return domain.BrowserTaskGrant{}, nil, err
 	}
 	holdsLease := len(holders) == 1 && holders[0].ID == grant.ID
+	if grant.SharedWindow {
+		holdsLease = slices.ContainsFunc(holders, func(g domain.BrowserTaskGrant) bool { return g.ID == grant.ID }) &&
+			!slices.ContainsFunc(holders, func(g domain.BrowserTaskGrant) bool { return !g.SharedWindow || g.SessionID != grant.SessionID })
+	}
 	if !holdsLease {
 		return domain.BrowserTaskGrant{}, nil, conflict("browser_profile_in_use",
 			"该浏览器正由其他 Task 使用")
@@ -1232,9 +1288,9 @@ func (s *Service) authorize(ctx context.Context, grantID, capability, tabID stri
 	if err != nil {
 		return domain.BrowserTaskGrant{}, nil, err
 	}
-	if tab.SessionID != grant.SessionID {
+	if tab.SessionID != grant.SessionID || (grant.SharedWindow && (tab.GrantID != grant.ID || tab.TaskID != grant.TaskID)) {
 		return domain.BrowserTaskGrant{}, nil, forbidden("browser_tab_forbidden",
-			"该标签页不属于当前独占的浏览器会话")
+			"该标签页不属于当前浏览器授权")
 	}
 	return grant, &tab, nil
 }
@@ -1271,6 +1327,14 @@ func (s *Service) sessionForGrant(ctx context.Context, grant domain.BrowserTaskG
 	session, err := s.store.BrowserSession(ctx, grant.SessionID)
 	if err != nil {
 		return domain.BrowserSession{}, conflict("browser_session_changed", "授权对应的会话已不存在")
+	}
+	if grant.SharedWindow {
+		// Only change this request-local copy. All host calls (including
+		// reads and streams) must identify the same grant-bound window.
+		if session.HostSessionID == "" {
+			return domain.BrowserSession{}, conflict("browser_session_changed", "宿主会话已关闭")
+		}
+		session.HostSessionID += "#" + grant.ID
 	}
 	return session, nil
 }
@@ -1464,6 +1528,14 @@ func (s *Service) AgentBrowserState(ctx context.Context, taskID string) (TaskBro
 			grant.Session.State == domain.BrowserSessionStateClosed {
 			continue
 		}
+		if grant.SharedWindow {
+			grant.Tabs = nil
+			for _, tab := range view.Tabs {
+				if tab.GrantID == grant.ID && tab.TaskID == taskID {
+					grant.Tabs = append(grant.Tabs, tab)
+				}
+			}
+		}
 		grants = append(grants, grant)
 		allowedProfiles[grant.ProfileID] = true
 		allowedGrants[grant.ID] = true
@@ -1471,6 +1543,8 @@ func (s *Service) AgentBrowserState(ctx context.Context, taskID string) (TaskBro
 	profiles := make([]ProfileView, 0, len(view.Profiles))
 	for _, profile := range view.Profiles {
 		if allowedProfiles[profile.ID] {
+			profile.SharedWindows = 0
+			profile.LeaseTaskID, profile.LeaseTaskTitle = "", ""
 			profiles = append(profiles, profile)
 		}
 	}
@@ -1497,11 +1571,8 @@ func isWebPageURL(raw string) bool {
 	return parsed.Scheme == "http" || parsed.Scheme == "https"
 }
 
-// syncSessionTabs reconciles the Profile's visible browser pages into
-// browser_tabs under the current exclusive lease. A newly discovered page is an
-// Owner-opened page (origin=owner); an AHA-opened page already has its row. The
-// Task/grant assignment follows the lease, which is why transfer does not need
-// to rewrite every tab explicitly.
+// Only exclusive leases can discover owner pages or inherit transferred
+// tabs. Window leases reconcile their own target set, including popups.
 func (s *Service) syncSessionTabs(ctx context.Context, grant domain.BrowserTaskGrant) ([]domain.BrowserTab, error) {
 	if s.host == nil {
 		return nil, newError(http.StatusServiceUnavailable, "browser_host_unavailable", "浏览器宿主未启动")
@@ -1514,7 +1585,12 @@ func (s *Service) syncSessionTabs(ctx context.Context, grant domain.BrowserTaskG
 	if err != nil {
 		return nil, sanitizeHostError(err)
 	}
-	existing, err := s.store.BrowserTabsForSession(ctx, grant.SessionID)
+	var existing []domain.BrowserTab
+	if grant.SharedWindow {
+		existing, err = s.store.BrowserTabsForGrant(ctx, grant.ID)
+	} else {
+		existing, err = s.store.BrowserTabsForSession(ctx, grant.SessionID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1538,6 +1614,9 @@ func (s *Service) syncSessionTabs(ctx context.Context, grant domain.BrowserTaskG
 				Origin: domain.BrowserTabOriginOwner,
 			}
 		}
+		if grant.SharedWindow {
+			tab.Origin = domain.BrowserTabOriginAgent
+		}
 		tab.SessionID = grant.SessionID
 		tab.GrantID = grant.ID
 		tab.TaskID = grant.TaskID
@@ -1556,15 +1635,17 @@ func (s *Service) syncSessionTabs(ctx context.Context, grant domain.BrowserTaskG
 	}
 	for _, tab := range existing {
 		if tab.HostTabID != "" && !seen[tab.HostTabID] {
-			_ = s.store.DeleteBrowserTab(ctx, tab.ID)
+			if err := s.store.DeleteMissingBrowserTab(ctx, tab, grant.ID, s.now()); err != nil {
+				return nil, err
+			}
 		}
 	}
 	s.touchSession(ctx, session)
 	return result, nil
 }
 
-// SyncTabs returns every http(s) tab currently open in the exclusively
-// controlled Profile, including pages the Owner opened manually.
+// SyncTabs lists only this window's pages for a shared grant. Exclusive
+// grants also include the pages the Owner opened manually.
 func (s *Service) SyncTabs(ctx context.Context, grantID string) ([]domain.BrowserTab, error) {
 	grant, _, err := s.authorize(ctx, grantID, domain.BrowserCapabilitySnapshot, "")
 	if err != nil {
@@ -1638,6 +1719,9 @@ func (s *Service) Bookmarks(ctx context.Context, actor, grantID string) ([]HostB
 	session, err := s.sessionForGrant(ctx, grant)
 	if err != nil {
 		return nil, err
+	}
+	if grant.SharedWindow {
+		return nil, forbidden("browser_capability_denied", "分窗共享不读取整个 Profile 的收藏夹")
 	}
 	bookmarks, err := s.host.Bookmarks(ctx, grant.ProfileID, session.HostSessionID)
 	if err != nil {

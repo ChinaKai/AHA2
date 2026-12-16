@@ -9,8 +9,8 @@
 | --- | --- |
 | Profile | `browser_profiles`；只存逻辑 ID、名称、`browser_kind`（edge/chrome/chromium）、`host_id`、状态、`last_used_at`。真实用户数据目录由 host 解析，AHA 不保存、不返回。 |
 | Session | `browser_sessions`；属于 profile，不归 Task。`starting/ready/auth_required/busy/closed/error`。 |
-| Task 独占控制 | `browser_task_grants`；一个 Profile 同时只有一个 active lease，带 `task_id/profile_id/session_id/capabilities/expires_at/revoked_at`。 |
-| Tab | `browser_tabs`；属于 session，记录当前持有者和 `host_tab_id` 用于枚举/画面/审计；操作只校验独占 lease 与会话，不再逐 tab 校验 grant。 |
+| Task 授权 | `browser_task_grants` 的 `shared_window` 在 v203 默认为 0。一个 Profile 可由一个任务独占，也可分给多个显式授权的任务各自使用独立窗口。 |
+| Tab | `browser_tabs`；属于 session，记录当前持有者和 `host_tab_id` 用于枚举/画面/审计；分窗时额外校验 Task 和授权归属。 |
 | Host | 独立 Node 进程 `browser-host/host.mjs`，Playwright persistent context + 用户选择的宿主浏览器；仅 loopback + Bearer token。AHA 启动时自动发现并拉起，随机端口 + 每次启动重新生成的短期 token；崩溃自动重启，AHA 停止时先请求 host 关闭会话再清理子进程。 |
 
 同一 profile 单实例有三层约束：
@@ -19,7 +19,7 @@
    匹配才允许删除；host 内按 profile 串行化 acquire/release；stale 锁的回收通过
    `.reclaim` 文件仲裁，只有回收者能删除，避免两个 host 进程互相删掉活锁；profile
    root 另有单实例锁，第二个 host 直接拒绝启动；
-2. host 内存注册表（重复打开直接复用同一窗口）；
+2. host 内存注册表（复用同一个持久上下文）；
 3. SQLite 部分唯一索引 `browser_sessions(profile_id) WHERE state <> 'closed'`。
 
 数据库不是唯一依据：host 窗口被 owner 关闭后，AHA 在下次状态读取/操作前通过
@@ -36,7 +36,18 @@
 - `POST /api/v1/browser-sessions/{id}/close`
 - `GET /api/v1/browser/host`：host 健康状态
 
-Profile 独占控制（profile_exclusive）：
+### Owner 选择分窗共享
+
+在每个要使用此 Profile 的任务中，打开「共享目标」里的内置浏览器，选好 Profile，勾选「分窗共享」并开启。每个任务都要单独授权。未勾选时仍是独占，旧调用和旧授权保持原样。已有独占授权时先释放，再为各任务开分窗。分窗全部结束后才能切回独占或转交控制。
+
+分窗使用同一宿主、同一持久浏览器上下文和一份用户数据目录。**各窗口共用网站登录状态。** 退出账号、切换账号、修改站点数据可能影响所有窗口。AHA 按窗口限制能列出和操作的页面，网站自身的跨窗口通信、服务端账号权限和桌面上的人工操作仍受浏览器和网站控制。需要账号隔离时请用不同的 Profile。请在独占登录流程中先完成登录。
+
+- Owner 向 `POST /api/v1/tasks/{id}/browser-grants` 或别名 `/browser-sessions` 传 `shared_window: true`。未传或为 `false` 沿用独占。Task 仍只能持有一个 Profile。模式冲突返回 `browser_profile_in_use`。仅在服务返回 `supports_windows` 时显示勾选项。Owner 的 Profile 视图提供 `shared_windows` 计数，Agent 看不到其他持有者。
+- 需要支持创建独立窗口、读取窗口及目标 ID 的 Chromium 系浏览器，以及配套新宿主。完整 Edge 的 Linux 新无头模式可用，传统 headless shell、缺失相关能力的浏览器或旧宿主不能保证分窗。无法验证时返回 `browser_window_unsupported`，不会改发独占授权或退化为普通标签。要在桌面看见这些窗口还需要宿主具备图形会话。
+- 分窗初始页由 AHA 在宿主内提供。只有宿主为此授权创建的页面，以及能核对来源且仍在本窗口的弹出页可被操作。Owner 页面、无来源的原生新标签、移出窗口的标签和另起窗口的弹出页不会自动分给任务。标签列表、当前页、快照、画面、操作、文件收发只面向该授权。分窗不开放全局收藏夹或 Cookie 导入导出。
+- 释放会关闭这个任务仍可核实归属的页面并清理其下载，保留其他窗口。最后一个受管页面关闭、到期、任务完成、失败或取消后停止授权。服务在状态刷新及后台每 15 秒核对宿主记录。断线时操作失败，待宿主可达后再核对。控制面重启可复用仍匹配的宿主会话和授权。宿主会话消失或换代时旧授权失效，须由 Owner 重新授权，不接管浏览器恢复出的页面。Owner 从资源页关闭整个会话会结束该 Profile 的所有窗口。
+
+### 默认独占模式
 
 - `POST/GET /api/v1/tasks/{id}/browser-grants`（别名 `/browser-sessions`）。一个
   Profile 同时只允许一个 active lease，一个 Task 也同时只持有一个 Profile lease。
@@ -45,7 +56,7 @@ Profile 独占控制（profile_exclusive）：
   返回 409 `browser_task_profile_limit`，旧 lease 保留，必须先显式释放；其他 Task
   的未过期 lease 返回 409 `browser_profile_in_use`，不会静默抢占。schema v151 把唯一索引从
   `(task_id,profile_id)` 改为 `browser_task_grants(profile_id) WHERE revoked_at=''`，
-  迁移会按 Profile 保留最新 lease 并撤销其余旧记录。
+  v203 把此索引限定为独占授权，增加分窗任务唯一索引与混用保护。
 - `DELETE /api/v1/browser-grants/{id}`：释放控制。只撤销 lease，不关闭可见页面；
   其他 Task 之后可以获取。释放前必须先安装 released fence；host 不可达/超时时
   返回原错误码且 lease 保持 active，避免在 host 仍可能执行旧操作时虚报释放成功。
@@ -80,7 +91,9 @@ Playwright 前返回 409 `browser_lease_hold_failed`；恢复 SQL 失败会记�
 `browser_fence_stale`，release/transfer 通过写槽等待且不会被无限阻塞。读操作仍
 每步重新鉴权。
 
-标签页操作（Owner 与当前独占 Task 共用同一服务层；不再有 per-tab grant 归属）：
+### 标签页操作
+
+Owner 与 Agent 经过同一服务层。分窗时须同时匹配会话、任务和授权。
 
 - `POST /api/v1/browser-grants/{id}/tabs`：打开新 tab
 - `POST /api/v1/browser-grants/{id}/tabs/current`：返回当前活动页（并同步 tab 列表）
@@ -91,7 +104,7 @@ Playwright 前返回 409 `browser_lease_hold_failed`；恢复 SQL 失败会记�
   页面不变时自动降帧）。帧不落盘、不写审计正文，关闭面板即停止拉取。响应头
   `X-AHA2-Viewport-Width/Height` 给出与这张图同一时刻的 CSS 页面 viewport。
 - `POST /api/v1/browser-grants/{id}/tabs/{tab}/actions`：Owner Web 页面输入。
-  与会话/CSRF 登录态绑定，复用同一 grant、`interact` 能力、profile 独占 lease、
+  与会话/CSRF 登录态绑定，复用同一 grant、`interact` 能力、对应模式的授权、
   fence、host `inputSlot` 串行和审计通道；动作集比 Agent 多
   `context_click`（右键）、`text`（在当前焦点连续输入，不重新点击）和 `drag`。
 - `DELETE /api/v1/browser-grants/{id}/tabs/{tab}`：关闭任意 tab（包括 Owner 手动
@@ -102,7 +115,7 @@ Playwright 前返回 409 `browser_lease_hold_failed`；恢复 SQL 失败会记�
 `GET /api/v1/browser-grants/{id}/tabs` 和 Task 视图会调用 host
 `GET /v1/profiles/{id}/tabs?session_id=`，完整枚举窗口当前的 http(s) 页面
 （不再截断到固定条数，页面元数据有界并发读取），再同步进
-`browser_tabs`：新发现的页面标记 `origin=owner`，已有 AHA 页面保留 `agent`。
+`browser_tabs`：独占时新发现的页面标记 `origin=owner`，分窗内核实归属的页面标记 `agent`，已有 AHA 页面保留 `agent`。
 `devtools://`、`edge://`、`chrome://`、`about:` 会被过滤。宿主每次读取标签列表时
 也会检查浏览器上下文，内部页面导航到 http(s) 后即可显示。标签列表读取失败时，
 面板保留同一授权下已显示的标签，等下次同步确认页面是否存在。
@@ -114,7 +127,7 @@ schema v150 的 `browser_tabs(session_id, host_tab_id) WHERE host_tab_id <> ''`
 唯一索引保留，迁移会去重旧行；它只防止同一 host 页面出现重复记录，不阻止当前
 独占 Task 操作 Owner 手动打开的页面。
 
-host 收藏夹读取 `<profile>/Default/Bookmarks`，只解析
+独占模式下 host 收藏夹读取 `<profile>/Default/Bookmarks`，只解析
 `bookmark_bar/other/synced` 下的 title/url/folder，最多 500 条、深度 8；文件不存在
 时返回空列表。读取前用 lstat/realpath 校验 profile 根、Default 目录和 Bookmarks
 本体：symlink、junction/reparse point、目录链接或 `..` 越界一律失败关闭，不返回
@@ -189,7 +202,7 @@ profile 路径、CDP 或密码管理器。
 
 - Web 路由 `POST /api/v1/browser-grants/{id}/tabs/{tab}/actions` 使用 Session +
   CSRF 认证，不接受 Agent Bearer capability。服务层调用 `ActOwner`：
-  - 先按 `interact` 能力、grant 状态、session 状态、profile 独占 lease 和
+  - 先按 `interact` 能力、grant 状态、session 状态、对应模式的授权 和
     tab 归属逐项鉴权；与 Agent 的 `Act` 完全同一条 `authorize` 路径；
   - 通过 `withOperationHold` 临时续期 lease，再调用 host
     `POST /v1/profiles/{profile}/tabs/{tab}/actions`，带

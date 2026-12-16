@@ -96,6 +96,8 @@ func (item BrowserSession) Active() bool {
 // BrowserTaskGrant gives one Task time-bounded use of a profile's session.
 // Every operation validates the grant, its session and the target tab.
 type BrowserTaskGrant struct {
+	// SharedWindow is opt-in. Missing fields and pre-v203 rows stay exclusive.
+	SharedWindow          bool      `json:"shared_window,omitempty"`
 	ID                    string    `json:"id"`
 	TaskID                string    `json:"task_id"`
 	ProfileID             string    `json:"profile_id"`
@@ -150,8 +152,7 @@ const (
 )
 
 // BrowserTab records the visible tab's current lease holder and host identity.
-// Tab authorization is by exclusive Profile lease and session, not by tab
-// ownership.
+// A shared window additionally requires exact grant and task ownership.
 type BrowserTab struct {
 	ID        string `json:"id"`
 	SessionID string `json:"session_id"`

@@ -686,6 +686,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		}()
 	}
 	browserService := browser.NewService(database, browserHost, browserHostID)
+	go browserService.WatchTaskWindows(ctx)
 	if err := appService.ResumePending(ctx); err != nil {
 		return fmt.Errorf("resume pending agent inbox: %w", err)
 	}
