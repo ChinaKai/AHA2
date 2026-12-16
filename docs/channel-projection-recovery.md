@@ -35,16 +35,59 @@ task-1145 在 `73272dc01c94eb3a9dee417087d155220108e6ec` 复现了两种漏发�
 - 每个允许的事件多写、读、删一条标记。匹配目标时多一次校验。较早标记会阻挡同会话后项，多目标同一事务失败会一同等待。持续故障可能积压，现有出站统计不含待投影表。
 - bu2 合成 `agent_progress`，同一写入循环每轮 300 条、三轮取每条平均耗时的中位数。无目标时基线 194 µs，候选 429 µs。一个宿主私聊目标时从 419 µs 增至 847 µs。核对总出站行数分别为 0 和 900。包括 Web 事件和渠道投影，两边都是热库，测试钩子关闭了 fsync。只可比较此夹具的本地开销。
 - 标记事务本身失败会回滚该次写入，沿用原调用方恢复策略。仅 v202 补写、普通更新提交 Web 事件之前、Claude 多步结果已有局部写入但未发布等阶段没有新渠道标记。无标记不猜测投递目标。显式发送和普通订阅之间不另设全局顺序。未测真实插件、提供方、生产写锁或客户端可见性。
-- 回退可撤销本分支提交，保留 v204 表和版本行。旧版不消费标记。回到新版时仍按原订阅校验。回退期间旧版产生的事件不补发。不要只删版本行或把标记手工复制到队列。
+- 回退本次通知修复时保留 main 的 v203 和已有的 v204 表、版本行。旧版不消费标记。回到新版时仍按原订阅校验。回退期间旧版产生的事件不补发。不要只删版本行或把标记手工复制到队列。
 
-## 迁移联验
+## 合入正式 v203 后的联验
 
-沿用 v202 的独立基线，通知迁移只查 `version=204`，未占用 203。只读提取 1142 的 `6393f48d99fc61e578b0249872116c643555df2e`，该提交的 `migrateBrowserWindows` 独立判断 `version=203`。临时 overlay 分别编译基线、1142、本分支和二者合用四个 Store 版本，无需启动浏览器。
+2026-12-16 在任务分支做普通合并。合并提交 `42ea0e7aa6d804e64881d93c87623cf6b1f0e6fc` 的第一父提交为原候选 `5e0b374418d2b8bddcd427b9d9baef75a0f26011`，第二父提交为固定 main `ecc9f7221f2722ad1c39b212a6bada4cf6b49ff4`。原四个提交保留。
 
-- 从基线建四份临时库。v202 直接升两项、先 203 再 204、先 204 再补 203 均通过，再开一次仍有各一条版本记录。检查 `shared_window`、两个浏览器唯一索引和两个触发器、通知表与 `idx_pending_channel_task`。既有独占授权、两个共享窗口行、历史事件和合成待投影行均保留，外键检查为空。第四份单独验证 202 → 204 → 旧程序打开 → 204 重开。
-- 组合代码直接跑 `TestPetWorkbenchIndexesMigration` 首次退出 1。该用例模拟退到 v189，1142 的 203 行仍在，最高版本为 203。隔离夹具加入 1142 自测中的 v203 回退 SQL，同时撤销 204，原断言和两个组合门禁通过。最后合入方需按届时 main 的夹具同时处理两项，复跑联验。这里的独立夹具只增加 204 的清理。
+- `migrations.go` 先调用 `migrateBrowserWindows`，再调用 `migrateChannelProjections`。两者各查自己的版本行。即使最高版本已经是 204，缺少 203 时仍会增加分窗列。保留 main 对 v151 旧去重逻辑的保护。
+- `TestPetWorkbenchIndexesMigration` 在 main 的 `4d9a50f6` 基础上再删除待投影表及其索引。夹具同时撤销两个浏览器触发器、分窗索引和分窗列，恢复原独占索引，删除 190 至 204 的版本行。原有最高版本必须等于 189 的检查和查询计划断言均保留。
 
-## 复核命令
+### 可直接重跑的组合测试
+
+`034e269a` 增加 `internal/store/channel_browser_migration_test.go`。表中三个起点均在独立临时库按缺少的结构和版本行还原。测试用本分支的实际 `Open` 升级和重开，无需 overlay。没有启动浏览器或渠道插件。
+
+| 起点 | 升级前额外保留的数据 | 应执行的迁移 |
+| --- | --- | --- |
+| v202 | 独占授权、未标记的历史事件 | 203、204 |
+| 只有 v203 | 再保留同一 Profile 的两个分窗授权 | 204 |
+| 只有 v204 | 再保留一条待投影通知及后来新增的另一个私聊订阅 | 203 |
+
+首次升级后补齐样本，每组都有一条独占授权、两条分窗授权、一条有效标记和两个私聊订阅。核对原 Task、授权能力、版本行、列、索引、触发器和外键，重开时源表和队列仍为空。重复消费原标记两次，中间关闭再打开数据库。最终只有一条源、一条出站行，按原实例领取并核对原私聊地址和 Task。未标记的历史没有补发。
+
+### 旧代码回退实测
+
+另用三个真实历史版本的 Store 读写合成库。每轮执行 `go test -p 8 -parallel 8 -count=1 -v -overlay "$S/$v.json" -run '^TestTask1145Cross$' ./internal/store`，共 12 次，退出码均为 0。历史版按固定提交还原 `internal/store` 和 `internal/domain` 的差异文件。合并版只通过 overlay 添加临时测试入口，未替换生产代码。每次开库后关闭连接，再只读核对行值、索引与触发器定义、外键及完整性。
+
+1. 用 `73272dc0` 建三份 v202 库。第一份直接升级。第二份先用 `ecc9f722` 加分窗、写两个窗口授权，第三份先用 `5e0b3744` 写真实可消费的通知标记。第二、三份分别用 `73272dc0` 回退重开。
+2. 三份库都由合并版补齐缺项，写入缺少的样本，重复开库。再分别用 `ecc9f722`、`5e0b3744`、`73272dc0` 依次打开，模拟回退通知、回退分窗和同时回退。独占授权、分窗授权、待投影行及历史事件保持原值。主动消费标记前，源和队列均为 0。
+3. 回到合并版消费标记，模拟接收端按原实例、会话、地址、Task 和状态核对后 ACK。再打开并消费同一 ID，三份库各自累计一条已确认出站记录，尝试一次，再次领取为 0。
+
+回退实测只覆盖 Store 打开和数据保留。缺少 v203 的旧程序不理解分窗授权，未用旧程序接管活跃分窗。未接触真实 Profile、渠道或线上库。
+
+### 合并版命令
+
+bu2，Go 1.27.4，CPU 0–7，`GOMAXPROCS=8`，`TMPDIR` 与 `GOTMPDIR` 同为 `/srv/build/users/kaikai/tmp-for-build/task-1145-merge.zsJvRX49`。四项 Store 门禁和架构 3 项通过。五包定向 102 项用时 94 秒，竞态 36 项用时 322 秒。新增组合测试单独跑普通版和竞态版，三个子用例都通过。下列五包命令在新增测试后重跑也会包含它。全仓 vet 用时 3 秒。以下检查均退出 0。
+
+```sh
+go test -p 8 -parallel 8 -count=1 -v -run '^Test(PetWorkbenchIndexesMigration|BrowserWindowMigrationPreservesExclusiveRowsAndSharedSiblings|DatabaseCatalogCoversSchemaOnce|ChannelProjectionMigration)$' ./internal/store
+go test -p 8 -parallel 8 -count=1 -v ./internal/architecture
+go test -p 8 -parallel 8 -count=1 -v -run '^Test(ChannelProjection.*|OrdinaryTurnReply.*|PendingTurnReply.*|ChannelSemanticEvent.*|NoReplyAfterChannelCloseout|ClaudeResultHistoryAndInbox|ClaudeCompletion.*|MultiAgent.*|PetRound.*|InterruptRound.*|TaskCompletionAndReopen.*|MessagesQueueWhileAgentIsBusy|RecoverInterrupted.*|FinalizeTurnReply.*|DatabaseCatalogCoversSchemaOnce|PetWorkbenchIndexesMigration|Channel(Delivery.*|RouteCard.*|Subscription.*|Topic.*|RoundRecovery.*|StatusOutcome)|AgentChannelReply.*|MediaDeliveriesAreOrderedScopedAndDurable|FeishuGroupHostBotDialogue.*|InboundOwnerAndGroupScopes.*|UnboundFeishuTopicMention.*|MultiGroupBind.*|BrowserWindow.*|BrowserSharedWindows.*|BrowserProfileExclusiveMigrationDeduplicatesGrants|BrowserGrant.*|UpsertBrowserTabReassignsLeaseAndKeepsID|ExclusiveTaskControlsOwnerOpenedTabs.*|AgentBrowserAPIControlsItsOwnGrantAndFailsClosed)$' ./internal/app ./internal/store ./internal/channel ./internal/browser ./internal/httpapi
+go test -p 8 -parallel 8 -count=1 -race -v -run '^Test(ChannelProjection.*|OrdinaryTurnReply.*|PendingTurnReply.*|ChannelSemanticEvent.*|NoReplyAfterChannelCloseout|ClaudeResultHistoryAndInbox|PetRound(StatusWriteRecovery|NotificationRollback|IngressAtRestart)|TaskCompletionAndReopen.*|Channel(DeliveryRetry.*|RouteCard.*|Subscription.*|Topic.*|RoundRecovery.*)|AgentChannelReply.*|MediaDeliveriesAreOrderedScopedAndDurable|InboundOwnerAndGroupScopes.*|UnboundFeishuTopicMention.*|BrowserWindow.*|BrowserSharedWindows.*|PetWorkbenchIndexesMigration|DatabaseCatalogCoversSchemaOnce)$' ./internal/app ./internal/store ./internal/channel ./internal/browser ./internal/httpapi
+go vet -p 8 ./...
+go test -p 8 -parallel 8 -count=1 -v -run '^TestChannelProjectionBrowserMigration$' ./internal/store
+go test -p 8 -parallel 8 -count=1 -race -v -run '^TestChannelProjectionBrowserMigration$' ./internal/store
+git diff --check
+git diff --cached --check
+git diff --check ecc9f7221f2722ad1c39b212a6bada4cf6b49ff4 HEAD
+```
+
+## 合并前的临时预验
+
+以下是 `5e0b3744` 时的历史记录。当时用临时 overlay 组合 1142 的早期提交 `6393f48d99fc61e578b0249872116c643555df2e` 和通知迁移，三种升级顺序及通知单独回退通过。原 `TestPetWorkbenchIndexesMigration` 留下 203 行，最高版本断言实测为 203，退出 1。临时补入 v203 回退 SQL 后退出 0。上面的合并版已使用正式夹具，直接运行通过。
+
+### 合并前复核命令
 
 Go 1.27.4，Linux/amd64，CPU 0–7，`GOMAXPROCS=8`。`TMPDIR` 和 `GOTMPDIR` 同为 `/srv/build/users/kaikai/tmp-for-build/task-1145.mDOVVARN`。`$S` 是本任务的 scratch。一次性 overlay 仅用于对照，已纳入仓库的测试可直接重跑。
 
