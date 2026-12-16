@@ -17,7 +17,7 @@ import (
 // These tests fix how an ordinary owner message is handed from one Main Turn
 // to the next: who may start a Turn, which Turn owns each inbox row, and
 // which Round may change the Task. docs/architecture-task-scheduling.md
-// lists the owners and the four deviations pinned below as "known gap".
+// lists the owners and the three deviations pinned below as "known gap".
 
 // handoffGate stops one production goroutine at a named point until the test
 // lets it continue.
@@ -425,77 +425,298 @@ func TestSchedulingHandoffKnownGapAgentStatus(t *testing.T) {
 		`inbox "second input"=processed round1 turn2`)
 }
 
-// The owner stops a Round and sends a new message before the stopped Turn
-// has stored its terminal row. Stop cancels the input queued for that Round;
-// the new message opens the next Round.
-//
-// Known gap D2. If the stopped Turn holds an unconfirmed live claim, its
-// callback returns that claim to the queue of the closed Round. The
-// scheduler cancels it and returns without looking at the new message
-// behind it, so the new message stays pending with no Turn until another
-// message or a restart schedules the Agent again. When this is fixed the
-// "live-claim" case behaves like "no-live-claim"; change the expectation and
-// the document together.
+// handoffLiveClaim makes the running first Turn claim the queued message
+// through its live inbox without confirming it.
+func (h *handoffFixture) handoffLiveClaim(t *testing.T, content string) {
+	t.Helper()
+	running, err := h.database.Turn(h.ctx, h.first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := h.database.Task(h.ctx, h.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := turnLiveInbox{service: h.service, task: task, turn: running}.Claim(h.ctx)
+	if err != nil || len(batch.IDs) != 1 || !strings.Contains(batch.Text, content) {
+		t.Fatalf("live claim=%v %v", batch.IDs, err)
+	}
+}
+
+// The owner stops a Round and sends a new message, before or after the
+// stopped Turn has stored its terminal row. Stop cancels the input queued
+// for that Round, including a live claim the stopped Turn never confirmed:
+// its callback returns that claim to the queue of the closed Round, where
+// the scheduler cancels it and goes on to the new message behind it. The new
+// message opens the next Round and runs once, with no further message and
+// no restart. (Before the scheduler read the queue again after such a
+// cancel, the "live-claim/before-settle" case left the new message pending
+// with no Turn.)
 func TestSchedulingHandoffInputAfterStop(t *testing.T) {
 	for _, liveClaim := range []bool{false, true} {
-		name := "no-live-claim"
-		if liveClaim {
-			name = "known-gap-live-claim"
+		for _, at := range []string{"before-settle", "after-settle"} {
+			name := "no-live-claim/" + at
+			if liveClaim {
+				name = "live-claim/" + at
+			}
+			t.Run(name, func(t *testing.T) {
+				h := handoffStart(t, nil, "interruptTurn", "")
+				if queued := h.submit(t, "queued input"); queued.ID != "" {
+					t.Fatalf("queued input started Turn %s", queued.ID)
+				}
+				queuedAtStop := `inbox "queued input"=cancelled round1 turn0`
+				if liveClaim {
+					h.handoffLiveClaim(t, "queued input")
+					queuedAtStop = `inbox "queued input"=claimed_in_turn round1 turn0`
+				}
+				if err := h.service.InterruptRound(h.ctx, h.first.RoundID); err != nil {
+					t.Fatal(err)
+				}
+				h.gate.wait(t, "the stopped Turn's settlement")
+				handoffWant(t, h.petDeskFixture, h.task.ID, "stop accepted, Turn not settled",
+					"task=active", "main=running",
+					`round1=interrupted pending="interrupt"`,
+					"turn1=running round1",
+					`inbox "first input"=cancelled round1 turn1`,
+					queuedAtStop)
+				nextRun := handoffNext(t, h.ex, "next reply", nil)
+				var next domain.Turn
+				if at == "before-settle" {
+					if next = h.submit(t, "after stop"); next.ID != "" {
+						t.Fatalf("new input started Turn %s beside the stopped Turn", next.ID)
+					}
+					h.gate.let()
+					handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+				} else {
+					h.gate.let()
+					handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+					handoffWant(t, h.petDeskFixture, h.task.ID, "stopped Turn settled, nothing queued",
+						"task=waiting_user", "main=interrupted",
+						`round1=interrupted pending=""`,
+						"turn1=interrupted round1",
+						`inbox "first input"=cancelled round1 turn1`,
+						`inbox "queued input"=cancelled round1 turn0`)
+					if next = h.submit(t, "after stop"); next.ID == "" {
+						t.Fatal("new input after the stop settled did not start a Turn")
+					}
+				}
+				// The stopped Turn's callback is over, and nothing else is
+				// going to look at the queue: the Turn for the new input has
+				// to exist by now.
+				if state := handoffState(t, h.petDeskFixture, h.task.ID); !strings.Contains(state, "\nturn2=") {
+					t.Fatalf("the new input has no Turn once the stopped Turn's callback ended:\n%s", state)
+				}
+				nextID := petWorkStarted(t, nextRun.started, "the Turn for the new input")
+				if next.ID != "" && next.ID != nextID {
+					t.Fatalf("executor ran %s, submit reported %s", nextID, next.ID)
+				}
+				handoffWant(t, h.petDeskFixture, h.task.ID, "new input running, stale claim not revived",
+					"task=active", "main=running",
+					`round1=interrupted pending=""`,
+					`round2=running pending=""`,
+					"turn1=interrupted round1",
+					"turn2=running round2",
+					`inbox "first input"=cancelled round1 turn1`,
+					`inbox "queued input"=cancelled round1 turn0`,
+					`inbox "after stop"=claimed round2 turn2`)
+				nextRun.finish()
+				waitForTask(t, h.database, h.task.ID, domain.TaskWaitingUser)
+				handoffCallbackDone(t, h.petDeskFixture, nextID)
+				handoffWant(t, h.petDeskFixture, h.task.ID, "final",
+					"task=waiting_user", "main=idle",
+					`round1=interrupted pending=""`,
+					`round2=completed pending=""`,
+					"turn1=interrupted round1",
+					"turn2=succeeded round2",
+					`inbox "first input"=cancelled round1 turn1`,
+					`inbox "queued input"=cancelled round1 turn0`,
+					`inbox "after stop"=processed round2 turn2`)
+				if first, queued, next := h.executions("first input"), h.executions("queued input"), h.executions("after stop"); first != 1 || queued != 0 || next != 1 {
+					t.Fatalf("executions first=%d queued=%d next=%d, want 1, 0 and 1", first, queued, next)
+				}
+			})
 		}
-		t.Run(name, func(t *testing.T) {
+	}
+}
+
+// Pending rows of two closed Rounds sit in front of a new message. The one
+// scheduler call made by that message's submit cancels both Rounds'
+// leftovers, in order, and starts the Turn for the new message. Input that a
+// closed Round already ran is not run again.
+func TestSchedulingHandoffConsecutiveClosedRounds(t *testing.T) {
+	h := handoffStart(t, nil, "", "")
+	h.firstRun.finish()
+	handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+	second := h.submit(t, "second input")
+	if second.ID == "" || second.RoundID == h.first.RoundID {
+		t.Fatalf("second input: turn=%q round=%q", second.ID, second.RoundID)
+	}
+	waitForTurn(t, h.database, second.ID, domain.TurnSucceeded)
+	handoffCallbackDone(t, h.petDeskFixture, second.ID)
+	waitForTask(t, h.database, h.task.ID, domain.TaskWaitingUser)
+	// Leftovers as a crash or a late requeue would leave them: pending again,
+	// no longer owned by a batch, in Rounds that are already closed.
+	db := petWorkRaw(t, h.petDeskFixture)
+	result, err := db.Exec(`UPDATE agent_inbox SET status='pending',batch_id='',claimed_at='',processed_at='' WHERE task_id=?`, h.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := result.RowsAffected(); rows != 2 {
+		t.Fatalf("returned %d inbox rows to pending, want 2", rows)
+	}
+	db.Close()
+	handoffWant(t, h.petDeskFixture, h.task.ID, "leftovers of two closed Rounds",
+		"task=waiting_user", "main=idle",
+		`round1=completed pending=""`,
+		`round2=completed pending=""`,
+		"turn1=succeeded round1",
+		"turn2=succeeded round2",
+		`inbox "first input"=pending round1 turn0`,
+		`inbox "second input"=pending round2 turn0`)
+	thirdRun := handoffNext(t, h.ex, "third reply", nil)
+	third := h.submit(t, "third input")
+	if third.ID == "" {
+		t.Fatal("the submit that met two closed Rounds' leftovers did not start its Turn")
+	}
+	if id := petWorkStarted(t, thirdRun.started, "third Turn"); id != third.ID {
+		t.Fatalf("executor ran %s, want %s", id, third.ID)
+	}
+	handoffWant(t, h.petDeskFixture, h.task.ID, "third Turn running",
+		"task=active", "main=running",
+		`round1=completed pending=""`,
+		`round2=completed pending=""`,
+		`round3=running pending=""`,
+		"turn1=succeeded round1",
+		"turn2=succeeded round2",
+		"turn3=running round3",
+		`inbox "first input"=cancelled round1 turn0`,
+		`inbox "second input"=cancelled round2 turn0`,
+		`inbox "third input"=claimed round3 turn3`)
+	thirdRun.finish()
+	waitForTask(t, h.database, h.task.ID, domain.TaskWaitingUser)
+	handoffCallbackDone(t, h.petDeskFixture, third.ID)
+	handoffWant(t, h.petDeskFixture, h.task.ID, "final",
+		"task=waiting_user", "main=idle",
+		`round1=completed pending=""`,
+		`round2=completed pending=""`,
+		`round3=completed pending=""`,
+		"turn1=succeeded round1",
+		"turn2=succeeded round2",
+		"turn3=succeeded round3",
+		`inbox "first input"=cancelled round1 turn0`,
+		`inbox "second input"=cancelled round2 turn0`,
+		`inbox "third input"=processed round3 turn3`)
+	if first, second, third := h.executions("first input"), h.executions("second input"), h.executions("third input"); first != 1 || second != 1 || third != 1 {
+		t.Fatalf("executions first=%d second=%d third=%d, want 1 each", first, second, third)
+	}
+}
+
+// The cancel of a closed Round's leftover fails, or reports success without
+// retiring the row. The scheduler returns the error, starts nothing and
+// leaves both rows as they were; it neither runs the stale claim nor spins.
+// Once the fault is gone, concurrent scheduler calls start exactly one Turn
+// for the new message, and further calls change nothing.
+func TestSchedulingHandoffLeftoverCancelFailure(t *testing.T) {
+	for _, fault := range []string{"abort", "ignore"} {
+		t.Run(fault, func(t *testing.T) {
 			h := handoffStart(t, nil, "interruptTurn", "")
 			if queued := h.submit(t, "queued input"); queued.ID != "" {
 				t.Fatalf("queued input started Turn %s", queued.ID)
 			}
-			queuedAtStop := `inbox "queued input"=cancelled round1 turn0`
-			if liveClaim {
-				running, err := h.database.Turn(h.ctx, h.first.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				task, err := h.database.Task(h.ctx, h.task.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				batch, err := turnLiveInbox{service: h.service, task: task, turn: running}.Claim(h.ctx)
-				if err != nil || len(batch.IDs) != 1 || !strings.Contains(batch.Text, "queued input") {
-					t.Fatalf("live claim=%v %v", batch.IDs, err)
-				}
-				queuedAtStop = `inbox "queued input"=claimed_in_turn round1 turn0`
-			}
+			h.handoffLiveClaim(t, "queued input")
 			if err := h.service.InterruptRound(h.ctx, h.first.RoundID); err != nil {
 				t.Fatal(err)
 			}
 			h.gate.wait(t, "the stopped Turn's settlement")
-			handoffWant(t, h.petDeskFixture, h.task.ID, "stop accepted, Turn not settled",
-				"task=active", "main=running",
-				`round1=interrupted pending="interrupt"`,
-				"turn1=running round1",
-				`inbox "first input"=cancelled round1 turn1`,
-				queuedAtStop)
+			// The stop has done its own cancels. From here every inbox
+			// cancel fails, or is skipped without an error.
+			db := petWorkRaw(t, h.petDeskFixture)
+			action, wantErr := "RAISE(ABORT,'injected cancel failure')", "injected cancel failure"
+			if fault == "ignore" {
+				action, wantErr = "RAISE(IGNORE)", "still pending after its cancel"
+			}
+			if _, err := db.Exec(`CREATE TRIGGER handoff_cancel_fault BEFORE UPDATE OF status ON agent_inbox
+				WHEN NEW.status='cancelled' BEGIN SELECT ` + action + `; END`); err != nil {
+				t.Fatal(err)
+			}
 			nextRun := handoffNext(t, h.ex, "next reply", nil)
 			if next := h.submit(t, "after stop"); next.ID != "" {
 				t.Fatalf("new input started Turn %s beside the stopped Turn", next.ID)
 			}
 			h.gate.let()
 			handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
-			if liveClaim {
-				// No goroutine or timer owns the new message now.
-				handoffWant(t, h.petDeskFixture, h.task.ID, "known gap D2: new input left without a Turn",
-					"task=active", "main=interrupted",
-					`round1=interrupted pending=""`,
-					`round2=running pending=""`,
-					"turn1=interrupted round1",
-					`inbox "first input"=cancelled round1 turn1`,
-					`inbox "queued input"=cancelled round1 turn0`,
-					`inbox "after stop"=pending round2 turn0`)
-				h.restart(t)
+			blocked := []string{
+				"task=active", "main=interrupted",
+				`round1=interrupted pending=""`,
+				`round2=running pending=""`,
+				"turn1=interrupted round1",
+				`inbox "first input"=cancelled round1 turn1`,
+				`inbox "queued input"=pending round1 turn0`,
+				`inbox "after stop"=pending round2 turn0`,
+			}
+			handoffWant(t, h.petDeskFixture, h.task.ID, "cancel fault during the stopped Turn's callback", blocked...)
+			for call := 1; call <= 2; call++ {
+				turn, started, err := h.service.scheduleAgent(h.ctx, h.task.ID, "main")
+				if err == nil || !strings.Contains(err.Error(), wantErr) || started || turn.ID != "" {
+					t.Fatalf("scheduler call %d under the fault: turn=%q started=%t err=%v", call, turn.ID, started, err)
+				}
+				handoffWant(t, h.petDeskFixture, h.task.ID, fmt.Sprintf("scheduler call %d under the fault", call), blocked...)
+			}
+			// The group maintenance loop reaches the scheduler through this
+			// entry and retries on its next tick when it gets an error.
+			if err := h.service.ScheduleChannelGroupInbox(h.ctx, h.task.ID); err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("group scheduling entry under the fault: %v", err)
+			}
+			handoffWant(t, h.petDeskFixture, h.task.ID, "group scheduling entry under the fault", blocked...)
+			if _, err := db.Exec(`DROP TRIGGER handoff_cancel_fault`); err != nil {
+				t.Fatal(err)
+			}
+			db.Close()
+			const schedulers = 6
+			var wait sync.WaitGroup
+			var startedCalls atomic.Int32
+			begin := make(chan struct{})
+			for i := 0; i < schedulers; i++ {
+				wait.Add(1)
+				go func() {
+					defer wait.Done()
+					<-begin
+					if i%2 == 1 {
+						if err := h.service.ScheduleChannelGroupInbox(h.ctx, h.task.ID); err != nil {
+							t.Errorf("group scheduling entry %d after the fault: %v", i, err)
+						}
+						return
+					}
+					_, started, err := h.service.scheduleAgent(h.ctx, h.task.ID, "main")
+					if err != nil {
+						t.Errorf("scheduler %d after the fault: %v", i, err)
+					}
+					if started {
+						startedCalls.Add(1)
+					}
+				}()
+			}
+			close(begin)
+			wait.Wait()
+			// Half of the calls went through the group entry, which does not
+			// report whether it started the Turn.
+			if started := startedCalls.Load(); started > 1 {
+				t.Fatalf("%d of %d concurrent scheduler calls started a Turn, want at most 1", started, schedulers)
 			}
 			nextID := petWorkStarted(t, nextRun.started, "the Turn for the new input")
+			handoffWant(t, h.petDeskFixture, h.task.ID, "new input running",
+				"task=active", "main=running",
+				`round1=interrupted pending=""`,
+				`round2=running pending=""`,
+				"turn1=interrupted round1",
+				"turn2=running round2",
+				`inbox "first input"=cancelled round1 turn1`,
+				`inbox "queued input"=cancelled round1 turn0`,
+				`inbox "after stop"=claimed round2 turn2`)
 			nextRun.finish()
 			waitForTask(t, h.database, h.task.ID, domain.TaskWaitingUser)
 			handoffCallbackDone(t, h.petDeskFixture, nextID)
-			handoffWant(t, h.petDeskFixture, h.task.ID, "final",
+			final := []string{
 				"task=waiting_user", "main=idle",
 				`round1=interrupted pending=""`,
 				`round2=completed pending=""`,
@@ -503,7 +724,13 @@ func TestSchedulingHandoffInputAfterStop(t *testing.T) {
 				"turn2=succeeded round2",
 				`inbox "first input"=cancelled round1 turn1`,
 				`inbox "queued input"=cancelled round1 turn0`,
-				`inbox "after stop"=processed round2 turn2`)
+				`inbox "after stop"=processed round2 turn2`,
+			}
+			handoffWant(t, h.petDeskFixture, h.task.ID, "final", final...)
+			if turn, started, err := h.service.scheduleAgent(h.ctx, h.task.ID, "main"); err != nil || started || turn.ID != "" {
+				t.Fatalf("scheduler call with nothing queued: turn=%q started=%t err=%v", turn.ID, started, err)
+			}
+			handoffWant(t, h.petDeskFixture, h.task.ID, "after a scheduler call with nothing queued", final...)
 			if first, queued, next := h.executions("first input"), h.executions("queued input"), h.executions("after stop"); first != 1 || queued != 0 || next != 1 {
 				t.Fatalf("executions first=%d queued=%d next=%d, want 1, 0 and 1", first, queued, next)
 			}
