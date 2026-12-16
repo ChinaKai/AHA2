@@ -590,12 +590,6 @@ const runnablePendingInboxSQL = `
 		  )
 	)`
 
-func (s *Store) hasRunnablePendingInbox(ctx context.Context, taskID string) (bool, error) {
-	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT `+runnablePendingInboxSQL, taskID, taskID, taskID).Scan(&exists)
-	return exists, err
-}
-
 // updateTaskStatus writes the status with a compare-and-set on the current
 // value. guardNoActiveTurn additionally makes the write conditional on there
 // being no queued/active Turn in the same statement, so guarded transitions
@@ -655,13 +649,26 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	count, _ := result.RowsAffected()
 	if count != 1 {
 		if guardNoActiveTurn {
-			if _, activeErr := s.ActiveTurn(ctx, id); activeErr == nil {
+			if guardNoPendingInbox {
+				// Read both refusal causes in one snapshot so a concurrent
+				// ClaimInboxAndCreateTurn turning pending inbox into a queued
+				// Turn cannot slip between two separate queries.
+				var hasActive, hasPending bool
+				if diagErr := s.db.QueryRowContext(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM turns
+						WHERE turns.task_id=? AND turns.status IN ('queued','preparing','starting','running','waiting')
+					), (`+runnablePendingInboxSQL+`)`, id, id, id, id,
+				).Scan(&hasActive, &hasPending); diagErr == nil {
+					if hasActive {
+						return ErrActiveTurn
+					}
+					if hasPending {
+						return ErrPendingInbox
+					}
+				}
+			} else if _, activeErr := s.ActiveTurn(ctx, id); activeErr == nil {
 				return ErrActiveTurn
-			}
-		}
-		if guardNoPendingInbox {
-			if hasPending, pendingErr := s.hasRunnablePendingInbox(ctx, id); pendingErr == nil && hasPending {
-				return ErrPendingInbox
 			}
 		}
 		return fmt.Errorf("task status changed concurrently")
