@@ -771,3 +771,49 @@ func TestHeadlessLoginIsOwnerOnly(t *testing.T) {
 		t.Fatalf("ended login: %d", r.StatusCode)
 	}
 }
+
+func TestBrowserWindowOwnerOptInAndAgentIsolation(t *testing.T) {
+	f := newBrowserAPIFixture(t, browsertest.New())
+	other := createHardwareAPITask(t, f.store)
+	_, payload := f.do(t, "POST", "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Local"})
+	profile := payload["profile"].(map[string]any)["id"].(string)
+	type client struct{ grant, tab string }
+	makeWindow := func(id string) client {
+		t.Helper()
+		response, result := f.do(t, "POST", "/api/v1/tasks/"+id+"/browser-sessions", map[string]any{"profile_id": profile, "shared_window": true})
+		if response.StatusCode != 201 {
+			t.Fatalf("grant: %d %#v", response.StatusCode, result)
+		}
+		grant := result["grant"].(map[string]any)
+		if grant["shared_window"] != true {
+			t.Fatal("window was not explicit")
+		}
+		g := grant["id"].(string)
+		response, result = f.agentDo(t, "POST", "/api/v1/agent/browser/grants/"+g+"/tabs", f.agentToken(t, id), map[string]any{"url": "https://local.invalid/" + id})
+		if response.StatusCode != 201 {
+			t.Fatalf("open: %d %#v", response.StatusCode, result)
+		}
+		return client{g, result["tab"].(map[string]any)["id"].(string)}
+	}
+	a, b := makeWindow(f.task.ID), makeWindow(other.ID)
+	actor := f.agentToken(t, f.task.ID)
+	resp, body := f.agentDo(t, "GET", "/api/v1/agent/browser", actor, nil)
+	data, _ := json.Marshal(body)
+	if resp.StatusCode != 200 || !bytes.Contains(data, []byte(a.tab)) || bytes.Contains(data, []byte(b.tab)) || bytes.Contains(data, []byte(other.ID)) {
+		t.Fatal("agent browser view ownership")
+	}
+	for _, scope := range []string{a.grant, b.grant} {
+		resp, _ := f.agentDo(t, "GET", "/api/v1/agent/browser/grants/"+scope+"/tabs/"+b.tab+"/snapshot", actor, nil)
+		if resp.StatusCode != 403 {
+			t.Fatalf("cross task snapshot: %d", resp.StatusCode)
+		}
+	}
+	resp, _ = f.do(t, "DELETE", "/api/v1/browser-grants/"+a.grant, nil)
+	if resp.StatusCode != 200 {
+		t.Fatal("release failed")
+	}
+	resp, _ = f.agentDo(t, "GET", "/api/v1/agent/browser/grants/"+b.grant+"/tabs/"+b.tab+"/snapshot", f.agentToken(t, other.ID), nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("sibling snapshot: %d", resp.StatusCode)
+	}
+}

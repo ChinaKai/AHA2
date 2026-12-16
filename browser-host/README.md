@@ -107,6 +107,14 @@ host 内串行化。崩溃遗留的 stale 锁通过 `.reclaim` 文件仲裁回�
 不会互相删除刚创建的活锁；profile root 另有 `.aha2-host.instance` 单实例锁，
 第二个 host 会拒绝启动。
 
+三种锁共用进程识别逻辑。Windows 通过系统 Windows PowerShell 读取本机 CIM 的进程创建时间，兼容早期 FILETIME 记录的微秒精度差。缺少创建标记或标记为 null 的旧锁还需本机 System 日志中的 Kernel-General 启动和校时记录、运行时长、锁内时间和文件写入时间互相印证。跨启动时间差不足两分钟、日志不全、查询受限或时间矛盾时保留锁。Linux 新锁匹配启动 ID 和进程启动 tick。其他平台及无法取证的旧锁在 PID 存活时保留。系统明确报告 PID 消失时可回收。子进程和锁测试只需 Node 20+，在本目录运行 `node --test lock.test.mjs lock.crossprocess.test.mjs`。
+
+## 分窗协议
+
+分窗保持一个 Profile 一个持久上下文。服务通过 `POST /v1/profiles/{id}/windows` 传入宿主会话 ID、任务 ID、授权 ID、预期 fence、到期毫秒数（0 表示持续授权）以及 `open` 或 `release`。宿主返回的 `window_grants` 和 `window_tasks` 仅供控制面核对。分窗请求内部使用 `<宿主会话 ID>#<授权 ID>` 作为 `session_id`，读请求也要提供。写请求还须携带对应的操作 fence。分窗期间拒绝无窗口范围的页面请求。内置登录状态仍为全 Profile 共用，具体范围见 [共享浏览器设计](../docs/shared-browser-poc.md)。
+
+宿主按目标 ID 和窗口 ID 验证新窗口与弹出页。Edge 关闭下载窗口时可能留下短暂的下载面板目标，因此宿主启动 Edge 时禁用该面板，下载仍由页面事件接收。可在独立环境把 `AHA2_PLAYWRIGHT_MODULE` 指向 Playwright 的 `index.mjs`，把 `AHA2_CHROMIUM_EXECUTABLE` 指向完整浏览器可执行文件，再运行 `node --test --test-name-pattern="shared windows" real-chromium.test.mjs`。测试使用临时 Profile、本地页面和无头模式，不验证桌面窗口的显示效果。
+
 AHA 侧业务请求客户端超时 60s，覆盖 host 的 30s 页面导航期限；启动就绪探针
 单独使用 5s 客户端（每次探测上下文 2s），不会把慢导航误判为宿主超时。导航
 失败会关闭刚创建的 page，不会留下 AHA 无法管理的孤立页面。
@@ -128,7 +136,7 @@ host 当前时间 + 5 分钟 + 30 秒偏差；裸 ID、NaN/Infinity、多分隔�
 | POST | `/v1/profiles/{id}/fence` | CAS 安装租约 fence（`{"session_id","expected_fence","fence"}`；切换会等待在途页面操作） |
 | GET | `/v1/profiles/{id}/session` | 当前会话状态；没有则 404 `browser_session_not_found` |
 | DELETE | `/v1/profiles/{id}/session` | 关闭窗口并释放目录锁 |
-| GET | `/v1/profiles/{id}/tabs?session_id=` | 列出窗口内当前 http/https 页面（`id/url/title/active`），供独占 Task 枚举 |
+| GET | `/v1/profiles/{id}/tabs?session_id=` | 列出窗口内当前 http/https 页面（`id/url/title/active`），按授权范围枚举 |
 | POST | `/v1/profiles/{id}/tabs` | 打开 Task 标签页（`{"session_id","url"}`） |
 | POST | `/v1/profiles/{id}/tabs/{tab}/activate` | 切换/激活标签页（`bringToFront`） |
 | POST | `/v1/profiles/{id}/tabs/{tab}/navigate` | 导航（`{"session_id","url"}`） |

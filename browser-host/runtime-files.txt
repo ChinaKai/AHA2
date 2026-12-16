@@ -2,6 +2,7 @@ host.mjs
 browsers.mjs
 server.mjs
 tabs.mjs
+windows.mjs
 interact.mjs
 downloads.mjs
 cookies.mjs

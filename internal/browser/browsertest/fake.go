@@ -15,6 +15,8 @@ import (
 )
 
 type session struct {
+	windows   map[string]*session
+	task      string
 	id        string
 	profileID string
 	state     string
@@ -117,9 +119,16 @@ func splitFence(value string) (identity, expiry string) {
 	return value, ""
 }
 
-func (f *FakeHost) fenceLocked(profileID, fence string, hold ...time.Time) error {
+func (f *FakeHost) fenceLocked(profileID, sessionID, fence string, hold ...time.Time) error {
 	f.FenceCalls = append(f.FenceCalls, fence)
 	current := f.Fences[profileID]
+	if current == "shared" {
+		s, err := f.sessionLocked(profileID, sessionID)
+		if err != nil {
+			return err
+		}
+		_, current, _ = strings.Cut(s.id, "#")
+	}
 	if current == "" {
 		return nil
 	}
@@ -163,7 +172,7 @@ func (f *FakeHost) SetFence(_ context.Context, profileID, sessionID, expectedFen
 	if sessionID != "" && sessionID != value.id {
 		return &browser.Error{Code: "browser_session_changed", Message: "session id mismatch", Status: http.StatusConflict}
 	}
-	if f.Fences[profileID] != expectedFence {
+	if len(value.windows) > 0 || f.Fences[profileID] != expectedFence {
 		return &browser.Error{Code: "browser_fence_stale", Message: "lease fence changed", Status: http.StatusConflict}
 	}
 	f.Fences[profileID] = fence
@@ -237,7 +246,13 @@ func (f *FakeHost) Session(_ context.Context, profileID string) (browser.HostSes
 	if !ok {
 		return browser.HostSession{}, &browser.Error{Code: "browser_session_not_found", Message: "no session", Status: http.StatusNotFound}
 	}
-	return browser.HostSession{DisplayMode: f.DisplayMode, ID: value.id, ProfileID: profileID, State: value.state, Fence: f.Fences[profileID]}, nil
+	view := browser.HostSession{DisplayMode: f.DisplayMode, ID: value.id, ProfileID: profileID, State: value.state, Fence: f.Fences[profileID], WindowGrants: []string{}, WindowTasks: map[string]string{}}
+	for id, window := range value.windows {
+		_, grant, _ := strings.Cut(id, "#")
+		view.WindowGrants = append(view.WindowGrants, grant)
+		view.WindowTasks[grant] = window.task
+	}
+	return view, nil
 }
 
 func (f *FakeHost) Close(_ context.Context, profileID string) error {
@@ -264,6 +279,12 @@ func (f *FakeHost) sessionLocked(profileID, sessionID string) (*session, error) 
 	value, ok := f.Sessions[profileID]
 	if !ok {
 		return nil, &browser.Error{Code: "browser_session_not_found", Message: "no session", Status: http.StatusNotFound}
+	}
+	if window := value.windows[sessionID]; window != nil {
+		return window, nil
+	}
+	if f.Fences[profileID] == "shared" {
+		return nil, &browser.Error{Code: "browser_session_changed", Status: http.StatusConflict}
 	}
 	if sessionID != "" && sessionID != value.id {
 		return nil, &browser.Error{Code: "browser_session_changed", Message: "session id mismatch", Status: http.StatusConflict}
@@ -300,7 +321,7 @@ func (f *FakeHost) OpenTab(_ context.Context, profileID, sessionID, targetURL, f
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.fenceLocked(profileID, fence, holdStart, holdUntil); err != nil {
+	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
 		return browser.HostTab{}, err
 	}
 	f.nextID++
@@ -357,7 +378,7 @@ func (f *FakeHost) Activate(_ context.Context, profileID, sessionID, tabID, fenc
 		return browser.HostTab{}, err
 	}
 	holdStart, holdUntil := f.operationHold()
-	if err := f.fenceLocked(profileID, fence, holdStart, holdUntil); err != nil {
+	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
 		return browser.HostTab{}, err
 	}
 	tab, ok := value.tabs[tabID]
@@ -411,7 +432,7 @@ func (f *FakeHost) Navigate(_ context.Context, profileID, sessionID, tabID, targ
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.fenceLocked(profileID, fence, holdStart, holdUntil); err != nil {
+	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
 		return browser.HostTab{}, err
 	}
 	tab, ok := value.tabs[tabID]
@@ -463,7 +484,7 @@ func (f *FakeHost) Action(_ context.Context, profileID, sessionID, tabID string,
 		return browser.HostActionResult{}, &browser.Error{Code: "browser_tab_not_found", Message: "no tab", Status: http.StatusNotFound}
 	}
 	holdStart, holdUntil := f.operationHold()
-	if err := f.fenceLocked(profileID, fence, holdStart, holdUntil); err != nil {
+	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
 		return browser.HostActionResult{}, err
 	}
 	return browser.HostActionResult{Kind: action.Kind, Ref: action.Ref, X: action.X, Y: action.Y,
@@ -485,7 +506,7 @@ func (f *FakeHost) Upload(_ context.Context, profileID, sessionID, tabID string,
 		return browser.HostUploadResult{}, &browser.Error{Code: "browser_tab_not_found", Message: "no tab", Status: http.StatusNotFound}
 	}
 	holdStart, holdUntil := f.operationHold()
-	if err := f.fenceLocked(profileID, fence, holdStart, holdUntil); err != nil {
+	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
 		return browser.HostUploadResult{}, err
 	}
 	var total int64
@@ -558,7 +579,7 @@ func (f *FakeHost) ImportCookies(_ context.Context, profileID, sessionID string,
 		return 0, err
 	}
 	holdStart, holdUntil := f.operationHold()
-	if err := f.fenceLocked(profileID, fence, holdStart, holdUntil); err != nil {
+	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
 		return 0, err
 	}
 	f.ImportedCookies = append(f.ImportedCookies, cookies...)
@@ -617,7 +638,7 @@ func (f *FakeHost) CloseTab(_ context.Context, profileID, sessionID, tabID, fenc
 	if failure != nil {
 		return failure
 	}
-	if err := f.fenceLocked(profileID, fence, holdStart, holdUntil); err != nil {
+	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
 		return err
 	}
 	delete(value.tabs, tabID)
@@ -640,4 +661,26 @@ func (f *FakeHost) MarkSessionClosed(profileID string) {
 	if value, ok := f.Sessions[profileID]; ok {
 		value.state = "closed"
 	}
+}
+
+func (f *FakeHost) TaskWindow(_ context.Context, profileID string, request browser.WindowRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	parent := f.Sessions[profileID]
+	if parent == nil || parent.id != request.SessionID || request.ExpectedFence != f.Fences[profileID] {
+		return &browser.Error{Code: "browser_fence_stale", Status: http.StatusConflict}
+	}
+	id := parent.id + "#" + request.GrantID
+	if request.Action == "release" {
+		delete(parent.windows, id)
+		return nil
+	}
+	if parent.windows == nil {
+		parent.windows = map[string]*session{}
+	}
+	if parent.windows[id] == nil {
+		parent.windows[id] = &session{id: id, profileID: profileID, state: "ready", task: request.TaskID, tabs: map[string]browser.HostTab{}}
+	}
+	f.Fences[profileID] = "shared"
+	return nil
 }
