@@ -18,7 +18,7 @@ import (
 // These tests fix how an ordinary owner message is handed from one Main Turn
 // to the next: who may start a Turn, which Turn owns each inbox row, and
 // which Round may change the Task. docs/architecture-task-scheduling.md
-// lists the owners and the remaining deviation pinned below as "known gap".
+// records the owners and the four deviations (D1–D4) now fixed and verified here.
 
 // handoffGate stops one production goroutine at a named point until the test
 // lets it continue.
@@ -983,13 +983,10 @@ func TestSchedulingHandoffLiveClaimReturnsBetweenCancels(t *testing.T) {
 }
 
 // The process stops right after a Turn committed its terminal row, before
-// the callback ran. Startup recovery must not run that Turn's input again,
-// must run input still queued behind it exactly once, and a second start
-// must change nothing.
-//
-// Known gap D3 (bookkeeping only). The finished Turn's inbox row stays
-// "claimed": only the skipped callback marks it processed. When this is
-// fixed the row reads processed; change the expectation and the document.
+// the callback ran. Startup recovery must close the finished Turn's claimed
+// inbox batch as processed, must not run that Turn's input again, must run
+// input still queued behind it exactly once, and a second start must change
+// nothing. (This was known gap D3: the finished Turn's row stayed claimed.)
 func TestSchedulingHandoffRestartAtTerminalCommit(t *testing.T) {
 	for _, queued := range []bool{false, true} {
 		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
@@ -1004,7 +1001,7 @@ func TestSchedulingHandoffRestartAtTerminalCommit(t *testing.T) {
 				"task=waiting_user", "main=idle",
 				`round1=completed pending=""`,
 				"turn1=succeeded round1",
-				`inbox "first input"=claimed round1 turn1`,
+				`inbox "first input"=processed round1 turn1`,
 			}
 			wantSecond := 0
 			if queued {
@@ -1018,7 +1015,7 @@ func TestSchedulingHandoffRestartAtTerminalCommit(t *testing.T) {
 					`round1=completed pending=""`,
 					"turn1=succeeded round1",
 					"turn2=succeeded round1",
-					`inbox "first input"=claimed round1 turn1`,
+					`inbox "first input"=processed round1 turn1`,
 					`inbox "second input"=processed round1 turn2`,
 				}
 			}
