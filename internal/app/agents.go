@@ -1032,16 +1032,24 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 	// after the owner has already sent the next message. Cancelling them is
 	// not the end of this call, or that message would wait for another
 	// trigger that may never come. Read the queue again after each drain.
-	// Every drain retires the item at the head, so a head that is still
-	// there afterwards means no progress and ends the loop with an error.
-	drained := ""
+	//
+	// The same head can legitimately come back once. This pass may have
+	// read it while its Turn was still running; if that Turn claimed it live
+	// and was stopped before the cancel below, the cancel finds nothing to
+	// change, and the Turn's callback then returns the claim to the queue.
+	// The second cancel retires it for good, since nothing claims input of
+	// a closed Round again. A head that is read a third time is therefore
+	// not progress: the pass refuses to cancel it again and ends the loop
+	// with an error.
+	drained, twice := "", ""
 	for {
-		turn, started, head, err := s.scheduleAgentOnce(ctx, taskID, agentID)
+		turn, started, head, err := s.scheduleAgentOnce(ctx, taskID, agentID, twice)
 		if err != nil || head == "" {
 			return turn, started, err
 		}
+		twice = ""
 		if head == drained {
-			return domain.Turn{}, false, fmt.Errorf("inbox item %s of a closed round is still pending after its cancel", head)
+			twice = head
 		}
 		drained = head
 	}
@@ -1050,8 +1058,9 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 // scheduleAgentOnce makes one pass over the pending inbox with scheduleMu
 // held. A non-empty item ID means it started nothing because the head of the
 // queue belonged to a closed Round, whose pending items it cancelled; the
-// ID is that head.
-func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID string) (domain.Turn, bool, string, error) {
+// ID is that head. cancelledTwice names a head the two previous passes have
+// already cancelled; finding it at the head again is an error.
+func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancelledTwice string) (domain.Turn, bool, string, error) {
 	items, err := s.store.PendingAgentInbox(ctx, taskID, agentID)
 	if err != nil || len(items) == 0 {
 		return domain.Turn{}, false, "", err
@@ -1089,6 +1098,9 @@ func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID string)
 		return domain.Turn{}, false, "", err
 	}
 	if round.Status.Terminal() {
+		if items[0].ID == cancelledTwice {
+			return domain.Turn{}, false, "", fmt.Errorf("inbox item %s of a closed round is still pending after two cancels", items[0].ID)
+		}
 		if err := s.store.CancelPendingInboxForRound(ctx, round.ID, s.now().UTC()); err != nil {
 			return domain.Turn{}, false, "", err
 		}
