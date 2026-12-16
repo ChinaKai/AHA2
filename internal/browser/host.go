@@ -60,12 +60,14 @@ type Health struct {
 }
 
 type HostSession struct {
-	DisplayMode string `json:"display_mode,omitempty"`
-	ID          string `json:"id"`
-	ProfileID   string `json:"profile_id"`
-	State       string `json:"state"`
-	Error       string `json:"error,omitempty"`
-	Reused      bool   `json:"reused,omitempty"`
+	WindowGrants []string          `json:"window_grants"`
+	WindowTasks  map[string]string `json:"window_tasks,omitempty"`
+	DisplayMode  string            `json:"display_mode,omitempty"`
+	ID           string            `json:"id"`
+	ProfileID    string            `json:"profile_id"`
+	State        string            `json:"state"`
+	Error        string            `json:"error,omitempty"`
+	Reused       bool              `json:"reused,omitempty"`
 	// Fence is the lease token currently installed on the host session. AHA
 	// installs it with SetFence; mutating host calls must carry the same value.
 	Fence string `json:"fence,omitempty"`
@@ -267,6 +269,8 @@ func NewHTTPHostWithTimeout(baseURL, token string, timeout time.Duration) *HTTPH
 // or Edge executable path, which must not cross into AHA storage or the Web UI.
 func hostErrorMessage(code string) string {
 	switch code {
+	case "browser_window_unsupported":
+		return "当前宿主或浏览器无法验证独立窗口，未开启分窗共享"
 	case "browser_host_unavailable":
 		return "浏览器宿主不可达，请确认 host 进程已启动且仅监听本机"
 	case "browser_host_timeout":
@@ -361,7 +365,8 @@ func hostErrorMessage(code string) string {
 // hostCodes are the errors whose text comes from the host process. Their AHA
 // text is always the static message above, never the host's diagnostic string.
 var hostCodes = map[string]bool{
-	"browser_host_unavailable": true, "browser_host_timeout": true,
+	"browser_window_unsupported": true,
+	"browser_host_unavailable":   true, "browser_host_timeout": true,
 	"browser_host_unauthorized": true, "browser_host_bad_response": true,
 	"browser_host_node_missing": true, "browser_host_script_missing": true,
 	"browser_host_starting": true, "browser_host_not_ready": true,

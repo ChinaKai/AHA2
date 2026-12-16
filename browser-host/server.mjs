@@ -533,6 +533,7 @@ function sessionPayload(session, reused = false) {
       fence: session.fence || "",
       display_mode: session.displayMode,
       window_grants: [...session.windows.values()].filter(scope => !scope.closing).map(scope => scope.grant),
+      window_tasks: Object.fromEntries([...session.windows.values()].map(scope => [scope.grant, scope.task])),
       reused,
     },
   };

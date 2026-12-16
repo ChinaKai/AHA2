@@ -1903,3 +1903,129 @@ func TestUserSelectsInstalledBrowserAndLoginExcludesTask(t *testing.T) {
 	_, _, err = f.service.StartLogin(ctx, "owner", profile.ID)
 	requireCode(t, err, "browser_profile_in_use")
 }
+
+func TestBrowserSharedWindowsConcurrentReconcileAndRelease(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	profile := createProfile(t, f)
+	other := createTask(t, f.store)
+	var grants [2]browser.GrantView
+	var errs [2]error
+	var wg sync.WaitGroup
+	for i, id := range []string{f.task.ID, other.ID} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			grants[i], errs[i] = f.service.CreateGrantWithWindow(ctx, "owner", id, profile.ID, nil, 0, true)
+		}()
+	}
+	wg.Wait()
+	a, b := grants[0], grants[1]
+	if errs[0] != nil || errs[1] != nil || !a.SharedWindow || !b.SharedWindow || a.SessionID != b.SessionID || f.host.OpenCalls != 1 {
+		t.Fatalf("windows: %v, opens %d", errs, f.host.OpenCalls)
+	}
+	f.host.SetCurrentPages(profile.ID, []browser.HostTab{{ID: "owner", URL: "https://owner.invalid/", Active: true}})
+	left, err := f.service.OpenTab(ctx, "a", a.ID, "https://first.invalid/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := f.service.OpenTab(ctx, "b", b.ID, "https://second.invalid/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A new control-plane process must recover the same mapping, not reassign pages.
+	service := browser.NewService(f.store, f.host, "local")
+	service.SetNowForTest(func() time.Time { return f.now })
+	for _, pair := range []struct {
+		g   browser.GrantView
+		tab domain.BrowserTab
+	}{{a, left}, {b, right}, {a, left}} {
+		state, err := service.AgentBrowserState(ctx, pair.g.TaskID)
+		if err != nil || len(state.Tabs) != 1 || state.Tabs[0].ID != pair.tab.ID || state.Profiles[0].LeaseTaskID != "" || state.Profiles[0].SharedWindows != 0 {
+			t.Fatalf("unexpected state: %#v %v", state.Tabs, err)
+		}
+		current, err := service.CurrentTab(ctx, pair.g.ID)
+		if err != nil || current.ID != pair.tab.ID {
+			t.Fatalf("current=%v err=%v", current, err)
+		}
+	}
+	_, err = service.TabFrame(ctx, "a", a.ID, right.ID)
+	requireCode(t, err, "browser_tab_forbidden")
+	_, err = service.SnapshotTab(ctx, "a", a.ID, right.ID)
+	requireCode(t, err, "browser_tab_forbidden")
+	_, err = service.NavigateTab(ctx, "a", a.ID, right.ID, "https://cross.invalid")
+	requireCode(t, err, "browser_tab_forbidden")
+	requireCode(t, service.CloseTab(ctx, "a", a.ID, right.ID), "browser_tab_forbidden")
+	_, err = service.TransferProfileControl(ctx, "owner", profile.ID, other.ID, nil, 0)
+	requireCode(t, err, "browser_profile_in_use")
+	_, err = service.CreateGrant(ctx, "owner", f.task.ID, profile.ID, nil, 0)
+	requireCode(t, err, "browser_profile_in_use")
+	if _, err = service.RevokeGrant(ctx, "owner", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.NavigateTab(ctx, "b", b.ID, right.ID, "https://still-here.invalid/"); err != nil {
+		t.Fatal(err)
+	}
+	if f.host.ClearDownload != 0 || f.host.CloseCalls != 0 {
+		t.Fatal("global cleanup touched sibling")
+	}
+	if err = f.host.Close(ctx, profile.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.host.Open(ctx, profile.ID, "edge"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.RefreshSession(ctx, profile.ID); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := service.Grant(ctx, b.ID)
+	if err != nil || stale.Status != "revoked" {
+		t.Fatalf("replaced host retained grant %v %v", stale.Status, err)
+	}
+}
+
+func TestBrowserWindowExpiryTaskEndAndLegacyMode(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	p := createProfile(t, f)
+	first, err := f.service.CreateGrant(ctx, "owner", f.task.ID, p.ID, nil, 0)
+	if err != nil || first.SharedWindow {
+		t.Fatalf("legacy: %v", err)
+	}
+	create := func(ttl time.Duration) (browser.GrantView, error) {
+		return f.service.CreateGrantWithWindow(ctx, "owner", f.task.ID, p.ID, nil, ttl, true)
+	}
+	_, err = create(0)
+	requireCode(t, err, "browser_profile_in_use")
+	if _, err = f.service.RevokeGrant(ctx, "owner", first.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.service.CreateGrantWithWindow(ctx, "owner", f.task.ID, p.ID, []string{"cookies"}, 0, true)
+	requireCode(t, err, "browser_capability_denied")
+	g, err := create(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.setNow(f.now.Add(2 * time.Minute))
+	_, err = f.service.Tabs(ctx, g.ID)
+	requireCode(t, err, "browser_grant_expired")
+	if _, err = f.service.RefreshSession(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	g, err = create(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.UpdateTaskStatus(ctx, f.task.ID, f.task.Status, domain.TaskCompleted, f.now.Format(time.RFC3339Nano), f.now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.service.Tabs(ctx, g.ID)
+	requireCode(t, err, "browser_grant_revoked")
+	if _, err = f.service.RefreshSession(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	view, err := f.host.Session(ctx, p.ID)
+	if err != nil || len(view.WindowGrants) != 0 {
+		t.Fatalf("window left behind %v", err)
+	}
+}

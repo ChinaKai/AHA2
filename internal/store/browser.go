@@ -124,8 +124,15 @@ func (s *Store) ActiveBrowserSession(ctx context.Context, profileID string) (dom
 }
 
 func (s *Store) BrowserSessions(ctx context.Context) ([]domain.BrowserSession, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+browserSessionColumns+` FROM browser_sessions ORDER BY created_at DESC`)
+	return s.listBrowserSessions(ctx, "")
+}
+
+func (s *Store) LiveBrowserSessions(ctx context.Context) ([]domain.BrowserSession, error) {
+	return s.listBrowserSessions(ctx, " WHERE state<>'closed' AND host_session_id<>''")
+}
+
+func (s *Store) listBrowserSessions(ctx context.Context, filter string) ([]domain.BrowserSession, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+browserSessionColumns+` FROM browser_sessions`+filter+` ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -858,4 +865,9 @@ func (s *Store) BrowserAuditEvents(ctx context.Context, action string, limit int
 		result = append(result, item)
 	}
 	return result, rows.Err()
+}
+
+func (s *Store) DeleteBrowserTabsForGrant(ctx context.Context, grantID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM browser_tabs WHERE grant_id=?`, grantID)
+	return err
 }
