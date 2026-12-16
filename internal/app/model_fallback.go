@@ -160,6 +160,9 @@ type runtimeCandidate struct {
 	Label    string
 	// Ordinal is 1..3 for a configured fallback and 0 for the primary.
 	Ordinal int
+	// CoolingRetry marks a pet model that is still cooling down after a rate
+	// limit and was picked only because every other model was already tried.
+	CoolingRetry bool
 }
 
 // turnFailoverCandidates builds the ordered chain for a pet or channel-host
@@ -490,10 +493,34 @@ func (s *Service) nextFailoverCandidate(ctx context.Context, task domain.Task, t
 			break
 		}
 	}
-	for _, candidate := range candidates[start:] {
+	remaining := candidates[start:]
+	var cooling map[string]time.Time
+	if task.ID == petTaskID {
+		// A pet Turn may have started past a model that is cooling down after a
+		// rate limit. Those earlier models were not tried in this Round, so they
+		// stay reachable, after the ones that follow the current model.
+		cooling = s.petModelCooldowns(ctx, s.now().UTC())
+		remaining = append(append([]runtimeCandidate(nil), candidates[start:]...), candidates[:start]...)
+	}
+	// A cooling model is expected to fail again, so it is only used when no
+	// other untried model is left: the last chance to answer before the Turn
+	// fails, and still at most one request per model in a Round.
+	var lastResort *runtimeCandidate
+	for index, candidate := range remaining {
 		if candidate.Identity == currentIdentity || attempted[candidate.Identity] {
 			continue
 		}
+		if _, isCooling := cooling[candidate.Identity]; isCooling {
+			if lastResort == nil {
+				lastResort = &remaining[index]
+			}
+			continue
+		}
+		return candidate, true
+	}
+	if lastResort != nil {
+		candidate := *lastResort
+		candidate.CoolingRetry = true
 		return candidate, true
 	}
 	return runtimeCandidate{}, false
@@ -653,6 +680,9 @@ func (s *Service) failoverTurn(ctx context.Context, turn *domain.Turn, task doma
 		ordinal = 1
 	}
 	summary := fmt.Sprintf("主模型「%s」因%s失败，已切换到第 %d 个备用模型「%s」继续本 Round", fromLabel, backend.FailoverReason(cause), ordinal, candidate.Label)
+	if candidate.CoolingRetry {
+		summary = fmt.Sprintf("模型「%s」因%s失败，其余模型都已试过，改用仍在限速冷却中的「%s」再试一次", fromLabel, backend.FailoverReason(cause), candidate.Label)
+	}
 	_, _ = s.store.AddConversationItem(ctx, domain.ConversationItem{
 		ID: domain.NewID("conversation"), TaskID: task.ID, RoundID: turn.RoundID, TurnID: created.ID,
 		AgentID: "aha", StreamAgentID: turn.AgentID, FromAgentID: "aha", ToAgentID: turn.AgentID,

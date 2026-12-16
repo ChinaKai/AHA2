@@ -1653,6 +1653,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		return
 	}
 	snapshot = s.refreshChannelTurnPrimary(ctx, task, &turn, allTurns, snapshot)
+	snapshot = s.avoidCoolingPetModel(ctx, task, &turn, snapshot)
 	if snapshot.AccountMode != "" || snapshot.ClaudeAccountID != "" {
 		source := snapshot.ModelSource()
 		if err := validateRuntimeAccountSelection(source, snapshot.AccountMode, snapshot.CodexAccountID, snapshot.AgyAccountID, snapshot.ClaudeAccountID); err != nil {
