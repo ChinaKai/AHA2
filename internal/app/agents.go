@@ -1030,9 +1030,43 @@ func validateCodexStreamSettings(idleTimeoutMS, maxRetries int) error {
 func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (domain.Turn, bool, error) {
 	s.scheduleMu.Lock()
 	defer s.scheduleMu.Unlock()
+	// Leftovers of a closed Round can sit in front of input for a newer
+	// Round: a stopped Turn returns its unconfirmed live claim to the queue
+	// after the owner has already sent the next message. Cancelling them is
+	// not the end of this call, or that message would wait for another
+	// trigger that may never come. Read the queue again after each drain.
+	//
+	// The same head can legitimately come back once. This pass may have
+	// read it while its Turn was still running; if that Turn claimed it live
+	// and was stopped before the cancel below, the cancel finds nothing to
+	// change, and the Turn's callback then returns the claim to the queue.
+	// The second cancel retires it for good, since nothing claims input of
+	// a closed Round again. A head that is read a third time is therefore
+	// not progress: the pass refuses to cancel it again and ends the loop
+	// with an error.
+	drained, twice := "", ""
+	for {
+		turn, started, head, err := s.scheduleAgentOnce(ctx, taskID, agentID, twice)
+		if err != nil || head == "" {
+			return turn, started, err
+		}
+		twice = ""
+		if head == drained {
+			twice = head
+		}
+		drained = head
+	}
+}
+
+// scheduleAgentOnce makes one pass over the pending inbox with scheduleMu
+// held. A non-empty item ID means it started nothing because the head of the
+// queue belonged to a closed Round, whose pending items it cancelled; the
+// ID is that head. cancelledTwice names a head the two previous passes have
+// already cancelled; finding it at the head again is an error.
+func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancelledTwice string) (domain.Turn, bool, string, error) {
 	items, err := s.store.PendingAgentInbox(ctx, taskID, agentID)
 	if err != nil || len(items) == 0 {
-		return domain.Turn{}, false, err
+		return domain.Turn{}, false, "", err
 	}
 	// A pending assignment whose member is already linked to a child Turn was
 	// claimed before a restart and requeued by recovery. Reconcile it before
@@ -1040,39 +1074,44 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 	// terminal one cannot force a second Turn or an unstartable service.
 	items, err = s.reconcilePendingCollaborationAssignments(ctx, taskID, agentID, items)
 	if err != nil {
-		return domain.Turn{}, false, err
+		return domain.Turn{}, false, "", err
 	}
 	if len(items) == 0 {
-		return domain.Turn{}, false, nil
+		return domain.Turn{}, false, "", nil
 	}
 	if s.scheduleSnapshotHook != nil {
 		s.scheduleSnapshotHook()
 	}
 	if _, err := s.store.ActiveTurnForAgent(ctx, taskID, agentID); err == nil {
-		return domain.Turn{}, false, nil
+		return domain.Turn{}, false, "", nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return domain.Turn{}, false, err
+		return domain.Turn{}, false, "", err
 	}
 	agent, err := s.store.TaskAgent(ctx, taskID, agentID)
 	if err != nil {
-		return domain.Turn{}, false, err
+		return domain.Turn{}, false, "", err
 	}
 	items, err = s.dropBillingPausedWakes(ctx, items, agent)
 	if err != nil || len(items) == 0 {
-		return domain.Turn{}, false, err
+		return domain.Turn{}, false, "", err
 	}
 	items = selectInboxBatch(items)
 	round, err := s.store.Round(ctx, items[0].RoundID)
 	if err != nil {
-		return domain.Turn{}, false, err
+		return domain.Turn{}, false, "", err
 	}
 	if round.Status.Terminal() {
-		_ = s.store.CancelPendingInboxForRound(ctx, round.ID, s.now().UTC())
-		return domain.Turn{}, false, nil
+		if items[0].ID == cancelledTwice {
+			return domain.Turn{}, false, "", fmt.Errorf("inbox item %s of a closed round is still pending after two cancels", items[0].ID)
+		}
+		if err := s.store.CancelPendingInboxForRound(ctx, round.ID, s.now().UTC()); err != nil {
+			return domain.Turn{}, false, "", err
+		}
+		return domain.Turn{}, false, items[0].ID, nil
 	}
 	latest, latestErr := s.store.LatestTurnForAgent(ctx, taskID, agentID)
 	if latestErr != nil && !errors.Is(latestErr, sql.ErrNoRows) {
-		return domain.Turn{}, false, latestErr
+		return domain.Turn{}, false, "", latestErr
 	}
 	generation := 0
 	if latestErr == nil {
@@ -1083,7 +1122,7 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 	language := s.promptLanguage(ctx)
 	templates, err := s.prompts.TemplatesForLanguage(ctx, language)
 	if err != nil {
-		return domain.Turn{}, false, err
+		return domain.Turn{}, false, "", err
 	}
 	now := s.now().UTC()
 	turn := domain.Turn{
@@ -1110,21 +1149,21 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 	turn, claimed, err = s.store.ClaimInboxAndCreateTurn(ctx, turn, items, render)
 	if err != nil {
 		if errors.Is(err, store.ErrActiveTurn) {
-			return domain.Turn{}, false, nil
+			return domain.Turn{}, false, "", nil
 		}
-		return domain.Turn{}, false, err
+		return domain.Turn{}, false, "", err
 	}
 	if len(claimed) == 0 {
 		// The running Turn's live inbox delivered every message in the
 		// snapshot before this scheduler claimed it. The submit has already
 		// succeeded and no follow-up Turn (or duplicate delivery) is owed.
-		return domain.Turn{}, false, nil
+		return domain.Turn{}, false, "", nil
 	}
 	s.emitTurn(ctx, turn, "turn_queued", map[string]any{
 		"sequence": turn.Sequence, "inbox_batch_id": turn.InboxBatchID, "inbox_count": len(claimed),
 	})
 	s.startTurn(turn)
-	return turn, true, nil
+	return turn, true, "", nil
 }
 
 // Start a group Turn from one receipt. A pinned re-review also gets its own
