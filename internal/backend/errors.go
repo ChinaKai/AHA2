@@ -74,6 +74,23 @@ func IsAuthOrRateLimitFailoverError(err error) bool {
 	return hasFailoverAuthSignal(message) || hasFailoverRateSignal(message)
 }
 
+// IsRateLimitFailoverError narrows IsAuthOrRateLimitFailoverError to the
+// failures that say a model or account is out of rate, usage or billing quota.
+// Callers use it to remember that the same model will keep failing for a while.
+// A message that also carries an authentication signal is not counted: a
+// credential problem says nothing about quota, and remembering it as a limit
+// would keep a healthy model out of rotation.
+func IsRateLimitFailoverError(err error) bool {
+	if !IsAuthOrRateLimitFailoverError(err) {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	if hasFailoverAuthSignal(message) {
+		return false
+	}
+	return errors.Is(err, ErrClaudeBilling) || hasFailoverRateSignal(message)
+}
+
 func hasFailoverAuthSignal(message string) bool {
 	if failoverAuthStatusPattern.MatchString(message) {
 		return true
