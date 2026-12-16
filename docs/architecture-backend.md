@@ -339,3 +339,104 @@ git diff --check 8e88c884 HEAD
 ```
 
 如新增实现再次需要改分派、查询或超时分支，或内置行为和错误顺序发生变化，停止推广。回退时按逆序撤销候选文档、`783f761d` 和 `090543fa`，保留基线测试与记录，再跑基线命令。无需处理旧数据。
+
+## P1-2 建模、默认环境组与健康检查
+
+**调整已有 Backend 和已有协议的兼容关系，Go 侧要改的判断从两处减到一处。** 在 task-1151 的基线 `1d145eb50dfa3d50214df40f4556bfc2a413e673` 上，添加、编辑和缺组新建已查 `domain.SupportsProviderWireAPI`。健康检查在 `gateway.NormalizeModelHealthWireAPI` 又写了一遍六种组合。只改前者，用户可以保存模型、创建草稿，但点健康检查仍会收到不兼容的提示。
+
+回归提交 `c207391f` 保留旧实现。`2b99ecdd` 只改 `internal/gateway/model_health.go`，先认健康检查已实现的 Backend，再查公共组合和实际路径。`1c966259` 调整测试中记录预期审计的时机，避免一次响应断言失败再误报审计数量。生产仍为 Codex 两种、Claude 一种、DSH 三种。三个调用方原本都依赖 domain，app 还依赖 gateway。没有新增包依赖、全局注册、存储或网络操作。健康检查多查一次六项组合和路径，HTTP 的审计与请求仍各自调用归一化函数。未做吞吐基准。
+
+### 哪些行为要分开
+
+| 入口 | 保留的决定与副作用 |
+| --- | --- |
+| `httpapi/provider_handlers.go` 的 `addModelsHandler`、`updateModel` | 显式协议经 `normalizeWireAPI`，别名存为 chat，未知值归为 responses。添加时空协议也取 responses，显式 Claude 因而拒绝。空 Backend 或 auto 自动选择。PUT 留空沿用旧字段，切换时按原顺序写组、处理旧组、保存模型。 |
+| `httpapi/catalog_handlers.go` 的 `createModel` | 通用 POST 只去掉协议首尾空白。实测旧 Codex 的 Future 仅改名仍是 Future，显式再传 Future 写为 responses。不能在读取时统一改写。 |
+| `app/runtime_selection.go` 的 `resolveRuntimeSelection` | 先核对来源、账号、模型和请求 Backend。agy 要求 agy_native。已有组和唯一复用路径跳过协议检查。新建先读 Provider，才在 `defaultModelWireAPI` 补默认值和校验。新建组和回填模型仍是两次写入，未改变事务边界。手动 Task 从持久快照核对模型和组。 |
+| `gateway/model_health.go`、`httpapi/model_health_handlers.go` | 先查模型和 Provider。健康检查和新建组均去空白、转小写，chat_completions 归为 chat，Claude 空值取 anthropic_messages，其余两个取 responses。健康错误保留原输入，app 的协议错误使用归一化值。健康检查先验组合，再验模型 ID、Claude 标记、地址、凭据。拒绝时 HTTP 200、inconclusive、零上游请求。审计成功归一化的值，失败用原值，模型不变。 |
+
+`TestProviderDefaultGroupSelection` 覆盖按 ID 读取、失效引用、精确匹配、唯一通用组、无可用组和多候选。多个精确组另有一个通用组时仍转新建。`TestProviderWireLegacyGroupRepair` 从手动 Task 验证 Codex/Future 能复用精确或通用组，冲突和无候选时报错，回读组数不变、引用为空。规范组合的成功路径由 `TestProviderWireCompatibility` 回读新组、模型和快照。健康路由另测 22 组存量值，核对路径、请求数、审计和模型，8 组并发出现的配置错误逐字核对首个提示。
+
+### 同输入对照
+
+在 Builder 的 `aha/task_1151_bfd640` 上，开工时 HEAD 和本地 main 相同。用合成 SQLite、Owner 测试会话和回环假上游。矩阵取下面两行的笛卡尔积。通用 POST 先建 Codex/Future，再 PUT 两字段。另用每行独立的无组模型创建手动 Task，传入原 Backend。健康检查直接写入原始两字段再走 POST，避免建模归一化遮掉非法值。
+
+```text
+"codex","claude","dsh"," CoDeX "," CLAUDE "," DSH ","agy"," Other ","auto",""," "
+"responses","chat","anthropic_messages",""," "," Chat_Completions ","chat_completions"," ReSponses "," ChAt "," ANTHROPIC_MESSAGES ","Future"," Future ","bogus"
+```
+
+临时探针用 `go test -p 2 -parallel 2 -count=1 -v -overlay "$S/matrix.json" -run '^TestP12(Matrix|Order)$' ./internal/httpapi`。排除随机 ID、时钟与回环端口，保留原始输入、直接判断、错误、状态、回读的组类型、请求路径和次数。另有 5 行分别验证健康与添加缺 Provider 返回 404，编辑依次检出非法模型 ID、非法 Backend、切换时缺 Provider。`cmp` 比较改前改后 148 行完全相同，SHA-256 为 `7b76dce8fac5c5b7a9487397f92ccf8319826b9b04adbab12c1ab2753ad286d4`。一次性探针与日志已按任务要求清理，下方提供可从提交直接重跑的核心反例。
+
+| 独立副本，每列分母 143 | 添加 201 | 编辑 200 | 草稿成功 | 健康 ok |
+| --- | ---: | ---: | ---: | ---: |
+| 原实现、候选原样 | 91 | 83 | 22 | 44 |
+| 旧实现仅加 claude/responses，或候选漏接健康检查 | 105 | 93 | 24 | 44 |
+| 旧实现再改网关，或候选仅改 domain | 105 | 93 | 24 | 48 |
+| 候选单独移除 dsh/chat | 83 | 75 | 18 | 36 |
+
+只增加 `{"claude", "responses"}` 时，规范输入的添加、PUT、缺组创建和一次 `/v1/responses` 健康请求都成功。旧版改两处与候选改一处的 148 行逐字一致。相对未注入版，14 行有变化，129 行与 5 个错误顺序不变。添加还会归一化空值和未知值，编辑对空值沿用 Future，健康只改变 4 行。手动 Task 对带空白的已存 Backend 先报请求不匹配，只改变 2 行。恢复旧网关只影响那 4 行健康结果，归一化与 HTTP 两项断言因 Claude 提示失败。保留旧拒绝断言时，建模与新建组、网关、HTTP 健康均按预期报错。反向删除 dsh/chat 时只有 8 行变化，包含别名。
+
+**边界实测。** 单独加 paper/responses 可建模和新建组，未注册的执行器仍拒绝，健康检查也拒绝。单独为 Codex 加一个无路径的 future 测试值，归一化仍报不支持。按 P1-1 的方式移去测试补装，只在 `newExecutor` 注册假 paper，执行通过，Provider 组合与健康检查仍拒绝。没有接入真实协议或 Backend。
+
+**仍要单独核对。** `workspace.Detector.detectWithRunner` 检测 CLI，agy 有独立探测。`gateway.ProbeModelCapabilitiesForProviderContext` 按协议探测，允许尝试候选地址，健康检查只用运行地址。Web 的 `SUPPORTED_BACKENDS` 和 `modelWireOptions` 仍独立列六种组合，agy 的 Provider 选项为空，运行时另看 `resolveBackendOptions`。本轮假 Runner、协议探测和 Web 单测通过。真实扩展还须检查 Web 目录、执行器请求与错误文案。假上游能接 Responses 无法证明 Claude CLI 能执行它。未测真实账号、外部网关、设备、真实 CLI、浏览器操作、整仓或发布。
+
+### 复核命令与回退
+
+Go 1.27.4、Node 24.21.0，仓库根运行。构建临时目录为 `/srv/build/users/kaikai/tmp-for-build/task-1151.eeBEp0Iu`，复跑另建。TMPDIR、GOTMPDIR 指向同一个独享目录，HOME 隔离，保留本地 Go 缓存，GOPROXY=off。以下 Go 用例按顶层计，各组有重叠。定向 89 项、架构 3 项、竞态 47 项和五包 vet 均通过。另跑请求与模型标记 11 项。main 后续合入 task-1149 到 `7f1eafcf`，与本次无同名改动。用 `-overlay` 覆盖其 7 个 Go 测试文件，定向 89 项通过，未合并分支或跑 task-1149 全套。冻结前在 `1c966259` 上用同一独享目录重跑了下列命令、三个最小反例和 task-1149 覆盖检查，结果与上面相同。
+
+```bash
+export GOMAXPROCS=2
+wire='ProviderWire.*|ProviderDefaultGroupSelection|ResolveModelBackend|DefaultModelWireAPI|EnvModelRepairCreatesDedicatedGroupInsteadOfUsingDifferentModel|UpdateOwnerPetSettingsCreatesEnvGroupForModelWithoutDefault|UpdateModelHandler.*|AddModelsSameWireModelAcrossBackends|AddModelsDefaultsMaxOutputTokensAndAutoCompact|SyncEnvGroupModel.*'
+health='CheckModelHealth.*|ModelHealth.*|NormalizeModelHealthWireAPI.*|ProbeModelCapabilities.*|ProbeWireAPIUsesCanonicalRequestBodies|ProbeResponsesRejectsLegacyBodyAndRetriesStreaming'
+accounts='CreateTaskSelectsOfficialCodexModelFrom.*|OfficialCodexSelection.*|OfficialCodexWorkspaceSelection.*|AgyNativeRuntimeSnapshot|ClaudeNativeSelection.*|ClaudeOfficialSelection.*|UpdateAgentConfigSwitchesOfficialToLegacySyncedEnvModel|DSHSession.*|DSHTurnHasNoLiveInbox|DSHReusesProviderSessionAcrossModelAndWireProtocolChange'
+outer='BatchDeleteModelsEndpointCreatesOneApproval|BackendSessionIdentityChangedIgnoresPerTurnSettings|ControlPlane(Executor|RejectsUnregisteredBackend)|SingleReplyRegistration|BuiltinAdapterBindings|AdapterRegistrationIsolation|ExecutorRejectsUnregisteredBackend|BackendRequest.*|DetectDistinguishesRepositoryAndBackendResults'
+go test -p 2 -parallel 2 -count=1 -v -run "^Test($wire|$health|$accounts|$outer)$" ./internal/{httpapi,app,gateway,execution,workspace} ./cmd/aha
+go test -p 2 -parallel 2 -count=1 -v ./internal/architecture
+go vet -p 2 ./internal/{domain,gateway,httpapi,app,architecture}
+go test -p 2 -parallel 2 -count=1 -v -race -run '^Test(CheckModelHealth.*|ModelHealth.*|ProviderWire.*|ProviderDefaultGroupSelection|DefaultModelWireAPI|ResolveModelBackend|UpdateModelHandler.*|BatchDeleteModelsEndpointCreatesOneApproval|DSHSession.*|DSHReusesProviderSessionAcrossModelAndWireProtocolChange)$' ./internal/{gateway,httpapi,app}
+go test -p 2 -parallel 2 -count=1 -v -run '^Test(DSHProviderRuntimeMapsAHARoutes|DSHArgumentsResumeAndStdin|CodexArgumentsResumeAndProvider|CodexAppServerArgumentsKeepProviderAndMCPConfig|ClaudeOneMillionModel|StripClaudeOneMillionMarker|ClaudeGatewayRuntime.*|ClaudeNativeRuntimeUsesCLIAccountAndDefaultModel|ClaudeProviderModelWithoutBaseURLIsStillMarked|ClaudeOfficialRuntimesAreNeverMarked)$' ./internal/{domain,backend,execution}
+git diff --check 1d145eb5 HEAD
+```
+
+Web 在 scratch 的 `git archive` 副本用本地已有的 esbuild 0.28.2，`node scripts/build-web.mjs` 后执行 `node --test --test-concurrency=2 web/tests/{backends,model_add,model_protocol_display,model_health_state,model_health_display}.test.mjs`，36 项通过。
+
+以下是本轮复跑过的最小反例，要求 Python 3.9+。只在 scratch 中生成覆盖文件。positive 和 miss 使用相同的新期望，miss 换回旧网关。negative 保留已提交的旧拒绝断言。预期退出码依次为 0、1、1。miss 只应在健康检查的 claude/responses 失败，negative 两个测试都应在这个组合失败。必须看到对应断言，编译失败和超时无效。
+
+```bash
+set -eu
+export D="$(mktemp -d "$AHA2_SCRATCH_DIR/p12.XXXXXXXX")"
+python3 -B - <<'PY'
+import json, os, subprocess
+from pathlib import Path
+d = Path(os.environ['D'])
+def edit(file, old, new):
+    p = Path('internal', file).resolve()
+    src = p.read_text()
+    assert src.count(old) == 1
+    (d/p.name).write_text(src.replace(old, new))
+    return {str(p): str(d/p.name)}
+def save(name, files):
+    (d/(name+'.json')).write_text(json.dumps({'Replace':files}))
+pair = edit('domain/provider_wire.go', '{"codex", "chat"},',
+            '{"codex", "chat"}, {"claude", "responses"},')
+want = edit('httpapi/provider_wire_test.go', '"responses", httpClaude, appClaude', '"responses", "", ""')
+want.update(edit('httpapi/model_health_http_test.go', '"responses", "", "", claudeErr',
+                 '"responses", "responses", responses, ""'))
+file = 'internal/gateway/model_health.go'
+(d/'old.go').write_bytes(subprocess.check_output(['git','show','c207391f:'+file]))
+save('positive', pair | want)
+save('miss', pair | want | {str(Path(file).resolve()):str(d/'old.go')})
+save('negative', pair)
+PY
+for v in positive miss negative; do
+  rc=0
+  go test -p 2 -parallel 2 -count=1 -v -overlay "$D/$v.json" \
+    -run '^Test(ProviderWireCompatibility|ModelHealthProviderWire)$' ./internal/httpapi || rc=$?
+  echo "$v rc=$rc"
+done
+```
+
+**回退。** 若原组合的请求、拒绝顺序、旧值或组引用变化，撤销 `2b99ecdd` 即可恢复旧网关，保留两笔回归测试并重跑定向命令。没有结构或数据迁移。完整撤销按文档、`1c966259`、`2b99ecdd`、`c207391f` 逆序处理。
+
+**Skill 反馈。** architecture-governance v2 的单条组合对照和缺引用分支都能检出漏接。复核时建议同时记录每个入口归一化后会受影响的行数，并分别测试缺执行器、缺健康实现。只数公共表改变了几行，会漏掉添加时空值和未知值的连带变化。
