@@ -1,6 +1,7 @@
-// Global command palette: index/filter/keyboard pieces plus the storage of
-// recently opened Tasks. main.ts owns the DOM shell and the navigation each
-// item triggers, so this module stays dependency-free and testable in Node.
+// Global command palette: index/filter/keyboard logic, recent-Task storage and
+// the interaction controller (mount, listeners, IME/debounce, selection and
+// focus lifecycle). Application data and routing stay in main.ts so this module
+// remains dependency-free and directly testable in Node.
 
 export type CommandKind = "task" | "project" | "workspace" | "page" | "action";
 export type CommandSectionID = CommandKind | "recent";
@@ -17,6 +18,23 @@ export interface CommandItem {
   keywords: string[];
   /** Task ID, Project ID, view name or action ID, interpreted by main.ts. */
   target: string;
+  /** Optional command handler co-located with the command descriptor. */
+  run?: () => unknown;
+  /** Optional post-navigation focus hook; returning true keeps that focus. */
+  focusAfter?: () => boolean | void;
+}
+
+export function createCommandItem(
+  kind: CommandKind,
+  id: string,
+  label: string,
+  detail: string,
+  keywords: string[],
+  target = id,
+  run?: () => unknown,
+  focusAfter?: () => boolean | void,
+): CommandItem {
+  return {id: `${kind}:${id}`, kind, label, detail, keywords, target, run, focusAfter};
 }
 
 export interface CommandSection {
@@ -48,25 +66,32 @@ export interface CommandSectionsInput {
   labels?: Partial<Record<CommandSectionID, string>>;
 }
 
-export function buildCommandSections(input: CommandSectionsInput): CommandSection[] {
-  const needle = input.query.trim().toLowerCase();
+export function buildCommandSections({
+  query,
+  items,
+  recent = [],
+  taskLimit = 8,
+  otherLimit = 5,
+  labels,
+}: CommandSectionsInput): CommandSection[] {
+  const needle = query.trim().toLowerCase();
   if (!needle) {
     return [
-      makeSection("pages", input.items.filter(item => item.kind === "page"), input.labels),
-      makeSection("actions", input.items.filter(item => item.kind === "action"), input.labels),
-      makeSection("recent", (input.recent || []).slice(0, 5), input.labels),
+      makeSection("pages", items.filter(item => item.kind === "page"), labels),
+      makeSection("actions", items.filter(item => item.kind === "action"), labels),
+      makeSection("recent", recent.slice(0, 5), labels),
     ].filter(section => section.items.length > 0);
   }
-  const taskLimit = Math.max(1, input.taskLimit ?? 8);
-  const otherLimit = Math.max(1, input.otherLimit ?? 5);
-  const ranked = input.items
+  const maxTasks = Math.max(1, taskLimit);
+  const maxOthers = Math.max(1, otherLimit);
+  const ranked = items
     .map(item => ({item, score: commandMatchScore(item, needle)}))
     .filter(entry => entry.score > 0)
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => b.score - a.score)
+    .map(entry => entry.item);
   return SEARCH_SECTION_ORDER.map(id => {
     const kind = id.slice(0, -1) as CommandKind;
-    const limit = kind === "task" ? taskLimit : otherLimit;
-    return makeSection(id, ranked.filter(entry => entry.item.kind === kind).slice(0, limit).map(entry => entry.item), input.labels);
+    return makeSection(id, ranked.filter(item => item.kind === kind).slice(0, kind === "task" ? maxTasks : maxOthers), labels);
   }).filter(section => section.items.length > 0);
 }
 
@@ -79,22 +104,19 @@ function makeSection(id: CommandSectionID, items: CommandItem[], labels?: Partia
 export function commandMatchScore(item: CommandItem, query: string): number {
   const needle = query.trim().toLowerCase();
   if (!needle) return 1;
-  const fields = [item.label, item.detail, ...(item.keywords || [])];
   let best = 0;
-  for (const field of fields) {
+  for (const field of [item.label, item.detail, ...(item.keywords || [])]) {
     const value = String(field || "").toLowerCase();
     if (!value) continue;
     if (value === needle) return 100;
-    if (value.startsWith(needle)) best = Math.max(best, 80);
-    else if (value.includes(needle)) best = Math.max(best, 40);
+    if (value.startsWith(needle)) best = 80;
+    else if (best < 40 && value.includes(needle)) best = 40;
   }
   return best;
 }
 
 export function flattenCommandSections(sections: CommandSection[]): CommandItem[] {
-  const items: CommandItem[] = [];
-  for (const section of sections) items.push(...section.items);
-  return items;
+  return sections.flatMap(section => section.items);
 }
 
 export function activeCommandItem(sections: CommandSection[], activeIndex: number): CommandItem | null {
@@ -140,6 +162,12 @@ export function isPaletteShortcut(event: CommandKeyEvent): boolean {
   return String(event.key || "").toLowerCase() === "k";
 }
 
+const isApplePlatform = (platform: string): boolean => /Mac|iPhone|iPad/.test(platform);
+
+export function paletteShortcutLabel(platform = globalThis.navigator?.platform || ""): string {
+  return isApplePlatform(platform) ? "⌘K" : "Ctrl K";
+}
+
 // The pet workbench shortcut. Alt+P is unassigned in Chrome and Edge on
 // Windows (their Alt+letter keys are D, E and F; Alt+Shift uses A, B, I, N
 // and T) and in this app. Matching the physical key keeps it working on
@@ -152,8 +180,8 @@ export function isPetWorkbenchShortcut(event: CommandKeyEvent): boolean {
   return event.code === PET_WORKBENCH_SHORTCUT.code;
 }
 
-export function petWorkbenchShortcutLabel(platform: string): string {
-  return /Mac|iPhone|iPad/.test(platform) ? PET_WORKBENCH_SHORTCUT.macLabel : PET_WORKBENCH_SHORTCUT.label;
+export function petWorkbenchShortcutLabel(platform = globalThis.navigator?.platform || ""): string {
+  return isApplePlatform(platform) ? PET_WORKBENCH_SHORTCUT.macLabel : PET_WORKBENCH_SHORTCUT.label;
 }
 
 // Chinese IME composition keydowns report keyCode 229 in Chrome and set
@@ -164,15 +192,14 @@ export function paletteKeyAction(event: CommandKeyEvent, context: CommandKeyCont
   if (context.justComposed && event.key === "Enter") return {handled: false};
   const count = Math.max(0, context.count);
   if (event.key === "Escape") return {handled: true, action: "close"};
+  const current = count ? ((context.activeIndex % count) + count) % count : 0;
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     if (!count) return {handled: true, action: "none"};
     const delta = event.key === "ArrowDown" ? 1 : -1;
-    const current = ((context.activeIndex % count) + count) % count;
     return {handled: true, action: delta > 0 ? "down" : "up", activeIndex: (current + delta + count) % count};
   }
   if (event.key === "Enter") {
-    if (!count) return {handled: true, action: "none"};
-    return {handled: true, action: "select", activeIndex: ((context.activeIndex % count) + count) % count};
+    return count ? {handled: true, action: "select", activeIndex: current} : {handled: true, action: "none"};
   }
   return {handled: false};
 }
@@ -196,40 +223,38 @@ export const COMMAND_PALETTE_DEBOUNCE_MS = 100;
 export const COMMAND_PALETTE_COMPOSITION_GUARD_MS = 50;
 
 export function createDebouncer(delayMs: number, run: (value: string) => void, timers?: DebouncerTimers): Debouncer {
-  const clock = timers || {
-    setTimeout: (callback, delay) => setTimeout(callback, delay),
-    clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
-  };
+  const scheduleTimer = (cb: () => void, ms: number) => timers ? timers.setTimeout(cb, ms) : setTimeout(cb, ms);
+  const cancelTimer = (h: unknown) => timers ? timers.clearTimeout(h) : clearTimeout(h as ReturnType<typeof setTimeout>);
   let handle: unknown = null;
   let pendingValue: string | null = null;
+  const take = (): string | null => {
+    const next = pendingValue;
+    pendingValue = null;
+    handle = null;
+    return next;
+  };
+  const cancel = (): void => {
+    if (handle !== null) cancelTimer(handle);
+    take();
+  };
+  const fire = (): void => {
+    const next = take();
+    if (next !== null) run(next);
+  };
   return {
     schedule(value) {
-      if (handle !== null) clock.clearTimeout(handle);
+      cancel();
       pendingValue = value;
-      handle = clock.setTimeout(() => {
-        handle = null;
-        const next = pendingValue;
-        pendingValue = null;
-        if (next !== null) run(next);
-      }, delayMs);
+      handle = scheduleTimer(fire, delayMs);
     },
     flush() {
       if (handle === null) return false;
-      clock.clearTimeout(handle);
-      handle = null;
-      const next = pendingValue;
-      pendingValue = null;
-      if (next !== null) run(next);
+      cancelTimer(handle);
+      fire();
       return true;
     },
-    cancel() {
-      if (handle !== null) clock.clearTimeout(handle);
-      handle = null;
-      pendingValue = null;
-    },
-    pending() {
-      return handle !== null;
-    },
+    cancel,
+    pending: () => handle !== null,
   };
 }
 
@@ -285,4 +310,305 @@ export function rememberRecentTaskID(storage: StorageLike | null | undefined, ta
     // A full or disabled localStorage must not break opening a Task.
   }
   return ids;
+}
+
+// Resolve stored recent IDs against live Task items so deleted or invisible
+// Tasks never reappear from localStorage.
+export function resolveRecentCommandItems(
+  items: CommandItem[],
+  storage: StorageLike | null | undefined,
+  limit = RECENT_TASKS_LIMIT,
+): CommandItem[] {
+  const tasks = new Map<string, CommandItem>();
+  for (const item of items) if (item.kind === "task") tasks.set(item.target, item);
+  return readRecentTaskIDs(storage, limit)
+    .map(taskID => tasks.get(taskID))
+    .filter((item): item is CommandItem => Boolean(item));
+}
+
+export function safeLocalStorage(): StorageLike | null {
+  try {
+    return globalThis.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export interface CommandPaletteControllerOptions {
+  canOpen(): boolean;
+  items(): CommandItem[];
+  select(item: CommandItem): void | Promise<void>;
+  t?: (key: string, params?: Record<string, string | number>) => string;
+  icon?: (name: "search" | "close") => string;
+  storage?: () => StorageLike | null | undefined;
+  afterFocus?: (item: CommandItem) => boolean;
+  onError?: (error: unknown) => void;
+  escape?: (value: unknown) => string;
+  doc?: Document;
+  now?: () => number;
+  timers?: DebouncerTimers;
+}
+
+export interface CommandPaletteController {
+  open(): void;
+  close(restoreFocus?: boolean): void;
+  isOpen(): boolean;
+  rebuildIfOpen(): void;
+  rememberTask(taskID: string): void;
+  attach(target?: EventTarget): () => void;
+  destroy(): void;
+}
+
+export function createCommandPaletteController({
+  canOpen,
+  items,
+  select,
+  t,
+  icon,
+  storage = safeLocalStorage,
+  afterFocus,
+  onError,
+  escape = String,
+  doc = document,
+  now = () => performance.now(),
+  timers,
+}: CommandPaletteControllerOptions): CommandPaletteController {
+  const tr = t || ((key: string, params?: Record<string, string | number>) => params ? `${params.count}` : key);
+
+  let root: HTMLDialogElement | null = null;
+  let input: HTMLInputElement | null = null;
+  let listbox: HTMLElement | null = null;
+  let count: HTMLElement | null = null;
+  let allItems: CommandItem[] = [];
+  let recentItems: CommandItem[] = [];
+  let visible: CommandItem[] = [];
+  let activeIndex = 0;
+  let composing = false;
+  let compositionEndedAt = 0;
+  let openedFrom: HTMLElement | null = null;
+  let executing = false;
+  let detach: (() => void) | null = null;
+  const debouncer = createDebouncer(COMMAND_PALETTE_DEBOUNCE_MS, query => applyQuery(query), timers);
+
+  const resetTransient = (): void => {
+    debouncer.cancel();
+    composing = false;
+    compositionEndedAt = 0;
+  };
+
+  const focusTrigger = (): void => {
+    const triggers = [...doc.querySelectorAll<HTMLElement>("[data-command-palette-open]")];
+    (triggers.find(trigger => trigger.getClientRects?.().length) || triggers[0])?.focus();
+  };
+
+  const rememberTask = (taskID: string): void => {
+    rememberRecentTaskID(storage(), taskID);
+  };
+
+  const updateActive = (): void => {
+    const optionsList = listbox?.querySelectorAll<HTMLElement>("[data-command-index]") || [];
+    const activeOption = optionsList[activeIndex] || null;
+    optionsList.forEach(option => {
+      const active = option === activeOption;
+      option.setAttribute("aria-selected", String(active));
+      option.classList.toggle("active", active);
+    });
+    if (activeOption) {
+      input?.setAttribute("aria-activedescendant", activeOption.id);
+      activeOption.scrollIntoView?.({block: "nearest"});
+    } else {
+      input?.removeAttribute("aria-activedescendant");
+    }
+  };
+
+  const applyQuery = (query: string): void => {
+    const sections = buildCommandSections({
+      query,
+      items: allItems,
+      recent: recentItems,
+      labels: t ? {
+        tasks: tr("nav.tasks"),
+        projects: tr("nav.projects"),
+        pages: tr("palette.group.pages"),
+        actions: tr("palette.group.actions"),
+        recent: tr("palette.group.recent"),
+      } : undefined,
+    });
+    visible = flattenCommandSections(sections);
+    activeIndex = 0;
+    if (listbox && count) {
+      let index = 0;
+      const groups = sections.map(section => {
+        const groupID = `command-palette-group-${section.id}`;
+        const rows = section.items.map(item => {
+          const optionIndex = index++;
+          return `<div role="option" id="command-palette-option-${optionIndex}" data-command-index="${optionIndex}" class="command-palette-option" aria-selected="false"><span class="command-palette-option-label">${escape(item.label)}</span><small class="command-palette-option-detail">${escape(item.detail)}</small></div>`;
+        }).join("");
+        return `<section class="command-palette-group" role="group" aria-labelledby="${groupID}"><h3 id="${groupID}">${escape(section.label)}</h3>${rows}</section>`;
+      }).join("");
+      const noResults = tr("palette.noResults");
+      listbox.innerHTML = groups || `<div class="command-palette-empty">${noResults}</div>`;
+      count.textContent = visible.length ? tr("palette.resultCount", {count: visible.length}) : noResults;
+    }
+    updateActive();
+  };
+
+  const refreshIndex = (query: string): void => {
+    allItems = items();
+    recentItems = resolveRecentCommandItems(allItems, storage());
+    applyQuery(query);
+  };
+
+  const close = (restoreFocus = true): void => {
+    resetTransient();
+    if (root?.open) root.close();
+    const previous = openedFrom;
+    openedFrom = null;
+    if (!restoreFocus) return;
+    if (previous?.isConnected) previous.focus();
+    else focusTrigger();
+  };
+
+  const execute = async (item: CommandItem): Promise<void> => {
+    if (executing) return;
+    executing = true;
+    try {
+      await runPaletteSelection({
+        closePalette: close,
+        focusTrigger,
+        navigate: async () => {
+          if (item.kind === "task") rememberTask(item.target);
+          await (item.run ? item.run() : select(item));
+        },
+      });
+    } catch (error) {
+      onError?.(error);
+    } finally {
+      executing = false;
+      if (!item.focusAfter?.() && !afterFocus?.(item)) focusTrigger();
+    }
+  };
+
+  const ensureMounted = (): HTMLDialogElement | null => {
+    if (root) {
+      if (!root.isConnected && doc.body) doc.body.appendChild(root);
+      return root;
+    }
+    if (!doc.body) return null;
+    const dialog = doc.createElement("dialog");
+    const aria = tr("palette.ariaLabel");
+    const placeholder = tr("palette.placeholder");
+    const closeLabel = tr("palette.close");
+    dialog.id = dialog.className = "command-palette";
+    dialog.setAttribute("aria-label", aria);
+    dialog.innerHTML = `<div class="command-palette-box"><div class="command-palette-field">${icon?.("search") || ""}<input id="command-palette-input" type="text" role="combobox" aria-expanded="true" aria-controls="command-palette-listbox" aria-autocomplete="list" aria-label="${placeholder}" placeholder="${placeholder}" autocomplete="off" spellcheck="false"><kbd class="command-palette-key">${paletteShortcutLabel()}</kbd><button type="button" class="icon-button" data-command-palette-close aria-label="${closeLabel}" title="${closeLabel}">${icon?.("close") || ""}</button></div><p id="command-palette-count" class="command-palette-count" role="status" aria-live="polite"></p><div id="command-palette-listbox" class="command-palette-results" role="listbox" aria-label="${aria}"></div><footer class="command-palette-help"><span>${tr("palette.selectHint")}</span><span>${tr("palette.openHint")}</span><span>${tr("palette.closeHint")}</span></footer></div>`;
+    doc.body.appendChild(dialog);
+    root = dialog;
+    const q = <T extends Element>(selector: string) => dialog.querySelector<T>(selector);
+    input = q<HTMLInputElement>("#command-palette-input");
+    listbox = q<HTMLElement>("#command-palette-listbox");
+    count = q<HTMLElement>("#command-palette-count");
+    if (input) {
+      const field = input;
+      field.addEventListener("input", () => { if (!composing) debouncer.schedule(field.value); });
+      field.addEventListener("compositionstart", () => { composing = true; compositionEndedAt = 0; });
+      field.addEventListener("compositionend", () => {
+        composing = false;
+        compositionEndedAt = now();
+        debouncer.schedule(field.value);
+      });
+      field.addEventListener("keydown", event => {
+        const justComposed = compositionEndedAt > 0 && now() - compositionEndedAt <= COMMAND_PALETTE_COMPOSITION_GUARD_MS;
+        const result = paletteKeyAction(event, {count: visible.length, activeIndex, composing, justComposed});
+        if (!result.handled) return;
+        event.preventDefault();
+        if (result.action === "close") close();
+        else if (result.action === "up" || result.action === "down") {
+          activeIndex = result.activeIndex ?? 0;
+          updateActive();
+        } else if (result.action === "select") {
+          debouncer.flush();
+          const item = visible[activeIndex];
+          if (item) void execute(item);
+        }
+      });
+    }
+    dialog.addEventListener("click", event => {
+      const target = event.target as Element | null;
+      if (target === dialog || target?.closest?.("[data-command-palette-close]")) {
+        close();
+        return;
+      }
+      const rawIndex = target?.closest?.<HTMLElement>("[data-command-index]")?.dataset.commandIndex;
+      const item = rawIndex ? visible[+rawIndex] : undefined;
+      if (item) void execute(item);
+    });
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      if (!composing) close();
+    });
+    return dialog;
+  };
+
+  const open = (): void => {
+    if (!canOpen()) return;
+    const dialog = ensureMounted();
+    if (!dialog || !input) return;
+    const wasOpen = dialog.open;
+    if (!wasOpen) {
+      const active = doc.activeElement as HTMLElement | null;
+      openedFrom = active?.focus ? active : null;
+    }
+    resetTransient();
+    input.value = "";
+    refreshIndex("");
+    // The palette is a global search, not a popover of its trigger: it always
+    // opens centered.
+    if (!wasOpen) dialog.showModal();
+    input.focus();
+  };
+
+  const rebuildIfOpen = (): void => {
+    if (!root?.open) return;
+    debouncer.cancel();
+    refreshIndex(input?.value || "");
+  };
+
+  const attach = (target: EventTarget = doc): (() => void) => {
+    if (detach) return detach;
+    const onKey = (event: Event) => {
+      const keyEvent = event as KeyboardEvent;
+      if (keyEvent.defaultPrevented || !isPaletteShortcut(keyEvent)) return;
+      keyEvent.preventDefault();
+      if (root?.open) close();
+      else open();
+    };
+    const onClick = (event: Event) => {
+      if ((event.target as Element | null)?.closest?.("[data-command-palette-open]")) open();
+    };
+    target.addEventListener("keydown", onKey);
+    target.addEventListener("click", onClick);
+    return detach = () => {
+      target.removeEventListener("keydown", onKey);
+      target.removeEventListener("click", onClick);
+      detach = null;
+    };
+  };
+
+  const destroy = (): void => {
+    detach?.();
+    close(false);
+    root?.remove?.();
+    root = input = listbox = count = null;
+  };
+
+  return {
+    open,
+    close,
+    isOpen: () => Boolean(root?.open),
+    rebuildIfOpen,
+    rememberTask,
+    attach,
+    destroy,
+  };
 }
