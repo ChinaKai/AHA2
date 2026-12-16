@@ -9,12 +9,12 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
 	"github.com/ChinaKai/AHA2/internal/store"
-	"github.com/ChinaKai/AHA2/plugins/feishu/cloudread"
 )
 
 const (
 	ChannelDocumentMediaToolName = "channel_doc_media"
 	maxDocumentMediaSelection    = 5
+	maxDocumentMediaBytes        = 20 << 20
 	maxDocumentMediaBatchBytes   = 40 << 20
 )
 
@@ -36,8 +36,24 @@ type channelDocumentMediaInput struct {
 	BlockIDs []string `json:"block_ids"`
 }
 
+// DocumentMedia is scoped to the resolved document and instance. Download
+// accepts only a listed block ID and must respect the remaining byte limit.
+type DocumentMedia interface {
+	ID() string
+	Items() []DocumentMediaBlock
+	Download(ctx context.Context, blockID string, limit int64) (DocumentMediaBlock, []byte, string, error)
+}
+
+type DocumentMediaBlock struct {
+	BlockID string `json:"block_id"`
+	Kind    string `json:"kind"`
+	Name    string `json:"name"`
+	Width   int    `json:"width,omitempty"`
+	Height  int    `json:"height,omitempty"`
+}
+
 type ChannelDocumentMediaItem struct {
-	cloudread.Media
+	DocumentMediaBlock
 	AttachmentID string `json:"attachment_id,omitempty"`
 	MessageID    string `json:"message_id,omitempty"`
 	MediaType    string `json:"media_type,omitempty"`
@@ -62,7 +78,7 @@ func (s *Service) AgentChannelDocumentMedia(ctx context.Context, call AgentCallC
 		return ChannelDocumentMedia{}, ErrAgentCallForbidden
 	}
 	var input channelDocumentMediaInput
-	if len(args) > 8192 || decodePetMCPAdminJSON(args, &input) != nil || !validMediaSelection(input.BlockIDs) {
+	if len(args) > 8192 || decodePetMCPAdminJSON(args, &input) != nil || !s.validMediaSelection(input.BlockIDs) {
 		err := channelDocumentError{"channel_doc_media_invalid_arguments", "请提供文档标识，并选择至多 5 个不同的媒体块 ID"}
 		s.auditChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, "", "", err.ResultCode())
 		return ChannelDocumentMedia{}, err
@@ -73,17 +89,14 @@ func (s *Service) AgentChannelDocumentMedia(ctx context.Context, call AgentCallC
 	}
 	var result ChannelDocumentMedia
 	err := s.withChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, access, input.channelDocumentInput, "", func(provider string) (channelDocumentAction, error) {
-		if provider != "feishu" {
-			return nil, errUnsupportedDocumentProvider
-		}
-		link, ok := cloudread.ParseLink(input.URL, input.Kind, input.Token)
-		if !ok {
-			return nil, errUnsupportedDocumentLink
+		target, err := s.documentTarget(provider, input.channelDocumentInput)
+		if err != nil {
+			return nil, err
 		}
 		return func(ctx context.Context, instance domain.ChannelInstance, secret string) (string, error) {
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			doc, err := newFeishuDocumentReader(instance, secret).OpenMediaDocument(ctx, link)
+			doc, err := target.OpenMedia(ctx, instance, secret)
 			if err != nil {
 				return "", err
 			}
@@ -95,7 +108,7 @@ func (s *Service) AgentChannelDocumentMedia(ctx context.Context, call AgentCallC
 			items := doc.Items()
 			result.Items = make([]ChannelDocumentMediaItem, 0, len(items))
 			for _, item := range items {
-				result.Items = append(result.Items, ChannelDocumentMediaItem{Media: item})
+				result.Items = append(result.Items, ChannelDocumentMediaItem{DocumentMediaBlock: item})
 			}
 			return "ok", nil
 		}, nil
@@ -103,13 +116,13 @@ func (s *Service) AgentChannelDocumentMedia(ctx context.Context, call AgentCallC
 	return result, err
 }
 
-func validMediaSelection(ids []string) bool {
+func (s *Service) validMediaSelection(ids []string) bool {
 	if len(ids) > maxDocumentMediaSelection {
 		return false
 	}
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if !cloudread.ValidBlockID(id) || seen[id] {
+		if seen[id] || (s.documents != nil && !s.documents.ValidBlockID(id)) {
 			return false
 		}
 		seen[id] = true
@@ -117,13 +130,17 @@ func validMediaSelection(ids []string) bool {
 	return true
 }
 
-func (s *Service) downloadChannelDocumentMedia(ctx context.Context, call AgentCallContext, instanceID string, doc cloudread.MediaDocument, ids []string) (ChannelDocumentMedia, string) {
+func (s *Service) downloadChannelDocumentMedia(ctx context.Context, call AgentCallContext, instanceID string, doc DocumentMedia, ids []string) (ChannelDocumentMedia, string) {
 	items := make([]ChannelDocumentMediaItem, 0, len(ids))
 	budget := int64(maxDocumentMediaBatchBytes)
 	failures := 0
 	for _, id := range ids {
-		media, content, mediaType, err := doc.Download(ctx, id, budget)
-		item := ChannelDocumentMediaItem{Media: media}
+		limit := min(budget, maxDocumentMediaBytes)
+		media, content, mediaType, err := doc.Download(ctx, id, limit)
+		if err == nil && int64(len(content)) > limit {
+			err = channelDocumentError{"channel_doc_media_too_large", "素材超过下载大小上限"}
+		}
+		item := ChannelDocumentMediaItem{DocumentMediaBlock: media}
 		if err == nil {
 			budget -= int64(len(content))
 			// Retries in this Turn reuse the same draft, even when two

@@ -31,6 +31,8 @@ func TestDocumentContextAndErrors(t *testing.T) {
 	}
 	_, err := target.Read(ctx, domain.ChannelInstance{}, "")
 	checkDocumentError(t, err, "channel_doc_timeout", "飞书云文档读取超时")
+	_, err = target.OpenMedia(ctx, domain.ChannelInstance{}, "")
+	checkDocumentError(t, err, "channel_doc_timeout", "飞书云文档读取超时")
 	checkDocumentError(t, documentError(errors.New("private diagnostic")), "channel_doc_upstream_error", "飞书云文档接口返回异常")
 }
 

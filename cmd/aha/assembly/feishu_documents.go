@@ -45,3 +45,39 @@ func documentError(err error) error {
 	}
 	return app.NewChannelDocumentError("channel_doc_upstream_error", "飞书云文档接口返回异常")
 }
+
+func (feishuDocuments) ValidBlockID(id string) bool {
+	return cloudread.ValidBlockID(id)
+}
+
+func (d feishuDocument) OpenMedia(ctx context.Context, instance domain.ChannelInstance, secret string) (app.DocumentMedia, error) {
+	doc, err := documentReader(instance, secret).OpenMediaDocument(ctx, d.link)
+	if err != nil {
+		return nil, documentError(err)
+	}
+	return feishuMedia{doc}, nil
+}
+
+type feishuMedia struct{ doc cloudread.MediaDocument }
+
+func (m feishuMedia) ID() string { return m.doc.ID() }
+
+func (m feishuMedia) Items() []app.DocumentMediaBlock {
+	items := m.doc.Items()
+	blocks := make([]app.DocumentMediaBlock, len(items))
+	for i, item := range items {
+		blocks[i] = mediaBlock(item)
+	}
+	return blocks
+}
+
+func (m feishuMedia) Download(ctx context.Context, id string, limit int64) (app.DocumentMediaBlock, []byte, string, error) {
+	item, data, mime, err := m.doc.Download(ctx, id, limit)
+	return mediaBlock(item), data, mime, documentError(err)
+}
+
+func mediaBlock(item cloudread.Media) app.DocumentMediaBlock {
+	return app.DocumentMediaBlock{
+		BlockID: item.BlockID, Kind: item.Kind, Name: item.Name, Width: item.Width, Height: item.Height,
+	}
+}

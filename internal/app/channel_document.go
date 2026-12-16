@@ -49,12 +49,14 @@ func documentReceiptID(args json.RawMessage) string {
 // DocumentProvider validates input without I/O or access to credentials.
 type DocumentProvider interface {
 	ParseLink(url, kind, token string) (DocumentTarget, bool)
+	ValidBlockID(string) bool
 }
 
 // A DocumentTarget holds one parsed link. Only the selected instance may
 // supply credentials, and only after the Turn's access checks have passed.
 type DocumentTarget interface {
 	Read(context.Context, domain.ChannelInstance, string) (ChannelDocument, error)
+	OpenMedia(context.Context, domain.ChannelInstance, string) (DocumentMedia, error)
 }
 
 // SetChannelDocuments installs the provider at startup, before serving Turns.
@@ -268,15 +270,9 @@ func (s *Service) readChannelDocument(ctx context.Context, taskID string, access
 		return ChannelDocument{}, errUnsupportedDocumentLink
 	}
 	err = s.withChannelDocument(ctx, ChannelDocumentToolName, taskID, access, input, "", func(provider string) (channelDocumentAction, error) {
-		if provider != "feishu" {
-			return nil, errUnsupportedDocumentProvider
-		}
-		if s.documents == nil {
-			return nil, errDocumentInstanceUnavailable
-		}
-		target, ok := s.documents.ParseLink(input.URL, input.Kind, input.Token)
-		if !ok {
-			return nil, errUnsupportedDocumentLink
+		target, err := s.documentTarget(provider, input)
+		if err != nil {
+			return nil, err
 		}
 		return func(ctx context.Context, instance domain.ChannelInstance, secret string) (string, error) {
 			var err error
@@ -285,6 +281,20 @@ func (s *Service) readChannelDocument(ctx context.Context, taskID string, access
 		}, nil
 	})
 	return doc, err
+}
+
+func (s *Service) documentTarget(provider string, input channelDocumentInput) (DocumentTarget, error) {
+	if provider != "feishu" {
+		return nil, errUnsupportedDocumentProvider
+	}
+	if s.documents == nil {
+		return nil, errDocumentInstanceUnavailable
+	}
+	target, ok := s.documents.ParseLink(input.URL, input.Kind, input.Token)
+	if !ok {
+		return nil, errUnsupportedDocumentLink
+	}
+	return target, nil
 }
 
 type channelDocumentAction func(context.Context, domain.ChannelInstance, string) (string, error)

@@ -24,7 +24,11 @@ func (s *documentFixtureSecrets) Get(ref string) (string, bool) {
 	return s.value, s.value != ""
 }
 
-type documentFixtureReader struct{ document ChannelDocument }
+type documentFixtureReader struct {
+	DocumentProvider
+	DocumentTarget
+	document ChannelDocument
+}
 
 func (r documentFixtureReader) ParseLink(string, string, string) (DocumentTarget, bool) {
 	return r, true
