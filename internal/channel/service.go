@@ -39,6 +39,7 @@ type SecretStore interface {
 
 type Service struct {
 	hookTransport      http.RoundTripper
+	deliveryProviders  map[string]DeliveryProvider
 	store              *store.Store
 	application        *app.Service
 	secrets            SecretStore
@@ -133,13 +134,17 @@ type KnowledgeGrantInput struct {
 
 type Config struct {
 	FeishuWebhookTransport http.RoundTripper
-	Store                  *store.Store
-	App                    *app.Service
-	Secrets                SecretStore
-	DataDir                string
-	PluginsRoot            string
-	Logger                 *slog.Logger
-	RuntimeDevice          string
+	// DeliveryProviders overrides the built-in provider delivery adapters when
+	// non-nil. Leave nil for standard assembly (DefaultDeliveryProviders); pass
+	// a non-nil empty slice to disable built-in adapters in wiring tests.
+	DeliveryProviders []DeliveryProvider
+	Store             *store.Store
+	App               *app.Service
+	Secrets           SecretStore
+	DataDir           string
+	PluginsRoot       string
+	Logger            *slog.Logger
+	RuntimeDevice     string
 	// ClaudeNativeAuth reports whether workspaceID can authenticate the Claude
 	// Code native runtime right now. It is injected so the channel service can
 	// reuse the workspace login probe without importing the workspace package.
@@ -164,8 +169,9 @@ func New(config Config) *Service {
 		logger = slog.Default()
 	}
 	return &Service{
-		hookTransport: config.FeishuWebhookTransport,
-		store:         config.Store, application: config.App, secrets: config.Secrets, pluginsRoot: pluginsRoot,
+		hookTransport:     config.FeishuWebhookTransport,
+		deliveryProviders: indexDeliveryProviders(config.DeliveryProviders),
+		store:             config.Store, application: config.App, secrets: config.Secrets, pluginsRoot: pluginsRoot,
 		instancesRoot: filepath.Join(config.DataDir, "channels", "instances"), runtimeDeviceID: device,
 		logger: logger, now: time.Now, wakeInbound: make(chan struct{}, 1), processes: map[string]*managedPluginProcess{}, processRetry: map[string]time.Time{}, processFailures: map[string]int{},
 		claudeNativeAuth: config.ClaudeNativeAuth,
@@ -1970,20 +1976,25 @@ func (s *Service) ClaimDeliveries(ctx context.Context, claims RuntimeClaims, lim
 	if !claims.Scopes["channel.delivery.claim"] {
 		return nil, ErrCapabilityScope
 	}
+	instance, provider, ok, err := s.deliveryProvider(ctx, claims)
+	if err != nil {
+		return nil, err
+	}
 	items, err := s.store.ClaimChannelDeliveries(ctx, claims.InstanceID, limit, s.now().UTC(), 30*time.Second)
 	if err != nil {
 		return nil, err
 	}
+	if !ok || len(items) == 0 {
+		return items, nil
+	}
 	app := items[:0]
 	for _, item := range items {
-		if item.CheckFeishuWebhook {
-			sent, err := s.deliverFeishuHook(ctx, claims.InstanceID, item.ID, item.LeaseID, false, "")
-			if err != nil {
-				return nil, err
-			}
-			if sent {
-				continue
-			}
+		sent, err := provider.TryClaimFallback(ctx, s, instance, item)
+		if err != nil {
+			return nil, err
+		}
+		if sent {
+			continue
 		}
 		app = append(app, item)
 	}
@@ -2004,12 +2015,18 @@ func (s *Service) NackDelivery(ctx context.Context, claims RuntimeClaims, id, le
 	if certainty != "confirmed_failure" && certainty != "unknown" {
 		return fmt.Errorf("invalid_envelope")
 	}
-	if errorCode == store.FeishuMonthLimit && certainty == "confirmed_failure" {
-		handled, err := s.deliverFeishuHook(ctx, claims.InstanceID, id, leaseID, true, providerRequestID)
-		if err != nil || handled {
+	instance, provider, ok, err := s.deliveryProvider(ctx, claims)
+	if err != nil {
+		return err
+	}
+	if ok {
+		result, err := provider.HandleDeliveryNack(ctx, s, instance, id, leaseID, errorCode, certainty, providerRequestID)
+		if err != nil || result.Handled {
 			return err
 		}
-		permanent = true
+		if result.ForcePermanent {
+			permanent = true
+		}
 	}
 	return s.store.NackChannelDelivery(ctx, claims.InstanceID, id, leaseID, errorCode, certainty, retryAfter, permanent, providerRequestID, s.now().UTC())
 }
