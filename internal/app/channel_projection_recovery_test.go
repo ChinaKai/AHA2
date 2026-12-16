@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 	"modernc.org/sqlite"
 )
 
@@ -82,12 +83,19 @@ func receiveProjection(t *testing.T, f *petDeskFixture, turn domain.Turn, host b
 func TestChannelProjectionRecovery(t *testing.T) {
 	for _, kind := range []string{"agent_reply", "waiting_user"} {
 		host := kind == "agent_reply"
-		for _, fault := range []string{"normal", "source", "outbox"} {
+		for _, fault := range []string{"normal", "source", "outbox", "web-event"} {
 			t.Run(kind+"/"+fault, func(t *testing.T) {
 				f, ex, task, db := projectionFixture(t, host)
 				projectionFaults.Store(0)
 				if fault != "normal" {
 					table, filter := "channel_source_events", "NEW.event_type='"+kind+"' AND NEW.task_id='channel-gap'"
+					if fault == "web-event" {
+						eventType := "round_completed"
+						if host {
+							eventType = "agent_reply"
+						}
+						table, filter = "events", "NEW.aggregate_id='channel-gap' AND NEW.type='"+eventType+"'"
+					}
 					if fault == "outbox" {
 						table, filter = "channel_delivery_outbox", "EXISTS(SELECT 1 FROM channel_source_events WHERE sequence=NEW.source_event_sequence AND event_type='"+kind+"' AND task_id='channel-gap')"
 					}
@@ -107,6 +115,14 @@ func TestChannelProjectionRecovery(t *testing.T) {
 				if fault != "normal" {
 					if projectionFaults.Load() == 0 {
 						t.Fatal("fault not reached")
+					}
+					pending, err := f.database.PendingChannelProjectionIDs(f.ctx)
+					want := 1
+					if fault == "web-event" {
+						want = 0
+					}
+					if err != nil || len(pending) != want {
+						t.Fatalf("pending before restart=%v want %d err=%v", pending, want, err)
 					}
 					replySQL(t, db, "DROP TRIGGER deny_projection")
 				}
@@ -148,5 +164,99 @@ func TestChannelProjectionRecovery(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Commit each business write and close the database without invoking its
+// publisher. No failed projection, error handler or timer seeds the retry.
+func TestChannelProjectionAfterCommit(t *testing.T) {
+	for _, kind := range []string{"agent_reply", "waiting_user"} {
+		t.Run(kind, func(t *testing.T) {
+			host := kind == "agent_reply"
+			f, ex, task, db := projectionFixture(t, host)
+			before, _ := ex.requestHistory()
+			message := domain.Message{ID: "request", TaskID: task.ID, Role: "user", Sender: "owner", Content: "synthetic request", CreatedAt: f.now}
+			round, input, _, err := f.database.EnqueueOwnerMessage(f.ctx, message, "main", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			turn, _, err := f.database.ClaimInboxAndCreateTurn(f.ctx, domain.Turn{ID: "turn", TaskID: task.ID, RoundID: round.ID, InputMessageID: message.ID, AgentID: "main",
+				InboxBatchID: "batch", RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, Attempt: 1, Status: domain.TurnRunning, QueuedAt: f.now, StartedAt: f.now}, []domain.AgentInboxItem{input}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ex.next.Store(&petWorkTestReply{text: "synthetic reply"})
+			result, err := ex.Execute(f.ctx, ExecutionRequest{Turn: turn, Task: task, Prompt: message.Content}, func(ExecutionEvent) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := domain.BackendSession{ID: "session", TaskID: task.ID, AgentID: "main", WorkspaceID: task.WorkspaceID, Backend: "codex", ModelID: f.model.ID, ProviderSession: result.ProviderSessionID, Status: "active"}
+			turn.BackendSessionID, turn.Status, turn.Result, turn.FinishedAt = session.ID, domain.TurnSucceeded, result.Reply, f.now
+			if err := f.database.FinishTurnWithReply(f.ctx, turn, domain.TurnRunning, session, false, &store.TurnReplyIntent{}); err != nil {
+				t.Fatal(err)
+			}
+			_, p := f.service.taskEvent(task.ID, "conversation", "", "agent_reply", map[string]any{"agent_id": "main", "turn_id": turn.ID, "round_id": round.ID, "text": turn.Result})
+			item, err := f.database.FinalizeLiveTurnReply(f.ctx, turn.ID, p)
+			if err != nil || item.Category != "chat" {
+				t.Fatalf("chat=%s err=%v", item.Category, err)
+			}
+			if !host {
+				if err := f.database.ProjectPendingChannel(f.ctx, p.Source.ID); err != nil {
+					t.Fatal(err)
+				}
+				closed, main, err := f.service.closeRoundLocked(f.ctx, task.ID, round.ID, false)
+				if err != nil || main == nil || closed.Status != domain.RoundCompleted {
+					t.Fatalf("close=%s err=%v", closed.Status, err)
+				}
+				_, p = f.service.taskEvent(task.ID, "round", round.ID, "round_completed", map[string]any{"round_id": round.ID})
+				if applied, err := f.database.FinishRoundStatusWithChannel(f.ctx, closed, *main, false, store.TaskStatusSourceDefault, p); err != nil || !applied {
+					t.Fatalf("status applied=%v err=%v", applied, err)
+				}
+			}
+			ids, err := f.database.PendingChannelProjectionIDs(f.ctx)
+			if err != nil || len(ids) != 1 || ids[0] != p.Source.ID {
+				t.Fatalf("committed snapshot=%v %v", ids, err)
+			}
+			var n int
+			if err := db.QueryRow(`SELECT count(*) FROM channel_source_events WHERE id=?`, p.Source.ID).Scan(&n); err != nil || n != 0 {
+				t.Fatal("source already submitted", err)
+			}
+			db.Close()
+			total := 0
+			for range 2 {
+				restartRoundService(t, f, ex)
+				checkRoundSettled(t, f, task.ID, domain.TaskWaitingUser, 1)
+				n, updates := receiveProjection(t, f, turn, host)
+				total += n
+				after, _ := ex.requestHistory()
+				if total != 1 || updates != 0 || len(after)-len(before) != 1 {
+					t.Fatalf("received=%d updates=%d executions=%d", total, updates, len(after)-len(before))
+				}
+			}
+		})
+	}
+}
+
+func TestChannelProjectionOnlineRetry(t *testing.T) {
+	f, ex, task, db := projectionFixture(t, false)
+	projectionFaults.Store(0)
+	replySQL(t, db, `CREATE TRIGGER deny_status BEFORE INSERT ON channel_source_events
+		WHEN NEW.task_id='channel-gap' AND NEW.event_type='waiting_user'
+		BEGIN SELECT count_projection_fault(); SELECT RAISE(ABORT,'blocked status'); END`)
+	before, _ := ex.requestHistory()
+	ex.next.Store(&petWorkTestReply{text: "synthetic reply"})
+	turn, err := f.service.SubmitOwnerWebMessageWithAttachments(f.ctx, task.ID, "main", "synthetic request", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRoundReceipt(t, "blocked status", func() bool { return projectionFaults.Load() != 0 })
+	replySQL(t, db, "DROP TRIGGER deny_status")
+	waitRoundReceipt(t, "online retry", func() bool {
+		ids, err := f.database.PendingChannelProjectionIDs(f.ctx)
+		return err == nil && len(ids) == 0
+	})
+	after, _ := ex.requestHistory()
+	if n, u := receiveProjection(t, f, turn, false); n != 1 || u != 0 || len(after)-len(before) != 1 {
+		t.Fatalf("received=%d updates=%d executions=%d", n, u, len(after)-len(before))
 	}
 }
