@@ -5,13 +5,13 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 结论分两部分。
 
 - 在所有试过的先后顺序、并发和重启下，这四条都成立：每条消息只执行一次；每条收信只归一个 Turn；同一时刻只有一个 Main Turn 在跑；旧一轮只在自己仍是最新一轮时才改 Task 状态。
-- 另外复现了四处偏差（D1–D4）。D2 会让 owner 的新消息一直排队不启动，已在提交 `3df4690b` 修掉，只改了 `scheduleAgent`。D1、D3、D4 没有改生产代码，仍按现状写在测试里并标注。
+- 另外复现了四处偏差（D1–D4）。D2 会让 owner 的新消息一直排队不启动，已在提交 `3df4690b` 修掉，只改了 `scheduleAgent`。复审在这个修复里发现一处误报（M1），已在 `b9087982` 修掉。D1、D3、D4 没有改生产代码，仍按现状写在测试里并标注。
 
-本文分两个阶段写成。第一阶段（`8cb40206`、`c3c49914`）只加测试和文档。第二阶段（`3df4690b`）修 D2。凡是两个阶段结果不同的地方，都分开写“改前”和“当前”。
+本文分三个阶段写成。第一阶段（`8cb40206`、`c3c49914`）只加测试和文档。第二阶段（`3df4690b`）修 D2。第三阶段（`b9087982`）修复审指出的 M1。凡是各阶段结果不同的地方，都分开写“改前”和“当前”。
 
 没有做重构试点，原因见“重复判断和试点结论”。
 
-测试在 `internal/app/task_scheduling_handoff_test.go`，当前共 8 个测试、18 个子用例。只用临时 SQLite 和假执行器，没有碰真实库、真实后端和外部渠道。
+测试在 `internal/app/task_scheduling_handoff_test.go`，当前共 9 个测试、18 个子用例。只用临时 SQLite 和假执行器，没有碰真实库、真实后端和外部渠道。
 
 ## 一轮结束和新消息各走哪几步
 
@@ -19,7 +19,7 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 
 1. `runTurn` 调 `store.FinishTurnWithReply`（成功），或 `failTurn`、`interruptTurn` 调 `store.UpdateTurn`。T1 的终态落库。从这一刻起库里没有活跃 Turn。
 2. 写答复和事件。
-3. `afterTurnTerminal`（`app/agents.go:2086`）：把 T1 的收信批次标成已处理，把未确认的实时领取退回排队，写 Agent 状态，调一次 `scheduleAgent`，再调 `settleRound`。
+3. `afterTurnTerminal`（`app/agents.go:2098`）：把 T1 的收信批次标成已处理，把未确认的实时领取退回排队，写 Agent 状态，调一次 `scheduleAgent`，再调 `settleRound`。
 4. `settleRound → closeRoundLocked` 持 `settleMu`，由 `store.SettleRound` 一条带条件的 UPDATE 关掉 Round，同时留下“还欠一次 Task 状态写入”的回执 `pending_task_status`。
 5. `finishRoundStatus → store.FinishRoundStatusWithChannel` 在一个事务里改 Task 状态、清回执。
 6. `runTurn` 退出，移除 T1 的取消句柄。
@@ -45,12 +45,13 @@ task-1154 在 `7f1eafcfbdf24c196d2b7d4b2f6cc83e06b5fd3a` 上核对了一件事�
 
 十种情况的共同结果：两条消息各执行一次；`first input` 归 T1，`second input` 归 T2，结束后都是 processed；T2 运行期间 Task 一直是 active；最后 Task 回到 waiting_user，没有遗留的 `pending_task_status`。T1 失败的情况里，Task 没有被旧轮改成 failed。
 
-另外六组实验。
+另外七组实验。
 
 - **并发**（`TestSchedulingHandoffConcurrentSubmits`）。8 个提交和 4 个裸的 `scheduleAgent` 同时打向一个空闲 Task。假执行器统计同一 Task 同时在执行的 Turn 数，峰值为 1。每条消息在所有 Prompt 里恰好出现一次，8 条收信都由领取它的 Turn 处理完。
 - **停止**（`TestSchedulingHandoffInputAfterStop`，4 个子用例）。停止本轮会取消这一轮里排队的输入，包括被停的 Turn 通过实时收信领取、还没确认的那条。之后发的新消息开新一轮，恰好执行一次，被取消的那条不会被执行。新消息发在被停的 Turn 写入终态之前还是之后、带不带实时领取，四种组合结果相同。发在之前时，由被停的 Turn 收尾回调启动它；发在之后时，提交当场启动。改前，“带实时领取、发在之前”这一种会卡住，见 D2。
 - **连续旧轮**（`TestSchedulingHandoffConsecutiveClosedRounds`）。两个已完成的 Round 各有一条收信被改回 pending，排在第三条消息前面。第三条消息的这一次提交就返回了已启动的 Turn：两条遗留按顺序被取消，各自的输入没有重跑。
-- **取消失败**（`TestSchedulingHandoffLeftoverCancelFailure`，2 个子用例）。用数据库触发器让“取消遗留项”报错，或者不报错但没有生效。两种情况下调度都返回错误，不启动 Turn，两条收信保持原样；再调一次结果相同，不会空转。群消息的调度入口 `ScheduleChannelGroupInbox` 拿到同样的错误。去掉触发器后，6 个调度同时进来（一半走群入口），只启动一个 Turn，新消息执行一次。全部结束后再调度一次，状态不变。
+- **取消失败**（`TestSchedulingHandoffLeftoverCancelFailure`，2 个子用例）。用数据库触发器让“取消遗留项”报错，或者不报错但没有生效。两种情况下调度都返回错误，不启动 Turn，两条收信保持原样；再调一次结果相同，不会空转。不报错但没生效的那种，每次调度恰好尝试取消两次（触发器记数），不会有第三次。群消息的调度入口 `ScheduleChannelGroupInbox` 拿到同样的错误。去掉触发器后，6 个调度同时进来（一半走群入口），只启动一个 Turn，新消息执行一次。全部结束后再调度一次，状态不变。
+- **调度读完队列后，消息才被实时领取**（`TestSchedulingHandoffLiveClaimReturnsBetweenCancels`）。一次调度先读到排队的消息，这时它那一轮的 Turn 还在跑。调度去查活跃 Turn 之前，Turn 实时领取了这条消息，owner 停止本轮，Turn 写入终态，owner 又发了新消息。调度第一次取消时这条消息还挂在被停的 Turn 名下，取消没有改到任何行；随后回调把它退回排队，调度第二次读到它仍在队首。第二次取消把它取消掉，同一次调度接着启动新消息。新消息执行一次，旧消息不执行。改前这次调度会误报错误，见 D2 一节的 M1。
 - **重启**（`TestSchedulingHandoffRestartAtTerminalCommit`）。在 T1 终态刚落库、回调还没跑时复制数据库，当作进程在这里崩溃。用副本连续启动两次：T1 的输入没有重跑，排在后面的消息恰好执行一次，第二次启动什么都不变。收信记账见偏差 D3。
 - **完成、拒绝、重开**（`TestSchedulingHandoffCompleteAndReopen`）。Turn 运行中点完成被拒。已完成和草稿 Task 拒收新消息，库里不留任何行。重开后可以再收消息。完成的时机见偏差 D4。
 
@@ -96,7 +97,7 @@ D1、D3、D4 按现状固定在测试里，注释和失败信息以 `known gap D
 - 原来的函数体原样搬进 `scheduleAgentOnce`，多返回一个值：这一遍如果因为队首属于已关 Round 而只做了取消，就返回队首那条收信的 ID。
 - `scheduleAgent` 持 `scheduleMu` 循环调用它。拿到这个 ID 就再来一遍，否则原样返回。锁在循环外只取一次，没有递归，也没有重入。
 - 取消报错时把错误返回给调用方。改前是丢掉错误、当作成功返回。
-- 取消报告成功、但下一遍的队首还是同一条，说明没有进展，返回错误结束循环。
+- 同一条收信允许被取消两次。第三次读到它仍在队首，才在取消之前返回错误、结束循环。为什么是两次，见下面的 M1。
 - 每一遍都重新做完整的检查：对账协作派发、看活跃 Turn、读 Agent、丢弃计费暂停的唤醒、选批次、读 Round。领取事务 `ClaimInboxAndCreateTurn` 没有改，store 没有改，状态规则没有改。
 
 调用方能看到的变化：
@@ -113,6 +114,31 @@ D1、D3、D4 按现状固定在测试里，注释和失败信息以 `known gap D
 | `LeftoverCancelFailure/abort`、`/ignore` | 取消失败时调度返回的错误是 nil |
 
 其余 5 个测试和 15 个子用例在改前代码下通过，整次运行 4.3 秒。三处都失败在状态或返回值断言上，没有靠等待超时。
+
+### M1 第二次取消其实成功了，却被报成“没有进展”（复审发现，已修复，`b9087982`）
+
+`3df4690b` 的规则是：取消之后队首还是同一条，就报错。复审（task-1162）指出有一种合法的先后顺序会被它误伤，实测复现如下。
+
+1. 调度在 `scheduleMu` 下第一遍读队列，读到消息 X。X 所在的 Round 还开着，T1 在跑。
+2. 调度去查活跃 Turn 之前：T1 实时领取了 X；owner 停止本轮，Round 关闭；T1 写入终态；owner 发了新消息 N。
+3. 调度查不到活跃 Turn，看到队首 X 所在的 Round 已关，执行第一次取消。X 这时是 `claimed_in_turn`，取消改到 0 行。
+4. T1 的回调把 X 退回 pending。
+5. 调度第二遍读队列，队首仍是 X。
+
+同一组输入，三个版本的结果（实测）：
+
+| 第 5 步之后 | `93465299`（M1 修复前） | 当前（`b9087982`） |
+| --- | --- | --- |
+| 第二次取消 | 执行，X 被取消 | 执行，X 被取消 |
+| 这次调度的返回 | 错误 `still pending after its cancel`，没有启动 Turn | N 的 Turn，已启动 |
+| 新消息 N | 留给排在后面的调度去启动 | 由这次调度启动，执行一次 |
+| 旧消息 X | cancelled，没有执行 | cancelled，没有执行 |
+
+修复前的返回是假的：X 已经被取消了，调用方却收到“仍然 pending”的错误。复现里这次调度是直接调用的；如果它来自提交入口，提交会带着这个错误返回（源码判断）。
+
+现在的规则：记住上一遍取消的队首，以及它是否已经连续出现过两次。同一条第二次出现时照常取消；连续第三次读到它，就不再取消，直接返回错误。依据是 X 只可能这样回来一次：第二次取消时它不可能又被领走，所以要么被取消，要么就是取消本身不起作用。取消报错仍然立即上返。静默不生效的取消仍然会结束循环，只是从报错前取消一次变成取消两次。
+
+复现用到三个同步点，都不是新加的生产探针：调度里已有的测试钩子 `scheduleSnapshotHook`（卡在第 1、2 步之间），T1 回调读时钟的位置（卡住第 4 步），store 已有的语句观察器 `SetSQLQueryObserverForTest`（把第二遍读队列卡在第 3 步之后）。每个停点都核对了状态，第 3 步之后 X 确实仍是 `claimed_in_turn`。
 
 联验范围和结果见“命令和结果”。
 
@@ -148,9 +174,9 @@ Turn 运行中点完成会被拒，这是对的。但在 T1 终态已落库、�
 
 | 判断 | 出现的位置 | 证据 |
 | --- | --- | --- |
-| 这个 Agent 已有活跃 Turn，不再启动 | app 预检 `agents.go:1073`；store 事务内复核 `store/agents.go:1244`；同一 Round 内的部分唯一索引 `idx_turns_one_active_agent` | 只去掉 app 预检或只去掉 store 复核，本文件都全过。两层都去掉，由唯一索引报错拦下。索引只管同一轮，跨轮（停止后的新一轮）只靠前两层 |
+| 这个 Agent 已有活跃 Turn，不再启动 | app 预检 `agents.go:1082`；store 事务内复核 `store/agents.go:1244`；同一 Round 内的部分唯一索引 `idx_turns_one_active_agent` | 只去掉 app 预检或只去掉 store 复核，本文件都全过。两层都去掉，由唯一索引报错拦下。索引只管同一轮，跨轮（停止后的新一轮）只靠前两层 |
 | Task 已结束，拒收输入 | app 预检 `service.go:1229`；store 入队事务 `store/agents.go:523`；领取事务 `store/agents.go:1233` | 去掉 app 预检全过，错误文案相同。两处对 blocked 的例外写法不一样：app 对 Web owner 放行任何 blocked，store 只放行准备中断的 blocked |
-| 已关闭 Round 的遗留输入要取消 | `scheduleAgent`（`agents.go:1091`）、`scheduleMainAfterAgentResult`（`agents.go:1723`）、`interruptRound` 两处（`service.go:1423`、`1447`） | 四处各管一个时机。`scheduleAgent` 这处改前取消后不继续，是 D2 的原因；当前取消后接着调度 |
+| 已关闭 Round 的遗留输入要取消 | `scheduleAgent`（`agents.go:1100`）、`scheduleMainAfterAgentResult`（`agents.go:1735`）、`interruptRound` 两处（`service.go:1423`、`1447`） | 四处各管一个时机。`scheduleAgent` 这处改前取消后不继续，是 D2 的原因；当前取消后接着调度 |
 | 这一轮能不能关 | `closeRoundLocked`（所有 Turn 已结束）；`settleRoundSQL`；`readyToCloseSQL` | 源码判断。后两条 SQL 的注释要求启动恢复和入队保持一致 |
 | Turn 结局对应的 Agent 状态 | `afterTurnTerminal`、`failTurn` 的故障转移失败分支 | 源码判断，两处各两三行 |
 
@@ -184,7 +210,7 @@ Turn 运行中点完成会被拒，这是对的。但在 T1 终态已落库、�
 
 三个没抓住的都是单层变异，对应上一节的双层判断，是预期结果。
 
-第二张表针对 D2 的修复本身，在 `3df4690b` 上做，每个变异退出码都是 1。
+第二张表针对 D2 的修复本身，在 `3df4690b` 上做，每个变异退出码都是 1。M1 修复后这张表由第三张表取代。
 
 | 对修复后 `scheduleAgent` 的变异 | 由哪里发现 |
 | --- | --- |
@@ -193,6 +219,18 @@ Turn 运行中点完成会被拒，这是对的。但在 T1 终态已落库、�
 | 取消报错时不上返，直接结束 | `LeftoverCancelFailure/abort`：错误是 nil |
 | 取消报错时不上返，当作已清掉继续 | `LeftoverCancelFailure/abort`：返回的是“没有进展”的错误，不是取消本身的错误 |
 | 去掉“没有进展就报错” | `LeftoverCancelFailure/ignore`：循环一直转到回调的 5 秒期限用完才停，随后关 Round 的回执没写完，状态断言失败。这一条是靠期限到了才显形的，用例多花约 5 秒 |
+
+第三张表在 `b9087982` 上做，针对“同一队首允许取消两次”的写法。每个变异退出码都是 1，都编译通过。
+
+| 对 `b9087982` 的 `scheduleAgent` 的变异 | 由哪里发现 |
+| --- | --- |
+| 换回 `93465299` 的函数（第一次重复就报错，报在取消之后） | `LiveClaimReturnsBetweenCancels`：调度返回了错误。只有这 1 个用例失败 |
+| 第一次重复就拒绝（报在取消之前） | `LiveClaimReturnsBetweenCancels`：调度返回了错误；`LeftoverCancelFailure/ignore`：每次调度只取消了 1 次 |
+| 第三次取消之后才报错 | `LeftoverCancelFailure/ignore`：一次调度取消了 3 次 |
+| 永不拒绝 | `LeftoverCancelFailure/ignore`：循环转到回调的 5 秒期限用完才停，随后状态断言失败。靠期限显形，用例多花约 5 秒 |
+| 只多看一遍，清掉一轮遗留后就停 | `ConsecutiveClosedRounds`、`LeftoverCancelFailure/ignore`、`LiveClaimReturnsBetweenCancels` 三处 |
+| 取消报错时不上返，直接结束 | `LeftoverCancelFailure/abort`：错误是 nil |
+| 取消报错时不上返，当作已清掉继续 | `LeftoverCancelFailure/abort`：返回的是“两次取消后仍在”的错误，不是取消本身的错误 |
 
 ## 命令和结果
 
@@ -257,6 +295,8 @@ GROUP='^Test(FeishuGroup.*|FeishuMentionRepairsMetadataOnlyGroup)$'
 
 带竞态检测的各组没有报告数据竞争。超时参数只是给慢的竞态构建留的整体上限，没有改任何用例内部的等待时间。
 
+下面的命中探针也是在 `3df4690b` 上量的，M1 修复后没有重量。
+
 **这些用例里哪些真的走到了改动的分支。** 用一次性探针（overlay 在“清掉遗留后再来一遍”和群调度入口各打一行日志，`-parallel 1` 按测试名归属）量过：
 
 | 用例组 | 走到“清遗留后继续”的次数 | 走到 `ScheduleChannelGroupInbox` 的次数 |
@@ -272,17 +312,39 @@ GROUP='^Test(FeishuGroup.*|FeishuMentionRepairsMetadataOnlyGroup)$'
 
 没有跑 app 整包、channel 整包、store、httpapi 和全仓测试。
 
+### 第三阶段（M1 修复，`b9087982` 的内容）
+
+按复审后的安排只跑本线、interrupt 和相邻用例，没有重跑宠物、协作恢复和 channel 群消息三组，也没有在前移后的 main 上试合。模式同第二阶段，每条都带 `go test -p 2 -parallel 2 -v`，串行执行。
+
+| 命令 | 退出码 | 通过 / 失败 | 用时 |
+| --- | --- | --- | --- |
+| `-count=1 -run "$LINE" ./internal/app` | 0 | 9 / 0（子用例 18） | 5.4 秒 |
+| `-count=20 -run "$LINE" ./internal/app` | 0 | 180 / 0 | 99 秒 |
+| `-count=1 -run "$INT" ./internal/app` | 0 | 21 / 0 | 2.3 秒 |
+| `-count=1 -run "$NEAR" ./internal/app` | 0 | 13 / 0 | 3.3 秒 |
+| `-race -count=5 -timeout 20m -run "$LINE" ./internal/app` | 0 | 45 / 0 | 201 秒 |
+| `-race -count=1 -timeout 20m -run "$INT" ./internal/app` | 0 | 21 / 0 | 27 秒 |
+| `go vet ./internal/app` | 0 | | |
+| `gofmt -l internal/app`（输出为空） | 0 | | |
+| `git diff --check HEAD` | 0 | | |
+| 提交后在 `b9087982` 上重跑第一条 | 0 | 9 / 0（子用例 18） | |
+| 把 `agents.go` 换回 `93465299` 的版本跑第一条（旧版反例） | 1 | 8 / 1 | 5.5 秒 |
+
+旧版反例里唯一失败的是 `TestSchedulingHandoffLiveClaimReturnsBetweenCancels`，失败在调度返回值的断言上：`err=inbox item … of a closed round is still pending after its cancel`。`INT` 的 21 个测试名与两个 interrupt 文件逐个对过。带竞态检测的两组没有报告数据竞争。
+
 ## 代价、没测的和回退
 
-- 生产代码只改了 `scheduleAgent` 一个函数（`agents.go` 增 43 行、减 16 行）。测试文件当前 8 个测试，app 包的测试时间多约 5 秒，带竞态检测时每遍约 40 秒。
-- `scheduleMu` 是所有 Task 共用的。现在遇到已关 Round 的遗留项时，同一次调用会多读几遍库：每清掉一轮遗留多一遍。遍数不超过队列里排在前面的已关 Round 数，正常情况是 0 或 1。持锁时间对吞吐的影响没有测。
+- 生产代码只改了 `scheduleAgent` 一个函数（两次修复合计，`agents.go` 相对改前增 55 行、减 16 行）。测试文件当前 9 个测试，app 包的测试时间多约 5 秒，带竞态检测时每遍约 40 秒。
+- `scheduleMu` 是所有 Task 共用的。现在遇到已关 Round 的遗留项时，同一次调用会多读几遍库：每清掉一轮遗留多一遍。每条队首最多取消两次，所以遍数不超过队列里排在前面的已关 Round 数的两倍，正常情况是 0 或 1。持锁时间对吞吐的影响没有测。
 - 测试用的 `scheduleSnapshotHook` 现在每一遍都会被调用一次。现有 5 个用到它的测试都在“相邻用例”那一组里，全部通过。
 - 回调里的取消失败仍然会让新消息等下一次触发。`afterTurnTerminal` 不看调度的返回值，也没有重试。要补上得改回调（加重试或定时器），不在“只改 `scheduleAgent`”的范围内。触发条件是那一条 UPDATE 恰好失败，测试里靠触发器注入，真实环境下没有观察到。
+- M1 的复现用例借用了 store 的语句观察器。它是进程级的开关，只对安装期间打开的库生效；用例在建好夹具后立刻摘掉，并且不并行运行。另外它按 SQL 文本和调用栈里的 `scheduleAgentOnce` 认出“调度在读队列”，这条查询的写法或函数名变了，用例会在 10 秒后报 `was not reached`。
+- M1 的判断依赖一条没有单独测试的前提：第二次取消时，队首那条收信不会再被实时领走。源码核对了三点：实时领取只取 Turn 自己那一轮的收信（`store/live_inbox.go:379`）；调度只在查不到这个 Agent 的活跃 Turn 之后才取消；已关闭的 Round 不会再建 Turn（`TestRetryTurnRejectsRoundClosedBeforeInsert`）。如果以后出现打破它的路径，同一条收信可能合法地出现第三次，结果是一次调度返回错误、新消息等下一次触发，不会空转。
 - 测试没有给生产代码加探针。停点靠“哪个方法在读服务时钟”来识别，依赖 `afterTurnTerminal`、`closeRoundLocked`、`interruptTurn` 这三个方法名，以及它们在当前位置读时钟。方法改名或挪走读时钟的位置后，用例会在 10 秒后报 `was not reached`，需要跟着改停点。这类失败是等待超时，不说明行为变了。
 - 状态对照里 Main Agent 状态只在明确写出的检查点比较。T1 的回调和 T2 的状态迁移谁先写不固定，其余检查点不比这一列。
 - “连续旧轮”用例里的遗留项是直接改库造出来的（把已处理的收信改回 pending）。真实流程里怎样才会同时留下两轮遗留，没有找到入口，这个用例验证的是循环本身。
 - 没测：多 Agent 协作和结果合并；渠道消息和租约；宠物唤醒和通知；Claude 逐条答复；自动重试和模型切换；真实后端；两个进程开同一个库；生产数据量下的锁等待。D2 改前“再发一条会一起带走”、D4 里的启动日志是源码判断。
-- 回退：撤销 `3df4690b` 即回到改前行为，测试里的 D2 期望也一起回到现状断言。不涉及数据和结构。
+- 回退：撤销 `b9087982` 回到“第一次重复就报错”的规则；再撤销 `3df4690b` 回到改前行为，测试里的 D2 期望也一起回到现状断言。不涉及数据和结构。
 
 ## 可以带到别处的做法
 
