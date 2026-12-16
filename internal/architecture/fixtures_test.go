@@ -51,3 +51,17 @@ func TestDependencyFixtures(t *testing.T) {
 		})
 	}
 }
+
+func TestRetiredDocumentImports(t *testing.T) {
+	const cloudread = module + "/plugins/feishu/cloudread"
+	for _, name := range []string{"channel_document.go", "channel_document_media.go", "channel_document_write.go"} {
+		t.Run(name, func(t *testing.T) {
+			file := "internal/app/" + name
+			tree := fstest.MapFS{file: {Data: []byte("package app\nimport _ \"" + cloudread + "\"\n")}}
+			got, err := checkDependencies(tree, exceptions)
+			if err != nil || len(got) != 1 || !strings.Contains(got[0], file) || !strings.Contains(got[0], "imports \""+cloudread+"\"") {
+				t.Fatalf("expected forbidden import in %s, got %v, %v", file, got, err)
+			}
+		})
+	}
+}

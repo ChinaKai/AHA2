@@ -13,7 +13,6 @@ import (
 )
 
 const module = "github.com/ChinaKai/AHA2"
-const cloudread = module + "/plugins/feishu/cloudread"
 
 type dependency struct {
 	file string
@@ -21,9 +20,7 @@ type dependency struct {
 }
 
 // Each exception covers exactly one file and one import. Remove it with that import.
-var exceptions = map[dependency]string{
-	{"internal/app/channel_document_write.go", cloudread}: "写工具暴露飞书操作和结果类型，换成应用自己的写入契约后删除",
-}
+var exceptions = map[dependency]string{}
 
 func TestDependencyBoundaries(t *testing.T) {
 	problems, err := checkDependencies(os.DirFS("../.."), exceptions)

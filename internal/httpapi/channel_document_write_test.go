@@ -16,7 +16,6 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/domain"
-	"github.com/ChinaKai/AHA2/plugins/feishu/cloudread"
 )
 
 const writeTool = app.ChannelDocumentWriteToolName
@@ -54,7 +53,7 @@ func TestChannelDocumentWriteMCPAttachmentSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := large.Truncate(cloudread.MaxMediaBytes + 1); err != nil {
+	if err := large.Truncate((20 << 20) + 1); err != nil {
 		large.Close()
 		t.Fatal(err)
 	}
@@ -128,7 +127,7 @@ func TestChannelDocumentWriteMCPAttachmentSources(t *testing.T) {
 	}
 	for _, source := range []map[string]any{{"path": "report.txt"}, {"attachment_id": attachment.ID, "file_name": "renamed.txt"}} {
 		result := call(source)
-		var response cloudread.WriteResult
+		var response app.ChannelDocumentWriteResult
 		if result.IsError || json.Unmarshal([]byte(result.Text), &response) != nil || response.BlockID != "file" ||
 			response.Revision == nil || *response.Revision != 3 || strings.Contains(result.Text, "private-media") {
 			t.Fatalf("valid source rejected or leaked data: %#v", result)

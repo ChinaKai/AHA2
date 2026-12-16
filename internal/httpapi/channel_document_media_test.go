@@ -61,7 +61,9 @@ func newDocumentMCPFixture(t *testing.T, newService func(*store.Store, *secrets.
 		t.Fatal(err)
 	}
 	for _, setup := range []func() error{
-		func() error { return files.PutMany(map[string]string{"fixture-ref": "fixture-secret"}) },
+		func() error {
+			return files.PutMany(map[string]string{"fixture-ref": "fixture-secret", "alt-ref": "alternate-fixture"})
+		},
 		func() error { return h.database.CreateOwner(h.ctx, owner) },
 		func() error {
 			return h.database.UpsertChannelPlugin(h.ctx, domain.ChannelPlugin{
@@ -272,10 +274,20 @@ func TestChannelDocumentMediaMCPAttachmentIdentity(t *testing.T) {
 	alternate := h.instance
 	alternate.ID, alternate.AppID = "media-instance-alternate", "fixture-alt-app"
 	alternate.Name = "Alternate media"
+	alternate.CredentialRef = "alt-ref"
+	alternate.Config = map[string]any{"tenant_brand": " LArK "}
 	if err := h.database.CreateChannelInstance(h.ctx, alternate, nil); err != nil {
 		t.Fatal(err)
 	}
+	var useAlternate atomic.Bool
 	mockDocumentMediaOrigin(t, func(w http.ResponseWriter, req *http.Request) {
+		want := "Bearer fixture-app-access"
+		if useAlternate.Load() {
+			want = "Bearer fixture-alt-app-access"
+		}
+		if req.Header.Get("Authorization") != want {
+			t.Error("list or download used the wrong instance")
+		}
 		switch req.URL.Path {
 		case "/open-apis/wiki/v2/spaces/get_node":
 			if req.URL.Query().Get("token") != "fixture-wiki" {
@@ -300,6 +312,7 @@ func TestChannelDocumentMediaMCPAttachmentIdentity(t *testing.T) {
 		{h.instance.ID, "fixture-other-doc"},
 		{alternate.ID, "fixture-doc"},
 	} {
+		useAlternate.Store(pair.instance == alternate.ID)
 		args := map[string]any{"kind": "docx", "token": pair.doc, "channel_instance_id": pair.instance, "block_ids": []string{"same"}}
 		first := h.read(t, args).Items
 		if len(first) != 1 || first[0].AttachmentID == "" || seen[first[0].AttachmentID] {
@@ -314,6 +327,7 @@ func TestChannelDocumentMediaMCPAttachmentIdentity(t *testing.T) {
 			t.Fatalf("same source did not reuse its attachment: first=%#v retry=%#v", first, retry)
 		}
 	}
+	useAlternate.Store(false)
 	alias := h.read(t, map[string]any{
 		"kind": "wiki", "token": "fixture-wiki", "channel_instance_id": h.instance.ID, "block_ids": []string{"same"},
 	}).Items
@@ -349,7 +363,8 @@ func mockDocumentMediaOrigin(t *testing.T, serve http.HandlerFunc) {
 			var body map[string]string
 			err := json.NewDecoder(req.Body).Decode(&body)
 			appID := body["app_id"]
-			if err != nil || (appID != "fixture-app" && appID != "fixture-alt-app") || body["app_secret"] != "fixture-secret" {
+			want, known := map[string]string{"fixture-app": "fixture-secret", "fixture-alt-app": "alternate-fixture"}[appID]
+			if err != nil || !known || body["app_secret"] != want {
 				t.Error("wrong instance credentials for token exchange")
 				w.WriteHeader(http.StatusUnauthorized)
 				return

@@ -81,3 +81,43 @@ func mediaBlock(item cloudread.Media) app.DocumentMediaBlock {
 		BlockID: item.BlockID, Kind: item.Kind, Name: item.Name, Width: item.Width, Height: item.Height,
 	}
 }
+
+func (feishuDocuments) ValidEdit(edit app.DocumentEdit) bool {
+	return writeInput(edit).Valid()
+}
+
+func writeInput(edit app.DocumentEdit) cloudread.WriteInput {
+	return cloudread.WriteInput{
+		Action: edit.Action, ParentID: edit.ParentBlockID, BlockID: edit.BlockID,
+		Index: edit.Index, Start: edit.StartIndex, End: edit.EndIndex,
+		Markdown: edit.Markdown, Text: edit.Text, Cursor: edit.Cursor,
+	}
+}
+
+func (d feishuDocument) Write(ctx context.Context, instance domain.ChannelInstance, secret string, edit app.DocumentEdit, name string, content []byte) (app.ChannelDocumentWriteResult, error) {
+	result, err := documentReader(instance, secret).WriteDocument(ctx, d.link, writeInput(edit), name, content)
+	if err != nil {
+		return app.ChannelDocumentWriteResult{}, documentError(err)
+	}
+	return writeResult(result), nil
+}
+
+func writeResult(result cloudread.WriteResult) app.ChannelDocumentWriteResult {
+	out := app.ChannelDocumentWriteResult{
+		Truncated: result.Truncated, NextCursor: result.NextCursor, BlockIDs: result.BlockIDs,
+		BlockID: result.BlockID, ContainerID: result.ContainerID, Revision: result.Revision,
+	}
+	// An empty list is "blocks":[]; mutations omit blocks entirely.
+	if result.Blocks != nil {
+		blocks := make([]app.DocumentBlock, len(*result.Blocks))
+		for i, b := range *result.Blocks {
+			blocks[i] = app.DocumentBlock{ID: b.ID, ParentID: b.ParentID, Type: b.Type, Index: b.Index, Text: b.Text}
+			if b.Media != nil {
+				media := mediaBlock(*b.Media)
+				blocks[i].Media = &media
+			}
+		}
+		out.Blocks = &blocks
+	}
+	return out
+}

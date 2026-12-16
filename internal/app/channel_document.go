@@ -50,13 +50,15 @@ func documentReceiptID(args json.RawMessage) string {
 type DocumentProvider interface {
 	ParseLink(url, kind, token string) (DocumentTarget, bool)
 	ValidBlockID(string) bool
+	ValidEdit(DocumentEdit) bool
 }
 
 // A DocumentTarget holds one parsed link. Only the selected instance may
 // supply credentials, and only after the Turn's access checks have passed.
 type DocumentTarget interface {
-	Read(context.Context, domain.ChannelInstance, string) (ChannelDocument, error)
-	OpenMedia(context.Context, domain.ChannelInstance, string) (DocumentMedia, error)
+	Read(ctx context.Context, instance domain.ChannelInstance, secret string) (ChannelDocument, error)
+	OpenMedia(ctx context.Context, instance domain.ChannelInstance, secret string) (DocumentMedia, error)
+	Write(ctx context.Context, instance domain.ChannelInstance, secret string, edit DocumentEdit, name string, content []byte) (ChannelDocumentWriteResult, error)
 }
 
 // SetChannelDocuments installs the provider at startup, before serving Turns.
@@ -269,37 +271,35 @@ func (s *Service) readChannelDocument(ctx context.Context, taskID string, access
 		s.auditChannelDocument(ctx, ChannelDocumentToolName, taskID, "", "", errUnsupportedDocumentLink.ResultCode())
 		return ChannelDocument{}, errUnsupportedDocumentLink
 	}
-	err = s.withChannelDocument(ctx, ChannelDocumentToolName, taskID, access, input, "", func(provider string) (channelDocumentAction, error) {
-		target, err := s.documentTarget(provider, input)
-		if err != nil {
-			return nil, err
-		}
-		return func(ctx context.Context, instance domain.ChannelInstance, secret string) (string, error) {
-			var err error
-			doc, err = target.Read(ctx, instance, secret)
-			return "ok", err
-		}, nil
-	})
+	read := func(ctx context.Context, target DocumentTarget, instance domain.ChannelInstance, secret string) (string, error) {
+		var err error
+		doc, err = target.Read(ctx, instance, secret)
+		return "ok", err
+	}
+	err = s.withChannelDocument(ctx, ChannelDocumentToolName, taskID, access, input, "", read)
 	return doc, err
 }
 
-func (s *Service) documentTarget(provider string, input channelDocumentInput) (DocumentTarget, error) {
+func (s *Service) documentTarget(provider, operation string, input channelDocumentInput) (DocumentTarget, error) {
 	if provider != "feishu" {
+		if operation == ChannelDocumentWriteToolName {
+			return nil, channelDocumentError{"channel_doc_unsupported_provider", "该渠道暂不支持云文档编辑"}
+		}
 		return nil, errUnsupportedDocumentProvider
 	}
 	if s.documents == nil {
 		return nil, errDocumentInstanceUnavailable
 	}
 	target, ok := s.documents.ParseLink(input.URL, input.Kind, input.Token)
-	if !ok {
+	if !ok || target == nil {
 		return nil, errUnsupportedDocumentLink
 	}
 	return target, nil
 }
 
-type channelDocumentAction func(context.Context, domain.ChannelInstance, string) (string, error)
+type channelDocumentAction func(context.Context, DocumentTarget, domain.ChannelInstance, string) (string, error)
 
-func (s *Service) withChannelDocument(ctx context.Context, operation, taskID string, access channelDocumentAccess, input channelDocumentInput, action string, prepare func(string) (channelDocumentAction, error)) (err error) {
+func (s *Service) withChannelDocument(ctx context.Context, operation, taskID string, access channelDocumentAccess, input channelDocumentInput, action string, run channelDocumentAction) (err error) {
 	var instance domain.ChannelInstance
 	var provider string
 	result := "ok"
@@ -340,7 +340,7 @@ func (s *Service) withChannelDocument(ctx context.Context, operation, taskID str
 		// provider also requires explicit rules to recognize its input here.
 		provider = "feishu"
 	}
-	run, err := prepare(provider)
+	target, err := s.documentTarget(provider, operation, input)
 	if err != nil {
 		return err
 	}
@@ -362,7 +362,7 @@ func (s *Service) withChannelDocument(ctx context.Context, operation, taskID str
 	if !ok || secret == "" {
 		return errDocumentInstanceUnavailable
 	}
-	result, err = run(ctx, instance, secret)
+	result, err = run(ctx, target, instance, secret)
 	return err
 }
 

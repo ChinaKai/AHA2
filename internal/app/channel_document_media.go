@@ -88,31 +88,26 @@ func (s *Service) AgentChannelDocumentMedia(ctx context.Context, call AgentCallC
 		return ChannelDocumentMedia{}, ErrAgentReadOnly
 	}
 	var result ChannelDocumentMedia
-	err := s.withChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, access, input.channelDocumentInput, "", func(provider string) (channelDocumentAction, error) {
-		target, err := s.documentTarget(provider, input.channelDocumentInput)
+	media := func(ctx context.Context, target DocumentTarget, instance domain.ChannelInstance, secret string) (string, error) {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		doc, err := target.OpenMedia(ctx, instance, secret)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		return func(ctx context.Context, instance domain.ChannelInstance, secret string) (string, error) {
-			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			doc, err := target.OpenMedia(ctx, instance, secret)
-			if err != nil {
-				return "", err
-			}
-			if len(input.BlockIDs) != 0 {
-				var code string
-				result, code = s.downloadChannelDocumentMedia(ctx, call, instance.ID, doc, input.BlockIDs)
-				return code, nil
-			}
-			items := doc.Items()
-			result.Items = make([]ChannelDocumentMediaItem, 0, len(items))
-			for _, item := range items {
-				result.Items = append(result.Items, ChannelDocumentMediaItem{DocumentMediaBlock: item})
-			}
-			return "ok", nil
-		}, nil
-	})
+		if len(input.BlockIDs) != 0 {
+			var code string
+			result, code = s.downloadChannelDocumentMedia(ctx, call, instance.ID, doc, input.BlockIDs)
+			return code, nil
+		}
+		items := doc.Items()
+		result.Items = make([]ChannelDocumentMediaItem, 0, len(items))
+		for _, item := range items {
+			result.Items = append(result.Items, ChannelDocumentMediaItem{DocumentMediaBlock: item})
+		}
+		return "ok", nil
+	}
+	err := s.withChannelDocument(ctx, ChannelDocumentMediaToolName, taskID, access, input.channelDocumentInput, "", media)
 	return result, err
 }
 

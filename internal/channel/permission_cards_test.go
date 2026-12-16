@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/cmd/aha/assembly"
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -112,7 +113,7 @@ func newPermissionCardFixture(t *testing.T, executor app.Executor) *permissionCa
 	if err := database.CreateChannelConversation(ctx, conversation, session); err != nil {
 		t.Fatal(err)
 	}
-	appService := app.NewService(database, secretStore, executor)
+	appService := assembly.NewService(database, secretStore, executor)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

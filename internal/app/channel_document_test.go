@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -208,5 +209,20 @@ func TestChannelDocumentRuntimeInjection(t *testing.T) {
 			check("main", batchID, false, false)
 			check("main", "", true, true)
 		})
+	}
+}
+
+func TestChannelDocumentUploadLimits(t *testing.T) {
+	const limit = 20 << 20
+	content := make([]byte, limit+1)
+	for _, size := range []int{0, 1, limit, limit + 1} {
+		got, err := readChannelDocUpload(bytes.NewReader(content[:size]))
+		if size == 0 || size > limit {
+			if err == nil || err.Error() != "channel_doc_attachment_too_large: 附件大小必须为 1 字节至 20 MiB" || len(got) != 0 {
+				t.Fatalf("invalid size %d: %d bytes, %v", size, len(got), err)
+			}
+		} else if err != nil || len(got) != size {
+			t.Fatalf("accepted size %d: %d bytes, %v", size, len(got), err)
+		}
 	}
 }
