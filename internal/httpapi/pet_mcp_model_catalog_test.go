@@ -152,6 +152,18 @@ func TestPetMCPModelCatalogIDsRouteToCreateAndUpdateWithoutCrossWiring(t *testin
 	agyB := seedAgy("agy-route-b", "agy-route-b@corp.test", "Agy Route B", true)
 	agyNoCred := seedAgy("agy-route-nocred", "agy-route-nocred@corp.test", "Agy No Cred", false)
 
+	claudeRoute := domain.ClaudeAccount{
+		ID: "claude-route-a", Label: "Claude Route (claude-route@corp.test)", Email: "claude-route@corp.test",
+		Status: "ready", CredentialRef: "claude-account/claude-route-a/token", CredentialConfigured: true,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := vault.PutClaudeCredential(claudeRoute.CredentialRef, `{"claudeAiOauth":{"accessToken":"claude-route-secret","refreshToken":"claude-route-refresh","expiresAt":4102444800000}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.InsertClaudeAccount(ctx, claudeRoute); err != nil {
+		t.Fatal(err)
+	}
+
 	service := app.NewService(database, vault, catalogTestNoopExecutor{})
 	t.Cleanup(func() { _ = service.Shutdown(context.Background()) })
 	service.SetCodexAccountManager(codexaccount.New(ctx, database, vault, "", "codex"))
@@ -160,12 +172,12 @@ func TestPetMCPModelCatalogIDsRouteToCreateAndUpdateWithoutCrossWiring(t *testin
 	service.SetAgyAccountManager(agyMgr)
 	service.SetClaudeAccountManager(claudeaccount.New(ctx, database, vault, "", nil))
 
-	setPetPerms := func(view, create bool) {
+	setPetPerms := func(view, create, manageModels bool) {
 		t.Helper()
 		if _, err := service.UpdateOwnerPetSettings(ctx, app.PetSettingsInput{
 			Enabled: true, ChatModelID: baseModel.ID, Actions: []string{"walk"},
 			IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
-			AllowViewTasks: &view, AllowCreateTasks: &create,
+			AllowViewTasks: &view, AllowCreateTasks: &create, AllowManageModels: &manageModels,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -182,8 +194,9 @@ func TestPetMCPModelCatalogIDsRouteToCreateAndUpdateWithoutCrossWiring(t *testin
 	}
 	server := New(Config{Store: database, App: service, AgentCapabilities: capabilities})
 
-	// 1. Permission boundary through the real HTTP MCP route.
-	setPetPerms(false, false)
+	// 1. Permission boundary through the real HTTP MCP route: all 4 (view_tasks, manage_models)
+	// combinations + same-session revocation.
+	setPetPerms(false, false, false)
 	if res := callPetMCPTool(t, server, "", "aha_model", `{"action":"catalog"}`); res.Status != 401 {
 		t.Fatalf("missing token status = %d, want 401", res.Status)
 	}
@@ -191,20 +204,68 @@ func TestPetMCPModelCatalogIDsRouteToCreateAndUpdateWithoutCrossWiring(t *testin
 		t.Fatalf("non-pet token status = %d, want 403", res.Status)
 	}
 	if res := callPetMCPTool(t, server, petToken, "aha_model", `{"action":"catalog"}`); res.Status != 200 || !res.IsError {
-		t.Fatalf("view_tasks=false should fail tool call: %+v", res)
+		t.Fatalf("(view=false,manage_models=false) should fail tool call: %+v", res)
+	}
+	setPetPerms(false, false, true)
+	if res := callPetMCPTool(t, server, petToken, "aha_model", `{"action":"catalog"}`); res.Status != 200 || !res.IsError {
+		t.Fatalf("(view=false,manage_models=true) should still fail tool call: %+v", res)
 	}
 
-	// 2. Read catalog through the real HTTP MCP route.
-	setPetPerms(true, true)
+	// (view=true, manage_models=false): legacy catalog & legacy Claude fields only;
+	// no codex_accounts, agy_accounts, model bindings or quota details.
+	assertViewOnlyResponse := func(label string) {
+		t.Helper()
+		res := callPetMCPTool(t, server, petToken, "aha_model", `{"action":"catalog"}`)
+		if res.Status != 200 || res.IsError {
+			t.Fatalf("%s failed: %+v", label, res)
+		}
+		for _, leak := range []string{"claude-route@corp.test", "claude-route-secret", "route-a@corp.test", "agy-route-a@corp.test", "tok-agy-route-a", "credential_ref", `"codex_accounts"`, `"agy_accounts"`, `"codex_account_id"`, `"account_mode"`, `"account_scope"`, `"account_binding_status"`, `"quota"`} {
+			if strings.Contains(res.Text, leak) {
+				t.Fatalf("%s leaked %q:\n%s", label, leak, res.Text)
+			}
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(res.Text), &body); err != nil {
+			t.Fatalf("%s decode: %v", label, err)
+		}
+		claudeList, ok := body["claude_accounts"].([]any)
+		if !ok || len(claudeList) != 1 {
+			t.Fatalf("%s lost legacy claude_accounts: %s", label, res.Text)
+		}
+		c0 := claudeList[0].(map[string]any)
+		if c0["id"] != claudeRoute.ID || c0["label"] != "Claude Route" || c0["status"] != "ready" {
+			t.Fatalf("%s legacy claude account mismatch: %v", label, c0)
+		}
+		if len(c0) != 3 {
+			t.Fatalf("%s legacy claude account exposed extra fields: %v", label, c0)
+		}
+	}
+	setPetPerms(true, false, false)
+	assertViewOnlyResponse("initial view-only")
+
+	// 2. Enable both view_tasks and manage_models -> full managed details appear.
+	setPetPerms(true, true, true)
 	catRes := callPetMCPTool(t, server, petToken, "aha_model", `{"action":"catalog"}`)
 	if catRes.Status != 200 || catRes.IsError {
 		t.Fatalf("catalog call failed: %+v", catRes)
 	}
-	for _, leak := range []string{"route-a@corp.test", "route-b@corp.test", "agy-route-a@corp.test", "tok-agy-route-a", "credential_ref"} {
+	for _, leak := range []string{"route-a@corp.test", "route-b@corp.test", "agy-route-a@corp.test", "claude-route@corp.test", "claude-route-secret", "tok-agy-route-a", "credential_ref"} {
 		if strings.Contains(catRes.Text, leak) {
 			t.Fatalf("catalog HTTP MCP response leaked %q", leak)
 		}
 	}
+
+	// Same-session live revocation: revoking manage_models immediately hides new details on the same petToken;
+	// revoking view_tasks immediately rejects the same petToken.
+	setPetPerms(true, true, false)
+	assertViewOnlyResponse("same-session manage_models revoked")
+	setPetPerms(false, true, false)
+	if res := callPetMCPTool(t, server, petToken, "aha_model", `{"action":"catalog"}`); res.Status != 200 || !res.IsError {
+		t.Fatalf("same-session view_tasks revocation did not take effect: %+v", res)
+	}
+
+	// Restore permissions for create/update routing checks.
+	setPetPerms(true, true, true)
 
 	var catalog struct {
 		Models []struct {

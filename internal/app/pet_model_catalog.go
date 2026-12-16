@@ -10,13 +10,38 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 const petAccountQuotaCacheTTL = 30 * time.Minute
 
-var petEmailPattern = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
+var (
+	petEmailPattern         = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
+	petUserInfoPattern      = regexp.MustCompile(`[^\s/@:]+:[^\s/@]+@`)
+	petUnixPathPattern      = regexp.MustCompile(`(^|[\s(\['"])(~/|\.\.?/|/[a-zA-Z0-9._-])`)
+	petMultiSlashPath       = regexp.MustCompile(`[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+`)
+	petWinDrivePathPattern  = regexp.MustCompile(`(?i)(^|[\s(\['"])[a-z]:[\\/]`)
+	petSafeWireModelPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$`)
+	petSafeModelNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._ -]{0,31}$`)
+)
+
+var petSensitiveTokens = []string{
+	"bearer ", "authorization", "api_key", "apikey", "api-key",
+	"access_token", "refresh_token", "id_token", "client_secret",
+	"private_key", "secret", "password", "passwd", "credential",
+	"cookie", "set-cookie", "http_proxy", "https_proxy", "all_proxy",
+	"socks_proxy", "socks5", "socks4", "proxy_url", "proxy=", "proxy_",
+	"token=", "key=", "auth=",
+	"sk-", "pk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+	"xoxb-", "xoxp-", "xoxa-", "aiza", "ya29.", "eyj",
+}
+
+var petSensitiveExtensions = []string{
+	".json", ".pem", ".key", ".env", ".p12", ".pfx", ".crt", ".cer",
+	".jks", ".sqlite", ".db", ".toml", ".yaml", ".yml", ".ini", ".conf", ".cfg", ".netrc",
+}
 
 type PetModelBrief struct {
 	ID                string `json:"id"`
@@ -33,18 +58,19 @@ type PetModelBrief struct {
 	// ReasoningEfforts are the tiers the model declares (empty: CLI default
 	// list). aha_create_task / aha_request_code_review accept these.
 	ReasoningEfforts []string `json:"reasoning_efforts,omitempty"`
-	// CodexAccountID is set only when an official Codex catalog row is
-	// actually bound to one managed Codex account. Agy and Claude rows never
-	// fabricate a 1:1 account binding.
+	// CodexAccountID is set only when manage_models is granted and an official
+	// Codex catalog row is actually bound to one managed Codex account. Agy and
+	// Claude rows never fabricate a 1:1 account binding.
 	CodexAccountID string `json:"codex_account_id,omitempty"`
 	// AccountMode is "managed" for a bound Codex row or "workspace" for an
-	// explicit workspace-default row. Pool-selectable rows omit it.
+	// explicit workspace-default row (only populated when manage_models is
+	// granted). Pool-selectable rows omit it.
 	AccountMode string `json:"account_mode,omitempty"`
 	// AccountScope distinguishes "managed_account", "workspace_default", and
-	// "account_pool_or_workspace".
+	// "account_pool_or_workspace" (only populated when manage_models is granted).
 	AccountScope string `json:"account_scope,omitempty"`
-	// AccountBindingStatus is populated only when CodexAccountID is non-empty:
-	// "ready", "unavailable", or "removed".
+	// AccountBindingStatus is populated only when manage_models is granted and
+	// CodexAccountID is non-empty: "ready", "unavailable", or "removed".
 	AccountBindingStatus string `json:"account_binding_status,omitempty"`
 }
 
@@ -73,8 +99,8 @@ type PetModelCatalog struct {
 	Providers      []PetProviderBrief      `json:"providers"`
 	EnvGroups      []PetEnvGroupBrief      `json:"env_groups"`
 	ClaudeAccounts []PetClaudeAccountBrief `json:"claude_accounts"`
-	CodexAccounts  []PetCodexAccountBrief  `json:"codex_accounts"`
-	AgyAccounts    []PetAgyAccountBrief    `json:"agy_accounts"`
+	CodexAccounts  *[]PetCodexAccountBrief `json:"codex_accounts,omitempty"`
+	AgyAccounts    *[]PetAgyAccountBrief   `json:"agy_accounts,omitempty"`
 }
 
 type PetAccountQuotaWindowBrief struct {
@@ -98,7 +124,7 @@ type PetClaudeAccountBrief struct {
 	ID                string                `json:"id"`
 	Label             string                `json:"label"`
 	Status            string                `json:"status"`
-	Ready             bool                  `json:"ready"`
+	Ready             *bool                 `json:"ready,omitempty"`
 	UnavailableReason string                `json:"unavailable_reason,omitempty"`
 	Quota             *PetAccountQuotaBrief `json:"quota,omitempty"`
 }
@@ -123,9 +149,12 @@ type PetAgyAccountBrief struct {
 }
 
 // PetModelCatalog is a read-only, redacted view of AHA model configuration.
-// Environment values, credential references, emails, proxy details, local paths
-// and raw upstream errors are never returned, and no remote/local refresh is
-// triggered.
+// view_tasks keeps the legacy catalog and legacy Claude account fields without
+// reading or disclosing Codex/Agy pools, bindings, or quota summaries; those
+// extended read-only projections require both view_tasks and manage_models.
+// Environment values, credential references, emails, URLs with credentials,
+// proxy details, local paths and raw upstream errors are never returned, and no
+// remote/local refresh is triggered.
 func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) {
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
@@ -134,6 +163,8 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 	if !assistant.PetAllowViewTasks {
 		return PetModelCatalog{}, fmt.Errorf("owner 未开启查看 AHA 信息权限")
 	}
+	includeManagedDetails := assistant.PetAllowManageModels
+
 	models, err := s.store.ListModels(ctx)
 	if err != nil {
 		return PetModelCatalog{}, err
@@ -156,8 +187,6 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 		Providers:      make([]PetProviderBrief, 0, len(providers)),
 		EnvGroups:      make([]PetEnvGroupBrief, 0, len(groups)),
 		ClaudeAccounts: []PetClaudeAccountBrief{},
-		CodexAccounts:  []PetCodexAccountBrief{},
-		AgyAccounts:    []PetAgyAccountBrief{},
 	}
 	if s.claudeAccounts != nil {
 		accounts, err := s.claudeAccounts.List(ctx)
@@ -168,44 +197,52 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 			if account.DeletionPending || strings.EqualFold(strings.TrimSpace(account.Status), domain.ClaudeAccountDeleted) {
 				continue
 			}
-			brief := projectPetClaudeAccount(account, now)
-			catalog.ClaudeAccounts = append(catalog.ClaudeAccounts, brief)
+			catalog.ClaudeAccounts = append(catalog.ClaudeAccounts, projectPetClaudeAccount(account, includeManagedDetails, now))
 		}
 	}
-	codexAccounts, err := s.store.ListCodexAccounts(ctx)
-	if err != nil {
-		return PetModelCatalog{}, err
-	}
-	codexReadyByID := make(map[string]bool, len(codexAccounts))
-	for _, account := range codexAccounts {
-		if strings.EqualFold(strings.TrimSpace(account.Status), "deleted") {
-			continue
-		}
-		brief := projectPetCodexAccount(account, now)
-		codexReadyByID[brief.ID] = brief.Ready
-		catalog.CodexAccounts = append(catalog.CodexAccounts, brief)
-	}
-	var agyAccounts []domain.AgyAccount
-	agyRuntimeAvailable := s.agyAccounts != nil
-	if s.agyAccounts != nil {
-		agyAccounts, err = s.agyAccounts.List(ctx)
+
+	var codexReadyByID map[string]bool
+	if includeManagedDetails {
+		codexAccounts, err := s.store.ListCodexAccounts(ctx)
 		if err != nil {
 			return PetModelCatalog{}, err
 		}
-	} else {
-		agyAccounts, err = s.store.ListAgyAccounts(ctx)
-		if err != nil {
-			return PetModelCatalog{}, err
+		codexList := make([]PetCodexAccountBrief, 0, len(codexAccounts))
+		codexReadyByID = make(map[string]bool, len(codexAccounts))
+		for _, account := range codexAccounts {
+			if strings.EqualFold(strings.TrimSpace(account.Status), "deleted") {
+				continue
+			}
+			brief := projectPetCodexAccount(account, now)
+			codexReadyByID[brief.ID] = brief.Ready
+			codexList = append(codexList, brief)
 		}
-	}
-	for _, account := range agyAccounts {
-		if account.DeletionPending || strings.EqualFold(strings.TrimSpace(account.Status), domain.AgyAccountDeleted) {
-			continue
+		catalog.CodexAccounts = &codexList
+
+		var agyAccounts []domain.AgyAccount
+		agyRuntimeAvailable := s.agyAccounts != nil
+		if s.agyAccounts != nil {
+			agyAccounts, err = s.agyAccounts.List(ctx)
+			if err != nil {
+				return PetModelCatalog{}, err
+			}
+		} else {
+			agyAccounts, err = s.store.ListAgyAccounts(ctx)
+			if err != nil {
+				return PetModelCatalog{}, err
+			}
 		}
-		cachedUsage := s.cachedAgyUsageForAccount(ctx, account.Email)
-		brief := projectPetAgyAccount(account, agyRuntimeAvailable, cachedUsage, now)
-		catalog.AgyAccounts = append(catalog.AgyAccounts, brief)
+		agyList := make([]PetAgyAccountBrief, 0, len(agyAccounts))
+		for _, account := range agyAccounts {
+			if account.DeletionPending || strings.EqualFold(strings.TrimSpace(account.Status), domain.AgyAccountDeleted) {
+				continue
+			}
+			cachedUsage := s.cachedAgyUsageForAccount(ctx, account.Email)
+			agyList = append(agyList, projectPetAgyAccount(account, agyRuntimeAvailable, cachedUsage, now))
+		}
+		catalog.AgyAccounts = &agyList
 	}
+
 	for _, model := range models {
 		source := strings.TrimSpace(model.Source)
 		if source == "" {
@@ -222,28 +259,30 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 				WireModel: model.WireModel, CodexAccountID: model.CodexAccountID,
 			}),
 		}
-		switch source {
-		case domain.ModelSourceOfficial:
-			codexID := strings.TrimSpace(model.CodexAccountID)
-			if codexID != "" {
-				brief.CodexAccountID = codexID
-				brief.AccountMode = domain.AccountModeManaged
-				brief.AccountScope = "managed_account"
-				if ready, exists := codexReadyByID[codexID]; !exists {
-					brief.AccountBindingStatus = "removed"
-				} else if ready {
-					brief.AccountBindingStatus = "ready"
+		if includeManagedDetails {
+			switch source {
+			case domain.ModelSourceOfficial:
+				codexID := strings.TrimSpace(model.CodexAccountID)
+				if codexID != "" {
+					brief.CodexAccountID = codexID
+					brief.AccountMode = domain.AccountModeManaged
+					brief.AccountScope = "managed_account"
+					if ready, exists := codexReadyByID[codexID]; !exists {
+						brief.AccountBindingStatus = "removed"
+					} else if ready {
+						brief.AccountBindingStatus = "ready"
+					} else {
+						brief.AccountBindingStatus = "unavailable"
+					}
+				} else if isWorkspaceCodexModelRow(model) {
+					brief.AccountMode = domain.AccountModeWorkspace
+					brief.AccountScope = "workspace_default"
 				} else {
-					brief.AccountBindingStatus = "unavailable"
+					brief.AccountScope = "account_pool_or_workspace"
 				}
-			} else if isWorkspaceCodexModelRow(model) {
-				brief.AccountMode = domain.AccountModeWorkspace
-				brief.AccountScope = "workspace_default"
-			} else {
+			case domain.ModelSourceAgyNative, domain.ModelSourceClaudeNative:
 				brief.AccountScope = "account_pool_or_workspace"
 			}
-		case domain.ModelSourceAgyNative, domain.ModelSourceClaudeNative:
-			brief.AccountScope = "account_pool_or_workspace"
 		}
 		catalog.Models = append(catalog.Models, brief)
 	}
@@ -311,8 +350,8 @@ func projectPetCodexAccount(account domain.CodexAccount, now time.Time) PetCodex
 	wireSet := make(map[string]struct{}, len(account.AvailableModels))
 	wireModels := make([]string, 0, len(account.AvailableModels))
 	for _, option := range account.AvailableModels {
-		wire := strings.TrimSpace(option.WireModel)
-		if wire == "" {
+		wire, ok := petSafeCodexWireModel(option.WireModel)
+		if !ok {
 			continue
 		}
 		if _, seen := wireSet[wire]; seen {
@@ -359,32 +398,87 @@ func projectPetAgyAccount(account domain.AgyAccount, runtimeAvailable bool, cach
 	}
 }
 
-func projectPetClaudeAccount(account domain.ClaudeAccount, now time.Time) PetClaudeAccountBrief {
-	rawStatus := strings.ToLower(strings.TrimSpace(account.Status))
-	ready := false
-	status := rawStatus
-	reason := ""
-	switch {
-	case !account.CredentialConfigured:
-		status = "unavailable"
-		reason = "credential_missing"
-	case rawStatus == "ready":
-		ready = true
-		status = "ready"
-	default:
-		if status == "" {
-			status = "unavailable"
+func projectPetClaudeAccount(account domain.ClaudeAccount, includeDetails bool, now time.Time) PetClaudeAccountBrief {
+	status := petSafeClaudeStatus(account.Status, account.CredentialConfigured)
+	brief := PetClaudeAccountBrief{
+		ID:     account.ID,
+		Label:  petSafeAccountLabel(account.Label, account.ID),
+		Status: status,
+	}
+	if !includeDetails {
+		return brief
+	}
+	ready := status == "ready"
+	brief.Ready = &ready
+	if !ready {
+		if !account.CredentialConfigured {
+			brief.UnavailableReason = "credential_missing"
+		} else {
+			brief.UnavailableReason = petSafeStatusCode(account.Status)
 		}
-		reason = petSafeStatusCode(rawStatus)
 	}
-	return PetClaudeAccountBrief{
-		ID:                account.ID,
-		Label:             petSafeAccountLabel(account.Label, account.ID),
-		Status:            status,
-		Ready:             ready,
-		UnavailableReason: reason,
-		Quota:             projectClaudeQuota(account.Usage, account.UsageUpdatedAt, now),
+	brief.Quota = projectClaudeQuota(account.Usage, account.UsageUpdatedAt, now)
+	return brief
+}
+
+func petSafeClaudeStatus(raw string, credentialConfigured bool) string {
+	if !credentialConfigured {
+		return "unavailable"
 	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ready":
+		return "ready"
+	case "invalid":
+		return "invalid"
+	case "disabled":
+		return "disabled"
+	case "expired":
+		return "expired"
+	default:
+		return "unavailable"
+	}
+}
+
+func petFallbackAccountLabel(id string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(id) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+			if b.Len() >= 64 {
+				break
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return "account"
+	}
+	return "account:" + b.String()
+}
+
+func petHasURLOrPath(raw string) bool {
+	if strings.Contains(raw, "://") || strings.Contains(raw, `\`) {
+		return true
+	}
+	if petUserInfoPattern.MatchString(raw) || petUnixPathPattern.MatchString(raw) ||
+		petMultiSlashPath.MatchString(raw) || petWinDrivePathPattern.MatchString(raw) {
+		return true
+	}
+	return false
+}
+
+func petHasSensitiveTokenOrExt(raw string) bool {
+	lower := strings.ToLower(raw)
+	for _, token := range petSensitiveTokens {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	for _, ext := range petSensitiveExtensions {
+		if strings.Contains(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 func petSafeAccountLabel(label, id string) string {
@@ -395,15 +489,29 @@ func petSafeAccountLabel(label, id string) string {
 		}
 		return r
 	}, cleaned)
+	if cleaned == "" || utf8.RuneCountInString(cleaned) > 80 || petHasURLOrPath(cleaned) {
+		return petFallbackAccountLabel(id)
+	}
 	cleaned = petEmailPattern.ReplaceAllString(cleaned, "")
 	for _, emptyWrap := range []string{"()", "[]", "（）", "<>"} {
 		cleaned = strings.ReplaceAll(cleaned, emptyWrap, "")
 	}
 	cleaned = strings.TrimSpace(strings.Join(strings.Fields(cleaned), " "))
-	if cleaned == "" || strings.Contains(cleaned, "@") {
-		return "account:" + strings.TrimSpace(id)
+	if cleaned == "" || strings.ContainsAny(cleaned, "@=\\{}") || petHasURLOrPath(cleaned) || petHasSensitiveTokenOrExt(cleaned) {
+		return petFallbackAccountLabel(id)
 	}
 	return cleaned
+}
+
+func petSafeCodexWireModel(raw string) (string, bool) {
+	wire := strings.TrimSpace(raw)
+	if wire == "" || !petSafeWireModelPattern.MatchString(wire) {
+		return "", false
+	}
+	if petHasURLOrPath(wire) || petHasSensitiveTokenOrExt(wire) {
+		return "", false
+	}
+	return wire, true
 }
 
 func petSafeStatusCode(status string) string {
@@ -528,6 +636,7 @@ func projectCodexQuota(usage *domain.CodexUsage, updatedAt, now time.Time) *PetA
 	var latestReset time.Time
 	staleReset := false
 	staleRateLimited := false
+	additionalIndex := 0
 
 	appendWindow := func(scope string, win *domain.CodexUsageWindow, limitHit bool) {
 		if win == nil {
@@ -547,7 +656,7 @@ func projectCodexQuota(usage *domain.CodexUsage, updatedAt, now time.Time) *PetA
 		rem := roundPercent(100 - float64(win.UsedPercent))
 		limited := limitHit || rem <= 0
 		entry := PetAccountQuotaWindowBrief{
-			Scope:            petSafeQuotaScope(scope),
+			Scope:            scope,
 			RemainingPercent: &rem,
 			RateLimited:      limited,
 		}
@@ -564,7 +673,16 @@ func projectCodexQuota(usage *domain.CodexUsage, updatedAt, now time.Time) *PetA
 	}
 
 	for _, limit := range usage.RateLimits {
-		prefix := petSafeQuotaScope(limit.ID)
+		var prefix string
+		switch strings.ToLower(strings.TrimSpace(limit.ID)) {
+		case "codex":
+			prefix = "codex"
+		case "code_review":
+			prefix = "code_review"
+		default:
+			additionalIndex++
+			prefix = fmt.Sprintf("additional_%d", additionalIndex)
+		}
 		limitHit := limit.LimitReached || !limit.Allowed
 		if limit.PrimaryWindow == nil && limit.SecondaryWindow == nil {
 			if limitHit {
@@ -696,7 +814,7 @@ func projectClaudeQuota(usage *domain.ClaudeAccountUsage, updatedAtRaw string, n
 		rem := roundPercent(remaining)
 		limited := rem <= 0
 		entry := PetAccountQuotaWindowBrief{
-			Scope:            petSafeQuotaScope(scope),
+			Scope:            scope,
 			RemainingPercent: &rem,
 			RateLimited:      limited,
 		}
@@ -727,8 +845,13 @@ func projectClaudeQuota(usage *domain.ClaudeAccountUsage, updatedAtRaw string, n
 	if usage.ExtraUsage != nil {
 		appendWindow("extra", usage.ExtraUsage.RemainingPercent, usage.ExtraUsage.ResetsAt)
 	}
-	for _, scoped := range usage.ModelLimits {
-		appendWindow("model:"+scoped.DisplayName, scoped.RemainingPercent, scoped.ResetsAt)
+	for index, scoped := range usage.ModelLimits {
+		name := strings.TrimSpace(scoped.DisplayName)
+		scope := fmt.Sprintf("model_%d", index+1)
+		if name != "" && petSafeModelNamePattern.MatchString(name) && !petHasURLOrPath(name) && !petHasSensitiveTokenOrExt(name) && !petEmailPattern.MatchString(name) {
+			scope = petSafeQuotaScope("model:" + name)
+		}
+		appendWindow(scope, scoped.RemainingPercent, scoped.ResetsAt)
 	}
 	return finalizeQuotaBrief(base, windows, rateLimited, latestReset, staleReset, staleRateLimited)
 }

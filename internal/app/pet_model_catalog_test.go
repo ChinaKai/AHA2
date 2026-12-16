@@ -1,6 +1,7 @@
 package app
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/codexaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 type petCatalogQuotaWindowExpect struct {
@@ -129,7 +131,7 @@ func TestPetModelCatalogCodexAndAgyReadOnlyProjectionAndRedaction(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	setPerms(true, false)
+	setPerms(true, true)
 
 	// Seed synthetic Codex accounts covering ready/fresh, rate-limited, expired cache,
 	// reset-passed cache, error-only (must not guess quota), disabled, and missing credentials.
@@ -571,25 +573,421 @@ func TestPetModelCatalogCodexAndAgyReadOnlyProjectionAndRedaction(t *testing.T) 
 		t.Fatalf("concurrent PetModelCatalog error: %v", callErr)
 	}
 
-	// Verify permissions: disabling view_tasks blocks catalog even when manage_models is true;
-	// enabling view_tasks without manage_models keeps catalog read-only and blocks writes.
+	// Verify permissions: all four (view_tasks, manage_models) combinations.
+	setPerms(false, false)
+	if _, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`)); err == nil {
+		t.Fatal("aha_model catalog succeeded with view_tasks=false manage_models=false")
+	}
 	setPerms(false, true)
 	if _, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`)); err == nil {
 		t.Fatal("aha_model catalog succeeded without view_tasks permission")
 	}
 	setPerms(true, false)
+	viewOnlyRaw, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`))
+	if err != nil {
+		t.Fatalf("aha_model catalog failed with view_tasks=true manage_models=false: %v", err)
+	}
+	var viewOnlyMap map[string]any
+	if err := json.Unmarshal([]byte(viewOnlyRaw), &viewOnlyMap); err != nil {
+		t.Fatalf("decode view-only catalog: %v", err)
+	}
+	for _, hiddenKey := range []string{"codex_accounts", "agy_accounts"} {
+		if _, exists := viewOnlyMap[hiddenKey]; exists {
+			t.Fatalf("view-only catalog disclosed %q without manage_models: %s", hiddenKey, viewOnlyRaw)
+		}
+	}
+	for _, entry := range viewOnlyMap["models"].([]any) {
+		obj := entry.(map[string]any)
+		for _, hiddenField := range []string{"codex_account_id", "account_mode", "account_scope", "account_binding_status"} {
+			if _, exists := obj[hiddenField]; exists {
+				t.Fatalf("view-only catalog model disclosed %q without manage_models: %v", hiddenField, obj)
+			}
+		}
+	}
+	claudeList, ok := viewOnlyMap["claude_accounts"].([]any)
+	if !ok || len(claudeList) != 1 {
+		t.Fatalf("view-only catalog lost legacy claude_accounts: %s", viewOnlyRaw)
+	}
+	claudeObj := claudeList[0].(map[string]any)
+	if claudeObj["id"] != "claude-a" || claudeObj["status"] != "ready" {
+		t.Fatalf("view-only claude account = %v", claudeObj)
+	}
+	for _, hiddenField := range []string{"ready", "unavailable_reason", "quota"} {
+		if _, exists := claudeObj[hiddenField]; exists {
+			t.Fatalf("view-only claude account disclosed %q without manage_models: %v", hiddenField, claudeObj)
+		}
+	}
 	if _, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"create","input":{"display_name":"X","provider_id":"`+fixture.provider.ID+`","backend":"codex","wire_model":"x"}}`)); err == nil {
 		t.Fatal("aha_model create succeeded without manage_models permission")
 	}
-	// Verify nil AgyAccountManager marks remaining Agy rows unavailable instead of ready.
+	// Verify nil AgyAccountManager marks remaining Agy rows unavailable when manage_models is enabled.
+	setPerms(true, true)
 	fixture.service.SetAgyAccountManager(nil)
-	noMgrCatalog, err := fixture.service.PetModelCatalog(fixture.ctx)
+	noMgrRaw, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`))
 	if err != nil {
 		t.Fatal(err)
+	}
+	var noMgrCatalog petCatalogResponseExpect
+	if err := json.Unmarshal([]byte(noMgrRaw), &noMgrCatalog); err != nil {
+		t.Fatal(err)
+	}
+	if len(noMgrCatalog.AgyAccounts) == 0 {
+		t.Fatal("expected remaining Agy accounts when both view_tasks and manage_models are enabled")
 	}
 	for _, acc := range noMgrCatalog.AgyAccounts {
 		if acc.Ready || acc.Status != "unavailable" || acc.UnavailableReason != "runtime_unavailable" {
 			t.Fatalf("with nil agy manager, agy account = %+v, want unavailable/runtime_unavailable", acc)
 		}
+	}
+}
+
+func TestPetModelCatalogViewOnlyDoesNotReadNewAccountTables(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "aha2.db")
+	database, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	now := time.Now().UTC()
+	provider := domain.Provider{
+		ID: "provider-iso", Name: "Iso", BaseURL: "https://iso.test/v1", AuthStyle: "bearer",
+		CredentialRef: "provider/iso", CredentialConfigured: true, CreatedAt: now, UpdatedAt: now,
+	}
+	envGroup := domain.EnvGroup{
+		ID: "env-iso", Name: "Iso Env", ProviderID: provider.ID, Backend: "codex", Revision: 1,
+		Environment: map[string]string{"OPENAI_MODEL": "gpt-iso"}, SecretRefs: map[string]string{},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	model := domain.Model{
+		ID: "model-iso", DisplayName: "Iso Model", ProviderID: provider.ID, Source: domain.ModelSourceProvider,
+		Backend: "codex", WireModel: "gpt-iso", WireAPI: "responses", DefaultEnvGroupID: envGroup.ID,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	for _, op := range []func() error{
+		func() error { return database.UpsertProvider(ctx, provider) },
+		func() error { return database.UpsertEnvGroup(ctx, envGroup) },
+		func() error { return database.UpsertModel(ctx, model) },
+	} {
+		if err := op(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assistant, err := database.EnsureOwnerAssistant(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpdateOwnerPetPermissions(ctx, assistant.ID, true, false, false, false, false, false, false, false, now); err != nil {
+		t.Fatal(err)
+	}
+	// Drop the new account/usage tables before creating the Service (no background
+	// pet Turns running) so any attempt to read them fails immediately.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		PRAGMA busy_timeout = 5000;
+		DROP TABLE codex_accounts;
+		DROP TABLE agy_accounts;
+		DROP TABLE agy_local_usage;
+	`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(database, nil, &stubExecutor{})
+	t.Cleanup(func() { _ = service.Shutdown(ctx) })
+	raw, err := service.PetMCPToolForTask(ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`))
+	if err != nil {
+		t.Fatalf("view-only catalog failed when new account tables were unavailable: %v", err)
+	}
+	if strings.Contains(raw, `"codex_accounts"`) || strings.Contains(raw, `"agy_accounts"`) {
+		t.Fatalf("view-only catalog exposed new account fields: %s", raw)
+	}
+	if !strings.Contains(raw, "model-iso") {
+		t.Fatalf("view-only catalog lost legacy model: %s", raw)
+	}
+	// Control check: once manage_models is granted, catalog does query the new tables.
+	if err := database.UpdateOwnerPetPermissions(ctx, assistant.ID, true, false, false, false, true, false, false, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.PetMCPToolForTask(ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`)); err == nil {
+		t.Fatal("expected catalog with manage_models=true to fail when codex_accounts table is dropped")
+	}
+}
+
+func TestPetModelCatalogRedactsSensitiveLabelsScopesStatusesAndWireModels(t *testing.T) {
+	fixture := newPetTaskFixture(t)
+	now := time.Date(2026, 12, 16, 6, 0, 0, 0, time.UTC)
+	fixture.service.now = func() time.Time { return now }
+	vault, err := secrets.Open(filepath.Join(t.TempDir(), "redaction-secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.service.SetCodexAccountManager(codexaccount.New(fixture.ctx, fixture.database, vault, "", "codex"))
+	agyMgr := agyaccount.New(fixture.database, vault, nil)
+	agyMgr.SetLocalTokenReader(func() ([]byte, error) { return nil, agyaccount.ErrLocalUnavailable })
+	fixture.service.SetAgyAccountManager(agyMgr)
+	fixture.service.SetClaudeAccountManager(claudeaccount.New(fixture.ctx, fixture.database, vault, "", nil))
+
+	if _, err := fixture.service.OwnerAssistant(fixture.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.UpdateOwnerPetSettings(fixture.ctx, PetSettingsInput{
+		Enabled: true, ChatModelID: fixture.model.ID, Actions: []string{"walk"},
+		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
+		AllowViewTasks: boolPointer(true), AllowManageModels: boolPointer(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	futureReset := now.Add(30 * time.Minute).Unix()
+	sensitiveCodex := []domain.CodexAccount{
+		{
+			ID: "codex-url", Label: "http://proxyuser:proxypass123@proxy.corp.test:8080/v1",
+			Status: "ready", CredentialRef: "codex/url/ref", CredentialConfigured: true,
+			UsageUpdatedAt: now.Add(-2 * time.Minute),
+			Usage: &domain.CodexUsage{
+				RateLimits: []domain.CodexRateLimit{
+					{
+						ID: "codex", Name: "Codex", Allowed: true,
+						PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 20, ResetAt: futureReset},
+					},
+					{
+						ID: "http://scopeuser:scopepass@internal.corp/secret_feature", Name: "secret", Allowed: true,
+						PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 10, ResetAt: futureReset},
+					},
+				},
+			},
+			AvailableModels: []domain.CodexModelOption{
+				{WireModel: "gpt-6.3-astra"},
+				{WireModel: "http://baduser:badpass@host/model"},
+				{WireModel: "/etc/shadow"},
+				{WireModel: "sk-live-wire-secret"},
+			},
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-unixpath", Label: "/Users/alice/.codex/auth.json",
+			Status: "ready", CredentialRef: "codex/unixpath/ref", CredentialConfigured: true,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-winpath", Label: `C:\Users\alice\AppData\secrets.json`,
+			Status: "ready", CredentialRef: "codex/winpath/ref", CredentialConfigured: true,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "codex-token", Label: "Prod Bearer sk-live-9876543210",
+			Status: "error: /srv/internal/token=raw_status_secret", CredentialRef: "codex/token/ref", CredentialConfigured: true,
+			CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	for _, acc := range sensitiveCodex {
+		if err := fixture.database.UpsertCodexAccount(fixture.ctx, acc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	agyDirty := domain.AgyAccount{
+		ID: "agy-dirty", Label: "socks5://agyuser:agypass@10.0.0.9:1080", Email: "agy.dirty@corp.test",
+		Status: domain.AgyAccountActive, CredentialRef: "agy-account/agy-dirty/token", CredentialConfigured: true,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := vault.PutAgyCredential(agyDirty.CredentialRef, `{"token":{"access_token":"tok","refresh_token":"ref","token_type":"Bearer","expiry":"2027-12-04T10:00:00Z"},"auth_method":"oauth-personal","id_token_email":"agy.dirty@corp.test"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.InsertAgyAccount(fixture.ctx, agyDirty); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeDirty := domain.ClaudeAccount{
+		ID: "claude-dirty", Label: "Home ~/private/claude_key.json", Email: "claude.dirty@corp.test",
+		Status: "error: https://claudepass:secret@proxy.internal/err", CredentialRef: "claude-account/claude-dirty/token",
+		CredentialConfigured: true, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := vault.PutClaudeCredential(claudeDirty.CredentialRef, `{"claudeAiOauth":{"accessToken":"tok","refreshToken":"ref","expiresAt":4102444800000}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.InsertClaudeAccount(fixture.ctx, claudeDirty); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.UpdateClaudeAccountUsage(fixture.ctx, claudeDirty.ID, &domain.ClaudeAccountUsage{
+		ModelLimits: []domain.ClaudeScopedUsageWindow{
+			{DisplayName: "https://claudescope:pass@proxy.local/path", RemainingPercent: 55, ResetsAt: now.Add(time.Hour).Format(time.RFC3339)},
+		},
+	}, "", "", now.Add(-2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := fixture.service.PetMCPToolForTask(fixture.ctx, petTaskID, "aha_model", json.RawMessage(`{"action":"catalog"}`))
+	if err != nil {
+		t.Fatalf("catalog failed: %v", err)
+	}
+	for _, forbidden := range []string{
+		"proxyuser", "proxypass123", "proxy.corp.test",
+		"scopeuser", "scopepass", "internal.corp", "secret_feature",
+		"baduser", "badpass", "/etc/shadow", "sk-live-wire-secret",
+		"/Users/alice", ".codex", "auth.json",
+		`C:\Users\alice`, "AppData", "secrets.json",
+		"sk-live-9876543210", "raw_status_secret", "/srv/internal",
+		"agyuser", "agypass", "10.0.0.9", "socks5",
+		"~/private", "claude_key.json", "claudepass", "proxy.internal",
+		"claudescope", "proxy.local",
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("catalog leaked sensitive text %q:\n%s", forbidden, raw)
+		}
+	}
+
+	var decoded petCatalogResponseExpect
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	codexByID := map[string]petCatalogCodexAccountExpect{}
+	for _, acc := range decoded.CodexAccounts {
+		codexByID[acc.ID] = acc
+	}
+	for _, id := range []string{"codex-url", "codex-unixpath", "codex-winpath", "codex-token"} {
+		if got := codexByID[id].Label; got != "account:"+id {
+			t.Fatalf("%s label = %q, want safe fallback %q", id, got, "account:"+id)
+		}
+	}
+	if got := codexByID["codex-url"].AvailableWireModels; len(got) != 1 || got[0] != "gpt-6.3-astra" {
+		t.Fatalf("codex-url available_wire_models = %v, want only safe gpt-6.3-astra", got)
+	}
+	if codexByID["codex-url"].Quota == nil || len(codexByID["codex-url"].Quota.Windows) != 2 ||
+		codexByID["codex-url"].Quota.Windows[1].Scope != "additional_1:primary" {
+		t.Fatalf("codex-url quota windows = %+v, want safe fallback scope additional_1:primary", codexByID["codex-url"].Quota)
+	}
+	if len(decoded.AgyAccounts) != 1 || decoded.AgyAccounts[0].Label != "account:agy-dirty" {
+		t.Fatalf("agy-dirty = %+v", decoded.AgyAccounts)
+	}
+	if len(decoded.ClaudeAccounts) != 1 || decoded.ClaudeAccounts[0].Label != "account:claude-dirty" ||
+		decoded.ClaudeAccounts[0].Status != "unavailable" {
+		t.Fatalf("claude-dirty = %+v, want safe fallback label and unavailable status", decoded.ClaudeAccounts)
+	}
+	if decoded.ClaudeAccounts[0].Quota == nil || len(decoded.ClaudeAccounts[0].Quota.Windows) != 1 ||
+		decoded.ClaudeAccounts[0].Quota.Windows[0].Scope != "model_1" {
+		t.Fatalf("claude-dirty quota = %+v, want safe fallback scope model_1", decoded.ClaudeAccounts[0].Quota)
+	}
+}
+
+func TestDeriveModelSelectionPreservesExplicitAccountAndWorkspacePriority(t *testing.T) {
+	fixture := newPetTaskFixture(t)
+	now := fixture.service.now().UTC()
+	for _, acc := range []domain.CodexAccount{
+		{
+			ID: "codex-prio-a", Label: "Prio A", Status: "ready", CredentialConfigured: true,
+			AvailableModels: []domain.CodexModelOption{{WireModel: "gpt-prio"}}, CreatedAt: now, UpdatedAt: now, LastUsedAt: now,
+		},
+		{
+			ID: "codex-prio-b", Label: "Prio B", Status: "ready", CredentialConfigured: true,
+			AvailableModels: []domain.CodexModelOption{{WireModel: "gpt-prio"}}, CreatedAt: now, UpdatedAt: now, LastUsedAt: now.Add(-time.Minute),
+		},
+	} {
+		if err := fixture.database.UpsertCodexAccount(fixture.ctx, acc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modelA := domain.Model{
+		ID: domain.OfficialCodexModelID("codex-prio-a", "gpt-prio"), DisplayName: "GPT Prio",
+		ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
+		CodexAccountID: "codex-prio-a", Backend: "codex", WireModel: "gpt-prio", WireAPI: "responses",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	modelB := domain.Model{
+		ID: domain.OfficialCodexModelID("codex-prio-b", "gpt-prio"), DisplayName: "GPT Prio",
+		ProviderID: domain.OfficialCodexProviderID, Source: domain.ModelSourceOfficial,
+		CodexAccountID: "codex-prio-b", Backend: "codex", WireModel: "gpt-prio", WireAPI: "responses",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	for _, m := range []domain.Model{modelA, modelB} {
+		if err := fixture.database.UpsertModel(fixture.ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseManagedA := domain.RuntimeConfigSnapshot{
+		Backend: "codex", EnvGroupID: domain.OfficialCodexEnvGroupID, ModelID: modelA.ID,
+		WireModel: "gpt-prio", CodexAccountID: "codex-prio-a", AccountMode: domain.AccountModeManaged,
+	}
+	baseWorkspace := domain.RuntimeConfigSnapshot{
+		Backend: "codex", EnvGroupID: domain.OfficialCodexEnvGroupID, ModelID: domain.WorkspaceCodexModelID("ws-1", "gpt-prio"),
+		WireModel: "gpt-prio", CodexAccountID: "", AccountMode: domain.AccountModeWorkspace,
+	}
+
+	// 1. Explicit codex_account_id overrides model_id's bound account and base account.
+	sel, err := fixture.service.deriveModelSelection(fixture.ctx, domain.ModelSourceOfficial, modelA.ID, "", "", "codex-prio-b", "", baseManagedA)
+	if err != nil || sel.CodexAccountID != "codex-prio-b" {
+		t.Fatalf("explicit account overridden: sel=%+v err=%v", sel, err)
+	}
+
+	// 2. Explicit account_mode=workspace overrides model_id's bound account and base account.
+	sel, err = fixture.service.deriveModelSelection(fixture.ctx, domain.ModelSourceOfficial, modelB.ID, "", "", "", domain.AccountModeWorkspace, baseManagedA)
+	if err != nil || sel.AccountMode != domain.AccountModeWorkspace || sel.CodexAccountID != "" {
+		t.Fatalf("explicit workspace mode overridden: sel=%+v err=%v", sel, err)
+	}
+
+	// 3. Editing non-model fields on a workspace-login snapshot preserves workspace mode.
+	sel, err = fixture.service.deriveModelSelection(fixture.ctx, "", "", "", "", "", "", baseWorkspace)
+	if err != nil || sel.AccountMode != domain.AccountModeWorkspace || sel.CodexAccountID != "" || sel.WireModel != "gpt-prio" {
+		t.Fatalf("workspace snapshot lost workspace mode: sel=%+v err=%v", sel, err)
+	}
+
+	// 4. Selecting a model bound to codex-prio-b without explicit account switches from codex-prio-a to codex-prio-b.
+	sel, err = fixture.service.deriveModelSelection(fixture.ctx, "", modelB.ID, "", "", "", "", baseManagedA)
+	if err != nil || sel.CodexAccountID != "codex-prio-b" {
+		t.Fatalf("bound model_id cross-wired to base: sel=%+v err=%v", sel, err)
+	}
+
+	// 5. Non-pet ApplyAgentConfig keeps explicit account and explicit workspace priority.
+	project := domain.Project{ID: "proj-prio", Name: "Prio", ProjectType: "folder", KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now}
+	ws := domain.Workspace{
+		ID: "ws-prio", ProjectID: project.ID, Name: "WS Prio", Locality: "local", Transport: "native",
+		RootPath: t.TempDir(), Health: "ready",
+		Capabilities: map[string]any{"codex": map[string]any{
+			"status": "ready", "auth_status": "logged_in",
+			"models": []domain.CodexModelOption{{WireModel: "gpt-prio", DisplayName: "GPT Prio"}},
+		}},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := fixture.database.CreateProject(fixture.ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.CreateWorkspace(fixture.ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	task, err := fixture.service.CreateTask(fixture.ctx, CreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: ws.ID, Title: "Non-pet prio", Request: "test",
+		Isolation: "inplace", Backend: "codex", ModelSource: domain.ModelSourceOfficial,
+		CodexAccountID: "codex-prio-a", WireModel: "gpt-prio", ReasoningEffort: "high",
+		Filesystem: "workspace-write", Approval: "never", CollaborationMode: "single", MaxAgents: 1, StartMode: "manual",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Non-pet switch to workspace mode with modelB still honors explicit workspace mode.
+	if _, err := fixture.service.ApplyAgentConfig(fixture.ctx, task.ID, "main", UpdateAgentConfigInput{
+		ModelSource: domain.ModelSourceOfficial, ModelID: modelB.ID, AccountMode: domain.AccountModeWorkspace,
+	}); err != nil {
+		t.Fatalf("non-pet workspace switch failed: %v", err)
+	}
+	snap := reviewRuntimeSnapshot(t, fixture, task.ID)
+	if snap.AccountMode != domain.AccountModeWorkspace || snap.CodexAccountID != "" {
+		t.Fatalf("non-pet workspace switch snapshot = %+v", snap)
+	}
+	// Non-pet switch with modelA + explicit codex-prio-b honors explicit codex-prio-b.
+	if _, err := fixture.service.ApplyAgentConfig(fixture.ctx, task.ID, "main", UpdateAgentConfigInput{
+		ModelSource: domain.ModelSourceOfficial, ModelID: modelA.ID, CodexAccountID: "codex-prio-b",
+	}); err != nil {
+		t.Fatalf("non-pet explicit account switch failed: %v", err)
+	}
+	snap = reviewRuntimeSnapshot(t, fixture, task.ID)
+	if snap.AccountMode != domain.AccountModeManaged || snap.CodexAccountID != "codex-prio-b" {
+		t.Fatalf("non-pet explicit account switch snapshot = %+v", snap)
 	}
 }
