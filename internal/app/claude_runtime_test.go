@@ -264,6 +264,8 @@ func TestClaudeSoftDeleteKeepsTaskTurnAndSessionHistory(t *testing.T) {
 	turn := fixture.submit(t, task)
 	executor.awaitStart(t, "History")
 	waitForTurn(t, database, turn.ID, domain.TurnSucceeded)
+	// Round settlement updates the Task after the Turn has already succeeded.
+	waitForTask(t, database, task.ID, domain.TaskWaitingUser)
 	if err := service.CompleteTask(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
