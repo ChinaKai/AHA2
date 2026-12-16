@@ -141,3 +141,50 @@ func TestProviderErrorTextKeepsTokenCounts(t *testing.T) {
 		t.Fatalf("benign token counts were redacted: %s", got)
 	}
 }
+
+func TestIsRateLimitFailoverError(t *testing.T) {
+	t.Parallel()
+	limited := []struct {
+		name string
+		err  error
+	}{
+		{"codex usage limit", errors.New("You've hit your usage limit. (codexErrorInfo=usageLimitExceeded)")},
+		{"429", errors.New("429 Too Many Requests")},
+		{"rate limit", errors.New("rate_limit_exceeded")},
+		{"usage limit", errors.New("usage_limit_reached")},
+		{"quota", errors.New("insufficient_quota: quota exceeded")},
+		{"overloaded", errors.New("529 overloaded")},
+		{"billing sentinel", fmt.Errorf("wrapped: %w", ErrClaudeBilling)},
+		{"billing text", errors.New("Claude 上游余额不足，请充值")},
+		{"exhausted chain summary", errors.New("主模型和备用模型均不可用（本 Round 已尝试 2 个模型）：usage_limit_reached")},
+	}
+	for _, test := range limited {
+		if !IsRateLimitFailoverError(test.err) {
+			t.Errorf("%s: %v was not classified as a rate limit", test.name, test.err)
+		}
+	}
+	other := []struct {
+		name string
+		err  error
+	}{
+		{"nil", nil},
+		{"401", errors.New("API error: status code 401")},
+		{"403", errors.New("403 Forbidden")},
+		{"invalid api key", errors.New("invalid_api_key")},
+		{"auth error", errors.New("authentication_error")},
+		{"not logged in", errors.New("not logged in; run claude login")},
+		{"workspace auth", ErrWorkspaceLoginUnavailable},
+		{"auth with rate text", errors.New("API error: status code 401 Unauthorized after rate limit retry")},
+		{"canceled with rate text", fmt.Errorf("429 rate limit: %w", context.Canceled)},
+		{"deadline with usage text", fmt.Errorf("usage_limit_reached: %w", context.DeadlineExceeded)},
+		{"context window", fmt.Errorf("429 rate limit: %w", ErrContextWindowExceeded)},
+		{"tool error", errors.New("tool call failed: no such file")},
+		{"go test name", errors.New("go test failed: TestRateLimit FAIL")},
+		{"deleted model", errors.New("所选模型已删除，请重新选择模型")},
+	}
+	for _, test := range other {
+		if IsRateLimitFailoverError(test.err) {
+			t.Errorf("%s: %v was classified as a rate limit", test.name, test.err)
+		}
+	}
+}
