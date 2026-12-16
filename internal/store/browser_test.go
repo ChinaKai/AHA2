@@ -610,3 +610,87 @@ func TestBrowserGrantHoldCASRejectsExpiredRowAndOwnerRenewal(t *testing.T) {
 		t.Fatalf("owner renewal was overwritten: %#v err=%v", renewed, err)
 	}
 }
+
+func TestBrowserWindowMigrationPreservesExclusiveRowsAndSharedSiblings(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "windows.db")
+	db, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { db.Close() }()
+	reopen := func() {
+		t.Helper()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		next, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db = next
+	}
+	a, b := createStoreTestTask(t, db), createStoreTestTask(t, db)
+	now := time.Now().UTC()
+	profile := domain.BrowserProfile{ID: domain.NewID("browser_profile"), Name: "Test", BrowserKind: "edge", HostID: "local", State: "ready"}
+	if err := db.UpsertBrowserProfile(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	session := domain.BrowserSession{ID: domain.NewID("browser_session"), ProfileID: profile.ID, HostID: "local", State: "ready", StartedAt: now}
+	if err := db.CreateBrowserSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	legacy := domain.BrowserTaskGrant{ID: "legacy", TaskID: a.ID, ProfileID: profile.ID, SessionID: session.ID, Capabilities: []string{"snapshot"}}
+	if err := db.CreateBrowserTaskGrant(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, `
+   DROP TRIGGER browser_window_mode;
+   DROP TRIGGER browser_grant_identity;
+   DROP INDEX idx_browser_window_task;
+   DROP INDEX idx_browser_task_grants_profile_active;
+   ALTER TABLE browser_task_grants DROP COLUMN shared_window;
+   CREATE UNIQUE INDEX idx_browser_task_grants_profile_active ON browser_task_grants(profile_id) WHERE revoked_at='';
+   DELETE FROM schema_migrations WHERE version=203;`); err != nil {
+		t.Fatal(err)
+	}
+	reopen()
+	old, err := db.BrowserTaskGrant(ctx, legacy.ID)
+	if err != nil || old.SharedWindow || !old.Active(now) {
+		t.Fatalf("legacy mode changed: %v", err)
+	}
+	left, right := legacy, legacy
+	left.ID, left.SharedWindow = "left", true
+	right.ID, right.TaskID, right.SharedWindow = "right", b.ID, true
+	if err := db.CreateBrowserTaskGrant(ctx, right); err == nil {
+		t.Fatal("mixed mode allowed")
+	}
+	if _, _, _, err := db.AcquireBrowserTaskGrant(ctx, left, now); err == nil {
+		t.Fatal("implicit upgrade")
+	}
+	if err := db.RevokeBrowserTaskGrant(ctx, old.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []domain.BrowserTaskGrant{left, right} {
+		if _, _, _, err := db.AcquireBrowserTaskGrant(ctx, g, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopen()
+	active, err := db.BrowserTaskGrantsForProfileActive(ctx, profile.ID, now)
+	if err != nil || len(active) != 2 || !active[0].SharedWindow || !active[1].SharedWindow {
+		t.Fatalf("lost windows: %v %v", active, err)
+	}
+	legacy.ID = "conflict"
+	if err := db.CreateBrowserTaskGrant(ctx, legacy); err == nil {
+		t.Fatal("exclusive granted while shared")
+	}
+	tab := domain.BrowserTab{ID: "one", SessionID: session.ID, GrantID: left.ID, TaskID: a.ID, HostTabID: "target", Origin: "agent"}
+	if _, err := db.UpsertBrowserTabForActiveGrant(ctx, tab, now); err != nil {
+		t.Fatal(err)
+	}
+	tab.TaskID, tab.GrantID, tab.ID = b.ID, right.ID, "two"
+	if _, err := db.UpsertBrowserTabForActiveGrant(ctx, tab, now); !errors.Is(err, ErrBrowserAccessInactive) {
+		t.Fatalf("cross-window upsert: %v", err)
+	}
+}

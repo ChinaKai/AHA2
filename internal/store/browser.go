@@ -204,7 +204,7 @@ func (s *Store) UpdateBrowserSession(ctx context.Context, item domain.BrowserSes
 }
 
 const browserGrantColumns = `id,task_id,profile_id,session_id,capabilities_json,expires_at,revoked_at,created_at,updated_at,
-	hold_id,hold_original_expires_at,hold_expires_at`
+	hold_id,hold_original_expires_at,hold_expires_at,shared_window`
 
 func scanBrowserGrant(scanner interface{ Scan(...any) error }) (domain.BrowserTaskGrant, error) {
 	var item domain.BrowserTaskGrant
@@ -212,7 +212,7 @@ func scanBrowserGrant(scanner interface{ Scan(...any) error }) (domain.BrowserTa
 	var holdID, holdOriginalExpiresAt, holdExpiresAt string
 	err := scanner.Scan(&item.ID, &item.TaskID, &item.ProfileID, &item.SessionID, &capabilities,
 		&expiresAt, &revokedAt, &createdAt, &updatedAt,
-		&holdID, &holdOriginalExpiresAt, &holdExpiresAt)
+		&holdID, &holdOriginalExpiresAt, &holdExpiresAt, &item.SharedWindow)
 	item.Capabilities = decodeJSON(capabilities, []string{})
 	item.ExpiresAt = parseTime(expiresAt)
 	item.HoldID = holdID
@@ -310,10 +310,15 @@ func (e *BrowserTaskProfileLimitError) Error() string {
 }
 
 // AcquireBrowserTaskGrantExclusive creates the Profile's single active lease.
-// A same-Task or expired lease is revoked; a live lease owned by another Task
-// aborts the transaction. The partial unique index on profile_id is the
-// cross-process backstop.
+// An existing lease is reused only when its task, session and mode match.
 func (s *Store) AcquireBrowserTaskGrantExclusive(ctx context.Context, item domain.BrowserTaskGrant, now time.Time) (domain.BrowserTaskGrant, []domain.BrowserTaskGrant, bool, error) {
+	if item.SharedWindow {
+		return domain.BrowserTaskGrant{}, nil, false, fmt.Errorf("expected exclusive browser grant")
+	}
+	return s.AcquireBrowserTaskGrant(ctx, item, now)
+}
+
+func (s *Store) AcquireBrowserTaskGrant(ctx context.Context, item domain.BrowserTaskGrant, now time.Time) (domain.BrowserTaskGrant, []domain.BrowserTaskGrant, bool, error) {
 	if strings.TrimSpace(item.ID) == "" {
 		return domain.BrowserTaskGrant{}, nil, false, fmt.Errorf("browser grant id is required")
 	}
@@ -341,6 +346,11 @@ func (s *Store) AcquireBrowserTaskGrantExclusive(ctx context.Context, item domai
 			rows.Close()
 			return domain.BrowserTaskGrant{}, nil, false, scanErr
 		}
+		if existing.Active(now) && existing.ProfileID == item.ProfileID &&
+			(existing.SharedWindow != item.SharedWindow || existing.SessionID != item.SessionID) {
+			rows.Close()
+			return domain.BrowserTaskGrant{}, nil, false, &BrowserProfileInUseError{Grant: existing}
+		}
 		if existing.TaskID == item.TaskID {
 			if existing.ProfileID == item.ProfileID {
 				if existing.Active(now) {
@@ -359,6 +369,9 @@ func (s *Store) AcquireBrowserTaskGrantExclusive(ctx context.Context, item domai
 			continue
 		}
 		if existing.Active(now) {
+			if item.SharedWindow && existing.SharedWindow {
+				continue
+			}
 			rows.Close()
 			return domain.BrowserTaskGrant{}, nil, false, &BrowserProfileInUseError{Grant: existing}
 		}
@@ -397,11 +410,11 @@ func (s *Store) AcquireBrowserTaskGrantExclusive(ctx context.Context, item domai
 	item.UpdatedAt = now
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO browser_task_grants(id,task_id,profile_id,session_id,capabilities_json,
-			expires_at,revoked_at,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`,
+			expires_at,revoked_at,created_at,updated_at,shared_window)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
 		item.ID, item.TaskID, item.ProfileID, item.SessionID, encodeJSON(item.Capabilities),
 		timeString(item.ExpiresAt), timeString(item.RevokedAt),
-		timeString(item.CreatedAt), timeString(item.UpdatedAt),
+		timeString(item.CreatedAt), timeString(item.UpdatedAt), item.SharedWindow,
 	); err != nil {
 		return domain.BrowserTaskGrant{}, nil, false, err
 	}
@@ -431,7 +444,7 @@ func (s *Store) TransferBrowserTaskGrantExclusive(ctx context.Context, oldGrantI
 	if err != nil {
 		return domain.BrowserTaskGrant{}, err
 	}
-	if !old.Active(now) || old.ProfileID != item.ProfileID {
+	if item.SharedWindow || old.SharedWindow || !old.Active(now) || old.ProfileID != item.ProfileID {
 		return domain.BrowserTaskGrant{}, ErrBrowserAccessInactive
 	}
 	// The target Task must not already control another Profile; the Owner can
@@ -479,11 +492,11 @@ func (s *Store) TransferBrowserTaskGrantExclusive(ctx context.Context, oldGrantI
 	item.UpdatedAt = now
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO browser_task_grants(id,task_id,profile_id,session_id,capabilities_json,
-			expires_at,revoked_at,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`,
+			expires_at,revoked_at,created_at,updated_at,shared_window)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
 		item.ID, item.TaskID, item.ProfileID, item.SessionID, encodeJSON(item.Capabilities),
 		timeString(item.ExpiresAt), timeString(item.RevokedAt),
-		timeString(item.CreatedAt), timeString(item.UpdatedAt),
+		timeString(item.CreatedAt), timeString(item.UpdatedAt), item.SharedWindow,
 	); err != nil {
 		return domain.BrowserTaskGrant{}, err
 	}
@@ -515,11 +528,11 @@ func (s *Store) CreateBrowserTaskGrant(ctx context.Context, item domain.BrowserT
 	item.UpdatedAt = now
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO browser_task_grants(id,task_id,profile_id,session_id,capabilities_json,
-			expires_at,revoked_at,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`,
+			expires_at,revoked_at,created_at,updated_at,shared_window)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
 		item.ID, item.TaskID, item.ProfileID, item.SessionID, encodeJSON(item.Capabilities),
 		timeString(item.ExpiresAt), timeString(item.RevokedAt),
-		timeString(item.CreatedAt), timeString(item.UpdatedAt),
+		timeString(item.CreatedAt), timeString(item.UpdatedAt), item.SharedWindow,
 	)
 	return err
 }
@@ -745,7 +758,9 @@ func (s *Store) UpsertBrowserTabForActiveGrant(ctx context.Context, item domain.
 		VALUES(?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_id,host_tab_id) WHERE host_tab_id <> '' DO UPDATE SET
 			grant_id=excluded.grant_id,task_id=excluded.task_id,url=excluded.url,
-			title=excluded.title,updated_at=excluded.updated_at`,
+			title=excluded.title,updated_at=excluded.updated_at
+		WHERE browser_tabs.grant_id=excluded.grant_id OR NOT EXISTS (
+			SELECT 1 FROM browser_task_grants WHERE id IN (browser_tabs.grant_id,excluded.grant_id) AND shared_window=1)`,
 		item.ID, item.SessionID, item.GrantID, item.TaskID, item.HostTabID, item.URL, item.Title,
 		browserTabOrigin(item), timeString(item.CreatedAt), timeString(item.UpdatedAt),
 	); err != nil {
@@ -756,6 +771,9 @@ func (s *Store) UpsertBrowserTabForActiveGrant(ctx context.Context, item domain.
 		item.SessionID, item.HostTabID))
 	if err != nil {
 		return domain.BrowserTab{}, err
+	}
+	if stored.GrantID != item.GrantID || stored.TaskID != item.TaskID {
+		return domain.BrowserTab{}, ErrBrowserAccessInactive
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.BrowserTab{}, err
