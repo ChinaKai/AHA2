@@ -1,6 +1,6 @@
 # AHA2 的依赖与状态基线
 
-> 本文保留历史快照。飞书文档依赖和三条例外的后续变化见 [P0-5 改造记录](architecture-channel-documents.md)。
+> 本文保留历史快照。飞书文档依赖和三条例外的后续变化见 [P0-5 改造记录](architecture-channel-documents.md)。渠道入队前的故障验证和恢复见 [P0-6 改造记录](channel-projection-recovery.md)。
 
 基线为 v0.5.679（`6c233f6857a62fa0f5fd55fd4cc5f477274b40d9`）。[核心设计](core-design.md) 第 2、3、9、10 节给出设计意图。下文按源码核对，包名省略 `internal/`。最先要补的是答复恢复。隔离实验中，**Turn 已成功，Task 已等待用户，重启后对话仍少了最终答复记录**。
 
