@@ -274,12 +274,16 @@ func TestModelHealthProviderWire(t *testing.T) {
 			paths := upstream.paths
 			upstream.paths = nil
 			upstream.mu.Unlock()
-			if response.StatusCode != http.StatusOK || health.Detail != tc.detail {
-				t.Fatalf("status=%d detail=%q want 200, %q", response.StatusCode, health.Detail, tc.detail)
-			}
+			// The handler already wrote the audit, even if a response assertion fails.
 			auditWire := tc.canonical
 			if tc.detail != "" {
 				auditWire = tc.wire
+			}
+			wantAuditWires = append(wantAuditWires, auditWire)
+			if response.StatusCode != http.StatusOK || health.Detail != tc.detail {
+				t.Fatalf("status=%d detail=%q want 200, %q", response.StatusCode, health.Detail, tc.detail)
+			}
+			if tc.detail != "" {
 				if health.Status != "inconclusive" || health.HTTPStatus != 0 || health.Endpoint != "" || len(paths) != 0 {
 					t.Fatalf("rejected combination: health=%+v paths=%v", health, paths)
 				}
@@ -290,7 +294,6 @@ func TestModelHealthProviderWire(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(before, after) {
 				t.Fatalf("model changed or unreadable after check: %v", err)
 			}
-			wantAuditWires = append(wantAuditWires, auditWire)
 		})
 	}
 	audits := modelAuditRows(t, db.DatabasePath(), "model.health_check")
