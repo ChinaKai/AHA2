@@ -318,6 +318,13 @@ func TestPetCooldownSkipIsRecordedInConversation(t *testing.T) {
 	if failovers, skips := f.failoverNotes(t); failovers != 1 || skips != 1 {
 		t.Fatalf("failover notes=%d cooldown notes=%d, want 1 and 1", failovers, skips)
 	}
+	// An ordinary switch to a fallback is recorded exactly as before.
+	note := f.lastFailoverNote(t)
+	if _, marked := note.Payload["to_primary"]; marked || note.Payload["fallback_ordinal"] != float64(1) ||
+		note.Payload["to_model_id"] != fallback || note.Payload["from_model_id"] != f.model.ID ||
+		note.Payload["reason"] != "限速或额度不足" || !strings.Contains(note.Summary, "已切换到第 1 个备用模型") {
+		t.Fatalf("failover note=%q payload=%v", note.Summary, note.Payload)
+	}
 }
 
 // Without a reset time the cooldown is a short backoff. When it ends the
@@ -501,6 +508,10 @@ func TestPetReturnsToCoolingPrimaryWhenFallbackFails(t *testing.T) {
 	f.assertDeliveredOnce(t, "第二条")
 	if got := f.executor.promptsContaining("第二条"); got != 2 {
 		t.Fatalf("second message reached the backend %d times, want the failed and the successful request", got)
+	}
+	note := f.lastFailoverNote(t)
+	if ordinal, _ := note.Payload["fallback_ordinal"].(float64); ordinal != 0 || note.Payload["to_primary"] != true || note.Payload["to_model_id"] != primary {
+		t.Fatalf("return-to-primary note=%q payload=%v", note.Summary, note.Payload)
 	}
 
 	// The primary answered, the fallback is the one cooling down now.
@@ -750,4 +761,294 @@ func TestPetFailoverPrefersModelThatIsNotCooling(t *testing.T) {
 		t.Fatalf("failover notes=%d cooldown notes=%d, want 3 and 0", failovers, skips)
 	}
 	f.assertDeliveredOnce(t, "第二条")
+}
+
+// lastFailoverNote returns the newest failover note that followed a failed
+// request (not a cooldown skip).
+func (f *cooldownFixture) lastFailoverNote(t *testing.T) domain.ConversationItem {
+	t.Helper()
+	page, err := f.database.ConversationPageForAgent(f.ctx, petTaskID, "main", 0, 0, 300, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last domain.ConversationItem
+	for _, item := range page.Items {
+		if preemptive, _ := item.Payload["preemptive"].(bool); item.Kind == "model_failover" && !preemptive {
+			if last.ID == "" || item.Sequence > last.Sequence {
+				last = item
+			}
+		}
+	}
+	if last.ID == "" {
+		t.Fatal("no failover note")
+	}
+	return last
+}
+
+// threeFallbackFixture reproduces the review finding: the primary was limited
+// in an earlier Round, so the next Round skips it, and then all three
+// fallbacks fail on errors that allow a switch.
+func threeFallbackFixture(t *testing.T) (*cooldownFixture, []string) {
+	t.Helper()
+	fallbacks := []string{"model-pet-fallback-1", "model-pet-fallback-2", "model-pet-fallback-3"}
+	f := newCooldownFixture(t, map[string]error{"model-pet-task": errors.New(syntheticUsageLimitError)}, fallbacks...)
+	f.sendAndSettle(t, "第一条")
+	f.wantCalls(t, f.model.ID, fallbacks[0])
+	f.executor.setFailure(fallbacks[0], errors.New("429 Too Many Requests"))
+	f.executor.setFailure(fallbacks[1], errors.New("API error: status code 401 Unauthorized"))
+	f.executor.setFailure(fallbacks[2], errors.New("usage_limit_reached"))
+	return f, fallbacks
+}
+
+// With three fallbacks the Round reaches the fallback limit before it gets
+// back to the primary it skipped. The primary is not a fourth fallback: it was
+// not tried in this Round, so it still gets its one request, and here it has
+// recovered and answers.
+func TestPetReturnsToSkippedPrimaryAfterThreeFallbacksFail(t *testing.T) {
+	f, fallbacks := threeFallbackFixture(t)
+	primary := f.model.ID
+	f.executor.setFailure(primary, nil)
+	f.sendAndSettle(t, "第二条")
+	f.settledCalls(t, primary, fallbacks[0], fallbacks[0], fallbacks[1], fallbacks[2], primary)
+
+	f.assertDeliveredOnce(t, "第一条")
+	f.assertDeliveredOnce(t, "第二条")
+	if got := f.executor.promptsContaining("第二条"); got != 4 {
+		t.Fatalf("second message reached the backend %d times, want once per model", got)
+	}
+	turns := f.mainTurns(t)
+	if last := turns[len(turns)-1]; len(turns) != 6 || last.Status != domain.TurnSucceeded {
+		t.Fatalf("turns=%d last=%#v", len(turns), last)
+	}
+	f.assertPrimaryConfigUntouched(t)
+
+	// The note says the Turn went back to the primary, not to "fallback 1".
+	note := f.lastFailoverNote(t)
+	if ordinal, _ := note.Payload["fallback_ordinal"].(float64); ordinal != 0 || note.Payload["to_primary"] != true ||
+		note.Payload["to_model_id"] != primary || !strings.Contains(note.Summary, "主模型") || strings.Contains(note.Summary, "备用模型「"+f.model.DisplayName+"」") {
+		t.Fatalf("return-to-primary note=%q payload=%v", note.Summary, note.Payload)
+	}
+}
+
+// Same Round shape, but the primary is still limited: it is tried once, the
+// Turn fails, and nothing is requested again.
+func TestPetSkippedPrimaryIsTriedOnceWhenEverythingFails(t *testing.T) {
+	f, fallbacks := threeFallbackFixture(t)
+	primary := f.model.ID
+	f.sendAndSettle(t, "第二条")
+	f.settledCalls(t, primary, fallbacks[0], fallbacks[0], fallbacks[1], fallbacks[2], primary)
+
+	if got := f.executor.promptsContaining("第二条"); got != 4 {
+		t.Fatalf("second message reached the backend %d times, want once per model", got)
+	}
+	turns := f.mainTurns(t)
+	if len(turns) != 6 {
+		t.Fatalf("turns=%d, want 6", len(turns))
+	}
+	last := turns[len(turns)-1]
+	if last.Status != domain.TurnFailed || !strings.Contains(last.Error, "主模型和备用模型均不可用（本 Round 已尝试 4 个模型）") {
+		t.Fatalf("last turn=%#v", last)
+	}
+	for _, turn := range turns {
+		if turn.Status == domain.TurnSucceeded && strings.Contains(turn.Instruction, "第二条") {
+			t.Fatalf("second message was answered by %s although every model failed", turn.ID)
+		}
+	}
+	f.assertDeliveredOnce(t, "第一条")
+	f.assertPrimaryConfigUntouched(t)
+}
+
+// An error that does not allow a switch still ends the Turn where it happens:
+// the skipped primary is not used to get around it.
+func TestPetSkippedPrimaryNotUsedAfterOrdinaryError(t *testing.T) {
+	f, fallbacks := threeFallbackFixture(t)
+	primary := f.model.ID
+	f.executor.setFailure(primary, nil)
+	f.executor.setFailure(fallbacks[2], errors.New("tool execution failed: compile error"))
+	f.sendAndSettle(t, "第二条")
+	f.settledCalls(t, primary, fallbacks[0], fallbacks[0], fallbacks[1], fallbacks[2])
+	turns := f.mainTurns(t)
+	if last := turns[len(turns)-1]; last.Status != domain.TurnFailed {
+		t.Fatalf("last turn=%#v", last)
+	}
+}
+
+// seedRoundFailure records a failed Turn of the given Round on a provider
+// model, the way an earlier failover attempt leaves it behind.
+func (f *cooldownFixture) seedRoundFailure(t *testing.T, round domain.Turn, modelID, failure string) {
+	t.Helper()
+	base, err := f.database.RuntimeSnapshot(f.ctx, round.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := base
+	snapshot.ID = "runtime-seeded-" + modelID
+	snapshot.ModelID = modelID
+	snapshot.WireModel = modelID
+	if err := f.database.CreateRuntimeSnapshot(f.ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	turns := f.mainTurns(t)
+	now := f.clock.Now()
+	if err := f.database.CreateTurn(f.ctx, domain.Turn{
+		ID: "turn-seeded-" + modelID, TaskID: petTaskID, RoundID: round.RoundID, AgentID: "main",
+		Sequence: turns[len(turns)-1].Sequence + 1, InputMessageID: round.InputMessageID, Status: domain.TurnFailed,
+		Error: failure, RuntimeConfigSnapshotID: snapshot.ID, Attempt: 1, QueuedAt: now, FinishedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The fallback limit itself stays: once three fallbacks failed in a Round, an
+// untried fallback is not a fourth one, and a primary that already failed in
+// this Round is not tried again. Only an untried primary is still allowed.
+func TestPetFallbackLimitOnlyExemptsUntriedPrimary(t *testing.T) {
+	const authFailure = "API error: status code 401 Unauthorized"
+	old := []string{"model-pet-old-1", "model-pet-old-2", "model-pet-old-3"}
+	setup := func(t *testing.T) (*cooldownFixture, domain.Task, domain.Turn) {
+		t.Helper()
+		f := newCooldownFixture(t, nil, "model-pet-fallback-1")
+		for _, id := range old {
+			f.addProviderModel(t, id)
+		}
+		turn := f.sendAndSettle(t, "第一条")
+		task, err := f.database.Task(f.ctx, petTaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, task, turn
+	}
+	snapshotOf := func(t *testing.T, f *cooldownFixture, modelID string) domain.RuntimeConfigSnapshot {
+		t.Helper()
+		snapshot, err := f.database.RuntimeSnapshot(f.ctx, "runtime-seeded-"+modelID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snapshot
+	}
+	t.Run("untried primary is the only candidate", func(t *testing.T) {
+		f, task, turn := setup(t)
+		// Three fallbacks of an earlier configuration failed in this Round;
+		// the Turn is on the third. The current chain has an untried fallback.
+		for _, id := range old {
+			f.seedRoundFailure(t, turn, id, authFailure)
+		}
+		candidate, ok := f.service.nextFailoverCandidate(f.ctx, task, turn, snapshotOf(t, f, old[2]))
+		if !ok || candidate.Snapshot.ModelID != f.model.ID || !candidate.ReturnToPrimary {
+			t.Fatalf("candidate=%#v ok=%v, want the untried primary", candidate, ok)
+		}
+	})
+	t.Run("primary that already failed is not retried", func(t *testing.T) {
+		f, task, turn := setup(t)
+		for _, id := range old {
+			f.seedRoundFailure(t, turn, id, authFailure)
+		}
+		f.seedRoundFailure(t, turn, f.model.ID, authFailure)
+		if candidate, ok := f.service.nextFailoverCandidate(f.ctx, task, turn, snapshotOf(t, f, old[2])); ok {
+			t.Fatalf("candidate=%#v, want none: the untried fallback would be a fourth one", candidate)
+		}
+	})
+	t.Run("primary that is the current model is not retried", func(t *testing.T) {
+		f, task, turn := setup(t)
+		for _, id := range old {
+			f.seedRoundFailure(t, turn, id, authFailure)
+		}
+		primary, err := f.database.RuntimeSnapshot(f.ctx, turn.RuntimeConfigSnapshotID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if candidate, ok := f.service.nextFailoverCandidate(f.ctx, task, turn, primary); ok {
+			t.Fatalf("candidate=%#v, want none", candidate)
+		}
+	})
+}
+
+// Outside the new return path nothing about the chosen candidate changes: a
+// Turn whose model is not in the configured chain still moves to the primary
+// as an ordinary switch, for the pet and for a channel Task, and a channel
+// Task gets no exemption from the fallback limit.
+func TestFailoverToPrimaryFromUnlistedModelIsUnchanged(t *testing.T) {
+	const authFailure = "API error: status code 401 Unauthorized"
+	old := []string{"model-pet-old-1", "model-pet-old-2", "model-pet-old-3"}
+	t.Run("pet", func(t *testing.T) {
+		f := newCooldownFixture(t, nil, "model-pet-fallback-1")
+		f.addProviderModel(t, old[0])
+		turn := f.sendAndSettle(t, "第一条")
+		task, err := f.database.Task(f.ctx, petTaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.seedRoundFailure(t, turn, old[0], authFailure)
+		unlisted, err := f.database.RuntimeSnapshot(f.ctx, "runtime-seeded-"+old[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidate, ok := f.service.nextFailoverCandidate(f.ctx, task, turn, unlisted)
+		if !ok || candidate.Snapshot.ModelID != f.model.ID || candidate.ReturnToPrimary || candidate.CoolingRetry || candidate.Ordinal != 0 {
+			t.Fatalf("candidate=%#v ok=%v", candidate, ok)
+		}
+	})
+	t.Run("channel", func(t *testing.T) {
+		f := newCooldownFixture(t, nil)
+		fallback := f.addProviderModel(t, "model-channel-fallback")
+		for _, id := range old {
+			f.addProviderModel(t, id)
+		}
+		task, _ := f.createChannelHostTask(t, f.model, map[string]any{
+			"model_source": "provider", "model_id": f.model.ID,
+			"fallback_models": []any{map[string]any{"model_source": "provider", "model_id": fallback.ID}},
+		})
+		agent, err := f.database.TaskAgent(f.ctx, task.ID, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, err := f.database.RuntimeSnapshot(f.ctx, agent.RuntimeConfigSnapshotID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unlisted := base
+		unlisted.ID, unlisted.ModelID, unlisted.WireModel = "runtime-channel-unlisted", old[0], old[0]
+		if err := f.database.CreateRuntimeSnapshot(f.ctx, unlisted); err != nil {
+			t.Fatal(err)
+		}
+		// No Round: only the current model counts as attempted.
+		turn := domain.Turn{ID: "turn-channel-probe", TaskID: task.ID, AgentID: "main"}
+		candidate, ok := f.service.nextFailoverCandidate(f.ctx, task, turn, unlisted)
+		if !ok || candidate.Snapshot.ModelID != f.model.ID || candidate.ReturnToPrimary || candidate.CoolingRetry || candidate.Ordinal != 0 {
+			t.Fatalf("candidate=%#v ok=%v", candidate, ok)
+		}
+
+		// Three failed fallbacks in one channel Round end the chain, even with
+		// the primary untried.
+		if _, err := f.service.StartTask(f.ctx, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		first, err := f.service.SubmitMessage(f.ctx, task.ID, "群里来了一条消息")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForRoundTerminal(t, f.petTaskFixture, first.RoundID)
+		now := f.clock.Now()
+		for index, id := range old {
+			snapshot := base
+			snapshot.ID, snapshot.ModelID, snapshot.WireModel = "runtime-channel-"+id, id, id
+			if err := f.database.CreateRuntimeSnapshot(f.ctx, snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.database.CreateTurn(f.ctx, domain.Turn{
+				ID: "turn-channel-" + id, TaskID: task.ID, RoundID: first.RoundID, AgentID: "main",
+				Sequence: first.Sequence + 10 + index, InputMessageID: first.InputMessageID, Status: domain.TurnFailed,
+				Error: authFailure, RuntimeConfigSnapshotID: snapshot.ID, Attempt: 1, QueuedAt: now, FinishedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		current, err := f.database.RuntimeSnapshot(f.ctx, "runtime-channel-"+old[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if candidate, ok := f.service.nextFailoverCandidate(f.ctx, task, first, current); ok {
+			t.Fatalf("channel candidate past the fallback limit=%#v", candidate)
+		}
+	})
 }
