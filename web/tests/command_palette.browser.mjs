@@ -151,7 +151,8 @@ const server = createServer(async (req, res) => {
           const shouldFail = heldTaskFail;
           await holdTaskPromise;
           if (shouldFail) {
-            return res.writeHead(500, {"Content-Type": "application/json"}).end(JSON.stringify({error: "simulated slow A failure"}));
+            const msg = typeof shouldFail === "string" ? shouldFail : "simulated slow A failure";
+            return res.writeHead(500, {"Content-Type": "application/json"}).end(JSON.stringify({error: msg}));
           }
         }
         return res.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(makeDetail(found || taskList[0])));
@@ -458,8 +459,9 @@ try {
   assert.equal(storedRecents[2], "task-a");
   assert.ok(storedRecents.length <= 5, "recent tasks capped at 5");
 
-  // 5b. M1 + N1 regression: slow A held in-flight -> reopen via Ctrl+K -> select B executes B once immediately,
-  // closes palette, and late A resolve/failure neither overwrites B nor steals focus from reopened palette.
+  // 5b. M1/M2/N1 regressions on the real production entry:
+  // (1) Slow A held in-flight -> reopen via Ctrl+K -> select B executes B once immediately,
+  // closes palette, and late A resolve does not overwrite B.
   taskFetches.length = 0;
   holdNextTaskFetch("task-a");
   await page.keyboard.press("Control+k");
@@ -470,7 +472,6 @@ try {
   await page.locator("#command-palette").waitFor({state: "hidden"});
   await page.waitForFunction(() => document.querySelector(".task-detail-loading") !== null);
 
-  // Reopen while task-a is still pending and pick task-b immediately.
   await page.keyboard.press("Control+k");
   await page.locator("#command-palette[open]").waitFor();
   await page.locator("#command-palette-input:focus").waitFor();
@@ -481,20 +482,85 @@ try {
   await page.waitForFunction(() => document.querySelector(".task-screen")?.textContent?.includes("模型健康检测"));
   assert.deepEqual(taskFetches, ["task-a", "task-b"], "selecting B while A is pending executes B immediately once");
 
-  // Release slow A late -> must not overwrite task-b.
   releaseNextTaskFetch();
   await page.waitForTimeout(150);
   assert.match(await page.locator(".task-screen").innerText(), /模型健康检测/, "late A resolve must not overwrite B");
 
-  // N1 + late failure while reopened palette is still open: focus stays on #command-palette-input and no error banner appears.
+  let resetSeq = 0;
+  const resetToTasksView = async () => {
+    await page.evaluate(() => { window.sessionStorage.clear(); });
+    await page.goto(`${baseURL}/?m2=${++resetSeq}#tasks`, {waitUntil: "domcontentloaded"});
+    await page.locator(".sidebar [data-command-palette-open]").first().waitFor();
+    await page.locator(".task-card").first().waitFor();
+  };
+
+  // (2) M2 case 1 (Esc BEFORE A fails 500, no new selection):
+  // Reopening and dismissing with Escape must NOT swallow A's failure or leave .task-detail-loading stuck.
+  await resetToTasksView();
   taskFetches.length = 0;
-  holdNextTaskFetch("task-a", {fail: true});
+  holdNextTaskFetch("task-a", {fail: "m2-esc-before-fail"});
   await page.keyboard.press("Control+k");
   await page.locator("#command-palette[open]").waitFor();
   await page.locator("#command-palette-input").fill("352");
   await page.waitForTimeout(160);
   await page.keyboard.press("Enter");
   await page.locator("#command-palette").waitFor({state: "hidden"});
+  await page.locator(".task-detail-loading").waitFor();
+
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#command-palette").waitFor({state: "hidden"});
+  releaseNextTaskFetch();
+  await page.locator(".banner.error").waitFor({timeout: 2000});
+  await page.locator(".task-detail-loading").waitFor({state: "detached", timeout: 2000});
+  assert.match(await page.locator(".banner.error").textContent() || "", /m2-esc-before-fail/);
+
+  // (3) M2 case 2 (A fails 500 WHILE reopened palette is open, THEN Esc with NO new selection):
+  // While open, focus stays on input and no banner flashes; on Esc, loading clears and error becomes visible.
+  await resetToTasksView();
+  taskFetches.length = 0;
+  holdNextTaskFetch("task-a", {fail: "m2-fail-while-open-esc"});
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  await page.locator("#command-palette-input").fill("352");
+  await page.waitForTimeout(160);
+  await page.keyboard.press("Enter");
+  await page.locator("#command-palette").waitFor({state: "hidden"});
+  await page.locator(".task-detail-loading").waitFor();
+
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  await page.locator("#command-palette-input:focus").waitFor();
+  releaseNextTaskFetch();
+  await page.waitForTimeout(150);
+  const whileOpenOnFail = await page.evaluate(() => ({
+    open: Boolean(document.querySelector("#command-palette")?.open),
+    activeID: document.activeElement?.id || "",
+    errorBanner: document.querySelector(".banner.error")?.textContent?.trim() || "",
+  }));
+  assert.equal(whileOpenOnFail.open, true, "reopened palette stays open when A fails");
+  assert.equal(whileOpenOnFail.activeID, "command-palette-input", "A failure while open must not steal focus from palette input");
+  assert.equal(whileOpenOnFail.errorBanner, "", "error feedback waits while palette is open");
+
+  await page.keyboard.press("Escape");
+  await page.locator("#command-palette").waitFor({state: "hidden"});
+  await page.locator(".banner.error").waitFor({timeout: 2000});
+  await page.locator(".task-detail-loading").waitFor({state: "detached", timeout: 2000});
+  assert.match(await page.locator(".banner.error").textContent() || "", /m2-fail-while-open-esc/);
+
+  // (4a) M2 case 3 (A fails 500 WHILE reopened palette is open, THEN user selects C):
+  // Focus stays on input while open; selecting C discards A's deferred error so C renders with zero error banner.
+  await resetToTasksView();
+  taskFetches.length = 0;
+  holdNextTaskFetch("task-a", {fail: "m2-fail-while-open-select-c"});
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  await page.locator("#command-palette-input").fill("352");
+  await page.waitForTimeout(160);
+  await page.keyboard.press("Enter");
+  await page.locator("#command-palette").waitFor({state: "hidden"});
+  await page.locator(".task-detail-loading").waitFor();
 
   await page.keyboard.press("Control+k");
   await page.locator("#command-palette[open]").waitFor();
@@ -504,19 +570,61 @@ try {
   const afterStaleFailure = await page.evaluate(() => ({
     open: Boolean(document.querySelector("#command-palette")?.open),
     activeID: document.activeElement?.id || "",
-    errorBanner: document.querySelector(".banner.error")?.textContent?.trim() || "",
   }));
   assert.equal(afterStaleFailure.open, true, "reopened palette stays open when stale A fails");
   assert.equal(afterStaleFailure.activeID, "command-palette-input", "stale A finally must not steal focus from reopened palette");
-  assert.equal(afterStaleFailure.errorBanner, "", "stale A failure must not flash error banner over reopened palette");
 
   await page.locator("#command-palette-input").fill("202");
   await page.waitForTimeout(160);
   await page.keyboard.press("Enter");
   await page.locator("#command-palette").waitFor({state: "hidden", timeout: 2000});
   await page.waitForFunction(() => document.querySelector(".task-screen")?.textContent?.includes("工作区索引检查"));
-  assert.equal(await page.locator(".banner.error").count(), 0, "stale A failure must not leak an error banner onto task-c");
+  assert.equal(await page.locator(".banner.error").count(), 0, "A's deferred error must not leak onto task-c");
   assert.deepEqual(taskFetches, ["task-a", "task-c"]);
+
+  // (4b) M2 case 4 (A still pending -> reopen -> select B -> B loads -> THEN A fails 500 late):
+  // Stale A failure after a newer command selection must NOT leak an error banner onto B.
+  await resetToTasksView();
+  taskFetches.length = 0;
+  holdNextTaskFetch("task-a", {fail: "m2-late-fail-after-b"});
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  await page.locator("#command-palette-input").fill("352");
+  await page.waitForTimeout(160);
+  await page.keyboard.press("Enter");
+  await page.locator("#command-palette").waitFor({state: "hidden"});
+  await page.locator(".task-detail-loading").waitFor();
+
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  await page.locator("#command-palette-input").fill("101");
+  await page.waitForTimeout(160);
+  await page.keyboard.press("Enter");
+  await page.locator("#command-palette").waitFor({state: "hidden", timeout: 2000});
+  await page.waitForFunction(() => document.querySelector(".task-screen")?.textContent?.includes("模型健康检测"));
+  releaseNextTaskFetch();
+  await page.waitForTimeout(150);
+  assert.match(await page.locator(".task-screen").innerText(), /模型健康检测/, "late A failure must not disturb B");
+  assert.equal(await page.locator(".banner.error").count(), 0, "late A failure after selecting B must not leak an error banner onto B");
+  assert.deepEqual(taskFetches, ["task-a", "task-b"]);
+
+  // (5) Slow A succeeds while reopened palette is open -> must not steal focus from palette input.
+  await resetToTasksView();
+  holdNextTaskFetch("task-a");
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  await page.locator("#command-palette-input").fill("352");
+  await page.waitForTimeout(160);
+  await page.keyboard.press("Enter");
+  await page.locator("#command-palette").waitFor({state: "hidden"});
+  await page.keyboard.press("Control+k");
+  await page.locator("#command-palette[open]").waitFor();
+  await page.locator("#command-palette-input:focus").waitFor();
+  releaseNextTaskFetch();
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "command-palette-input", "late A success must not steal focus from reopened palette");
+  await page.keyboard.press("Escape");
+  await page.locator("#command-palette").waitFor({state: "hidden"});
 
   // 5c. Same-session keyboard Enter + mouse click on option executes task-a exactly once.
   taskFetches.length = 0;

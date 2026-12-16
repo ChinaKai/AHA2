@@ -733,6 +733,142 @@ test("slow A -> reopen Ctrl+K -> select B runs B once immediately; stale A never
   controller.destroy();
 });
 
+test("M2: reopening/closing palette without a new selection preserves active error feedback, defers while open, and isolates onboarding/destroy", async () => {
+  const {doc, FakeEvent} = createFakeDOM();
+  const fakeTimers = createFakeTimers();
+  const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve));
+  const trigger = doc.createElement("button");
+  trigger.setAttribute("data-command-palette-open", "");
+  const outside = doc.createElement("button");
+  doc.body.appendChild(trigger);
+  doc.body.appendChild(outside);
+
+  const selected = [];
+  const errors = [];
+  const pending = new Map();
+  let onboardingFocusCalls = 0;
+
+  const items = [
+    palette.createCommandItem("task", "task-a", "慢任务 A", "task-a", ["task-a"]),
+    palette.createCommandItem("task", "task-b", "新任务 B", "task-b", ["task-b"]),
+    palette.createCommandItem(
+      "action",
+      "open-onboarding",
+      "首装引导",
+      "onboarding",
+      ["onboarding"],
+      "onboarding",
+      () => new Promise((resolve, reject) => {
+        selected.push("run:onboarding");
+        pending.set("onboarding", {resolve, reject});
+      }),
+      () => { onboardingFocusCalls++; return true; },
+    ),
+  ];
+
+  const controller = palette.createCommandPaletteController({
+    canOpen: () => true,
+    items: () => items,
+    select: item => {
+      selected.push(item.target);
+      return new Promise((resolve, reject) => {
+        pending.set(item.target, {resolve, reject});
+      });
+    },
+    storage: () => null,
+    onError: error => errors.push(error instanceof Error ? error.message : String(error)),
+    doc,
+    timers: fakeTimers.timers,
+  });
+  controller.attach();
+
+  const pick = query => {
+    doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+    const input = doc.querySelector("#command-palette-input");
+    input.value = query;
+    input.dispatchEvent(new FakeEvent("input"));
+    fakeTimers.flushLast();
+    input.dispatchEvent(new FakeEvent("keydown", {key: "Enter"}));
+    return input;
+  };
+
+  // Case 1: Esc BEFORE A fails (no new selection) -> error still reported, stale finally does not steal focus.
+  const input = pick("task-a");
+  assert.equal(controller.isOpen(), false);
+  doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+  assert.equal(controller.isOpen(), true);
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Escape"}));
+  assert.equal(controller.isOpen(), false);
+  outside.focus();
+  pending.get("task-a").reject(new Error("esc-before-fail"));
+  await flushMicrotasks();
+  assert.deepEqual(errors, ["esc-before-fail"], "Esc without new selection must not swallow A's error");
+  assert.equal(doc.activeElement, outside, "stale A finally must not steal focus after Esc");
+
+  // Case 2: A fails WHILE reopened palette is open -> focus stays on input, error deferred until Esc.
+  errors.length = 0;
+  pick("task-a");
+  doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+  assert.equal(doc.activeElement, input);
+  pending.get("task-a").reject(new Error("fail-while-open"));
+  await flushMicrotasks();
+  assert.equal(controller.isOpen(), true);
+  assert.equal(doc.activeElement, input, "deferred failure must not steal focus from open palette");
+  assert.deepEqual(errors, [], "error is deferred while palette remains open");
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Escape"}));
+  assert.equal(controller.isOpen(), false);
+  assert.deepEqual(errors, ["fail-while-open"], "dismissing without new selection flushes deferred error once");
+
+  // Case 3: A fails WHILE reopened palette is open, then user selects B -> A's deferred error is discarded.
+  errors.length = 0;
+  pick("task-a");
+  doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+  pending.get("task-a").reject(new Error("discarded-before-b"));
+  await flushMicrotasks();
+  assert.deepEqual(errors, []);
+  input.value = "task-b";
+  input.dispatchEvent(new FakeEvent("input"));
+  fakeTimers.flushLast();
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Enter"}));
+  assert.equal(controller.isOpen(), false);
+  pending.get("task-b").resolve();
+  await flushMicrotasks();
+  assert.deepEqual(errors, [], "selecting B must discard A's deferred error");
+
+  // Case 4: A still pending -> reopen -> select B -> B resolves -> A rejects late -> ignored.
+  errors.length = 0;
+  pick("task-a");
+  const lateA = pending.get("task-a");
+  pick("task-b");
+  pending.get("task-b").resolve();
+  await flushMicrotasks();
+  lateA.reject(new Error("late-a-after-b"));
+  await flushMicrotasks();
+  assert.deepEqual(errors, [], "late A failure after selecting B must not leak onto B");
+
+  // Case 5: Shared onError onboarding path follows the same execID/focusID/deferredError semantics.
+  errors.length = 0;
+  onboardingFocusCalls = 0;
+  pick("onboarding");
+  doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+  pending.get("onboarding").reject(new Error("onboarding-chunk-failed"));
+  await flushMicrotasks();
+  assert.equal(doc.activeElement, input, "onboarding failure while open must not steal focus");
+  assert.equal(onboardingFocusCalls, 0, "stale onboarding focusAfter must not run while palette is open");
+  assert.deepEqual(errors, []);
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Escape"}));
+  assert.deepEqual(errors, ["onboarding-chunk-failed"], "Esc flushes deferred onboarding failure");
+
+  // Case 6: destroy() invalidates pending execution so late rejection never calls onError.
+  errors.length = 0;
+  pick("task-a");
+  const destroyedA = pending.get("task-a");
+  controller.destroy();
+  destroyedA.reject(new Error("after-destroy"));
+  await flushMicrotasks();
+  assert.deepEqual(errors, [], "destroy() must invalidate pending execution errors");
+});
+
 test("real attach() wiring checks: missing attach ignores triggers/shortcut, repeat attach is idempotent, duplicate controllers double-mount", () => {
   const {doc, FakeEvent} = createFakeDOM();
   const trigger = doc.createElement("button");
@@ -821,7 +957,7 @@ test("main.ts delegates interaction state to command_palette.ts and keeps app ro
   assert.match(paletteSource, /compositionend/);
   assert.match(paletteSource, /COMMAND_PALETTE_DEBOUNCE_MS = 100/);
   assert.match(paletteSource, /COMMAND_PALETTE_COMPOSITION_GUARD_MS = 50/);
-  assert.match(paletteSource, /await runPaletteSelection\(\{/);
+  assert.match(paletteSource, /close\(false\);\s*focusTrigger\(\);/);
 
   // Routing reuses the existing pages and Task detail flow.
   assert.match(main, /return openTask\(item\.target\)/);

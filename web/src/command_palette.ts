@@ -223,8 +223,7 @@ export const COMMAND_PALETTE_DEBOUNCE_MS = 100;
 export const COMMAND_PALETTE_COMPOSITION_GUARD_MS = 50;
 
 export function createDebouncer(delayMs: number, run: (value: string) => void, timers?: DebouncerTimers): Debouncer {
-  const scheduleTimer = (cb: () => void, ms: number) => timers ? timers.setTimeout(cb, ms) : setTimeout(cb, ms);
-  const cancelTimer = (h: unknown) => timers ? timers.clearTimeout(h) : clearTimeout(h as ReturnType<typeof setTimeout>);
+  const clock: DebouncerTimers = timers || globalThis;
   let handle: unknown = null;
   let pendingValue: string | null = null;
   const take = (): string | null => {
@@ -234,7 +233,7 @@ export function createDebouncer(delayMs: number, run: (value: string) => void, t
     return next;
   };
   const cancel = (): void => {
-    if (handle !== null) cancelTimer(handle);
+    if (handle !== null) clock.clearTimeout(handle);
     take();
   };
   const fire = (): void => {
@@ -245,11 +244,11 @@ export function createDebouncer(delayMs: number, run: (value: string) => void, t
     schedule(value) {
       cancel();
       pendingValue = value;
-      handle = scheduleTimer(fire, delayMs);
+      handle = clock.setTimeout(fire, delayMs);
     },
     flush() {
       if (handle === null) return false;
-      cancelTimer(handle);
+      clock.clearTimeout(handle);
       fire();
       return true;
     },
@@ -386,15 +385,10 @@ export function createCommandPaletteController({
   let composing = false;
   let compositionEndedAt = 0;
   let openedFrom: HTMLElement | null = null;
-  let runID = 0;
+  let execID = 0;
+  let focusID = 0;
+  let deferredError: [unknown] | null = null;
   let detach: (() => void) | null = null;
-  const debouncer = createDebouncer(COMMAND_PALETTE_DEBOUNCE_MS, query => applyQuery(query), timers);
-
-  const resetTransient = (): void => {
-    debouncer.cancel();
-    composing = false;
-    compositionEndedAt = 0;
-  };
 
   const focusTrigger = (): void => {
     const triggers = [...doc.querySelectorAll<HTMLElement>("[data-command-palette-open]")];
@@ -453,6 +447,14 @@ export function createCommandPaletteController({
     updateActive();
   };
 
+  const debouncer = createDebouncer(COMMAND_PALETTE_DEBOUNCE_MS, applyQuery, timers);
+
+  const resetTransient = (): void => {
+    debouncer.cancel();
+    composing = false;
+    compositionEndedAt = 0;
+  };
+
   const refreshIndex = (query: string): void => {
     allItems = items();
     recentItems = resolveRecentCommandItems(allItems, storage());
@@ -465,26 +467,32 @@ export function createCommandPaletteController({
     const previous = openedFrom;
     openedFrom = null;
     if (!restoreFocus) return;
+    const pending = deferredError;
+    deferredError = null;
+    if (pending) onError?.(pending[0]);
     if (previous?.isConnected) previous.focus();
     else focusTrigger();
   };
 
   const execute = async (item: CommandItem | undefined): Promise<void> => {
     if (!item || !root?.open) return;
-    const id = ++runID;
+    const id = ++execID;
+    const fid = ++focusID;
+    deferredError = null;
     try {
-      await runPaletteSelection({
-        closePalette: close,
-        focusTrigger,
-        navigate: async () => {
-          if (item.kind === "task") rememberTask(item.target);
-          await (item.run ? item.run() : select(item));
-        },
-      });
+      // Clear focus from any previous editor (such as a Task composer) before
+      // navigation starts so main.ts does not defer rendering the new view.
+      close(false);
+      focusTrigger();
+      if (item.kind === "task") rememberTask(item.target);
+      await (item.run ? item.run() : select(item));
     } catch (error) {
-      if (id === runID) onError?.(error);
+      if (id === execID) {
+        if (root?.open) deferredError = [error];
+        else onError?.(error);
+      }
     } finally {
-      if (id === runID && !item.focusAfter?.() && !afterFocus?.(item)) focusTrigger();
+      if (fid === focusID && !root?.open && !item.focusAfter?.() && !afterFocus?.(item)) focusTrigger();
     }
   };
 
@@ -503,10 +511,9 @@ export function createCommandPaletteController({
     dialog.innerHTML = `<div class="command-palette-box"><div class="command-palette-field">${icon?.("search") || ""}<input id="command-palette-input" type="text" role="combobox" aria-expanded="true" aria-controls="command-palette-listbox" aria-autocomplete="list" aria-label="${placeholder}" placeholder="${placeholder}" autocomplete="off" spellcheck="false"><kbd class="command-palette-key">${paletteShortcutLabel()}</kbd><button type="button" class="icon-button" data-command-palette-close aria-label="${closeLabel}" title="${closeLabel}">${icon?.("close") || ""}</button></div><p id="command-palette-count" class="command-palette-count" role="status" aria-live="polite"></p><div id="command-palette-listbox" class="command-palette-results" role="listbox" aria-label="${aria}"></div><footer class="command-palette-help"><span>${tr("palette.selectHint")}</span><span>${tr("palette.openHint")}</span><span>${tr("palette.closeHint")}</span></footer></div>`;
     doc.body.appendChild(dialog);
     root = dialog;
-    const q = <T extends Element>(selector: string) => dialog.querySelector<T>(selector);
-    input = q<HTMLInputElement>("#command-palette-input");
-    listbox = q<HTMLElement>("#command-palette-listbox");
-    count = q<HTMLElement>("#command-palette-count");
+    input = dialog.querySelector<HTMLInputElement>("#command-palette-input");
+    listbox = dialog.querySelector<HTMLElement>("#command-palette-listbox");
+    count = dialog.querySelector<HTMLElement>("#command-palette-count");
     if (input) {
       const field = input;
       field.addEventListener("input", () => { if (!composing) debouncer.schedule(field.value); });
@@ -551,7 +558,7 @@ export function createCommandPaletteController({
     if (!canOpen()) return;
     const dialog = ensureMounted();
     if (!dialog || !input) return;
-    runID++;
+    focusID++;
     const wasOpen = dialog.open;
     if (!wasOpen) {
       const active = doc.activeElement as HTMLElement | null;
@@ -594,7 +601,9 @@ export function createCommandPaletteController({
   };
 
   const destroy = (): void => {
-    runID++;
+    execID++;
+    focusID++;
+    deferredError = null;
     detach?.();
     close(false);
     root?.remove?.();
