@@ -352,34 +352,28 @@ func defaultModelWireAPI(backend, wireAPI string) (string, error) {
 	if wireAPI == "chat_completions" {
 		wireAPI = "chat"
 	}
-	switch strings.ToLower(strings.TrimSpace(backend)) {
-	case "claude":
-		if wireAPI == "" {
+	name := strings.ToLower(strings.TrimSpace(backend))
+	if wireAPI == "" {
+		switch name {
+		case "claude":
 			wireAPI = "anthropic_messages"
+		case "codex", "dsh":
+			wireAPI = "responses"
 		}
-		if wireAPI != "anthropic_messages" {
-			return "", fmt.Errorf("Claude Backend requires Anthropic Messages")
-		}
+	}
+	if domain.SupportsProviderWireAPI(name, wireAPI) {
+		return wireAPI, nil
+	}
+	switch name {
+	case "claude":
+		return "", fmt.Errorf("Claude Backend requires Anthropic Messages")
 	case "codex":
-		if wireAPI == "" {
-			wireAPI = "responses"
-		}
-		if wireAPI != "responses" && wireAPI != "chat" {
-			return "", fmt.Errorf("Codex Backend does not support wire API %q", wireAPI)
-		}
+		return "", fmt.Errorf("Codex Backend does not support wire API %q", wireAPI)
 	case "dsh":
-		if wireAPI == "" {
-			wireAPI = "responses"
-		}
-		switch wireAPI {
-		case "responses", "chat", "anthropic_messages":
-		default:
-			return "", fmt.Errorf("DSH Backend does not support wire API %q", wireAPI)
-		}
+		return "", fmt.Errorf("DSH Backend does not support wire API %q", wireAPI)
 	default:
 		return "", fmt.Errorf("unknown model backend %q", backend)
 	}
-	return wireAPI, nil
 }
 
 func (s *Service) resolveOfficialCodexSelection(

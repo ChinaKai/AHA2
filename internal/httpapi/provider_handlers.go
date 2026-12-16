@@ -531,25 +531,24 @@ func resolveModelBackend(requested, wireAPI string) (string, error) {
 	if backend == "" || backend == "auto" {
 		return backendForWire(wireAPI), nil
 	}
+	if domain.SupportsProviderWireAPI(backend, wireAPI) {
+		return backend, nil
+	}
 	switch backend {
 	case "codex":
-		if wireAPI == "anthropic_messages" {
-			return "", fmt.Errorf("Codex Backend does not support Anthropic Messages")
+		// An edit without wire_api passes through the stored value. Codex
+		// historically accepts noncanonical values here without rewriting them.
+		if wireAPI != normalizeWireAPI(wireAPI) {
+			return backend, nil
 		}
+		return "", fmt.Errorf("Codex Backend does not support Anthropic Messages")
 	case "claude":
-		if wireAPI != "anthropic_messages" {
-			return "", fmt.Errorf("Claude Code Backend requires Anthropic Messages")
-		}
+		return "", fmt.Errorf("Claude Code Backend requires Anthropic Messages")
 	case "dsh":
-		switch wireAPI {
-		case "responses", "chat", "anthropic_messages":
-		default:
-			return "", fmt.Errorf("DSH Backend does not support wire API %q", wireAPI)
-		}
+		return "", fmt.Errorf("DSH Backend does not support wire API %q", wireAPI)
 	default:
 		return "", fmt.Errorf("unknown model backend %q", requested)
 	}
-	return backend, nil
 }
 
 func (s *Server) updateModel(writer http.ResponseWriter, request *http.Request) {

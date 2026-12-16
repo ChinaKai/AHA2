@@ -22,6 +22,8 @@
 
 ## 当前必须改哪里
 
+下表记录 v0.5.679 的接入成本。两个 Go 入口的协议判断已在 [P0-4 试点](#p0-4-试点结果)中合并。
+
 | 本例的承诺 | 现有入口（路径省略 internal/） | 可以消除的重复 |
 | --- | --- | --- |
 | Web 能选，探测有结果 | `web/src/backends.ts` 的 ID 联合与 `SUPPORTED_BACKENDS`，`workspace/detect.go:detectWithRunner` 的可执行文件列表。`resolveBackendOptions` 对已检测工作区只列 ready | 目录派生选择和探测清单。`web/src/types.ts` 专用字段、`ui_helpers.ts` 的徽章、`onboarding.ts` 的安装引导可以另做，未承诺自动安装 |
@@ -245,3 +247,32 @@ func TestPaperDispatch(t *testing.T) {
 ```
 
 </details>
+
+## P0-4 试点结果
+
+要让显式 `paper/responses` 同时通过 Provider 建模和默认组新建，**兼容性判断从两处减到一处**。基线 `44e5c09f` 要分别改 `resolveModelBackend` 和 `defaultModelWireAPI`。现在两者各调用一次 `domain.SupportsProviderWireAPI`，它只查函数内的 6 条组合。HTTP 的 `buildEnvGroup` 和 app 的 `createDefaultEnvGroup` 仍各自组装环境。
+
+| 入口 | 保留的行为 |
+| --- | --- |
+| `POST /api/v1/providers/add-models` | `models[].wire_apis`、单值和 `model_ids` 路径都走 `normalizeWireAPI`。去空白、转小写，`chat_completions` 转 `chat`，空值和未知值转 `responses`。Web 的 `web/src/backends.ts:persistedWireValue` 也把该别名转成 `chat` |
+| `resolveModelBackend` | 只规范化 Backend。空值或 `auto` 遇到 `anthropic_messages` 选 Claude，其余选 Codex。直传未知协议时 Codex 接受，DSH 拒绝 |
+| `PUT /api/v1/models/{id}` | 只归一化显式非空协议。通用 `POST /api/v1/models` 只去协议两端空白，能存入 `Future`。实测随后只改名称时，Codex 的校验会放行原值，显式再传 `Future` 则存 `responses` |
+| `resolveRuntimeSelection` | 先查来源、账户和模型，Provider 路径核对请求与已存 Backend。按 ID 读取或唯一复用不查协议。只有空引用且不能唯一复用时，才在读到 Provider 后校验新建组的协议 |
+| `defaultModelWireAPI` | 两个参数都去空白、转小写，别名同上。Claude 空协议补 `anthropic_messages`，Codex、DSH 补 `responses`。无 `auto`，拒绝未知协议。错误留在各入口，例如拒绝同一组合时 HTTP 用 `Claude Code Backend`，app 用 `Claude Backend` |
+
+**验证。** 回归提交 `b07dc636` 保留基线实现。`TestProviderWireCompatibility` 每次都用无环境组的模型创建草稿 Task，再调建模处理器。成功时回读模型、组和快照，失败时逐字核对两边的错误。9 个规范组合中，Codex 接受 responses、chat，Claude 只接受 anthropic_messages，DSH 接受全部三种。两入口均为 6 通过、3 拒绝。另用同一批 11 × 13 个输入（含大小写、空白、别名、auto、未知值）对比 HTTP 直调、归一化再调和 app 直调，改前改后 286 行返回值与错误逐字相同。
+
+**隔离演练。** 先按上文原条件跑历史探针。未注入时，Provider 的 `add-models` 和 app 新建默认组仍拒绝 paper。再用独立 `go test -overlay`，只在 `internal/domain/provider_wire.go` 的临时副本增加 `{"paper", "responses"}`。测试分别调用 `checkProviderWirePair(t, "paper", "responses", "", "")` 和 `checkDefaultGroupSelection(t, "paper", "")`，另跑 PUT、auto 和原 `TestPaperDispatch`。显式添加、切换到 paper 和缺组新建回填成功，chat、anthropic_messages 仍拒绝，auto 不变。未注册执行器仍返回 `unsupported backend "paper"`。
+
+**选组。** 有效引用照读，非空失效引用报错并保留。空引用优先选唯一精确组，没有精确组才选唯一通用组。无可复用组、多个精确组另有一个通用组、多个通用组都转新建。三种情况在注入前都因 paper 未知而保留空引用，注入后都成功回填新组。
+
+Linux/amd64、Go 1.27.4，临时 SQLite 和假执行器。以下 30 个定向测试改前、改后分别用时 10.401、11.084 秒。历史探针分别为 12.223、7.177 秒，单条注入演练 10.753 秒，架构和领域全测 0.313 秒，五包 vet 1.840 秒。均为单次命令耗时，退出码均为 0。
+
+```sh
+tests='^Test(ProviderWire.*|ProviderDefaultGroupSelection|ResolveModelBackend|DefaultModelWireAPI|EnvModelRepairCreatesDedicatedGroupInsteadOfUsingDifferentModel|CreateTaskSelectsOfficialCodexModelFrom.*|OfficialCodexSelection.*|OfficialCodexWorkspaceSelection.*|AgyNativeRuntimeSnapshot|ClaudeNativeSelection.*|ClaudeOfficialSelection.*|UpdateAgentConfigSwitchesOfficialToLegacySyncedEnvModel|DSHSession.*|DSHTurnHasNoLiveInbox|UpdateOwnerPetSettingsCreatesEnvGroupForModelWithoutDefault|UpdateModelHandler.*|AddModelsSameWireModelAcrossBackends|AddModelsDefaultsMaxOutputTokensAndAutoCompact|SyncEnvGroupModel.*)$'
+go test -p 8 -parallel 8 -count=1 -v -run "$tests" ./internal/httpapi ./internal/app
+go test -p 8 -parallel 8 -count=1 -v ./internal/architecture ./internal/domain
+go vet -p 8 ./internal/architecture ./internal/domain ./internal/httpapi ./internal/app ./internal/execution
+```
+
+**代价和反例。** 新增一种协议还要核对输入归一化、默认值、错误文案和环境格式。Web 清单仍可能漂移，完整 Backend 还要做探测、适配器装配和分派。迁移时只合并语义相同的判断。例如把新建校验前移到读组之前，会让原本可读的历史组失效。用同一条“未知协议一律拒绝”处理所有请求，也会让只改名称的 Codex 请求失败。
