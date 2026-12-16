@@ -18,3 +18,11 @@ internal/webassets/dist/*
 # AHA runtime context (prompts, scratch, shared agent proxy helper).
 .aha2-context/
 web/build/
+
+# Keep local runs and loose review packets out of the repository root.
+# Git globs have no digit-only repetition. Allow nonnumeric task names back.
+/tmp/
+/task-[0-9]*-review/
+!/task-[0-9]*[!0-9]*-review/
+/review-packet.md
+/review-packet-*.md
