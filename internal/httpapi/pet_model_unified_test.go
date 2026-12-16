@@ -63,6 +63,8 @@ func TestOwnerPetSettingsAPIUnifiesChatAndPetModel(t *testing.T) {
 	}
 	authService := auth.NewService(database, "setup-test", time.Hour)
 	appService := app.NewService(database, secretStore, app.StubExecutor{})
+	// Enabling the pet starts its introduction Turn, which writes the workspace.
+	defer shutdownServiceTurns(t, appService)
 	server := httptest.NewServer(New(Config{Store: database, Auth: authService, App: appService}).Handler())
 	defer server.Close()
 	jar, _ := cookiejar.New(nil)

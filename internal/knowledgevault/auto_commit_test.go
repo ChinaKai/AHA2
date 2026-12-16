@@ -349,25 +349,30 @@ func TestAutoCommitCapsBatchAtTwentyFiles(t *testing.T) {
 }
 
 func TestAutoCommitRefusesUnmergedWorktree(t *testing.T) {
+	const conflictPath = "global/general/conflict.md"
 	ctx := context.Background()
 	config, git := newGitTestVault(t)
 	if _, err := git.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	writeGitTestFile(t, config.VaultPath, "global/general/conflict.md", "# Base\n")
+	writeGitTestFile(t, config.VaultPath, conflictPath, "# Base\n")
 	if _, err := git.Commit(ctx, "base"); err != nil {
 		t.Fatal(err)
 	}
 	testGitCommand(t, config.VaultPath, "checkout", "-b", "side")
-	writeGitTestFile(t, config.VaultPath, "global/general/conflict.md", "# Side\n")
+	writeGitTestFile(t, config.VaultPath, conflictPath, "# Side\n")
 	testGitCommand(t, config.VaultPath, "commit", "-am", "side")
 	testGitCommand(t, config.VaultPath, "checkout", "main")
-	writeGitTestFile(t, config.VaultPath, "global/general/conflict.md", "# Main\n")
+	writeGitTestFile(t, config.VaultPath, conflictPath, "# Main\n")
 	testGitCommand(t, config.VaultPath, "commit", "-am", "main")
-	merge := exec.Command("git", "-C", config.VaultPath, "merge", "side")
-	merge.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	if err := merge.Run(); err == nil {
-		t.Fatal("merge unexpectedly succeeded")
+	// Git checks the committer identity before attempting a non-fast-forward merge.
+	output, err := newTestGitCommand(config.VaultPath, "merge", "side").CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("git merge side: expected conflict exit 1, got %v\n%s", err, output)
+	}
+	if entries := testGitCommand(t, config.VaultPath, "ls-files", "--unmerged", "--", conflictPath); entries == "" {
+		t.Fatalf("git merge side left no unmerged entries for %s\n%s", conflictPath, output)
 	}
 	headBefore := headSHA(t, config.VaultPath)
 	scan, err := git.ScanAutoCommit(ctx)
@@ -383,7 +388,7 @@ func TestAutoCommitRefusesUnmergedWorktree(t *testing.T) {
 	if head := headSHA(t, config.VaultPath); head != headBefore {
 		t.Fatalf("refused auto commit changed HEAD: %s -> %s", headBefore, head)
 	}
-	if content, _ := os.ReadFile(filepath.Join(config.VaultPath, "global/general/conflict.md")); !strings.Contains(string(content), "<<<<<<<") {
+	if content, _ := os.ReadFile(filepath.Join(config.VaultPath, conflictPath)); !strings.Contains(string(content), "<<<<<<<") {
 		t.Fatalf("conflict markers were removed: %q", content)
 	}
 }

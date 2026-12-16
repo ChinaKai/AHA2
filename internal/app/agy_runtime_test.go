@@ -179,12 +179,16 @@ func TestAgyTurnAccountIsolationAndRefresh(t *testing.T) {
 		waitForTurn(t, fixture.database, turn.ID, domain.TurnSucceeded)
 	}
 
+	// The previous Turn's callback can still claim the next message until the
+	// round settles. In that case submit returns no Turn of its own to wait for.
+	waitForTask(t, fixture.database, first.ID, domain.TaskWaitingUser)
 	again := fixture.submit(t, first)
 	resumed := executor.awaitStart(t, "first")
 	if resumed.AgyProfileDir != firstRun.AgyProfileDir || resumed.ProviderSessionID == "" {
 		t.Fatal("same account did not resume its session profile")
 	}
 	waitForTurn(t, fixture.database, again.ID, domain.TurnSucceeded)
+	waitForTask(t, fixture.database, first.ID, domain.TaskWaitingUser)
 	result, err := fixture.service.ApplyAgentConfig(ctx, first.ID, "main", UpdateAgentConfigInput{AgyAccountID: &b.ID})
 	if err != nil || result.Agent.AgyAccountID != b.ID {
 		t.Fatalf("agent account switch failed: %v", err)
