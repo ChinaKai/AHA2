@@ -2,12 +2,21 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"math"
+	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
+
+const petAccountQuotaCacheTTL = 30 * time.Minute
+
+var petEmailPattern = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
 
 type PetModelBrief struct {
 	ID                string `json:"id"`
@@ -24,6 +33,19 @@ type PetModelBrief struct {
 	// ReasoningEfforts are the tiers the model declares (empty: CLI default
 	// list). aha_create_task / aha_request_code_review accept these.
 	ReasoningEfforts []string `json:"reasoning_efforts,omitempty"`
+	// CodexAccountID is set only when an official Codex catalog row is
+	// actually bound to one managed Codex account. Agy and Claude rows never
+	// fabricate a 1:1 account binding.
+	CodexAccountID string `json:"codex_account_id,omitempty"`
+	// AccountMode is "managed" for a bound Codex row or "workspace" for an
+	// explicit workspace-default row. Pool-selectable rows omit it.
+	AccountMode string `json:"account_mode,omitempty"`
+	// AccountScope distinguishes "managed_account", "workspace_default", and
+	// "account_pool_or_workspace".
+	AccountScope string `json:"account_scope,omitempty"`
+	// AccountBindingStatus is populated only when CodexAccountID is non-empty:
+	// "ready", "unavailable", or "removed".
+	AccountBindingStatus string `json:"account_binding_status,omitempty"`
 }
 
 type PetProviderBrief struct {
@@ -51,16 +73,59 @@ type PetModelCatalog struct {
 	Providers      []PetProviderBrief      `json:"providers"`
 	EnvGroups      []PetEnvGroupBrief      `json:"env_groups"`
 	ClaudeAccounts []PetClaudeAccountBrief `json:"claude_accounts"`
+	CodexAccounts  []PetCodexAccountBrief  `json:"codex_accounts"`
+	AgyAccounts    []PetAgyAccountBrief    `json:"agy_accounts"`
+}
+
+type PetAccountQuotaWindowBrief struct {
+	Scope            string   `json:"scope"`
+	RemainingPercent *float64 `json:"remaining_percent,omitempty"`
+	RateLimited      bool     `json:"rate_limited,omitempty"`
+	ResetAt          string   `json:"reset_at,omitempty"`
+}
+
+type PetAccountQuotaBrief struct {
+	Status           string                       `json:"status"`
+	Freshness        string                       `json:"freshness"`
+	UpdatedAt        string                       `json:"updated_at,omitempty"`
+	ExpiresAt        string                       `json:"expires_at,omitempty"`
+	RateLimited      bool                         `json:"rate_limited,omitempty"`
+	RateLimitResetAt string                       `json:"rate_limit_reset_at,omitempty"`
+	Windows          []PetAccountQuotaWindowBrief `json:"windows,omitempty"`
 }
 
 type PetClaudeAccountBrief struct {
-	ID     string `json:"id"`
-	Label  string `json:"label"`
-	Status string `json:"status"`
+	ID                string                `json:"id"`
+	Label             string                `json:"label"`
+	Status            string                `json:"status"`
+	Ready             bool                  `json:"ready"`
+	UnavailableReason string                `json:"unavailable_reason,omitempty"`
+	Quota             *PetAccountQuotaBrief `json:"quota,omitempty"`
+}
+
+type PetCodexAccountBrief struct {
+	ID                  string                `json:"id"`
+	Label               string                `json:"label"`
+	Status              string                `json:"status"`
+	Ready               bool                  `json:"ready"`
+	UnavailableReason   string                `json:"unavailable_reason,omitempty"`
+	AvailableWireModels []string              `json:"available_wire_models,omitempty"`
+	Quota               *PetAccountQuotaBrief `json:"quota,omitempty"`
+}
+
+type PetAgyAccountBrief struct {
+	ID                string                `json:"id"`
+	Label             string                `json:"label"`
+	Status            string                `json:"status"`
+	Ready             bool                  `json:"ready"`
+	UnavailableReason string                `json:"unavailable_reason,omitempty"`
+	Quota             *PetAccountQuotaBrief `json:"quota,omitempty"`
 }
 
 // PetModelCatalog is a read-only, redacted view of AHA model configuration.
-// Environment values and credential references are never returned.
+// Environment values, credential references, emails, proxy details, local paths
+// and raw upstream errors are never returned, and no remote/local refresh is
+// triggered.
 func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) {
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
@@ -85,27 +150,68 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 	for _, provider := range providers {
 		providerNames[provider.ID] = provider.Name
 	}
+	now := s.now().UTC()
 	catalog := PetModelCatalog{
-		Models:    make([]PetModelBrief, 0, len(models)),
-		Providers: make([]PetProviderBrief, 0, len(providers)),
-		EnvGroups: make([]PetEnvGroupBrief, 0, len(groups)),
+		Models:         make([]PetModelBrief, 0, len(models)),
+		Providers:      make([]PetProviderBrief, 0, len(providers)),
+		EnvGroups:      make([]PetEnvGroupBrief, 0, len(groups)),
+		ClaudeAccounts: []PetClaudeAccountBrief{},
+		CodexAccounts:  []PetCodexAccountBrief{},
+		AgyAccounts:    []PetAgyAccountBrief{},
 	}
-	catalog.ClaudeAccounts = []PetClaudeAccountBrief{}
 	if s.claudeAccounts != nil {
 		accounts, err := s.claudeAccounts.List(ctx)
 		if err != nil {
 			return PetModelCatalog{}, err
 		}
 		for _, account := range accounts {
-			catalog.ClaudeAccounts = append(catalog.ClaudeAccounts, PetClaudeAccountBrief{ID: account.ID, Label: account.Label, Status: account.Status})
+			if account.DeletionPending || strings.EqualFold(strings.TrimSpace(account.Status), domain.ClaudeAccountDeleted) {
+				continue
+			}
+			brief := projectPetClaudeAccount(account, now)
+			catalog.ClaudeAccounts = append(catalog.ClaudeAccounts, brief)
 		}
+	}
+	codexAccounts, err := s.store.ListCodexAccounts(ctx)
+	if err != nil {
+		return PetModelCatalog{}, err
+	}
+	codexReadyByID := make(map[string]bool, len(codexAccounts))
+	for _, account := range codexAccounts {
+		if strings.EqualFold(strings.TrimSpace(account.Status), "deleted") {
+			continue
+		}
+		brief := projectPetCodexAccount(account, now)
+		codexReadyByID[brief.ID] = brief.Ready
+		catalog.CodexAccounts = append(catalog.CodexAccounts, brief)
+	}
+	var agyAccounts []domain.AgyAccount
+	agyRuntimeAvailable := s.agyAccounts != nil
+	if s.agyAccounts != nil {
+		agyAccounts, err = s.agyAccounts.List(ctx)
+		if err != nil {
+			return PetModelCatalog{}, err
+		}
+	} else {
+		agyAccounts, err = s.store.ListAgyAccounts(ctx)
+		if err != nil {
+			return PetModelCatalog{}, err
+		}
+	}
+	for _, account := range agyAccounts {
+		if account.DeletionPending || strings.EqualFold(strings.TrimSpace(account.Status), domain.AgyAccountDeleted) {
+			continue
+		}
+		cachedUsage := s.cachedAgyUsageForAccount(ctx, account.Email)
+		brief := projectPetAgyAccount(account, agyRuntimeAvailable, cachedUsage, now)
+		catalog.AgyAccounts = append(catalog.AgyAccounts, brief)
 	}
 	for _, model := range models {
 		source := strings.TrimSpace(model.Source)
 		if source == "" {
 			source = domain.ModelSourceProvider
 		}
-		catalog.Models = append(catalog.Models, PetModelBrief{
+		brief := PetModelBrief{
 			ID: model.ID, DisplayName: model.DisplayName, ProviderID: model.ProviderID,
 			ProviderName: providerNames[model.ProviderID], Source: source, Backend: model.Backend,
 			WireModel: model.WireModel, WireAPI: model.WireAPI,
@@ -115,7 +221,31 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 				WorkspaceID: assistant.PetWorkspaceID, ModelSource: source, ModelID: model.ID,
 				WireModel: model.WireModel, CodexAccountID: model.CodexAccountID,
 			}),
-		})
+		}
+		switch source {
+		case domain.ModelSourceOfficial:
+			codexID := strings.TrimSpace(model.CodexAccountID)
+			if codexID != "" {
+				brief.CodexAccountID = codexID
+				brief.AccountMode = domain.AccountModeManaged
+				brief.AccountScope = "managed_account"
+				if ready, exists := codexReadyByID[codexID]; !exists {
+					brief.AccountBindingStatus = "removed"
+				} else if ready {
+					brief.AccountBindingStatus = "ready"
+				} else {
+					brief.AccountBindingStatus = "unavailable"
+				}
+			} else if isWorkspaceCodexModelRow(model) {
+				brief.AccountMode = domain.AccountModeWorkspace
+				brief.AccountScope = "workspace_default"
+			} else {
+				brief.AccountScope = "account_pool_or_workspace"
+			}
+		case domain.ModelSourceAgyNative, domain.ModelSourceClaudeNative:
+			brief.AccountScope = "account_pool_or_workspace"
+		}
+		catalog.Models = append(catalog.Models, brief)
 	}
 	for _, provider := range providers {
 		catalog.Providers = append(catalog.Providers, PetProviderBrief{
@@ -138,4 +268,467 @@ func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) 
 		})
 	}
 	return catalog, nil
+}
+
+func isWorkspaceCodexModelRow(model domain.Model) bool {
+	return strings.HasPrefix(model.ID, "model_codex_workspace_") ||
+		model.ID == domain.OfficialCodexModelID("", domain.CodexDefaultWireModel)
+}
+
+func (s *Service) cachedAgyUsageForAccount(ctx context.Context, email string) *domain.AgyUsage {
+	trimmed := strings.TrimSpace(email)
+	if trimmed == "" {
+		return nil
+	}
+	cached, err := s.store.AgyLocalUsage(ctx, trimmed)
+	if errors.Is(err, sql.ErrNoRows) {
+		lowered := strings.ToLower(trimmed)
+		if lowered != trimmed {
+			cached, err = s.store.AgyLocalUsage(ctx, lowered)
+		}
+	}
+	if err != nil {
+		return nil
+	}
+	usage := cached.Usage
+	return &usage
+}
+
+func projectPetCodexAccount(account domain.CodexAccount, now time.Time) PetCodexAccountBrief {
+	rawStatus := strings.ToLower(strings.TrimSpace(account.Status))
+	ready := false
+	status := "unavailable"
+	reason := ""
+	switch {
+	case !account.CredentialConfigured:
+		reason = "credential_missing"
+	case rawStatus == "" || rawStatus == "ready":
+		ready = true
+		status = "ready"
+	default:
+		reason = petSafeStatusCode(rawStatus)
+	}
+	wireSet := make(map[string]struct{}, len(account.AvailableModels))
+	wireModels := make([]string, 0, len(account.AvailableModels))
+	for _, option := range account.AvailableModels {
+		wire := strings.TrimSpace(option.WireModel)
+		if wire == "" {
+			continue
+		}
+		if _, seen := wireSet[wire]; seen {
+			continue
+		}
+		wireSet[wire] = struct{}{}
+		wireModels = append(wireModels, wire)
+	}
+	sort.Strings(wireModels)
+	return PetCodexAccountBrief{
+		ID:                  account.ID,
+		Label:               petSafeAccountLabel(account.Label, account.ID),
+		Status:              status,
+		Ready:               ready,
+		UnavailableReason:   reason,
+		AvailableWireModels: wireModels,
+		Quota:               projectCodexQuota(account.Usage, account.UsageUpdatedAt, now),
+	}
+}
+
+func projectPetAgyAccount(account domain.AgyAccount, runtimeAvailable bool, cachedUsage *domain.AgyUsage, now time.Time) PetAgyAccountBrief {
+	rawStatus := strings.ToLower(strings.TrimSpace(account.Status))
+	ready := false
+	status := "unavailable"
+	reason := ""
+	switch {
+	case !runtimeAvailable:
+		reason = "runtime_unavailable"
+	case !account.CredentialConfigured:
+		reason = "credential_missing"
+	case rawStatus == "" || rawStatus == domain.AgyAccountActive || rawStatus == "ready":
+		ready = true
+		status = "ready"
+	default:
+		reason = petSafeStatusCode(rawStatus)
+	}
+	return PetAgyAccountBrief{
+		ID:                account.ID,
+		Label:             petSafeAccountLabel(account.Label, account.ID),
+		Status:            status,
+		Ready:             ready,
+		UnavailableReason: reason,
+		Quota:             projectAgyQuota(cachedUsage, now),
+	}
+}
+
+func projectPetClaudeAccount(account domain.ClaudeAccount, now time.Time) PetClaudeAccountBrief {
+	rawStatus := strings.ToLower(strings.TrimSpace(account.Status))
+	ready := false
+	status := rawStatus
+	reason := ""
+	switch {
+	case !account.CredentialConfigured:
+		status = "unavailable"
+		reason = "credential_missing"
+	case rawStatus == "ready":
+		ready = true
+		status = "ready"
+	default:
+		if status == "" {
+			status = "unavailable"
+		}
+		reason = petSafeStatusCode(rawStatus)
+	}
+	return PetClaudeAccountBrief{
+		ID:                account.ID,
+		Label:             petSafeAccountLabel(account.Label, account.ID),
+		Status:            status,
+		Ready:             ready,
+		UnavailableReason: reason,
+		Quota:             projectClaudeQuota(account.Usage, account.UsageUpdatedAt, now),
+	}
+}
+
+func petSafeAccountLabel(label, id string) string {
+	cleaned := strings.TrimSpace(label)
+	cleaned = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, cleaned)
+	cleaned = petEmailPattern.ReplaceAllString(cleaned, "")
+	for _, emptyWrap := range []string{"()", "[]", "（）", "<>"} {
+		cleaned = strings.ReplaceAll(cleaned, emptyWrap, "")
+	}
+	cleaned = strings.TrimSpace(strings.Join(strings.Fields(cleaned), " "))
+	if cleaned == "" || strings.Contains(cleaned, "@") {
+		return "account:" + strings.TrimSpace(id)
+	}
+	return cleaned
+}
+
+func petSafeStatusCode(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "disabled":
+		return "disabled"
+	case "invalid":
+		return "invalid"
+	case "expired":
+		return "expired"
+	case "credential_missing":
+		return "credential_missing"
+	case "runtime_unavailable":
+		return "runtime_unavailable"
+	default:
+		return "unavailable"
+	}
+}
+
+func petSafeQuotaScope(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastSep := false
+	for _, r := range raw {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastSep = false
+		case r == '_' || r == '-' || r == ':':
+			if b.Len() > 0 && !lastSep {
+				b.WriteRune(r)
+				lastSep = true
+			}
+		default:
+			if b.Len() > 0 && !lastSep {
+				b.WriteByte('_')
+				lastSep = true
+			}
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), "_-:")
+	if out == "" {
+		return "window"
+	}
+	return out
+}
+
+func roundPercent(value float64) float64 {
+	if value < 0 {
+		value = 0
+	}
+	if value > 100 {
+		value = 100
+	}
+	return math.Round(value*10) / 10
+}
+
+func checkQuotaFreshness(updatedAt, now time.Time) (fresh bool, brief *PetAccountQuotaBrief) {
+	if updatedAt.IsZero() || updatedAt.After(now.Add(5*time.Minute)) {
+		return false, &PetAccountQuotaBrief{Status: "unknown", Freshness: "missing"}
+	}
+	updatedUTC := updatedAt.UTC()
+	expiresUTC := updatedUTC.Add(petAccountQuotaCacheTTL)
+	if now.Sub(updatedUTC) > petAccountQuotaCacheTTL {
+		return false, &PetAccountQuotaBrief{
+			Status:    "unknown",
+			Freshness: "expired",
+			UpdatedAt: updatedUTC.Format(time.RFC3339),
+			ExpiresAt: expiresUTC.Format(time.RFC3339),
+		}
+	}
+	return true, &PetAccountQuotaBrief{
+		Freshness: "fresh",
+		UpdatedAt: updatedUTC.Format(time.RFC3339),
+		ExpiresAt: expiresUTC.Format(time.RFC3339),
+	}
+}
+
+func finalizeQuotaBrief(base *PetAccountQuotaBrief, windows []PetAccountQuotaWindowBrief, rateLimited bool, latestReset time.Time, staleReset, staleRateLimited bool) *PetAccountQuotaBrief {
+	if staleRateLimited || (len(windows) == 0 && staleReset) {
+		return &PetAccountQuotaBrief{
+			Status:    "unknown",
+			Freshness: "expired",
+			UpdatedAt: base.UpdatedAt,
+			ExpiresAt: base.ExpiresAt,
+		}
+	}
+	if len(windows) == 0 && !rateLimited {
+		return &PetAccountQuotaBrief{
+			Status:    "unknown",
+			Freshness: "missing",
+			UpdatedAt: base.UpdatedAt,
+		}
+	}
+	base.Windows = windows
+	base.RateLimited = rateLimited
+	if rateLimited {
+		base.Status = "rate_limited"
+		if !latestReset.IsZero() {
+			base.RateLimitResetAt = latestReset.UTC().Format(time.RFC3339)
+		}
+	} else {
+		base.Status = "available"
+	}
+	return base
+}
+
+func projectCodexQuota(usage *domain.CodexUsage, updatedAt, now time.Time) *PetAccountQuotaBrief {
+	if usage == nil {
+		return &PetAccountQuotaBrief{Status: "unknown", Freshness: "missing"}
+	}
+	fresh, base := checkQuotaFreshness(updatedAt, now)
+	if !fresh {
+		return base
+	}
+	windows := make([]PetAccountQuotaWindowBrief, 0, len(usage.RateLimits)*2)
+	rateLimited := false
+	var latestReset time.Time
+	staleReset := false
+	staleRateLimited := false
+
+	appendWindow := func(scope string, win *domain.CodexUsageWindow, limitHit bool) {
+		if win == nil {
+			return
+		}
+		var resetTime time.Time
+		if win.ResetAt > 0 {
+			resetTime = time.Unix(win.ResetAt, 0).UTC()
+			if !resetTime.After(now) {
+				staleReset = true
+				if limitHit || win.UsedPercent >= 100 {
+					staleRateLimited = true
+				}
+				return
+			}
+		}
+		rem := roundPercent(100 - float64(win.UsedPercent))
+		limited := limitHit || rem <= 0
+		entry := PetAccountQuotaWindowBrief{
+			Scope:            petSafeQuotaScope(scope),
+			RemainingPercent: &rem,
+			RateLimited:      limited,
+		}
+		if !resetTime.IsZero() {
+			entry.ResetAt = resetTime.Format(time.RFC3339)
+		}
+		if limited {
+			rateLimited = true
+			if resetTime.After(latestReset) {
+				latestReset = resetTime
+			}
+		}
+		windows = append(windows, entry)
+	}
+
+	for _, limit := range usage.RateLimits {
+		prefix := petSafeQuotaScope(limit.ID)
+		limitHit := limit.LimitReached || !limit.Allowed
+		if limit.PrimaryWindow == nil && limit.SecondaryWindow == nil {
+			if limitHit {
+				rateLimited = true
+				windows = append(windows, PetAccountQuotaWindowBrief{
+					Scope:       prefix,
+					RateLimited: true,
+				})
+			}
+			continue
+		}
+		appendWindow(prefix+":primary", limit.PrimaryWindow, limitHit)
+		appendWindow(prefix+":secondary", limit.SecondaryWindow, limitHit)
+	}
+	return finalizeQuotaBrief(base, windows, rateLimited, latestReset, staleReset, staleRateLimited)
+}
+
+func projectAgyQuota(usage *domain.AgyUsage, now time.Time) *PetAccountQuotaBrief {
+	if usage == nil {
+		return &PetAccountQuotaBrief{Status: "unknown", Freshness: "missing"}
+	}
+	fresh, base := checkQuotaFreshness(usage.CheckedAt, now)
+	if !fresh {
+		return base
+	}
+	windows := make([]PetAccountQuotaWindowBrief, 0, len(usage.Groups)*2)
+	rateLimited := false
+	var latestReset time.Time
+	staleReset := false
+	staleRateLimited := false
+
+	appendWindow := func(scope string, win *domain.AgyUsageWindow) {
+		if win == nil {
+			return
+		}
+		if win.RemainingFraction == nil && !win.Disabled {
+			return
+		}
+		var resetTime time.Time
+		if win.ResetTime != nil && !win.ResetTime.IsZero() {
+			resetTime = win.ResetTime.UTC()
+			if !resetTime.After(now) {
+				staleReset = true
+				if win.Disabled || (win.RemainingFraction != nil && *win.RemainingFraction <= 0) {
+					staleRateLimited = true
+				}
+				return
+			}
+		}
+		var remPtr *float64
+		limited := win.Disabled
+		if win.RemainingFraction != nil {
+			rem := roundPercent(*win.RemainingFraction * 100)
+			remPtr = &rem
+			if rem <= 0 {
+				limited = true
+			}
+		}
+		entry := PetAccountQuotaWindowBrief{
+			Scope:            scope,
+			RemainingPercent: remPtr,
+			RateLimited:      limited,
+		}
+		if !resetTime.IsZero() {
+			entry.ResetAt = resetTime.Format(time.RFC3339)
+		}
+		if limited {
+			rateLimited = true
+			if resetTime.After(latestReset) {
+				latestReset = resetTime
+			}
+		}
+		windows = append(windows, entry)
+	}
+
+	for _, group := range usage.Groups {
+		var groupKey string
+		switch strings.TrimSpace(group.Name) {
+		case "Gemini Models":
+			groupKey = "gemini"
+		case "Claude and GPT models":
+			groupKey = "third_party"
+		default:
+			continue
+		}
+		appendWindow(groupKey+":5h", group.FiveH)
+		appendWindow(groupKey+":weekly", group.Weekly)
+	}
+	return finalizeQuotaBrief(base, windows, rateLimited, latestReset, staleReset, staleRateLimited)
+}
+
+func projectClaudeQuota(usage *domain.ClaudeAccountUsage, updatedAtRaw string, now time.Time) *PetAccountQuotaBrief {
+	if usage == nil || usage.IsEmpty() {
+		return &PetAccountQuotaBrief{Status: "unknown", Freshness: "missing"}
+	}
+	updatedAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(updatedAtRaw))
+	if err != nil {
+		updatedAt, err = time.Parse(time.RFC3339, strings.TrimSpace(updatedAtRaw))
+		if err != nil {
+			return &PetAccountQuotaBrief{Status: "unknown", Freshness: "missing"}
+		}
+	}
+	fresh, base := checkQuotaFreshness(updatedAt, now)
+	if !fresh {
+		return base
+	}
+	windows := make([]PetAccountQuotaWindowBrief, 0, 4+len(usage.ModelLimits))
+	rateLimited := false
+	var latestReset time.Time
+	staleReset := false
+	staleRateLimited := false
+
+	appendWindow := func(scope string, remaining float64, resetsAt string) {
+		var resetTime time.Time
+		if raw := strings.TrimSpace(resetsAt); raw != "" {
+			if parsed, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil {
+				resetTime = parsed.UTC()
+			} else if parsed, parseErr := time.Parse(time.RFC3339, raw); parseErr == nil {
+				resetTime = parsed.UTC()
+			}
+			if !resetTime.IsZero() && !resetTime.After(now) {
+				staleReset = true
+				if remaining <= 0 {
+					staleRateLimited = true
+				}
+				return
+			}
+		}
+		rem := roundPercent(remaining)
+		limited := rem <= 0
+		entry := PetAccountQuotaWindowBrief{
+			Scope:            petSafeQuotaScope(scope),
+			RemainingPercent: &rem,
+			RateLimited:      limited,
+		}
+		if !resetTime.IsZero() {
+			entry.ResetAt = resetTime.Format(time.RFC3339)
+		}
+		if limited {
+			rateLimited = true
+			if resetTime.After(latestReset) {
+				latestReset = resetTime
+			}
+		}
+		windows = append(windows, entry)
+	}
+
+	if usage.FiveHour != nil {
+		appendWindow("5h", usage.FiveHour.RemainingPercent, usage.FiveHour.ResetsAt)
+	}
+	if usage.SevenDay != nil {
+		appendWindow("7d", usage.SevenDay.RemainingPercent, usage.SevenDay.ResetsAt)
+	}
+	if usage.SevenDayOpus != nil {
+		appendWindow("7d_opus", usage.SevenDayOpus.RemainingPercent, usage.SevenDayOpus.ResetsAt)
+	}
+	if usage.SevenDaySonnet != nil {
+		appendWindow("7d_sonnet", usage.SevenDaySonnet.RemainingPercent, usage.SevenDaySonnet.ResetsAt)
+	}
+	if usage.ExtraUsage != nil {
+		appendWindow("extra", usage.ExtraUsage.RemainingPercent, usage.ExtraUsage.ResetsAt)
+	}
+	for _, scoped := range usage.ModelLimits {
+		appendWindow("model:"+scoped.DisplayName, scoped.RemainingPercent, scoped.ResetsAt)
+	}
+	return finalizeQuotaBrief(base, windows, rateLimited, latestReset, staleReset, staleRateLimited)
 }

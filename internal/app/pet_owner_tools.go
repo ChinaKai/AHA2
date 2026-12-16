@@ -134,7 +134,9 @@ func (s *Service) PetCreateTask(ctx context.Context, input PetCreateTaskInput) (
 	}
 	modelID := strings.TrimSpace(input.ModelID)
 	modelSource, _ := domain.NormalizeModelSource(input.ModelSource)
-	if modelID == "" && modelSource != domain.ModelSourceAgyNative && (modelSource != domain.ModelSourceClaudeNative || strings.TrimSpace(input.ClaudeAccountID) == "") {
+	if modelID == "" && modelSource != domain.ModelSourceAgyNative &&
+		(modelSource != domain.ModelSourceClaudeNative || (strings.TrimSpace(input.ClaudeAccountID) == "" && strings.TrimSpace(input.WireModel) == "")) &&
+		(modelSource != domain.ModelSourceOfficial || (strings.TrimSpace(input.CodexAccountID) == "" && strings.TrimSpace(input.WireModel) == "")) {
 		modelID = assistant.ModelID
 	}
 	reasoningEffort, err := normalizeReasoningEffort(input.ReasoningEffort)
@@ -274,6 +276,15 @@ func (s *Service) petCreateTaskModelSelection(
 				}
 			}
 		}
+	} else if normalizedSource, ok := domain.NormalizeModelSource(requestedSource); ok &&
+		normalizedSource == domain.ModelSourceOfficial && accountID == "" && wireModel != "" {
+		resolved, resolveErr := s.petCodexAccountForWireModel(ctx, wireModel)
+		if resolveErr != nil {
+			return runtimeSelectionInput{}, codedErrorf(
+				ErrCodeCodexAccountUnavailable, http.StatusConflict, "%s", resolveErr.Error(),
+			)
+		}
+		accountID = resolved
 	}
 	return s.deriveModelSelection(
 		ctx, requestedSource, modelID, "", wireModel, accountID, "", domain.RuntimeConfigSnapshot{},
