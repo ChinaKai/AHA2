@@ -769,22 +769,7 @@ func (s *Syncer) notifyRecovered() {
 // untracked files. The caller still pushes and retries the pull later instead
 // of entering a permanent backoff/pause.
 func pullBlockedByWorktree(err error) bool {
-	var commandErr *GitCommandError
-	if !errors.As(err, &commandErr) {
-		return false
-	}
-	detail := strings.ToLower(commandErr.Detail)
-	for _, marker := range []string{
-		"would be overwritten",
-		"untracked working tree files",
-		"local changes to the following files",
-		"please commit your changes or stash them",
-	} {
-		if strings.Contains(detail, marker) {
-			return true
-		}
-	}
-	return false
+	return gitFailureKindOf(err) == gitFailureWorktreeBlocked
 }
 
 // runPreflight performs the one-time upgrade. The stage names the step that

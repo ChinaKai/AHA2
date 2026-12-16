@@ -57,9 +57,15 @@ func (e *GitValidationError) Error() string { return e.Message }
 
 // GitCommandError carries a short, redacted first-line summary. Raw command
 // arguments and environment never leave this package.
+//
+// Detail is display text only: it is sanitized and truncated, so a long
+// "From <remote path>" line can push git's actual error past the cut. Callers
+// must not classify failures by searching Detail; kind is decided from the
+// full stderr before truncation and is the only thing kept from it.
 type GitCommandError struct {
 	Op     string
 	Detail string
+	kind   gitFailureKind
 }
 
 func (e *GitCommandError) Error() string {
@@ -219,10 +225,17 @@ func (g *Git) commandInputRawConfig(ctx context.Context, op, input string, confi
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return output, &GitCommandError{Op: op, Detail: "操作超时"}
 	}
+	return output, newGitCommandError(op, stderr.String(), output)
+}
+
+// newGitCommandError classifies the complete stderr first and only then
+// builds the truncated display text. The raw text is not kept anywhere.
+func newGitCommandError(op, stderr, stdout string) *GitCommandError {
+	kind := classifyGitFailure(stderr)
 	// stderr first: git puts the actual error there, and sanitizeGitOutput
 	// truncates long details before any trailing stdout could crowd it out.
-	detail := strings.TrimSpace(stderr.String())
-	if out := strings.TrimSpace(output); out != "" {
+	detail := strings.TrimSpace(stderr)
+	if out := strings.TrimSpace(stdout); out != "" {
 		// Error classification still needs stdout markers such as "nothing to
 		// commit"; only the success path stays clean.
 		if detail != "" {
@@ -230,7 +243,93 @@ func (g *Git) commandInputRawConfig(ctx context.Context, op, input string, confi
 		}
 		detail += out
 	}
-	return output, &GitCommandError{Op: op, Detail: sanitizeGitOutput(detail)}
+	return &GitCommandError{Op: op, Detail: sanitizeGitOutput(detail), kind: kind}
+}
+
+// gitFailureKind is the safe, structured result of reading git's stderr.
+type gitFailureKind uint8
+
+const (
+	gitFailureOther gitFailureKind = iota
+	// gitFailureDiverged: pull --ff-only refused because both sides have
+	// commits.
+	gitFailureDiverged
+	// gitFailureWorktreeBlocked: git refused to overwrite a local or
+	// untracked file while fast-forwarding.
+	gitFailureWorktreeBlocked
+	// gitFailureRemoteRefMissing: the requested remote branch is absent.
+	gitFailureRemoteRefMissing
+)
+
+// gitFailureMarker matches the start of one of git's own message lines.
+// prefix is git's severity tag ("" for an untagged line); contains, when set,
+// must also appear later in the same message. Matching only at the start of a
+// non-indented line keeps paths out of the decision: git prints remote paths
+// after "From ", inside quotes later in a fatal line, or on indented
+// file-list lines, never at the start of a message.
+type gitFailureMarker struct {
+	kind     gitFailureKind
+	prefix   string
+	start    string
+	contains string
+}
+
+var gitFailureMarkers = []gitFailureMarker{
+	// git pull --ff-only always ends a divergence with this fatal line, with
+	// or without advice.diverging. The "hint: Diverging branches ..." lines
+	// are deliberately not a signal on their own.
+	{kind: gitFailureDiverged, prefix: "fatal:", start: "not possible to fast-forward"},
+	{kind: gitFailureDiverged, prefix: "fatal:", start: "not possible to fast forward"},
+	// unpack-trees refusals while fast-forwarding over local files. The
+	// porcelain forms list paths on indented lines below the message.
+	{kind: gitFailureWorktreeBlocked, prefix: "error:", start: "the following untracked working tree files would be "},
+	{kind: gitFailureWorktreeBlocked, prefix: "error:", start: "your local changes to the following files would be overwritten by"},
+	{kind: gitFailureWorktreeBlocked, prefix: "", start: "please commit your changes or stash them before you"},
+	// Plumbing forms name one quoted path inside the message.
+	{kind: gitFailureWorktreeBlocked, prefix: "error:", start: "untracked working tree file '", contains: "' would be "},
+	{kind: gitFailureWorktreeBlocked, prefix: "error:", start: "entry '", contains: "' would be overwritten by"},
+	{kind: gitFailureRemoteRefMissing, prefix: "fatal:", start: "couldn't find remote ref "},
+	{kind: gitFailureRemoteRefMissing, prefix: "fatal:", start: "could not find remote ref "},
+	{kind: gitFailureRemoteRefMissing, prefix: "fatal:", start: "remote branch ", contains: " not found"},
+}
+
+func classifyGitFailure(stderr string) gitFailureKind {
+	found := gitFailureOther
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" || line[0] == ' ' || line[0] == '\t' {
+			continue
+		}
+		lower := strings.ToLower(line)
+		for _, marker := range gitFailureMarkers {
+			message := lower
+			if marker.prefix != "" {
+				if !strings.HasPrefix(message, marker.prefix) {
+					continue
+				}
+				message = strings.TrimLeft(message[len(marker.prefix):], " ")
+			}
+			if !strings.HasPrefix(message, marker.start) {
+				continue
+			}
+			if marker.contains != "" && !strings.Contains(message[len(marker.start):], marker.contains) {
+				continue
+			}
+			// A divergence outranks anything else git printed.
+			if found == gitFailureOther || marker.kind == gitFailureDiverged {
+				found = marker.kind
+			}
+		}
+	}
+	return found
+}
+
+func gitFailureKindOf(err error) gitFailureKind {
+	var commandErr *GitCommandError
+	if !errors.As(err, &commandErr) {
+		return gitFailureOther
+	}
+	return commandErr.kind
 }
 
 // commandConfig is the trimmed convenience wrapper for commandInputRawConfig.
@@ -522,14 +621,8 @@ func (g *Git) fetchOrigin(ctx context.Context, branch string) error {
 }
 
 func classifyMissingRemoteBranch(err error) error {
-	var commandErr *GitCommandError
-	if errors.As(err, &commandErr) {
-		detail := strings.ToLower(commandErr.Detail)
-		if strings.Contains(detail, "couldn't find remote ref") ||
-			strings.Contains(detail, "could not find remote ref") ||
-			(strings.Contains(detail, "remote branch") && strings.Contains(detail, "not found")) {
-			return ErrGitRemoteBranchMissing
-		}
+	if gitFailureKindOf(err) == gitFailureRemoteRefMissing {
+		return ErrGitRemoteBranchMissing
 	}
 	return err
 }
@@ -1114,14 +1207,8 @@ func (g *Git) pullWithPolicy(ctx context.Context, record, requireClean bool) (Gi
 	branch := g.configuredBranch(ctx)
 	if _, err := g.command(ctx, "pull", "--ff-only", "origin", branch); err != nil {
 		err = classifyMissingRemoteBranch(redactGitError(err, remote))
-		var commandErr *GitCommandError
-		if errors.As(err, &commandErr) {
-			detail := strings.ToLower(commandErr.Detail)
-			if strings.Contains(detail, "not possible to fast-forward") ||
-				strings.Contains(detail, "not possible to fast forward") ||
-				strings.Contains(detail, "diverging branches") {
-				return GitOpResult{}, fmt.Errorf("%w：远程与本地已分叉，未执行合并；请手动处理", ErrGitDiverged)
-			}
+		if gitFailureKindOf(err) == gitFailureDiverged {
+			return GitOpResult{}, fmt.Errorf("%w：远程与本地已分叉，未执行合并；请手动处理", ErrGitDiverged)
 		}
 		return GitOpResult{}, err
 	}
