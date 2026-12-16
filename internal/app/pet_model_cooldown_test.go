@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -659,6 +661,33 @@ func TestPetCooldownUsesCachedCodexResetTime(t *testing.T) {
 				PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, ResetAt: failedAt.Add(2 * time.Hour).Unix()}}}
 		}, petRateLimitBackoffBase},
 		{"no cached usage", func(time.Time) []domain.CodexRateLimit { return nil }, petRateLimitBackoffBase},
+		{"only the secondary window is exhausted", func(failedAt time.Time) []domain.CodexRateLimit {
+			return []domain.CodexRateLimit{{ID: "codex", Name: "Codex", LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 40, LimitWindowSeconds: 18000, ResetAt: failedAt.Add(time.Hour).Unix()},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, LimitWindowSeconds: 604800, ResetAt: failedAt.Add(3 * time.Hour).Unix()}}}
+		}, 3 * time.Hour},
+		{"both windows exhausted wait for the later reset", func(failedAt time.Time) []domain.CodexRateLimit {
+			return []domain.CodexRateLimit{{ID: "codex", Name: "Codex", LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 100, LimitWindowSeconds: 18000, ResetAt: failedAt.Add(2 * time.Hour).Unix()},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, LimitWindowSeconds: 604800, ResetAt: failedAt.Add(5 * time.Hour).Unix()}}}
+		}, 5 * time.Hour},
+		{"both windows exhausted and the later reset is capped", func(failedAt time.Time) []domain.CodexRateLimit {
+			return []domain.CodexRateLimit{{ID: "codex", Name: "Codex", LimitReached: true,
+				PrimaryWindow:   &domain.CodexUsageWindow{UsedPercent: 100, LimitWindowSeconds: 18000, ResetAt: failedAt.Add(2 * time.Hour).Unix()},
+				SecondaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, LimitWindowSeconds: 604800, ResetAt: failedAt.Add(72 * time.Hour).Unix()}}}
+		}, petRateLimitCooldownCap},
+		{"full window but the cache says allowed and not reached", func(failedAt time.Time) []domain.CodexRateLimit {
+			return []domain.CodexRateLimit{{ID: "codex", Name: "Codex", Allowed: true, LimitReached: false,
+				PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, LimitWindowSeconds: 18000, ResetAt: failedAt.Add(2 * time.Hour).Unix()}}}
+		}, petRateLimitBackoffBase},
+		{"full window with both flags set still counts as reached", func(failedAt time.Time) []domain.CodexRateLimit {
+			return []domain.CodexRateLimit{{ID: "codex", Name: "Codex", Allowed: true, LimitReached: true,
+				PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, LimitWindowSeconds: 18000, ResetAt: failedAt.Add(2 * time.Hour).Unix()}}}
+		}, 2 * time.Hour},
+		{"full window with neither flag set", func(failedAt time.Time) []domain.CodexRateLimit {
+			return []domain.CodexRateLimit{{ID: "codex", Name: "Codex",
+				PrimaryWindow: &domain.CodexUsageWindow{UsedPercent: 100, LimitWindowSeconds: 18000, ResetAt: failedAt.Add(2 * time.Hour).Unix()}}}
+		}, 2 * time.Hour},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -961,6 +990,80 @@ func TestPetFallbackLimitOnlyExemptsUntriedPrimary(t *testing.T) {
 			t.Fatalf("candidate=%#v, want none", candidate)
 		}
 	})
+}
+
+// A cached usage row written without the allowed/limit_reached flags, or with
+// a missing window, must still be read: absent flags decode as false and the
+// windows decide.
+func TestPetCooldownReadsCachedUsageWithoutFlags(t *testing.T) {
+	f := newCooldownFixture(t, nil)
+	f.sendAndSettle(t, "第一条")
+	failedAt := f.clock.Now().Truncate(time.Second)
+	identity := f.seedCodexTurn(t, "limited", "account-a", "gpt-limited", domain.TurnFailed, syntheticUsageLimitError, failedAt)
+	f.setCodexUsage(t, "account-a")
+	raw, err := sql.Open("sqlite", f.databasePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	setUsage := func(usageJSON string) {
+		t.Helper()
+		result, err := raw.ExecContext(f.ctx, `UPDATE codex_accounts SET usage_json=? WHERE id=?`, usageJSON, "account-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed, _ := result.RowsAffected(); changed != 1 {
+			t.Fatalf("usage rows changed=%d", changed)
+		}
+	}
+	cooldown := func() time.Duration {
+		t.Helper()
+		until, ok := f.service.petModelCooldowns(f.ctx, failedAt.Add(time.Second))[identity]
+		if !ok {
+			t.Fatal("the limited account is not cooling")
+		}
+		return until.Sub(failedAt)
+	}
+	resetAt := failedAt.Add(2 * time.Hour).Unix()
+
+	setUsage(fmt.Sprintf(`{"rate_limits":[{"id":"codex","name":"Codex","primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_at":%d}}]}`, resetAt))
+	if got := cooldown(); got != 2*time.Hour {
+		t.Fatalf("usage without flags: cooldown=%s, want 2h", got)
+	}
+	for name, usageJSON := range map[string]string{
+		"empty object":         `{}`,
+		"null rate limits":     `{"rate_limits":null}`,
+		"limit with no data":   `{"rate_limits":[{"id":"codex"}]}`,
+		"window without reset": `{"rate_limits":[{"id":"codex","limit_reached":true,"primary_window":{"used_percent":100}}]}`,
+		"empty text":           ``,
+	} {
+		setUsage(usageJSON)
+		if got := cooldown(); got != petRateLimitBackoffBase {
+			t.Fatalf("%s: cooldown=%s, want the short backoff", name, got)
+		}
+	}
+}
+
+// Only failures inside the history window count towards the backoff. A limit
+// from more than six hours ago followed by a fresh one starts again at five
+// minutes instead of doubling.
+func TestPetBackoffIgnoresFailuresOutsideHistoryWindow(t *testing.T) {
+	f := newCooldownFixture(t, nil)
+	f.sendAndSettle(t, "第一条")
+	failedAt := f.clock.Now().Truncate(time.Second)
+	f.seedCodexTurn(t, "old", "account-a", "gpt-limited", domain.TurnFailed, syntheticUsageLimitError, failedAt.Add(-petRateLimitCooldownCap-time.Hour))
+	identity := f.seedCodexTurn(t, "fresh", "account-a", "gpt-limited", domain.TurnFailed, syntheticUsageLimitError, failedAt)
+	until, ok := f.service.petModelCooldowns(f.ctx, failedAt.Add(time.Second))[identity]
+	if !ok || until.Sub(failedAt) != petRateLimitBackoffBase {
+		t.Fatalf("cooldown=%s cooling=%v, want %s", until.Sub(failedAt), ok, petRateLimitBackoffBase)
+	}
+
+	// Two failures that are both inside the window do double.
+	identity = f.seedCodexTurn(t, "again", "account-a", "gpt-limited", domain.TurnFailed, syntheticUsageLimitError, failedAt.Add(10*time.Minute))
+	until, ok = f.service.petModelCooldowns(f.ctx, failedAt.Add(11*time.Minute))[identity]
+	if !ok || until.Sub(failedAt.Add(10*time.Minute)) != 2*petRateLimitBackoffBase {
+		t.Fatalf("cooldown after two recent failures=%s cooling=%v", until.Sub(failedAt.Add(10*time.Minute)), ok)
+	}
 }
 
 // Outside the new return path nothing about the chosen candidate changes: a

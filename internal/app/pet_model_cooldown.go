@@ -154,7 +154,9 @@ func (s *Service) petRateLimitCooldownUntil(ctx context.Context, snapshot domain
 // codexQuotaResetAfter reads the reset time from the Codex account usage AHA
 // already caches for the account page. It is trusted only when the account-wide
 // Codex limit shows an exhausted window that resets after the failure; a stale
-// or healthy-looking cache gives no answer. No upstream request is made here.
+// or healthy-looking cache gives no answer. With both windows exhausted the
+// later reset counts, because requests stay blocked until both have reset. No
+// upstream request is made here.
 func (s *Service) codexQuotaResetAfter(ctx context.Context, snapshot domain.RuntimeConfigSnapshot, failedAt time.Time) (time.Time, bool) {
 	if snapshot.CodexAccountID == "" {
 		return time.Time{}, false
@@ -168,6 +170,13 @@ func (s *Service) codexQuotaResetAfter(ctx context.Context, snapshot domain.Runt
 		// Other entries are scoped to code review or a single model and say
 		// nothing about the model that failed.
 		if limit.ID != "codex" {
+			continue
+		}
+		// A cache that explicitly says requests are allowed and the limit is
+		// not reached contradicts a full window. That is not a reset time to
+		// rely on, so the short backoff applies. A cache without these flags
+		// decodes both as false and is still judged by its windows.
+		if limit.Allowed && !limit.LimitReached {
 			continue
 		}
 		for _, window := range []*domain.CodexUsageWindow{limit.PrimaryWindow, limit.SecondaryWindow} {
