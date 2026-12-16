@@ -15,10 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/cmd/aha/assembly"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/channel"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 type documentMediaMCPFixture struct {
@@ -32,6 +34,11 @@ type documentMediaMCPFixture struct {
 }
 
 func newDocumentMediaMCPFixture(t *testing.T) documentMediaMCPFixture {
+	t.Helper()
+	return newDocumentMCPFixture(t, assembly.NewService)
+}
+
+func newDocumentMCPFixture(t *testing.T, newService func(*store.Store, *secrets.FileStore, app.Executor) *app.Service) documentMediaMCPFixture {
 	t.Helper()
 	h := newCoreMCPHarness(t)
 	task := createHardwareAPITask(t, h.database)
@@ -71,7 +78,7 @@ func newDocumentMediaMCPFixture(t *testing.T) documentMediaMCPFixture {
 			t.Fatal(err)
 		}
 	}
-	service := app.NewService(h.database, files, app.StubExecutor{})
+	service := newService(h.database, files, app.StubExecutor{})
 	channels := channel.New(channel.Config{Store: h.database, App: service, Secrets: files, DataDir: t.TempDir()})
 	server := httptest.NewServer(New(Config{
 		Store: h.database, App: service, AgentCapabilities: h.caps, Channels: channels,

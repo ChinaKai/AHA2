@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChinaKai/AHA2/cmd/aha/assembly"
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
@@ -61,7 +62,7 @@ func newMultiSourceHarnessWithHook(t *testing.T, transport http.RoundTripper) *m
 	}
 	t.Cleanup(func() { database.Close() })
 	executor := &blockingAgentAPIExecutor{started: make(chan app.ExecutionRequest, 8), release: make(chan struct{}, 8), done: make(chan struct{})}
-	appService := app.NewService(database, nil, executor)
+	appService := assembly.NewService(database, nil, executor)
 	secrets := &fakeSecretStore{values: map[string]string{}}
 	channelService := channel.New(channel.Config{FeishuWebhookTransport: transport, Store: database, App: appService, Secrets: secrets, DataDir: dataDir})
 	capabilities := agentapi.NewCapabilities()
@@ -319,7 +320,7 @@ func (h *multiSourceHarness) restart() *multiSourceHarness {
 	}
 	t.Logf("restart: recovered turns=%d requeued=%d", result.Turns, result.RequeuedInboxItems)
 	executor := &blockingAgentAPIExecutor{started: make(chan app.ExecutionRequest, 8), release: make(chan struct{}, 8), done: make(chan struct{})}
-	appService := app.NewService(database, nil, executor)
+	appService := assembly.NewService(database, nil, executor)
 	channelService := channel.New(channel.Config{Store: database, App: appService, Secrets: h.secrets, DataDir: h.dataDir})
 	capabilities := agentapi.NewCapabilities()
 	server := httptest.NewServer(New(Config{

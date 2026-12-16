@@ -153,6 +153,7 @@ type Error struct {
 
 func (e Error) Error() string      { return e.code + ": " + e.message }
 func (e Error) ResultCode() string { return e.code }
+func (e Error) Message() string    { return e.message }
 
 func toolError(ctx context.Context, err error) Error {
 	var coded Error

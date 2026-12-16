@@ -22,7 +22,6 @@ type dependency struct {
 
 // Each exception covers exactly one file and one import. Remove it with that import.
 var exceptions = map[dependency]string{
-	{"internal/app/channel_document.go", cloudread}:       "读取直接构造飞书 Reader，改由装配层注入读取接口后删除",
 	{"internal/app/channel_document_media.go", cloudread}: "媒体选择依赖飞书块 ID 和媒体类型，适配器接管校验和类型转换后删除",
 	{"internal/app/channel_document_write.go", cloudread}: "写工具暴露飞书操作和结果类型，换成应用自己的写入契约后删除",
 }

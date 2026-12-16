@@ -12,7 +12,6 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
 	"github.com/ChinaKai/AHA2/internal/store"
-	"github.com/ChinaKai/AHA2/plugins/feishu/cloudread"
 )
 
 const ChannelDocumentToolName = "channel_doc_read"
@@ -47,32 +46,20 @@ func documentReceiptID(args json.RawMessage) string {
 	return strings.TrimSpace(input.ReceiptID)
 }
 
-// DocReader validates and prepares a document read for one provider. It must
-// use only the selected instance's credentials and return safe, coded errors.
-type DocReader interface {
-	prepare(channelDocumentInput) (documentRead, error)
+// DocumentProvider validates input without I/O or access to credentials.
+type DocumentProvider interface {
+	ParseLink(url, kind, token string) (DocumentTarget, bool)
 }
 
-type documentRead func(context.Context, domain.ChannelInstance, string) (ChannelDocument, error)
-
-var channelDocReaders = map[string]DocReader{"feishu": feishuDocReader{}}
-
-type feishuDocReader struct{}
-
-func (feishuDocReader) prepare(input channelDocumentInput) (documentRead, error) {
-	link, ok := cloudread.ParseLink(input.URL, input.Kind, input.Token)
-	if !ok {
-		return nil, errUnsupportedDocumentLink
-	}
-	return func(ctx context.Context, instance domain.ChannelInstance, secret string) (ChannelDocument, error) {
-		doc, err := newFeishuDocumentReader(instance, secret).ReadDocument(ctx, link)
-		return ChannelDocument(doc), err
-	}, nil
+// A DocumentTarget holds one parsed link. Only the selected instance may
+// supply credentials, and only after the Turn's access checks have passed.
+type DocumentTarget interface {
+	Read(context.Context, domain.ChannelInstance, string) (ChannelDocument, error)
 }
 
-func newFeishuDocumentReader(instance domain.ChannelInstance, secret string) cloudread.Reader {
-	brand, _ := instance.Config["tenant_brand"].(string)
-	return cloudread.NewReader(instance.AppID, secret, strings.ToLower(strings.TrimSpace(brand)))
+// SetChannelDocuments installs the provider at startup, before serving Turns.
+func (s *Service) SetChannelDocuments(provider DocumentProvider) {
+	s.documents = provider
 }
 
 func ChannelDocumentTool() gateway.ChatTool {
@@ -232,6 +219,11 @@ func (s *Service) readChannelDocumentForTurn(ctx context.Context, call AgentCall
 	return s.readChannelDocument(ctx, call.Task.ID, access, args)
 }
 
+// NewChannelDocumentError carries a safe public message and its audit code.
+func NewChannelDocumentError(code, message string) error {
+	return channelDocumentError{code, message}
+}
+
 type channelDocumentError struct {
 	code, message string
 }
@@ -276,17 +268,19 @@ func (s *Service) readChannelDocument(ctx context.Context, taskID string, access
 		return ChannelDocument{}, errUnsupportedDocumentLink
 	}
 	err = s.withChannelDocument(ctx, ChannelDocumentToolName, taskID, access, input, "", func(provider string) (channelDocumentAction, error) {
-		reader, ok := channelDocReaders[provider]
-		if !ok {
+		if provider != "feishu" {
 			return nil, errUnsupportedDocumentProvider
 		}
-		read, err := reader.prepare(input)
-		if err != nil {
-			return nil, err
+		if s.documents == nil {
+			return nil, errDocumentInstanceUnavailable
+		}
+		target, ok := s.documents.ParseLink(input.URL, input.Kind, input.Token)
+		if !ok {
+			return nil, errUnsupportedDocumentLink
 		}
 		return func(ctx context.Context, instance domain.ChannelInstance, secret string) (string, error) {
 			var err error
-			doc, err = read(ctx, instance, secret)
+			doc, err = target.Read(ctx, instance, secret)
 			return "ok", err
 		}, nil
 	})

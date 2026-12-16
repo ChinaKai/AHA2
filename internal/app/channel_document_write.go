@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -15,6 +16,11 @@ import (
 )
 
 const ChannelDocumentWriteToolName = "channel_doc_write"
+
+func newFeishuDocumentReader(instance domain.ChannelInstance, secret string) cloudread.Reader {
+	brand, _ := instance.Config["tenant_brand"].(string)
+	return cloudread.NewReader(instance.AppID, secret, strings.ToLower(strings.TrimSpace(brand)))
+}
 
 func ChannelDocumentWriteTool() gateway.ChatTool {
 	properties := map[string]any{

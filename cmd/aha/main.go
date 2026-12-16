@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ChinaKai/AHA2/cmd/aha/assembly"
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/app"
@@ -546,7 +547,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		Agy:      backend.Agy{Binary: options.agyBinary},
 		Settings: database,
 	}
-	appService := app.NewService(database, secretStore, executor)
+	appService := assembly.NewService(database, secretStore, executor)
 	detectWorkspace := (workspace.Detector{AgyBinary: options.agyBinary}).Detect
 	appService.SetWorkspaceDetector(detectWorkspace)
 	knowledgeVaultManager.StartAutoIndex(ctx, 0)

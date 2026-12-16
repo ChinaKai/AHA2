@@ -26,10 +26,12 @@ func (s *documentFixtureSecrets) Get(ref string) (string, bool) {
 
 type documentFixtureReader struct{ document ChannelDocument }
 
-func (r documentFixtureReader) prepare(channelDocumentInput) (documentRead, error) {
-	return func(context.Context, domain.ChannelInstance, string) (ChannelDocument, error) {
-		return r.document, nil
-	}, nil
+func (r documentFixtureReader) ParseLink(string, string, string) (DocumentTarget, bool) {
+	return r, true
+}
+
+func (r documentFixtureReader) Read(context.Context, domain.ChannelInstance, string) (ChannelDocument, error) {
+	return r.document, nil
 }
 
 func TestChannelDocumentInstanceSelection(t *testing.T) {
@@ -66,6 +68,7 @@ func TestChannelDocumentInstanceSelection(t *testing.T) {
 	addInstance("stopped-feishu", "feishu", owner.ID, "disabled")
 	secrets := &documentFixtureSecrets{}
 	service.secrets = secrets
+	service.SetChannelDocuments(documentFixtureReader{})
 
 	const link = "https://example.feishu.cn/wiki/mock-document"
 	call := AgentCallContext{Task: task, Turn: domain.Turn{TaskID: task.ID, AgentID: "main"}}
@@ -93,10 +96,9 @@ func TestChannelDocumentInstanceSelection(t *testing.T) {
 	check("", "", "channel_doc_instance_unavailable", "feishu-b-ref")
 	t.Run("unbound Main reads unique instance", func(t *testing.T) {
 		wantDoc := ChannelDocument{Type: "wiki", Title: "Fixture", Text: "模拟正文", Characters: 4}
-		reader := channelDocReaders["feishu"]
-		channelDocReaders["feishu"] = documentFixtureReader{document: wantDoc}
+		service.SetChannelDocuments(documentFixtureReader{document: wantDoc})
 		t.Cleanup(func() {
-			channelDocReaders["feishu"] = reader
+			service.SetChannelDocuments(documentFixtureReader{})
 			secrets.value = ""
 		})
 		secrets.reads, secrets.value = nil, "fixture"

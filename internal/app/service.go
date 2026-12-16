@@ -279,6 +279,7 @@ type Service struct {
 	codex                *codexaccount.Manager
 	proxyRuntime         ProxyRuntime
 	petChannels          PetChannelSender
+	documents            DocumentProvider
 	petSecurity          PetSecurityApplier
 	desktopMCPAvailable  func(string) bool
 	petHardware          PetHardwareDisconnector
