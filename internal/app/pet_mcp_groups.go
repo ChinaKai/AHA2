@@ -63,7 +63,7 @@ var petMCPGroups = []petMCPGroup{
 		{"create", "aha_create_provider"}, {"update", "aha_update_provider"},
 		{"request_delete", "aha_delete_provider"}, {"detect_models", "aha_detect_models"},
 	}},
-	{"aha_model", "Manage models. Owner approves deletion. Atomic batch deletion: 1-100 IDs. Catalog includes managed Codex, Agy and Claude account summaries. No credentials.", []petMCPAction{
+	{"aha_model", "Manage models. Owner approves deletion. Atomic batch deletion: 1-100 IDs. Catalog adds Codex/Agy summaries with manage_models. No credentials.", []petMCPAction{
 		{"catalog", "aha_model_catalog"}, {"create", "aha_create_model"},
 		{"update", "aha_update_model"}, {"request_delete", "aha_delete_models"},
 		{"request_delete_one", "aha_delete_model"},

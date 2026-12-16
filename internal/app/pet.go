@@ -1787,7 +1787,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":          map[string]any{"type": "string", "description": "At least 8 characters."},
 			}, "required": []string{"validate_origin", "reason"},
 		}},
-		{Name: "aha_model_catalog", Description: "List models, providers, env groups and managed Codex, Agy and Claude account summaries without credentials.", Parameters: map[string]any{
+		{Name: "aha_model_catalog", Description: "List models, providers and env groups without credentials. Adds Codex/Agy account summaries with manage_models.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{},
 		}},
 		{Name: "aha_create_provider", Description: "Create a model provider. API key is never returned.", Parameters: map[string]any{
