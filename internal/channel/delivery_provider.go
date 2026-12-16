@@ -2,8 +2,7 @@ package channel
 
 import (
 	"context"
-	"database/sql"
-	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -54,17 +53,41 @@ func indexDeliveryProviders(providers []DeliveryProvider) map[string]DeliveryPro
 	return indexed
 }
 
-func (s *Service) deliveryProvider(ctx context.Context, instanceID string) (domain.ChannelInstance, DeliveryProvider, bool, error) {
+func (s *Service) deliveryProvider(ctx context.Context, claims RuntimeClaims) (domain.ChannelInstance, DeliveryProvider, bool, error) {
 	if len(s.deliveryProviders) == 0 || s.store == nil {
 		return domain.ChannelInstance{}, nil, false, nil
 	}
-	instance, err := s.store.ChannelInstance(ctx, instanceID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.ChannelInstance{}, nil, false, nil
+	if pluginID := strings.TrimSpace(claims.PluginID); pluginID != "" {
+		plugin, err := s.store.ChannelPlugin(ctx, pluginID)
+		if err != nil {
+			return domain.ChannelInstance{}, nil, false, fmt.Errorf("resolve channel provider: %w", err)
+		}
+		providerKey := strings.TrimSpace(plugin.ProviderKey)
+		if providerKey == "" {
+			return domain.ChannelInstance{}, nil, false, fmt.Errorf("resolve channel provider: empty provider key")
+		}
+		provider, ok := s.deliveryProviders[providerKey]
+		return domain.ChannelInstance{ID: claims.InstanceID, PluginID: plugin.ID, ProviderKey: providerKey}, provider, ok, nil
 	}
+	instance, err := s.store.ChannelInstance(ctx, claims.InstanceID)
 	if err != nil {
-		return domain.ChannelInstance{}, nil, false, err
+		return domain.ChannelInstance{}, nil, false, fmt.Errorf("resolve channel instance: %w", err)
 	}
-	provider, ok := s.deliveryProviders[instance.ProviderKey]
+	providerKey := strings.TrimSpace(instance.ProviderKey)
+	if providerKey == "" {
+		// store.ChannelInstance swallows plugin-table read errors and leaves
+		// ProviderKey empty. Query ChannelPlugin directly so lookup failures
+		// surface instead of being mistaken for a valid adapter-less provider.
+		plugin, pluginErr := s.store.ChannelPlugin(ctx, instance.PluginID)
+		if pluginErr != nil {
+			return domain.ChannelInstance{}, nil, false, fmt.Errorf("resolve channel provider: %w", pluginErr)
+		}
+		providerKey = strings.TrimSpace(plugin.ProviderKey)
+		if providerKey == "" {
+			return domain.ChannelInstance{}, nil, false, fmt.Errorf("resolve channel provider: empty provider key")
+		}
+		instance.ProviderKey = providerKey
+	}
+	provider, ok := s.deliveryProviders[providerKey]
 	return instance, provider, ok, nil
 }

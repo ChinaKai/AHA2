@@ -1976,18 +1976,15 @@ func (s *Service) ClaimDeliveries(ctx context.Context, claims RuntimeClaims, lim
 	if !claims.Scopes["channel.delivery.claim"] {
 		return nil, ErrCapabilityScope
 	}
+	instance, provider, ok, err := s.deliveryProvider(ctx, claims)
+	if err != nil {
+		return nil, err
+	}
 	items, err := s.store.ClaimChannelDeliveries(ctx, claims.InstanceID, limit, s.now().UTC(), 30*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	if len(items) == 0 {
-		return items, nil
-	}
-	instance, provider, ok, err := s.deliveryProvider(ctx, claims.InstanceID)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
+	if !ok || len(items) == 0 {
 		return items, nil
 	}
 	app := items[:0]
@@ -2018,7 +2015,7 @@ func (s *Service) NackDelivery(ctx context.Context, claims RuntimeClaims, id, le
 	if certainty != "confirmed_failure" && certainty != "unknown" {
 		return fmt.Errorf("invalid_envelope")
 	}
-	instance, provider, ok, err := s.deliveryProvider(ctx, claims.InstanceID)
+	instance, provider, ok, err := s.deliveryProvider(ctx, claims)
 	if err != nil {
 		return err
 	}
