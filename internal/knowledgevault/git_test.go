@@ -11,15 +11,19 @@ import (
 	"testing"
 )
 
-func testGitCommand(t *testing.T, directory string, args ...string) string {
-	t.Helper()
+func newTestGitCommand(directory string, args ...string) *exec.Cmd {
 	command := exec.Command("git", append([]string{"-C", directory}, args...)...)
 	command.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=Git Test", "GIT_AUTHOR_EMAIL=git-test@example.com",
 		"GIT_COMMITTER_NAME=Git Test", "GIT_COMMITTER_EMAIL=git-test@example.com",
 	)
-	output, err := command.CombinedOutput()
+	return command
+}
+
+func testGitCommand(t *testing.T, directory string, args ...string) string {
+	t.Helper()
+	output, err := newTestGitCommand(directory, args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, output)
 	}
