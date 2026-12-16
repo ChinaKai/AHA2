@@ -40,5 +40,9 @@ func (s *Store) CompleteTaskWithReviewDecision(ctx context.Context, id string, f
 
 // CompleteTaskWithSource carries the source on the resulting status event.
 func (s *Store) CompleteTaskWithSource(ctx context.Context, id string, from domain.TaskStatus, at string, decision *domain.TaskReviewDecision, source TaskStatusSource) error {
-	return s.updateTaskStatus(ctx, id, from, domain.TaskCompleted, at, at, decision, nil, true, source)
+	return s.CompleteTaskWithChannel(ctx, id, from, at, decision, source, nil)
+}
+
+func (s *Store) CompleteTaskWithChannel(ctx context.Context, id string, from domain.TaskStatus, at string, decision *domain.TaskReviewDecision, source TaskStatusSource, projection *ChannelProjection) error {
+	return s.updateTaskStatus(ctx, id, from, domain.TaskCompleted, at, at, decision, nil, true, source, projection)
 }

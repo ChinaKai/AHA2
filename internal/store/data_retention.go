@@ -42,7 +42,7 @@ var databaseCatalog = []databaseCategoryDef{
 	{"E", "channels", domain.DatabaseSafetyReadOnly, "", []string{
 		"channel_instances", "channel_conversations", "channel_conversation_members", "channel_endpoints",
 		"channel_identity_links", "channel_inbox_dedup", "channel_delivery_outbox", "channel_delivery_attempts",
-		"channel_source_events", "channel_plugins", "channel_plugin_commands", "channel_service_capabilities",
+		"channel_source_events", "pending_channel_projections", "channel_plugins", "channel_plugin_commands", "channel_service_capabilities",
 		"channel_sessions", "channel_subscriptions", "channel_task_contacts", "channel_task_routes",
 		"channel_onboarding_sessions", "channel_pending_actions", "channel_knowledge_grants",
 		"channel_knowledge_policies", "channel_handoffs",

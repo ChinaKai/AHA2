@@ -34,9 +34,10 @@ func (s *Service) finishRoundStatus(ctx context.Context, round domain.TaskRound,
 	s.runWG.Add(1)
 	s.mu.Unlock()
 	defer s.runWG.Done()
-	applied, err := s.store.FinishRoundStatus(ctx, round, *origin, interrupt, source)
+	event, projection := s.taskEvent(round.TaskID, "round", round.ID, "round_"+string(round.Status), map[string]any{"round_id": round.ID, "round_sequence": round.Sequence})
+	applied, err := s.store.FinishRoundStatusWithChannel(ctx, round, *origin, interrupt, source, projection)
 	if applied && err == nil {
-		s.emit(ctx, round.TaskID, "round", round.ID, "round_"+string(round.Status), map[string]any{"round_id": round.ID, "round_sequence": round.Sequence})
+		s.publishCommittedEvent(ctx, event, projection)
 	}
 	if err != nil {
 		s.scheduleRoundStatusRetry()

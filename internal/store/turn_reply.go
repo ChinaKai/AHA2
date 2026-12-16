@@ -93,6 +93,12 @@ func (s *Store) PendingTurnReplyIDs(ctx context.Context) ([]string, error) {
 // FinalizePendingTurnReply consumes the marker in the same transaction as
 // both records. Only the caller that commits the write gets an item back.
 func (s *Store) FinalizePendingTurnReply(ctx context.Context, turnID string) (domain.ConversationItem, error) {
+	return s.FinalizeLiveTurnReply(ctx, turnID, nil)
+}
+
+// Only the live publisher supplies a projection. Repair of an uncommitted
+// conversation item must never initiate a new channel publication.
+func (s *Store) FinalizeLiveTurnReply(ctx context.Context, turnID string, projection *ChannelProjection) (domain.ConversationItem, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.ConversationItem{}, err
@@ -120,6 +126,14 @@ func (s *Store) FinalizePendingTurnReply(ctx context.Context, turnID string) (do
 	item, err = finalizeTurnReplyTx(ctx, tx, message, item)
 	if err != nil {
 		return domain.ConversationItem{}, err
+	}
+	if category == "chat" && !webOnly && projection != nil {
+		if projection.Source.TurnID != turnID || projection.Source.RoundID != turn.RoundID || projection.Source.EventType != "agent_reply" {
+			return domain.ConversationItem{}, fmt.Errorf("channel reply does not match pending Turn")
+		}
+		if err := stageChannelTx(ctx, tx, turn.TaskID, projection); err != nil {
+			return domain.ConversationItem{}, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_turn_replies WHERE turn_id=?`, turnID); err != nil {
 		return domain.ConversationItem{}, err

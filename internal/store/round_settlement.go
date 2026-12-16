@@ -127,6 +127,10 @@ func (s *Store) roundStatusRows(ctx context.Context, query string) ([]domain.Tas
 // the receipt to notification delivery in one transaction. The listener is
 // called outside both locks. Replaying delivery never rewrites the Task.
 func (s *Store) FinishRoundStatus(ctx context.Context, round domain.TaskRound, main domain.Turn, repairInterrupt bool, source TaskStatusSource) (bool, error) {
+	return s.FinishRoundStatusWithChannel(ctx, round, main, repairInterrupt, source, nil)
+}
+
+func (s *Store) FinishRoundStatusWithChannel(ctx context.Context, round domain.TaskRound, main domain.Turn, repairInterrupt bool, source TaskStatusSource, projection *ChannelProjection) (bool, error) {
 	if !round.Status.Terminal() || main.ID != "" && (main.RoundID != round.ID || main.TaskID != round.TaskID || main.AgentID != "main") {
 		return false, fmt.Errorf("round status update does not match its Main Turn")
 	}
@@ -135,7 +139,7 @@ func (s *Store) FinishRoundStatus(ctx context.Context, round domain.TaskRound, m
 	s.statusMu.RUnlock()
 	var change TaskStatusChange
 	s.petWorkSeq.mu.Lock()
-	applied, err := s.finishRoundStatus(ctx, round, main, repairInterrupt, source, listener != nil, &change)
+	applied, err := s.finishRoundStatus(ctx, round, main, repairInterrupt, source, listener != nil, &change, projection)
 	s.petWorkSeq.mu.Unlock()
 	if err == nil && listener != nil && change.TaskID != "" {
 		listener(context.WithoutCancel(ctx), change)
@@ -143,7 +147,7 @@ func (s *Store) FinishRoundStatus(ctx context.Context, round domain.TaskRound, m
 	return applied, err
 }
 
-func (s *Store) finishRoundStatus(ctx context.Context, round domain.TaskRound, main domain.Turn, repairInterrupt bool, source TaskStatusSource, notify bool, change *TaskStatusChange) (bool, error) {
+func (s *Store) finishRoundStatus(ctx context.Context, round domain.TaskRound, main domain.Turn, repairInterrupt bool, source TaskStatusSource, notify bool, change *TaskStatusChange, projection *ChannelProjection) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -238,6 +242,11 @@ func (s *Store) finishRoundStatus(ctx context.Context, round domain.TaskRound, m
 		}
 		if n, _ := saved.RowsAffected(); n != 1 {
 			return false, fmt.Errorf("could not record pending round notification")
+		}
+	}
+	if pending != "" {
+		if err := stageChannelTx(ctx, tx, round.TaskID, projection); err != nil {
+			return false, err
 		}
 	}
 	return pending != "", tx.Commit()

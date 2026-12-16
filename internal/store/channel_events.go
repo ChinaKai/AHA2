@@ -17,6 +17,89 @@ func (s *Store) AppendChannelSourceAndProject(ctx context.Context, source domain
 		return err
 	}
 	defer tx.Rollback()
+	targets, err := channelTargetsTx(ctx, tx, source, "")
+	if err != nil {
+		return err
+	}
+	if err := projectChannelTx(ctx, tx, source, coalesceKey, targets); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// The snapshot includes the binding, not just the address. A replacement
+// subscription to the same conversation cannot inherit old messages.
+type channelTarget struct {
+	SubscriptionID, InstanceID, ConversationID, Kind, EndpointKind string
+	RouteID, ChatID, SenderID, OwnerLink, AppID                    string
+	ReceiptID, ThreadID, Decision                                  string
+	IsBot                                                          bool
+	BotTurns                                                       int
+}
+
+func channelTargetsTx(ctx context.Context, tx *sql.Tx, source domain.ChannelSourceEvent, frozen string) ([]channelTarget, error) {
+	// Availability gates new work only. A terminal route release preserves
+	// queued replies until an explicit rebind, just as at delivery claim.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT sub.id,sub.instance_id,sub.conversation_id,sub.kind,endpoint.kind,
+			COALESCE(sub.route_id,''),conversation.external_chat_id,conversation.external_sender_id,
+			COALESCE(conversation.owner_identity_link_id,''),instance.app_id
+		FROM channel_subscriptions sub
+		JOIN channel_instances instance ON instance.id=sub.instance_id
+		JOIN channel_conversations conversation ON conversation.id=sub.conversation_id
+		JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
+		LEFT JOIN channel_task_routes route ON route.id=sub.route_id
+		WHERE (sub.state='active' AND (sub.kind<>'task_route' OR route.state='active')
+			OR (?1 AND sub.state='closed' AND sub.kind='task_route' AND route.state='exited' AND route.exit_reason=?2))
+		  AND (?1 OR instance.status IN ('ready','degraded'))
+		  AND conversation.status='active' AND instance.retired_at=''
+		  AND (conversation.owner_identity_link_id IS NULL OR EXISTS (
+		      SELECT 1 FROM channel_identity_links owner WHERE owner.id=conversation.owner_identity_link_id
+		        AND owner.instance_id=sub.instance_id AND owner.status='active' AND owner.role='owner'))
+		  AND (NOT ?1 OR sub.id IN (SELECT json_extract(value,'$.SubscriptionID') FROM json_each(NULLIF(?5,''))))
+		  AND ((sub.kind IN ('task_route','conversation_host') AND sub.source_task_id=?3)
+		       OR (sub.kind='owner_global' AND ?4 AND COALESCE(json_extract(instance.config_json,'$.notify_task_status'),0)=1
+		           AND NOT EXISTS(SELECT 1 FROM channel_conversations WHERE host_task_id=?3)
+		           AND NOT EXISTS(SELECT 1 FROM channel_task_routes WHERE instance_id=sub.instance_id AND target_task_id=?3 AND state='active')))`,
+		frozen != "", channelTerminalRouteExitReason, source.TaskID, source.EventClass == "status", frozen)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var targets []channelTarget
+	for rows.Next() {
+		var item channelTarget
+		if err := rows.Scan(&item.SubscriptionID, &item.InstanceID, &item.ConversationID, &item.Kind, &item.EndpointKind,
+			&item.RouteID, &item.ChatID, &item.SenderID, &item.OwnerLink, &item.AppID); err != nil {
+			return nil, err
+		}
+		if !channelSubscriptionAllows(item.EndpointKind, item.Kind, source.EventClass, source.EventType) {
+			continue
+		}
+		if item.EndpointKind == domain.ChannelEndpointGroupDigitalHuman && source.EventType == "agent_reply" {
+			matches, err := channelGroupReplyMatchesRoundTx(ctx, tx, source.TaskID, source.RoundID, item.ConversationID)
+			if err != nil {
+				return nil, err
+			}
+			if !matches {
+				continue
+			}
+			state, err := channelGroupReplyStateTx(ctx, tx, source.TaskID, source.RoundID, source.TurnID, item.ConversationID, "")
+			if err != nil {
+				return nil, err
+			}
+			if !state.matches {
+				continue
+			}
+			item.ReceiptID, item.ThreadID = state.receiptID, state.threadID
+			item.IsBot, item.Decision, item.BotTurns = state.isBot, state.decision, state.turnCount
+		}
+		targets = append(targets, item)
+	}
+	return targets, rows.Err()
+}
+
+func projectChannelTx(ctx context.Context, tx *sql.Tx, source domain.ChannelSourceEvent, coalesceKey string, targets []channelTarget) error {
 	if source.SourceRevision < 1 {
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(source_revision),0)+1 FROM channel_source_events WHERE source_key=?`, source.SourceKey).Scan(&source.SourceRevision); err != nil {
 			return err
@@ -30,98 +113,24 @@ func (s *Store) AppendChannelSourceAndProject(ctx context.Context, source domain
 	}
 	inserted, _ := result.RowsAffected()
 	if inserted == 0 {
-		return tx.Commit()
+		return nil
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT sequence FROM channel_source_events WHERE id=?`, source.ID).Scan(&source.Sequence); err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `
-		SELECT sub.id,sub.instance_id,sub.conversation_id,sub.kind,endpoint.kind
-		FROM channel_subscriptions sub
-		JOIN channel_instances instance ON instance.id=sub.instance_id
-		JOIN channel_conversations conversation ON conversation.id=sub.conversation_id
-		JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
-		WHERE sub.state='active' AND instance.status IN ('ready','degraded')
-		  AND ((sub.kind IN ('task_route','conversation_host') AND sub.source_task_id=?)
-		       OR (sub.kind='owner_global' AND ? AND COALESCE(json_extract(instance.config_json,'$.notify_task_status'),0)=1))`, source.TaskID, source.EventClass == "status")
-	if err != nil {
-		return err
-	}
-	type target struct{ subscriptionID, instanceID, conversationID, kind, endpointKind string }
-	targets := []target{}
-	for rows.Next() {
-		var item target
-		if err := rows.Scan(&item.subscriptionID, &item.instanceID, &item.conversationID, &item.kind, &item.endpointKind); err != nil {
-			rows.Close()
-			return err
-		}
-		if !channelSubscriptionAllows(item.endpointKind, item.kind, source.EventClass, source.EventType) {
-			continue
-		}
-		if item.kind == "task_route" && source.EventType == "agent_reply" {
-			// Task-routed channels use an explicit receipt-bound reply API.
-			// The Main Turn result belongs to the Web conversation and must not
-			// be mirrored into whichever channel happened to share the Turn.
-			continue
-		}
-		if item.endpointKind == domain.ChannelEndpointGroupDigitalHuman && source.EventType == "agent_reply" {
-			matches, matchErr := channelGroupReplyMatchesRoundTx(ctx, tx, source.TaskID, source.RoundID, item.conversationID)
-			if matchErr != nil {
-				rows.Close()
-				return matchErr
-			}
-			if !matches {
-				continue
-			}
-		}
-		targets = append(targets, item)
-	}
-	rows.Close()
 	for _, target := range targets {
-		if target.kind == "owner_global" {
-			var managed bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_conversations WHERE host_task_id=?)`, source.TaskID).Scan(&managed); err != nil {
-				return err
-			}
-			if managed {
-				continue
-			}
-			var routed bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_task_routes WHERE instance_id=? AND target_task_id=? AND state='active')`, target.instanceID, source.TaskID).Scan(&routed); err != nil {
-				return err
-			}
-			if routed {
-				continue
-			}
-		}
-		deliveryState := "pending"
-		suppressionReason := ""
-		isBotDialogue := false
-		replyDecision := ""
-		botTurnCount := 0
-		routeCardID := ""
+		deliveryState, suppressionReason, routeCardID := "pending", "", ""
 		if source.EventType == "agent_reply" {
-			if target.endpointKind == domain.ChannelEndpointGroupDigitalHuman {
-				state, stateErr := channelGroupReplyStateTx(ctx, tx, source.TaskID, source.RoundID, source.TurnID, target.conversationID, "")
-				if stateErr != nil {
-					return stateErr
-				}
-				if !state.matches {
-					continue
-				}
-				isBotDialogue, replyDecision, botTurnCount = state.isBot, state.decision, state.turnCount
-				if state.isBot && state.decision != "continue" {
-					deliveryState = "suppressed"
-					suppressionReason = "bot_dialogue_ended"
-				}
+			if target.IsBot && target.Decision != "continue" {
+				deliveryState, suppressionReason = "suppressed", "bot_dialogue_ended"
 			}
-			routeCardID = stableStoreID("conversation_channel_route", source.ID, target.subscriptionID)
-			if err := insertChannelRouteCardTx(ctx, tx, source, target, deliveryState, suppressionReason, isBotDialogue, replyDecision, botTurnCount); err != nil {
+			routeCardID = stableStoreID("conversation_channel_route", source.ID, target.SubscriptionID)
+			if err := insertChannelRouteCardTx(ctx, tx, source, target, deliveryState, suppressionReason); err != nil {
 				return err
 			}
 		}
 		if deliveryState == "suppressed" {
-			if _, err := tx.ExecContext(ctx, `UPDATE channel_subscriptions SET source_cursor=?,updated_at=? WHERE id=?`, source.Sequence, timeString(source.OccurredAt), target.subscriptionID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE channel_subscriptions SET source_cursor=?,updated_at=? WHERE id=?`, source.Sequence, timeString(source.OccurredAt), target.SubscriptionID); err != nil {
 				return err
 			}
 			continue
@@ -129,15 +138,15 @@ func (s *Store) AppendChannelSourceAndProject(ctx context.Context, source domain
 		firstDeliveryID := ""
 		for partIndex, part := range channelDeliveryParts(source.SemanticPayload) {
 			partCoalesceKey := coalesceKey
-			idempotencyKey := "channel-delivery:" + source.ID + ":" + target.subscriptionID
+			idempotencyKey := "channel-delivery:" + source.ID + ":" + target.SubscriptionID
 			if partIndex > 0 {
 				partCoalesceKey = ""
-				idempotencyKey = "channel-attachment:" + source.TaskID + ":" + fmt.Sprint(part["attachment_id"]) + ":" + target.subscriptionID
+				idempotencyKey = "channel-attachment:" + source.TaskID + ":" + fmt.Sprint(part["attachment_id"]) + ":" + target.SubscriptionID
 			}
 			partDeliveryID := ""
 			if partCoalesceKey != "" {
 				var existingID string
-				err := tx.QueryRowContext(ctx, `SELECT id FROM channel_delivery_outbox WHERE conversation_id=? AND coalesce_key=? AND state='pending' ORDER BY stream_sequence DESC LIMIT 1`, target.conversationID, partCoalesceKey).Scan(&existingID)
+				err := tx.QueryRowContext(ctx, `SELECT id FROM channel_delivery_outbox WHERE conversation_id=? AND coalesce_key=? AND subscription_id=? AND state='pending' ORDER BY stream_sequence DESC LIMIT 1`, target.ConversationID, partCoalesceKey, target.SubscriptionID).Scan(&existingID)
 				if err == nil {
 					if _, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET source_event_sequence=?,semantic_payload_json=json_patch(semantic_payload_json,?),updated_at=? WHERE id=?`, source.Sequence, encodeJSON(part), timeString(source.OccurredAt), existingID); err != nil {
 						return err
@@ -149,12 +158,12 @@ func (s *Store) AppendChannelSourceAndProject(ctx context.Context, source domain
 			}
 			if partDeliveryID == "" {
 				var streamSequence int64
-				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(stream_sequence),0)+1 FROM channel_delivery_outbox WHERE conversation_id=?`, target.conversationID).Scan(&streamSequence); err != nil {
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(stream_sequence),0)+1 FROM channel_delivery_outbox WHERE conversation_id=?`, target.ConversationID).Scan(&streamSequence); err != nil {
 					return err
 				}
 				deliveryID := domain.NewID("channel_delivery")
 				if _, err := tx.ExecContext(ctx, `INSERT INTO channel_delivery_outbox(id,instance_id,conversation_id,subscription_id,source_event_sequence,stream_sequence,replay_generation,replay_of_id,idempotency_key,coalesce_key,payload_version,semantic_payload_json,state,attempts,first_attempt_at,available_at,lease_id,lease_until,provider_message_id,last_error_code,outcome_certainty,created_at,updated_at,delivered_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(idempotency_key) DO NOTHING`,
-					deliveryID, target.instanceID, target.conversationID, target.subscriptionID, source.Sequence, streamSequence, 0, nil,
+					deliveryID, target.InstanceID, target.ConversationID, target.SubscriptionID, source.Sequence, streamSequence, 0, nil,
 					idempotencyKey, partCoalesceKey, 1, encodeJSON(part), "pending", 0, "", timeString(source.OccurredAt), "", "", "", "", "", timeString(source.OccurredAt), timeString(source.OccurredAt), ""); err != nil {
 					return err
 				}
@@ -167,7 +176,7 @@ func (s *Store) AppendChannelSourceAndProject(ctx context.Context, source domain
 			if partIndex == 0 {
 				firstDeliveryID = partDeliveryID
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE channel_subscriptions SET source_cursor=?,updated_at=? WHERE id=?`, source.Sequence, timeString(source.OccurredAt), target.subscriptionID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE channel_subscriptions SET source_cursor=?,updated_at=? WHERE id=?`, source.Sequence, timeString(source.OccurredAt), target.SubscriptionID); err != nil {
 				return err
 			}
 		}
@@ -180,7 +189,7 @@ func (s *Store) AppendChannelSourceAndProject(ctx context.Context, source domain
 			}
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func channelDeliveryParts(payload map[string]any) []map[string]any {
@@ -280,6 +289,7 @@ func (s *Store) ChannelBotDialogueTurnCount(ctx context.Context, taskID, convers
 }
 
 type channelBotReplyState struct {
+	receiptID   string
 	matches     bool
 	isBot       bool
 	decision    string
@@ -292,7 +302,7 @@ func channelGroupReplyStateTx(ctx context.Context, tx *sql.Tx, taskID, roundID, 
 	state := channelBotReplyState{}
 	var payloadJSON string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT item.payload_json
+		SELECT item.payload_json,receipt.id
 		FROM conversation_items item
 		JOIN channel_inbox_dedup receipt ON receipt.id=json_extract(item.payload_json,'$.channel_receipt_id')
 		WHERE item.task_id=? AND item.round_id=? AND item.kind='user_message'
@@ -304,7 +314,7 @@ func channelGroupReplyStateTx(ctx context.Context, tx *sql.Tx, taskID, roundID, 
 		  AND (?='' OR receipt.id=?)
 		ORDER BY item.sequence DESC LIMIT 1`,
 		taskID, roundID, domain.ChannelEndpointGroupDigitalHuman, conversationID, conversationID, receiptID, receiptID,
-	).Scan(&payloadJSON); err != nil {
+	).Scan(&payloadJSON, &state.receiptID); err != nil {
 		if err == sql.ErrNoRows {
 			return state, nil
 		}
@@ -360,34 +370,32 @@ func channelGroupReplyStateTx(ctx context.Context, tx *sql.Tx, taskID, roundID, 
 	return state, nil
 }
 
-func insertChannelRouteCardTx(ctx context.Context, tx *sql.Tx, source domain.ChannelSourceEvent, target struct {
-	subscriptionID, instanceID, conversationID, kind, endpointKind string
-}, deliveryState, suppressionReason string, isBotDialogue bool, replyDecision string, botTurnCount int) error {
+func insertChannelRouteCardTx(ctx context.Context, tx *sql.Tx, source domain.ChannelSourceEvent, target channelTarget, deliveryState, suppressionReason string) error {
 	var conversationName, instanceName string
 	if err := tx.QueryRowContext(ctx, `
 		SELECT conversation.display_name,instance.name
 		FROM channel_conversations conversation
 		JOIN channel_instances instance ON instance.id=conversation.instance_id
 		WHERE conversation.id=? AND instance.id=?`,
-		target.conversationID, target.instanceID).Scan(&conversationName, &instanceName); err != nil {
+		target.ConversationID, target.InstanceID).Scan(&conversationName, &instanceName); err != nil {
 		return err
 	}
 	payload := map[string]any{
 		"message":            strings.TrimSpace(fmt.Sprint(source.SemanticPayload["text"])),
 		"delivery_state":     deliveryState,
 		"suppression_reason": suppressionReason,
-		"reply_decision":     replyDecision,
-		"is_bot_dialogue":    isBotDialogue,
-		"bot_turn":           botTurnCount,
+		"reply_decision":     target.Decision,
+		"is_bot_dialogue":    target.IsBot,
+		"bot_turn":           target.BotTurns,
 		"channel": map[string]any{
-			"conversation_id": target.conversationID,
+			"conversation_id": target.ConversationID,
 			"display_name":    conversationName,
 			"instance_name":   instanceName,
-			"endpoint_kind":   target.endpointKind,
+			"endpoint_kind":   target.EndpointKind,
 		},
 	}
 	item := domain.ConversationItem{
-		ID:     stableStoreID("conversation_channel_route", source.ID, target.subscriptionID),
+		ID:     stableStoreID("conversation_channel_route", source.ID, target.SubscriptionID),
 		TaskID: source.TaskID, RoundID: source.RoundID, TurnID: source.TurnID,
 		AgentID: "aha", StreamAgentID: "main", FromAgentID: "aha", ToAgentID: "main",
 		RouteKind: "channel_route", Category: "update", Kind: "agent_channel_route",

@@ -1465,11 +1465,12 @@ func (s *Service) completeTask(ctx context.Context, taskID string, decision *dom
 	// The store update is guarded by NOT EXISTS(active turn); a scheduler that
 	// wins the race makes it return ErrActiveTurn instead of completing.
 	now := s.now().UTC()
-	if err := s.store.CompleteTaskWithSource(ctx, task.ID, task.Status, timeString(now), decision, source); err != nil {
+	event, projection := s.taskEvent(task.ID, "task", task.ID, "task_completed", nil)
+	if err := s.store.CompleteTaskWithChannel(ctx, task.ID, task.Status, timeString(now), decision, source, projection); err != nil {
 		return err
 	}
 	s.recordTaskLifecycleGoalEvent(ctx, task, "complete", "Task 标记为完成（系统记录）")
-	s.emit(ctx, task.ID, "task", task.ID, "task_completed", nil)
+	s.publishCommittedEvent(ctx, event, projection)
 	// Scratch is temporary by contract. A failure here leaves only disposable
 	// files behind, so it must not turn a committed completion into an error.
 	if cleanupErr := s.CleanupTaskScratch(ctx, task); cleanupErr != nil {
@@ -2442,13 +2443,23 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	}
 	s.updateOrchestrationRouteStatus(context.Background(), turn)
 	if turn.Result != "" && executeErr == nil {
-		finalItem := claudeReplies.latest
-		publish := turn.AgentID == "main"
+		data := map[string]any{
+			"round_id": turn.RoundID, "turn_id": turn.ID, "agent_id": turn.AgentID, "text": turn.Result,
+		}
+		if webOnly {
+			data["web_only"] = true
+		}
 		if reply != nil {
 			// The terminal transaction already fixed chat vs. update.
-			finalItem = s.finalizeLiveTurnReply(turn.ID)
+			event, projection := s.taskEvent(task.ID, "conversation", "", "agent_reply", data)
+			finalItem := s.finalizeLiveTurnReply(turn.ID, projection)
+			if finalItem.Category == "chat" {
+				event.Data["entity_id"] = finalItem.ID
+				s.publishCommittedEvent(context.Background(), event, projection)
+			}
 		} else {
-			publish = publish && !s.mainReplyIsIntermediate(context.Background(), turn)
+			finalItem := claudeReplies.latest
+			publish := turn.AgentID == "main" && !s.mainReplyIsIntermediate(context.Background(), turn)
 			if claudeReplies.index == 0 {
 				// Preserve the existing non-zero exit with output path.
 				message, item := store.TurnReplyRecords(turn, publish, webOnly)
@@ -2459,15 +2470,9 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 					publish = false
 				}
 			}
-		}
-		if publish && finalItem.Category == "chat" {
-			data := map[string]any{
-				"round_id": turn.RoundID, "turn_id": turn.ID, "agent_id": turn.AgentID, "text": turn.Result,
+			if publish && finalItem.Category == "chat" {
+				s.emit(context.Background(), task.ID, "conversation", finalItem.ID, "agent_reply", data)
 			}
-			if webOnly {
-				data["web_only"] = true
-			}
-			s.emit(context.Background(), task.ID, "conversation", finalItem.ID, "agent_reply", data)
 		}
 	}
 	if turn.Status == domain.TurnSucceeded && handoff.ID != "" {
@@ -3811,45 +3816,14 @@ func (s *Service) emitTurn(ctx context.Context, turn domain.Turn, eventType stri
 }
 
 func (s *Service) emit(ctx context.Context, taskID, aggregateType, aggregateID, eventType string, data map[string]any) {
-	if data == nil {
-		data = map[string]any{}
-	}
-	data["entity_type"] = aggregateType
-	data["entity_id"] = aggregateID
-	event := domain.Event{
-		ID: domain.NewID("event"), AggregateType: "task", AggregateID: taskID,
-		Type: eventType, Data: data, OccurredAt: s.now().UTC(),
-	}
-	sequence, err := s.store.AppendEvent(ctx, event)
+	event, projection := s.taskEvent(taskID, aggregateType, aggregateID, eventType, data)
+	seq, err := s.store.AppendEventWithChannel(ctx, event, projection)
 	if err != nil {
+		log.Printf("append task event %s (%s): %v", event.ID, eventType, err)
 		return
 	}
-	event.Sequence = sequence
-	if eventClass, semanticType, semanticPayload, coalesceKey, ok := channelSemanticEvent(taskID, eventType, data); ok {
-		if semanticType == "agent_reply" {
-			if attachments, attachmentErr := s.store.TurnOutputAttachments(ctx, taskID, firstText(data, "turn_id")); attachmentErr == nil && len(attachments) > 0 {
-				semanticPayload["attachments"] = attachments
-			}
-		}
-		if eventClass == "status" {
-			if task, taskErr := s.store.Task(ctx, taskID); taskErr == nil {
-				semanticPayload["task_code"] = task.Code
-				semanticPayload["task_title"] = task.Title
-			}
-		}
-		sourceKey := event.ID
-		conversationItemID := strings.TrimSpace(fmt.Sprint(data["conversation_item_id"]))
-		if conversationItemID != "" && semanticType == "agent_message_update" {
-			sourceKey = "conversation-stream:" + conversationItemID
-		}
-		_ = s.store.AppendChannelSourceAndProject(ctx, domain.ChannelSourceEvent{
-			ID: domain.NewID("channel_source_event"), SourceKey: sourceKey, TaskID: taskID,
-			RoundID: strings.TrimSpace(fmt.Sprint(data["round_id"])), TurnID: strings.TrimSpace(fmt.Sprint(data["turn_id"])),
-			ConversationItemID: conversationItemID, EventClass: eventClass, EventType: semanticType,
-			SemanticPayload: semanticPayload, OccurredAt: event.OccurredAt,
-		}, coalesceKey)
-	}
-	s.hub.Publish(taskID, event)
+	event.Sequence = seq
+	s.publishCommittedEvent(ctx, event, projection)
 }
 
 func channelSemanticEvent(taskID, eventType string, data map[string]any) (string, string, map[string]any, string, bool) {

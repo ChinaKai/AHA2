@@ -191,7 +191,13 @@ func (s *Store) publishAttachment(ctx context.Context, item domain.Attachment, t
 }
 
 func (s *Store) TurnOutputAttachments(ctx context.Context, taskID, turnID string) ([]domain.Attachment, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.id,a.task_id,a.message_id,a.name,a.media_type,a.size_bytes,a.sha256,a.created_at
+	return turnOutputAttachments(ctx, s.db, taskID, turnID)
+}
+
+func turnOutputAttachments(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, taskID, turnID string) ([]domain.Attachment, error) {
+	rows, err := db.QueryContext(ctx, `SELECT a.id,a.task_id,a.message_id,a.name,a.media_type,a.size_bytes,a.sha256,a.created_at
 		FROM attachments a JOIN conversation_items c ON a.message_id=c.id AND a.task_id=c.task_id
 		WHERE a.task_id=? AND c.turn_id=? AND c.agent_id='main' ORDER BY c.sequence,a.created_at,a.id`, taskID, turnID)
 	if err != nil {

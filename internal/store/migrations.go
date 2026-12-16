@@ -4522,6 +4522,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		VALUES(202,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
 		return fmt.Errorf("apply schema v202 pending turn replies: %w", err)
 	}
+	if err := s.migrateChannelProjections(ctx); err != nil {
+		return fmt.Errorf("apply schema v204 pending channel projections: %w", err)
+	}
 	return nil
 }
 

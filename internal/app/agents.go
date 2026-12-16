@@ -134,6 +134,7 @@ func (s *Service) rotateAgentSession(
 }
 
 func (s *Service) ResumePending(ctx context.Context) error {
+	s.resumeChannelProjections(ctx)
 	s.resumeTurnReplies(ctx)
 	roundsToClose, err := s.store.RoundsReadyToClose(ctx)
 	if err != nil {

@@ -531,7 +531,7 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, id string, from, to domain
 }
 
 func (s *Store) UpdateTaskStatusWithSource(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, source TaskStatusSource) error {
-	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, nil, false, source)
+	return s.updateTaskStatus(ctx, id, from, to, updatedAt, completedAt, nil, nil, false, source, nil)
 }
 
 // BeginPreparationRetry records the explicit reopen before invoking the
@@ -553,14 +553,14 @@ func (s *Store) BeginPreparationRetry(ctx context.Context, id string, at time.Ti
 // ReopenTaskWithWorkspace publishes the replacement worktree and reopened
 // status together. The existing binding is preserved when workspace is nil.
 func (s *Store) ReopenTaskWithWorkspace(ctx context.Context, task domain.Task, workspace *domain.Task, updatedAt string, source TaskStatusSource) error {
-	return s.updateTaskStatus(ctx, task.ID, task.Status, domain.TaskWaitingUser, updatedAt, "", nil, workspace, true, source)
+	return s.updateTaskStatus(ctx, task.ID, task.Status, domain.TaskWaitingUser, updatedAt, "", nil, workspace, true, source, nil)
 }
 
 // updateTaskStatus writes the status with a compare-and-set on the current
 // value. guardNoActiveTurn additionally makes the write conditional on there
 // being no queued/active Turn in the same statement, so task completion cannot
 // race a scheduler that just created a Turn.
-func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, workspace *domain.Task, guardNoActiveTurn bool, source TaskStatusSource) error {
+func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain.TaskStatus, updatedAt, completedAt string, decision *domain.TaskReviewDecision, workspace *domain.Task, guardNoActiveTurn bool, source TaskStatusSource, projection *ChannelProjection) error {
 	if err := domain.ValidateTaskTransition(from, to); err != nil {
 		return err
 	}
@@ -596,8 +596,9 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	change := TaskStatusChange{TaskID: id, From: from, To: to, Source: source, At: time.Now().UTC()}
 	var result sql.Result
 	var err error
-	if listener != nil && change.mayNotifyPet() {
-		result, err = s.writeWatchedStatus(ctx, &change, query, args...)
+	watched := listener != nil && change.mayNotifyPet()
+	if watched || projection != nil {
+		result, err = s.writeTaskStatus(ctx, &change, watched, projection, query, args...)
 	} else {
 		result, err = s.db.ExecContext(ctx, query, args...)
 	}

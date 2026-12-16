@@ -6,15 +6,16 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-func (s *Service) finalizeLiveTurnReply(turnID string) domain.ConversationItem {
+func (s *Service) finalizeLiveTurnReply(turnID string, projection *store.ChannelProjection) domain.ConversationItem {
 	ctx, cancel := terminalWriteContext()
 	defer cancel()
-	item, err := s.store.FinalizePendingTurnReply(ctx, turnID)
+	item, err := s.store.FinalizeLiveTurnReply(ctx, turnID, projection)
 	if err != nil {
 		log.Printf("finish turn reply %s: %v", turnID, err)
-		s.retryTurnReplies([]string{turnID}, 0)
+		s.retryPendingWrites([]string{turnID}, 0, "turn reply", s.restoreTurnReply)
 		return domain.ConversationItem{}
 	}
 	return item
@@ -39,33 +40,38 @@ func (s *Service) resumeTurnReplies(ctx context.Context) {
 			pending = append(pending, id)
 		}
 	}
-	s.restoreTurnReplies(ctx, pending, 0)
+	s.restorePendingWrites(ctx, pending, 0, "turn reply", s.restoreTurnReply)
 }
 
-func (s *Service) restoreTurnReplies(ctx context.Context, ids []string, attempt int) {
+func (s *Service) restoreTurnReply(ctx context.Context, id string) error {
+	_, err := s.store.FinalizePendingTurnReply(ctx, id)
+	return err
+}
+
+func (s *Service) restorePendingWrites(ctx context.Context, ids []string, attempt int, kind string, restore func(context.Context, string) error) {
 	var failed []string
 	for i, id := range ids {
 		if ctx.Err() != nil {
 			failed = append(failed, ids[i:]...)
 			break
 		}
-		if _, err := s.store.FinalizePendingTurnReply(ctx, id); err != nil {
-			log.Printf("restore turn reply %s (attempt %d): %v", id, attempt+1, err)
+		if err := restore(ctx, id); err != nil {
+			log.Printf("restore %s %s (attempt %d): %v", kind, id, attempt+1, err)
 			failed = append(failed, id)
 		}
 	}
-	s.retryTurnReplies(failed, attempt)
+	s.retryPendingWrites(failed, attempt, kind, restore)
 }
 
 // Each pass has one shared timeout. Exhaustion leaves the durable markers
 // for the next ResumePending; shutdown never waits for a backoff timer.
-func (s *Service) retryTurnReplies(ids []string, attempt int) {
+func (s *Service) retryPendingWrites(ids []string, attempt int, kind string, restore func(context.Context, string) error) {
 	if len(ids) == 0 {
 		return
 	}
 	delays := [...]time.Duration{250 * time.Millisecond, time.Second, 4 * time.Second}
 	if attempt >= len(delays) {
-		log.Printf("turn reply retries exhausted: %d pending, first %s; retry on next resume", len(ids), ids[0])
+		log.Printf("%s retries exhausted: %d pending, first %s; retry on next resume", kind, len(ids), ids[0])
 		return
 	}
 	time.AfterFunc(delays[attempt], func() {
@@ -79,6 +85,6 @@ func (s *Service) retryTurnReplies(ids []string, attempt int) {
 		defer s.runWG.Done()
 		ctx, cancel := terminalWriteContext()
 		defer cancel()
-		s.restoreTurnReplies(ctx, ids, attempt+1)
+		s.restorePendingWrites(ctx, ids, attempt+1, kind, restore)
 	})
 }
