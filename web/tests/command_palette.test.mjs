@@ -400,15 +400,19 @@ function createFakeDOM() {
   const doc = {
     activeElement: null,
     listeners: new Map(),
+    addedListeners: [],
+    removedListeners: [],
     body: null,
     createElement(tag) { return new FakeElement(tag, doc); },
     querySelectorAll(selector) { return doc.body.querySelectorAll(selector); },
     querySelector(selector) { return doc.body.querySelector(selector); },
     addEventListener(type, fn) {
+      doc.addedListeners.push({type, fn});
       if (!doc.listeners.has(type)) doc.listeners.set(type, []);
       doc.listeners.get(type).push(fn);
     },
     removeEventListener(type, fn) {
+      doc.removedListeners.push({type, fn});
       const list = doc.listeners.get(type);
       if (!list) return;
       doc.listeners.set(type, list.filter(item => item !== fn));
@@ -558,15 +562,27 @@ test("controller owns single mount, idempotent attach, search/IME, execute-once,
   assert.equal(controller.isOpen(), true, "Enter within 50ms guard swallowed");
   assert.deepEqual(selected, []);
 
-  // After 50ms guard expires, rapid double Enter executes task-352 EXACTLY ONCE and drops composer focus first!
+  // After 50ms guard expires, same-session Enter + duplicate Enter + mouse click execute task-352 EXACTLY ONCE!
   clockMs = 2060;
+  const option0 = doc.querySelector("[data-command-index]");
   input.dispatchEvent(new FakeEvent("keydown", {key: "Enter"}));
   input.dispatchEvent(new FakeEvent("keydown", {key: "Enter"}));
+  option0.dispatchEvent(new FakeEvent("click", {bubbles: true}));
   assert.equal(controller.isOpen(), false);
   assert.equal(doc.activeElement, trigger, "composer focus dropped to trigger before async task resolves");
-  assert.deepEqual(selected, ["select:task:task-352"], "execute-once prevents double navigation");
+  assert.deepEqual(selected, ["select:task:task-352"], "same-session keyboard + mouse dedupe prevents double navigation");
   releaseNav();
   await flushMicrotasks();
+
+  // Stale click after close() (Escape) must not execute anything.
+  selected.length = 0;
+  controller.open();
+  const staleOption = doc.querySelector("[data-command-index]");
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Escape"}));
+  assert.equal(controller.isOpen(), false);
+  staleOption.dispatchEvent(new FakeEvent("click", {bubbles: true}));
+  await flushMicrotasks();
+  assert.deepEqual(selected, [], "stale click on closed palette must not execute");
 
   // Live rebuildIfOpen refreshes open results; closed rebuildIfOpen is a no-op.
   controller.open();
@@ -624,13 +640,106 @@ test("controller owns single mount, idempotent attach, search/IME, execute-once,
   assert.equal(controller.isOpen(), false);
 });
 
-test("negative counterexamples: missing attach fails to open and unguarded duplicate shortcut breaks toggle", () => {
+test("slow A -> reopen Ctrl+K -> select B runs B once immediately; stale A never steals focus or overwrites errors", async () => {
+  const {doc, FakeEvent} = createFakeDOM();
+  const fakeTimers = createFakeTimers();
+  const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve));
+  const trigger = doc.createElement("button");
+  trigger.setAttribute("data-command-palette-open", "");
+  doc.body.appendChild(trigger);
+
+  const selected = [];
+  const errors = [];
+  const pending = new Map();
+  let customBFocus = 0;
+  const items = [
+    palette.createCommandItem("task", "task-a", "慢任务 A", "task-a", ["task-a"]),
+    palette.createCommandItem("task", "task-b", "新任务 B", "task-b", ["task-b"]),
+    palette.createCommandItem("action", "fast-c", "快速动作 C", "fast-c", ["fast-c"], "fast-c", () => { selected.push("run:fast-c"); }, () => { customBFocus++; return true; }),
+  ];
+
+  const controller = palette.createCommandPaletteController({
+    canOpen: () => true,
+    items: () => items,
+    select: item => {
+      selected.push(item.target);
+      return new Promise((resolve, reject) => {
+        pending.set(item.target, {resolve, reject});
+      });
+    },
+    storage: () => null,
+    onError: error => errors.push(error instanceof Error ? error.message : String(error)),
+    doc,
+    timers: fakeTimers.timers,
+  });
+  controller.attach();
+
+  // 1. Open and select slow A (stays pending).
+  doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+  const input = doc.querySelector("#command-palette-input");
+  input.value = "task-a";
+  input.dispatchEvent(new FakeEvent("input"));
+  fakeTimers.flushLast();
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Enter"}));
+  assert.equal(controller.isOpen(), false);
+  assert.deepEqual(selected, ["task-a"]);
+
+  // 2. While A is still pending, Ctrl+K reopens palette and input takes focus.
+  doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+  assert.equal(controller.isOpen(), true);
+  assert.equal(doc.activeElement, input);
+
+  // 3. Slow A fails WHILE the reopened palette is open -> must NOT steal focus from input or surface stale error.
+  pending.get("task-a").reject(new Error("late A failed"));
+  await flushMicrotasks();
+  assert.equal(controller.isOpen(), true, "reopened palette stays open when stale A rejects");
+  assert.equal(doc.activeElement, input, "stale A finally must not steal focus from reopened palette input");
+  assert.deepEqual(errors, [], "stale A rejection must not overwrite new session");
+
+  // 4. Select B in the reopened session -> executes immediately once and closes palette.
+  input.value = "task-b";
+  input.dispatchEvent(new FakeEvent("input"));
+  fakeTimers.flushLast();
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Enter"}));
+  assert.equal(controller.isOpen(), false, "selecting B must close palette immediately even after slow A");
+  assert.deepEqual(selected, ["task-a", "task-b"]);
+
+  // 5. While B is still pending, reopen again and select fast-c (with custom focusAfter); B resolves late.
+  doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+  input.value = "fast-c";
+  input.dispatchEvent(new FakeEvent("input"));
+  fakeTimers.flushLast();
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Enter"}));
+  await flushMicrotasks();
+  assert.equal(controller.isOpen(), false);
+  assert.deepEqual(selected, ["task-a", "task-b", "run:fast-c"]);
+  assert.equal(customBFocus, 1);
+
+  // Late B resolve must not call focusTrigger() over fast-c's focus.
+  const triggerFocusBefore = trigger.focusCount;
+  pending.get("task-b").resolve();
+  await flushMicrotasks();
+  assert.equal(trigger.focusCount, triggerFocusBefore, "late B finally must not steal focus after fast-c");
+
+  // 6. Normal failure in the active session (no reopen) still calls onError and restores trigger focus.
+  doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
+  input.value = "task-a";
+  input.dispatchEvent(new FakeEvent("input"));
+  fakeTimers.flushLast();
+  input.dispatchEvent(new FakeEvent("keydown", {key: "Enter"}));
+  pending.get("task-a").reject(new Error("active A failed"));
+  await flushMicrotasks();
+  assert.deepEqual(errors, ["active A failed"]);
+  controller.destroy();
+});
+
+test("real attach() wiring checks: missing attach ignores triggers/shortcut, repeat attach is idempotent, duplicate controllers double-mount", () => {
   const {doc, FakeEvent} = createFakeDOM();
   const trigger = doc.createElement("button");
   trigger.setAttribute("data-command-palette-open", "");
   doc.body.appendChild(trigger);
 
-  // Counterexample 1: missing attach() wiring -> neither Ctrl+K nor trigger click opens the palette.
+  // Check 1: missing attach() wiring -> neither Ctrl+K nor trigger click opens or mounts the palette.
   const unwired = palette.createCommandPaletteController({
     canOpen: () => true,
     items: sampleItems,
@@ -642,19 +751,31 @@ test("negative counterexamples: missing attach fails to open and unguarded dupli
   trigger.dispatchEvent(new FakeEvent("click", {bubbles: true}));
   assert.equal(unwired.isOpen(), false, "without attach(), shortcut and trigger click must not open");
   assert.equal(doc.querySelectorAll("#command-palette").length, 0);
+  assert.equal(doc.addedListeners.length, 0);
 
-  // Counterexample 2: unguarded duplicate shortcut binding causes one Ctrl+K to open then immediately close.
-  const toggleHandler = event => {
-    if (palette.isPaletteShortcut(event)) {
-      if (unwired.isOpen()) unwired.close();
-      else unwired.open();
-    }
-  };
-  doc.addEventListener("keydown", toggleHandler);
-  doc.addEventListener("keydown", toggleHandler);
+  // Check 2: real attach() called repeatedly registers exactly 1 keydown + 1 click listener and toggles cleanly.
+  const detach1 = unwired.attach();
+  const detach2 = unwired.attach();
+  assert.equal(detach1, detach2);
+  assert.deepEqual(doc.addedListeners.map(entry => entry.type), ["keydown", "click"]);
   doc.dispatchEvent(new FakeEvent("keydown", {key: "k", ctrlKey: true}));
-  assert.equal(unwired.isOpen(), false, "duplicate shortcut listeners cancel out a single Ctrl+K");
+  assert.equal(unwired.isOpen(), true, "single Ctrl+K opens once");
+  detach1();
+  assert.deepEqual(doc.removedListeners.map(entry => entry.type), ["keydown", "click"]);
   unwired.destroy();
+
+  // Check 3: accidental duplicate controller wiring on the same document (two real attach() calls)
+  // registers 4 listeners and mounts 2 #command-palette dialogs on a single trigger click.
+  doc.addedListeners.length = 0;
+  const first = palette.createCommandPaletteController({canOpen: () => true, items: sampleItems, select() {}, storage: () => null, doc});
+  const second = palette.createCommandPaletteController({canOpen: () => true, items: sampleItems, select() {}, storage: () => null, doc});
+  first.attach();
+  second.attach();
+  assert.equal(doc.addedListeners.length, 4, "two separate attach() calls double-register listeners");
+  trigger.dispatchEvent(new FakeEvent("click", {bubbles: true}));
+  assert.equal(doc.querySelectorAll("#command-palette").length, 2, "duplicate controller attach() violates single-dialog invariant");
+  first.destroy();
+  second.destroy();
 });
 
 test("resolveRecentCommandItems filters deleted tasks and respects storage faults", () => {

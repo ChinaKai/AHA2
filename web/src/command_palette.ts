@@ -386,7 +386,7 @@ export function createCommandPaletteController({
   let composing = false;
   let compositionEndedAt = 0;
   let openedFrom: HTMLElement | null = null;
-  let executing = false;
+  let runID = 0;
   let detach: (() => void) | null = null;
   const debouncer = createDebouncer(COMMAND_PALETTE_DEBOUNCE_MS, query => applyQuery(query), timers);
 
@@ -469,9 +469,9 @@ export function createCommandPaletteController({
     else focusTrigger();
   };
 
-  const execute = async (item: CommandItem): Promise<void> => {
-    if (executing) return;
-    executing = true;
+  const execute = async (item: CommandItem | undefined): Promise<void> => {
+    if (!item || !root?.open) return;
+    const id = ++runID;
     try {
       await runPaletteSelection({
         closePalette: close,
@@ -482,19 +482,18 @@ export function createCommandPaletteController({
         },
       });
     } catch (error) {
-      onError?.(error);
+      if (id === runID) onError?.(error);
     } finally {
-      executing = false;
-      if (!item.focusAfter?.() && !afterFocus?.(item)) focusTrigger();
+      if (id === runID && !item.focusAfter?.() && !afterFocus?.(item)) focusTrigger();
     }
   };
 
   const ensureMounted = (): HTMLDialogElement | null => {
+    if (!doc.body) return null;
     if (root) {
-      if (!root.isConnected && doc.body) doc.body.appendChild(root);
+      if (!root.isConnected) doc.body.appendChild(root);
       return root;
     }
-    if (!doc.body) return null;
     const dialog = doc.createElement("dialog");
     const aria = tr("palette.ariaLabel");
     const placeholder = tr("palette.placeholder");
@@ -528,8 +527,7 @@ export function createCommandPaletteController({
           updateActive();
         } else if (result.action === "select") {
           debouncer.flush();
-          const item = visible[activeIndex];
-          if (item) void execute(item);
+          void execute(visible[activeIndex]);
         }
       });
     }
@@ -540,8 +538,7 @@ export function createCommandPaletteController({
         return;
       }
       const rawIndex = target?.closest?.<HTMLElement>("[data-command-index]")?.dataset.commandIndex;
-      const item = rawIndex ? visible[+rawIndex] : undefined;
-      if (item) void execute(item);
+      if (rawIndex) void execute(visible[+rawIndex]);
     });
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
@@ -554,6 +551,7 @@ export function createCommandPaletteController({
     if (!canOpen()) return;
     const dialog = ensureMounted();
     if (!dialog || !input) return;
+    runID++;
     const wasOpen = dialog.open;
     if (!wasOpen) {
       const active = doc.activeElement as HTMLElement | null;
@@ -596,6 +594,7 @@ export function createCommandPaletteController({
   };
 
   const destroy = (): void => {
+    runID++;
     detach?.();
     close(false);
     root?.remove?.();
