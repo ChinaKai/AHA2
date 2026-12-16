@@ -162,6 +162,10 @@ func TestClaudeResultHistoryAndInbox(t *testing.T) {
 			}
 			close(f.lines)
 			waitForRoundSettled(t, db, turn.RoundID)
+			if ids, err := db.PendingTurnReplyIDs(ctx); err != nil || len(ids) != 0 {
+				t.Fatalf("Claude steps entered single-reply recovery: %v %v", ids, err)
+			}
+			service.resumeTurnReplies(ctx)
 			turns, err := db.ListTurns(ctx, task.ID)
 			if err != nil || len(turns) == 0 {
 				t.Fatal("missing turns", err)

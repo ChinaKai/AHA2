@@ -2431,42 +2431,42 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			turn.Error = fmt.Sprintf("backend exited with code %d without a reply", result.ExitCode)
 		}
 	}
-	if err := s.store.FinishTurn(context.Background(), turn, previous, backendSession, errors.Is(reusableSessionErr, sql.ErrNoRows)); err != nil {
+	var reply *store.TurnReplyIntent
+	if turn.Status == domain.TurnSucceeded && executeErr == nil && claudeReplies.index == 0 {
+		reply = &store.TurnReplyIntent{WebOnly: webOnly}
+	}
+	if err := s.store.FinishTurnWithReply(context.Background(), turn, previous, backendSession, errors.Is(reusableSessionErr, sql.ErrNoRows), reply); err != nil {
 		log.Printf("finish turn %s: %v", turn.ID, err)
 		return
 	}
 	s.updateOrchestrationRouteStatus(context.Background(), turn)
 	if turn.Result != "" && executeErr == nil {
-		publish := turn.AgentID == "main" && !s.mainReplyIsIntermediate(context.Background(), turn)
 		finalItem := claudeReplies.latest
-		if claudeReplies.index == 0 {
-			message := domain.Message{
-				ID: domain.NewID("message"), TaskID: task.ID, TurnID: turn.ID, Role: "assistant",
-				Sender: turn.AgentID, Content: turn.Result, CreatedAt: now,
-			}
-			category, kind := "chat", "agent_message"
-			if !publish {
-				category, kind = "update", "agent_result"
-			}
-			payload := map[string]any{"attempt": turn.Attempt, "generation": turn.Generation}
-			if webOnly {
-				payload["web_only"] = true
-			}
-			var finalizeErr error
-			finalItem, finalizeErr = s.store.FinalizeTurnReply(context.Background(), message, domain.ConversationItem{
-				ID: domain.NewID("conversation"), TaskID: task.ID, RoundID: turn.RoundID, TurnID: turn.ID,
-				AgentID: turn.AgentID, Category: category, Kind: kind, Summary: turn.Result,
-				Payload: payload, CreatedAt: now,
-			})
-			if finalizeErr != nil {
-				log.Printf("finish turn reply %s: %v", turn.ID, finalizeErr)
-				publish = false
+		publish := turn.AgentID == "main"
+		if reply != nil {
+			// The terminal transaction already fixed chat vs. update.
+			finalItem = s.finalizeLiveTurnReply(turn.ID)
+		} else {
+			publish = publish && !s.mainReplyIsIntermediate(context.Background(), turn)
+			if claudeReplies.index == 0 {
+				// Preserve the existing non-zero exit with output path.
+				message, item := store.TurnReplyRecords(turn, publish, webOnly)
+				var err error
+				finalItem, err = s.store.FinalizeTurnReply(context.Background(), message, item)
+				if err != nil {
+					log.Printf("finish turn reply %s: %v", turn.ID, err)
+					publish = false
+				}
 			}
 		}
 		if publish && finalItem.Category == "chat" {
-			s.emit(context.Background(), task.ID, "conversation", finalItem.ID, "agent_reply", map[string]any{
+			data := map[string]any{
 				"round_id": turn.RoundID, "turn_id": turn.ID, "agent_id": turn.AgentID, "text": turn.Result,
-			})
+			}
+			if webOnly {
+				data["web_only"] = true
+			}
+			s.emit(context.Background(), task.ID, "conversation", finalItem.ID, "agent_reply", data)
 		}
 	}
 	if turn.Status == domain.TurnSucceeded && handoff.ID != "" {
@@ -2755,22 +2755,8 @@ func (s *Service) mainReplyIsIntermediate(ctx context.Context, turn domain.Turn)
 }
 
 func (s *Service) mainHasConcurrentAgents(ctx context.Context, turn domain.Turn) bool {
-	turns, err := s.store.TurnsForRound(ctx, turn.RoundID)
-	if err != nil {
-		return false
-	}
-	for agentID, other := range latestTurnsByAgent(turns) {
-		if agentID == "main" || other.ID == turn.ID {
-			continue
-		}
-		if !other.Status.Terminal() {
-			return true
-		}
-		if !turn.StartedAt.IsZero() && !other.FinishedAt.IsZero() && other.FinishedAt.After(turn.StartedAt) {
-			return true
-		}
-	}
-	return false
+	concurrent, _ := s.store.MainHasConcurrentAgents(ctx, turn)
+	return concurrent
 }
 
 func (s *Service) transitionTurn(ctx context.Context, turn *domain.Turn, status domain.TurnStatus, eventType string) error {
@@ -3878,6 +3864,9 @@ func channelSemanticEvent(taskID, eventType string, data map[string]any) (string
 	eventClass, semanticType := "", eventType
 	switch eventType {
 	case "agent_reply":
+		if data["web_only"] == true {
+			return "", "", nil, "", false
+		}
 		eventClass, semanticType, payload["text"] = "message", "agent_reply", firstText(data, "text")
 	case "agent_message":
 		if intermediate, _ := data["intermediate"].(bool); !intermediate {

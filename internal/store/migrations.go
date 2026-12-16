@@ -4512,6 +4512,16 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateFailedPreparation(ctx); err != nil {
 		return fmt.Errorf("apply schema v201 failed first preparation: %w", err)
 	}
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS pending_turn_replies (
+			turn_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+			category TEXT NOT NULL CHECK(category IN ('chat','update')),
+			web_only INTEGER NOT NULL CHECK(web_only IN (0,1))
+		);
+		INSERT OR IGNORE INTO schema_migrations(version,applied_at)
+		VALUES(202,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
+		return fmt.Errorf("apply schema v202 pending turn replies: %w", err)
+	}
 	return nil
 }
 

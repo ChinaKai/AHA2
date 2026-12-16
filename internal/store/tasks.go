@@ -1172,7 +1172,7 @@ func (s *Store) PreviousTurnForSession(ctx context.Context, turn domain.Turn) (d
 
 func (s *Store) UpdateTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus) error {
 	if item.Status.Terminal() {
-		return s.finishTurn(ctx, item, from, nil, false)
+		return s.finishTurn(ctx, item, from, nil, false, nil)
 	}
 	return writeTurn(ctx, s.db, item, from)
 }
@@ -1188,13 +1188,19 @@ func (s *Store) UpdateTurnRuntimeSnapshot(ctx context.Context, id, snapshotID st
 // FinishTurn commits the provider session snapshot and the terminal turn
 // together. A losing terminal transition cannot publish a new baseline.
 func (s *Store) FinishTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus, session domain.BackendSession, supersede bool) error {
+	return s.FinishTurnWithReply(ctx, item, from, session, supersede, nil)
+}
+
+// FinishTurnWithReply records the obligation to write a single reply in the
+// terminal transaction. Pass nil for a Turn with no reply or its own writer.
+func (s *Store) FinishTurnWithReply(ctx context.Context, item domain.Turn, from domain.TurnStatus, session domain.BackendSession, supersede bool, reply *TurnReplyIntent) error {
 	if !item.Status.Terminal() {
 		return fmt.Errorf("finish turn requires a terminal status")
 	}
 	if from.Terminal() {
 		return fmt.Errorf("turn is already terminal")
 	}
-	return s.finishTurn(ctx, item, from, &session, supersede)
+	return s.finishTurn(ctx, item, from, &session, supersede, reply)
 }
 
 const runtimeAccountIdentityChangedSQL = `(frozen.account_mode<>configured.account_mode
@@ -1203,7 +1209,7 @@ const runtimeAccountIdentityChangedSQL = `(frozen.account_mode<>configured.accou
  OR frozen.claude_account_id<>configured.claude_account_id
 	OR (frozen.account_mode<>'' AND frozen.backend<>configured.backend))`
 
-func (s *Store) finishTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus, session *domain.BackendSession, supersede bool) error {
+func (s *Store) finishTurn(ctx context.Context, item domain.Turn, from domain.TurnStatus, session *domain.BackendSession, supersede bool, reply *TurnReplyIntent) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1253,6 +1259,14 @@ func (s *Store) finishTurn(ctx context.Context, item domain.Turn, from domain.Tu
 	}
 	if err := writeTurn(ctx, tx, item, from); err != nil {
 		return err
+	}
+	if reply != nil {
+		if item.Status != domain.TurnSucceeded || item.Result == "" || item.TaskID != taskID || item.AgentID != agentID {
+			return fmt.Errorf("invalid pending Turn reply")
+		}
+		if err := queueTurnReply(ctx, tx, item, *reply); err != nil {
+			return fmt.Errorf("queue turn reply: %w", err)
+		}
 	}
 	var previous map[string]any
 	if from.Terminal() {
