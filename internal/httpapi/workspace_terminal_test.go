@@ -294,7 +294,12 @@ func TestWorkspaceTerminalOwnerLANWebSocketLifecycle(t *testing.T) {
 	handler := api.Handler()
 	const externalHost = "proxy.example"
 	const externalOrigin = "https://" + externalHost
+	var socketHandlers sync.WaitGroup
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/ws") {
+			socketHandlers.Add(1)
+			defer socketHandlers.Done()
+		}
 		if r.Header.Get("X-Test-LAN") == "yes" {
 			r.RemoteAddr = "192.0.2.10:12345"
 		}
@@ -480,7 +485,7 @@ func TestWorkspaceTerminalOwnerLANWebSocketLifecycle(t *testing.T) {
 			directSocketURL := socketURL
 			socketURL = "ws" + strings.TrimPrefix(server.URL, "http") + proxiedItem + "/ws"
 			defer func() { socketURL = directSocketURL }()
-			dial(externalOrigin, proxy, "", 101)
+			defer dial(externalOrigin, proxy, "", 101).CloseNow()
 			check(http.MethodDelete, proxiedItem, "", proxy, fixture.client, 200, `"ok":true`)
 		})
 	}
@@ -502,7 +507,7 @@ func TestWorkspaceTerminalOwnerLANWebSocketLifecycle(t *testing.T) {
 			crossSite := proxy.Clone()
 			crossSite.Set("Sec-Fetch-Site", "cross-site")
 			dial(externalOrigin, crossSite, "", 403)
-			dial(externalOrigin, proxy, "", 101)
+			defer dial(externalOrigin, proxy, "", 101).CloseNow()
 			check(http.MethodDelete, proxiedItem, "", noCSRF, fixture.client, 403, "csrf_rejected")
 			check(http.MethodDelete, proxiedItem, "", proxy, fixture.client, 200, `"ok":true`)
 		})
@@ -519,6 +524,9 @@ func TestWorkspaceTerminalOwnerLANWebSocketLifecycle(t *testing.T) {
 	dial(strings.Replace(server.URL, "http:", "https:", 1), nil, "", 403)
 	dial(server.URL, bearer, "", 403)
 	dial(server.URL, nil, "?workspace="+url.QueryEscape(remote.ID), 404)
+	// DELETE ends the PTY, but a socket waiting for its close handshake can
+	// still run its access watcher. Only the LAN socket should be observed.
+	socketHandlers.Wait()
 	conn := dial(server.URL, lan, "", 101)
 	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()
