@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -275,4 +276,152 @@ func waitForTaskTurnsTerminal(t *testing.T, service *Service, taskID string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("turns of %s did not finish", taskID)
+}
+
+// Review task-1183: the rule "agy never runs in a group's business read-only
+// Workspace" holds whichever side changes second. SetGroupAccess refuses the
+// Workspace under an agy model; the channel settings save refuses an agy
+// model 0 while a group has a business Workspace selected, and accepts it
+// again once no group does.
+func TestChannelSettingsRefuseAgyPrimaryForGroupBusinessWorkspace(t *testing.T) {
+	service, instance, claims := mediaTestService(t)
+	ctx := context.Background()
+	workspace := businessWorkspace(t, service, "agyblock")
+	const chat = "oc_agy_block"
+	syncTestFeishuGroups(t, service, claims, chat)
+	if _, err := service.SetGroupAccess(ctx, instance.OwnerID, instance.ID, chat, workspace.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	host, err := service.store.Workspace(ctx, instance.ExecutionWorkspaceID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host.Capabilities == nil {
+		host.Capabilities = map[string]any{}
+	}
+	host.Capabilities["agy"] = map[string]any{"status": "ready", "model_ids": []string{"channel-agy-model"}}
+	if err := service.store.UpdateWorkspaceDetection(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	agyPrimary := map[string]any{"runtime_default": map[string]any{"model_source": domain.ModelSourceAgyNative, "wire_model": "channel-agy-model"}}
+	current, err := service.store.ChannelInstance(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var incompatible GroupRuntimeIncompatibleError
+	if _, err := service.UpdateInstance(ctx, instance.OwnerID, instance.ID, "", agyPrimary, current.Revision); !errors.As(err, &incompatible) {
+		t.Fatalf("agy primary with a group business workspace: err=%v", err)
+	}
+	stored, err := service.store.ChannelInstance(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Revision != current.Revision || channelPrimaryIdentity(stored.Config) == channelPrimaryIdentity(agyPrimary) {
+		t.Fatalf("refused save was written: revision %d→%d", current.Revision, stored.Revision)
+	}
+
+	// Control: with the group back on "none" the same save is accepted.
+	if _, err := service.SetGroupAccess(ctx, instance.OwnerID, instance.ID, chat, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.UpdateInstance(ctx, instance.OwnerID, instance.ID, "", agyPrimary, stored.Revision); err != nil {
+		t.Fatalf("agy primary without a group business workspace: %v", err)
+	}
+}
+
+// activeHostTurn opens a running Round on a group host Task, as if the group
+// had just sent a message.
+func activeHostTurn(t *testing.T, service *Service, taskID string) domain.Turn {
+	t.Helper()
+	ctx := context.Background()
+	task, err := service.store.Task(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	message := domain.Message{ID: domain.NewID("message"), TaskID: taskID, Role: "user", Sender: "channel", Content: "hi", CreatedAt: now}
+	round := domain.TaskRound{ID: domain.NewID("round"), TaskID: taskID, InputMessageID: message.ID, Status: domain.RoundRunning, CreatedAt: now, StartedAt: now}
+	turn := domain.Turn{
+		ID: domain.NewID("turn"), TaskID: taskID, RoundID: round.ID, AgentID: "main", InputMessageID: message.ID,
+		Status: domain.TurnRunning, RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, Attempt: 1, Required: true,
+		QueuedAt: now, PreparedAt: now, StartedAt: now,
+	}
+	if _, _, err := service.store.CreateMessageRoundAndTurn(ctx, message, round, turn); err != nil {
+		t.Fatal(err)
+	}
+	return turn
+}
+
+func finishHostTurn(t *testing.T, service *Service, turn domain.Turn) {
+	t.Helper()
+	ctx := context.Background()
+	turn.Status, turn.FinishedAt = domain.TurnSucceeded, time.Now().UTC()
+	if err := service.store.UpdateTurn(ctx, turn, domain.TurnRunning); err != nil {
+		t.Fatal(err)
+	}
+	round, err := service.store.Round(ctx, turn.RoundID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round.Status, round.FinishedAt = domain.RoundCompleted, time.Now().UTC()
+	if err := service.store.UpdateRound(ctx, round, domain.RoundRunning); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Review task-1183: deleting the business Project a group reads releases the
+// group, exactly like deleting the Workspace alone. Two groups selected its
+// Workspace: one already talked and its host Task moved in, one only saved the
+// setting. A running group Turn blocks the delete with nothing changed; once
+// it finished the Project goes, the host Task survives in the channel
+// Workspace and no access row points at the deleted Workspace.
+func TestDeletingBusinessProjectReleasesGroupWorkspace(t *testing.T) {
+	service, instance, claims := mediaTestService(t)
+	ctx := context.Background()
+	workspace := businessWorkspace(t, service, "gone")
+	const chatted, saved = "oc_project_chatted", "oc_project_saved"
+	syncTestFeishuGroups(t, service, claims, chatted, saved)
+	for _, chat := range []string{chatted, saved} {
+		if _, err := service.SetGroupAccess(ctx, instance.OwnerID, instance.ID, chat, workspace.ID, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conversation := startFeishuMentionHost(t, service, instance, claims, chatted, time.Now().UTC())
+	assertReadOnlyGroupHost(t, service, instance, conversation.HostTaskID, workspace.ID)
+	waitForTaskTurnsTerminal(t, service, conversation.HostTaskID)
+
+	running := activeHostTurn(t, service, conversation.HostTaskID)
+	if err := service.store.DeleteProjectWithSyncTombstone(ctx, workspace.ProjectID); !errors.Is(err, store.ErrProjectHasActiveTurn) {
+		t.Fatalf("delete under a running group Turn: err=%v", err)
+	}
+	if _, err := service.store.Workspace(ctx, workspace.ID); err != nil {
+		t.Fatalf("refused delete removed the Workspace: %v", err)
+	}
+	assertReadOnlyGroupHost(t, service, instance, conversation.HostTaskID, workspace.ID)
+	for _, chat := range []string{chatted, saved} {
+		if access, err := service.store.ChannelGroupAccess(ctx, instance.ID, chat); err != nil || access.WorkspaceID != workspace.ID || !access.KnowledgeEnabled {
+			t.Fatalf("refused delete changed %s access: %+v %v", chat, access, err)
+		}
+	}
+
+	finishHostTurn(t, service, running)
+	if err := service.store.DeleteProjectWithSyncTombstone(ctx, workspace.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.store.Project(ctx, workspace.ProjectID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("project survived: %v", err)
+	}
+	assertReadOnlyGroupHost(t, service, instance, conversation.HostTaskID, instance.ExecutionWorkspaceID())
+	if turn, err := service.store.Turn(ctx, running.ID); err != nil || turn.Status != domain.TurnSucceeded {
+		t.Fatalf("group history lost: %+v %v", turn, err)
+	}
+	rows, err := service.store.ChannelGroupAccessByChat(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, chat := range []string{chatted, saved} {
+		if access, ok := rows[chat]; !ok || access.WorkspaceID != "" || access.KnowledgeEnabled {
+			t.Fatalf("%s access after the project delete: %+v (present=%v)", chat, access, ok)
+		}
+	}
 }

@@ -208,11 +208,13 @@ func (s *Store) DeleteProjectWithSyncTombstone(ctx context.Context, id string) e
 		return err
 	}
 	// Checked inside the transaction so a Turn cannot start between the check
-	// and the deletes.
+	// and the deletes. A Task of another Project running in one of this
+	// Project's Workspaces (a channel group host reading it) counts too.
 	var activeTurn bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM turns JOIN tasks ON tasks.id=turns.task_id
-		WHERE tasks.project_id=? AND turns.status IN ('queued','preparing','starting','running','waiting'))`, id).Scan(&activeTurn); err != nil {
+		WHERE (tasks.project_id=?1 OR tasks.workspace_id IN (SELECT id FROM workspaces WHERE project_id=?1))
+		  AND turns.status IN ('queued','preparing','starting','running','waiting'))`, id).Scan(&activeTurn); err != nil {
 		return err
 	}
 	if activeTurn {
@@ -282,6 +284,12 @@ func (s *Store) DeleteProjectWithSyncTombstone(ctx context.Context, id string) e
 	}
 	workspaceRows.Close()
 	for _, workspace := range workspaces {
+		// Channel group host Tasks reading this Workspace move back to their
+		// channel Workspace and every group that selected it resets, exactly
+		// as when the Workspace alone is deleted.
+		if err := releaseChannelGroupWorkspaceTx(ctx, tx, workspace.id, now); err != nil {
+			return err
+		}
 		if !workspace.readOnly {
 			if err := enqueueOwnedGraphDeleteTx(ctx, tx, "workspace", workspace.id, workspace.ownerDeviceID, now); err != nil {
 				return err

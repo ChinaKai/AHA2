@@ -389,15 +389,31 @@ func (s *Service) modelLabel(ctx context.Context, modelID string) string {
 // cooling down and has not already failed in this Round. Each model is
 // therefore tried at most once per Round, even when its cooldown expires while
 // the Round is still running. Entries that no longer resolve are skipped.
+//
+// A channel group host whose next Turn runs in a business read-only Workspace
+// also skips every agy entry: agy cannot run read-only there, so switching to
+// it would fail the retry and pin the Task on agy for every later message.
 func (s *Service) nextFailoverCandidate(ctx context.Context, task domain.Task, turn domain.Turn, current domain.RuntimeConfigSnapshot, cooling map[string]domain.ModelCooldown) (runtimeCandidate, bool) {
 	plan := s.failoverPlanFor(ctx, task)
 	currentIdentity := s.snapshotFallbackIdentity(ctx, current)
 	attempted := s.roundFailoverAttempts(ctx, turn, current)
+	agyChecked, refuseAgy, workspaceLabel := false, false, ""
+	refusesAgy := func() bool {
+		if !agyChecked {
+			workspaceLabel, refuseAgy = s.channelGroupRefusesAgy(ctx, task)
+			agyChecked = true
+		}
+		return refuseAgy
+	}
 	for _, slot := range plan.slots() {
 		if slot.Identity == currentIdentity || attempted[slot.Identity] {
 			continue
 		}
 		if _, isCooling := cooling[slot.Identity]; isCooling {
+			continue
+		}
+		if slot.Item.Normalized().ModelSource == domain.ModelSourceAgyNative && refusesAgy() {
+			log.Printf("task %s: failover skips agy slot %d in group read-only workspace %q", task.ID, slot.Ordinal, workspaceLabel)
 			continue
 		}
 		var snapshot domain.RuntimeConfigSnapshot
@@ -410,6 +426,10 @@ func (s *Service) nextFailoverCandidate(ctx context.Context, task domain.Task, t
 			})
 		}
 		if err != nil {
+			continue
+		}
+		if runtimeIsAgy(snapshot) && refusesAgy() {
+			log.Printf("task %s: failover skips agy slot %d in group read-only workspace %q", task.ID, slot.Ordinal, workspaceLabel)
 			continue
 		}
 		return runtimeCandidate{
@@ -491,7 +511,9 @@ func (s *Service) failoverExhausted(ctx context.Context, turn domain.Turn, task 
 	if plan.HasPrimary {
 		if !s.snapshotMatchesFallback(snapshot, plan.Primary) {
 			resetCtx, cancel := terminalWriteContext()
-			if _, changed, resetErr := s.returnTaskToPrimary(resetCtx, task, snapshot.ID); resetErr != nil {
+			if _, changed, resetErr := s.returnTaskToPrimary(resetCtx, task, snapshot.ID); errors.Is(resetErr, errChannelGroupAgy) {
+				tail = "；主模型是 agy，不能在群聊只读业务工作区里运行，当前模型保持不变"
+			} else if resetErr != nil {
 				log.Printf("return task %s to primary after exhausted failover: %v", task.ID, resetErr)
 			} else if changed {
 				tail = "；当前模型已复位回主模型，下一条消息从主模型开始"

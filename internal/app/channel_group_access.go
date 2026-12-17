@@ -102,6 +102,79 @@ func (s *Service) validateChannelGroupTaskInput(ctx context.Context, project dom
 	return nil
 }
 
+// channelGroupTarget is where a channel group host Task runs from its next
+// Turn: the group's business Workspace, or the channel's execution Workspace
+// when the group has none or the saved one is no longer valid.
+type channelGroupTarget struct {
+	Host        store.ChannelGroupHost
+	WorkspaceID string
+	Label       string
+}
+
+// Business reports whether the target is a business Workspace rather than the
+// channel's own execution Workspace.
+func (target channelGroupTarget) Business() bool {
+	return target.WorkspaceID != "" && target.WorkspaceID != target.Host.HostWorkspaceID
+}
+
+// channelGroupHostTarget resolves the target of a channel group host Task. ok
+// is false for every other Task.
+func (s *Service) channelGroupHostTarget(ctx context.Context, taskID string) (channelGroupTarget, bool, error) {
+	host, err := s.store.ChannelGroupHostForTask(ctx, taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return channelGroupTarget{}, false, nil
+	}
+	if err != nil {
+		return channelGroupTarget{}, false, err
+	}
+	access, err := s.store.ChannelGroupAccess(ctx, host.InstanceID, host.ChatID)
+	if err != nil {
+		return channelGroupTarget{}, false, err
+	}
+	target := channelGroupTarget{Host: host, WorkspaceID: host.HostWorkspaceID, Label: "渠道默认工作区"}
+	if access.WorkspaceID != "" {
+		workspace, project, wsErr := s.ChannelGroupWorkspace(ctx, access.WorkspaceID)
+		switch {
+		case wsErr == nil:
+			target.WorkspaceID = workspace.ID
+			target.Label = project.Name + " / " + workspace.Name
+		case errors.Is(wsErr, ErrChannelGroupWorkspaceInvalid):
+			log.Printf("channel group %s: selected workspace %s is no longer valid; task %s stays in the channel workspace", host.ConversationID, access.WorkspaceID, taskID)
+		default:
+			return channelGroupTarget{}, false, wsErr
+		}
+	}
+	return target, true, nil
+}
+
+// errChannelGroupAgy refuses an agy model for a group host whose next Turn
+// runs in a business read-only Workspace: agy cannot run read-only there.
+var errChannelGroupAgy = errors.New("agy 模型不能在群聊只读业务工作区里运行")
+
+// runtimeIsAgy reports whether a runtime runs on the agy backend.
+func runtimeIsAgy(snapshot domain.RuntimeConfigSnapshot) bool {
+	return snapshot.Backend == "agy" || snapshot.ModelSource() == domain.ModelSourceAgyNative
+}
+
+// channelGroupRefusesAgy reports whether the Task is a channel group host
+// whose next Turn runs in a business read-only Workspace, where an agy model
+// must never become its runtime. label names that Workspace. A read failure
+// refuses agy (fail closed): the Task then simply stays off agy.
+func (s *Service) channelGroupRefusesAgy(ctx context.Context, task domain.Task) (string, bool) {
+	if task.ID == petTaskID {
+		return "", false
+	}
+	target, ok, err := s.channelGroupHostTarget(ctx, task.ID)
+	if err != nil {
+		log.Printf("task %s: read channel group workspace for the agy check: %v", task.ID, err)
+		return "", true
+	}
+	if !ok || !target.Business() {
+		return "", false
+	}
+	return target.Label, true
+}
+
 // prepareChannelGroupHostTurn applies the group's current access to a channel
 // group host Task at the start of each of its Turns. The Task moves to the
 // group's business Workspace, or back to the channel's execution Workspace
@@ -113,40 +186,23 @@ func (s *Service) validateChannelGroupTaskInput(ctx context.Context, project dom
 //
 // Tasks that are not a channel group host return without change.
 func (s *Service) prepareChannelGroupHostTurn(ctx context.Context, task *domain.Task, turn *domain.Turn) error {
-	host, err := s.store.ChannelGroupHostForTask(ctx, task.ID)
-	if errors.Is(err, sql.ErrNoRows) {
+	resolved, ok, err := s.channelGroupHostTarget(ctx, task.ID)
+	if err != nil {
+		return fmt.Errorf("读取群聊只读工作区失败：%w", err)
+	}
+	if !ok {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("读取群聊只读工作区失败：%w", err)
-	}
-	access, err := s.store.ChannelGroupAccess(ctx, host.InstanceID, host.ChatID)
-	if err != nil {
-		return fmt.Errorf("读取群聊只读工作区失败：%w", err)
-	}
-	target := host.HostWorkspaceID
-	label := "渠道默认工作区"
-	if access.WorkspaceID != "" {
-		workspace, project, wsErr := s.ChannelGroupWorkspace(ctx, access.WorkspaceID)
-		switch {
-		case wsErr == nil:
-			target = workspace.ID
-			label = project.Name + " / " + workspace.Name
-		case errors.Is(wsErr, ErrChannelGroupWorkspaceInvalid):
-			log.Printf("channel group %s: selected workspace %s is no longer valid; task %s stays in the channel workspace", host.ConversationID, access.WorkspaceID, task.ID)
-		default:
-			return fmt.Errorf("读取群聊只读工作区失败：%w", wsErr)
-		}
-	}
+	target, label := resolved.WorkspaceID, resolved.Label
 	if strings.TrimSpace(target) == "" {
 		return nil
 	}
-	if target != host.HostWorkspaceID {
+	if resolved.Business() {
 		snapshot, snapshotErr := s.store.RuntimeSnapshot(ctx, turn.RuntimeConfigSnapshotID)
 		if snapshotErr != nil {
 			return snapshotErr
 		}
-		if snapshot.Backend == "agy" {
+		if runtimeIsAgy(snapshot) {
 			return fmt.Errorf("agy 模型不能在群聊只读业务工作区「%s」里运行，请在渠道设置换用其他模型，或把该群的只读工作区改为「无」", label)
 		}
 	}

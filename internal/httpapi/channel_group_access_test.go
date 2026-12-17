@@ -22,7 +22,27 @@ import (
 // the selectable Workspaces, the save refuses knowledge without a Workspace,
 // unknown groups and invalid Workspaces, writes an audit event, and the old
 // instance-wide knowledge routes are gone.
-func TestChannelGroupAccessAPI(t *testing.T) {
+type groupAccessAPIFixture struct {
+	ctx        context.Context
+	dbPath     string
+	database   *store.Store
+	appService *app.Service
+	server     *httptest.Server
+	client     *http.Client
+	csrf       string
+	ownerID    string
+	project    domain.Project
+	workspace  domain.Workspace
+	instance   domain.ChannelInstance
+	endpoint   domain.ChannelEndpoint
+	model      domain.Model
+}
+
+// newGroupAccessAPIFixture serves the API over a channel instance with one
+// group conversation (oc_group_api, no host Task yet) and one business
+// Project with a Workspace the group may read.
+func newGroupAccessAPIFixture(t *testing.T) groupAccessAPIFixture {
+	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "aha2.db")
@@ -107,6 +127,17 @@ func TestChannelGroupAccessAPI(t *testing.T) {
 	}, domain.ChannelSession{ID: "session-group-api", Generation: 1, Mode: "group_qa", Status: "active", StartedAt: now}); err != nil {
 		t.Fatal(err)
 	}
+	return groupAccessAPIFixture{
+		ctx: ctx, dbPath: dbPath, database: database, appService: appService, server: server, client: client,
+		csrf: csrf, ownerID: ownerID, project: project, workspace: workspace, instance: instance, endpoint: endpoint, model: model,
+	}
+}
+
+func TestChannelGroupAccessAPI(t *testing.T) {
+	fixture := newGroupAccessAPIFixture(t)
+	ctx, dbPath, database, server, client := fixture.ctx, fixture.dbPath, fixture.database, fixture.server, fixture.client
+	csrf, ownerID, project, workspace, instance := fixture.csrf, fixture.ownerID, fixture.project, fixture.workspace, fixture.instance
+	const chat = "oc_group_api"
 	base := server.URL + "/api/v1/channel-instances/" + instance.ID
 
 	listGroup := func() (map[string]any, []any) {
@@ -195,6 +226,127 @@ func TestChannelGroupAccessAPI(t *testing.T) {
 			if response.StatusCode != http.StatusNotFound && response.StatusCode != http.StatusMethodNotAllowed {
 				t.Fatalf("retired route %s %s answered %d", method, path, response.StatusCode)
 			}
+		}
+	}
+}
+
+// Review task-1183: DELETE /api/v1/projects/{id} on the business Project two
+// groups read. oc_group_moved already talked and its host Task moved into the
+// Workspace; oc_group_api only saved the setting. A running group Turn is a
+// conflict with nothing deleted; afterwards the Project goes, the host Task
+// returns to the channel Workspace and no access row is left pointing at the
+// deleted Workspace.
+func TestDeleteProjectReleasesGroupWorkspaceAPI(t *testing.T) {
+	fixture := newGroupAccessAPIFixture(t)
+	ctx, database := fixture.ctx, fixture.database
+	const saved, moved = "oc_group_api", "oc_group_moved"
+	host, err := fixture.appService.CreateTask(ctx, app.CreateTaskInput{
+		ProjectID: fixture.instance.HostProjectID, WorkspaceID: fixture.workspace.ID, Title: "group", Request: "group",
+		ModelID: fixture.model.ID, StartMode: "manual", Isolation: "inplace", Filesystem: "read-only", Approval: "never",
+		CollaborationMode: "single", MaxAgents: 1, AllowSystemProject: true, ChannelGroupWorkspace: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary, err := fixture.appService.CreateTask(ctx, app.CreateTaskInput{
+		ProjectID: fixture.project.ID, WorkspaceID: fixture.workspace.ID, Title: "ordinary", Request: "ordinary",
+		ModelID: fixture.model.ID, StartMode: "manual", Isolation: "inplace",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := database.CreateChannelConversation(ctx, domain.ChannelConversation{
+		ID: "conversation-group-moved", InstanceID: fixture.instance.ID, EndpointID: fixture.endpoint.ID, ScopeKeyVersion: 2,
+		ScopeKey: "scope-group-moved", ExternalChatID: moved, HostTaskID: host.ID, Status: "active", CreatedAt: now, UpdatedAt: now,
+	}, domain.ChannelSession{ID: "session-group-moved", Generation: 1, Mode: "group_qa", Status: "active", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	for _, chat := range []string{saved, moved} {
+		response := requestJSON(t, fixture.client, http.MethodPut,
+			fixture.server.URL+"/api/v1/channel-instances/"+fixture.instance.ID+"/conversations/groups/"+chat+"/access",
+			map[string]any{"workspace_id": fixture.workspace.ID, "knowledge_enabled": true}, fixture.csrf)
+		var body map[string]any
+		decodeResponse(t, response, &body)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("save %s access: %d %#v", chat, response.StatusCode, body)
+		}
+	}
+	message := domain.Message{ID: "message-group-moved", TaskID: host.ID, Role: "user", Sender: "channel", Content: "hi", CreatedAt: now}
+	round := domain.TaskRound{ID: "round-group-moved", TaskID: host.ID, InputMessageID: message.ID, Status: domain.RoundRunning, CreatedAt: now, StartedAt: now}
+	turn := domain.Turn{
+		ID: "turn-group-moved", TaskID: host.ID, RoundID: round.ID, AgentID: "main", InputMessageID: message.ID,
+		Status: domain.TurnRunning, RuntimeConfigSnapshotID: host.RuntimeConfigSnapshotID, Attempt: 1, Required: true,
+		QueuedAt: now, PreparedAt: now, StartedAt: now,
+	}
+	if _, _, err := database.CreateMessageRoundAndTurn(ctx, message, round, turn); err != nil {
+		t.Fatal(err)
+	}
+	deleteProject := func() (int, map[string]any) {
+		t.Helper()
+		response := requestJSON(t, fixture.client, http.MethodDelete, fixture.server.URL+"/api/v1/projects/"+fixture.project.ID, nil, fixture.csrf)
+		var body map[string]any
+		decodeResponse(t, response, &body)
+		return response.StatusCode, body
+	}
+	accessCount := func(workspaceID string) int {
+		t.Helper()
+		raw, err := sql.Open("sqlite", fixture.dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		var count int
+		if err := raw.QueryRow(`SELECT COUNT(*) FROM channel_group_access WHERE workspace_id=?`, workspaceID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+
+	if status, body := deleteProject(); status != http.StatusConflict || body["error"] != "active_turn_exists" {
+		t.Fatalf("delete under a running group Turn: %d %#v", status, body)
+	}
+	if _, err := database.Project(ctx, fixture.project.ID); err != nil {
+		t.Fatalf("refused delete removed the project: %v", err)
+	}
+	if _, err := database.Workspace(ctx, fixture.workspace.ID); err != nil {
+		t.Fatalf("refused delete removed the workspace: %v", err)
+	}
+	// Refused up front: the Project's own Tasks are not half-deleted.
+	if _, err := database.Task(ctx, ordinary.ID); err != nil {
+		t.Fatalf("refused delete removed the project's task: %v", err)
+	}
+	if count := accessCount(fixture.workspace.ID); count != 2 {
+		t.Fatalf("refused delete changed group access: %d rows still select the workspace", count)
+	}
+
+	turn.Status, turn.FinishedAt = domain.TurnSucceeded, time.Now().UTC()
+	if err := database.UpdateTurn(ctx, turn, domain.TurnRunning); err != nil {
+		t.Fatal(err)
+	}
+	round.Status, round.FinishedAt = domain.RoundCompleted, time.Now().UTC()
+	if err := database.UpdateRound(ctx, round, domain.RoundRunning); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := deleteProject(); status != http.StatusOK {
+		t.Fatalf("delete after the Turn finished: %d %#v", status, body)
+	}
+	if _, err := database.Project(ctx, fixture.project.ID); err == nil {
+		t.Fatal("project survived the delete")
+	}
+	stored, err := database.Task(ctx, host.ID)
+	if err != nil {
+		t.Fatalf("group host Task deleted with the business project: %v", err)
+	}
+	if stored.ProjectID != fixture.instance.HostProjectID || stored.WorkspaceID != fixture.instance.ExecutionWorkspaceID() {
+		t.Fatalf("group host after delete: %s/%s", stored.ProjectID, stored.WorkspaceID)
+	}
+	if count := accessCount(fixture.workspace.ID); count != 0 {
+		t.Fatalf("%d orphan group access rows", count)
+	}
+	for _, chat := range []string{saved, moved} {
+		if access, err := database.ChannelGroupAccess(ctx, fixture.instance.ID, chat); err != nil || access.WorkspaceID != "" || access.KnowledgeEnabled {
+			t.Fatalf("%s access after delete: %+v %v", chat, access, err)
 		}
 	}
 }

@@ -40,7 +40,7 @@ test("a configured group card selects its workspace and enables knowledge", () =
 
 test("a stale workspace is shown as invalid and keeps knowledge off", () => {
   const html = groupCard({group_access: access({workspace_id: "ws-gone", knowledge_enabled: true, workspace_available: false})});
-  assert.match(html, /<option value="ws-gone" selected disabled>已失效的工作区<\/option>/);
+  assert.match(html, /<option value="ws-gone" selected disabled data-group-access-stale>已失效的工作区<\/option>/);
   assert.match(html, /data-group-access-workspace=""/);
   assert.match(html, /data-group-access-knowledge  disabled>/);
 });

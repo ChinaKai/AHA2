@@ -169,10 +169,27 @@ func (s *Server) deleteProject(writer http.ResponseWriter, request *http.Request
 		})
 		return
 	}
-	tasks, _ := s.store.ListTasks(request.Context(), "")
+	tasks, err := s.store.ListTasks(request.Context(), "")
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "delete_project_failed")
+		return
+	}
+	workspaces, err := s.store.ListWorkspaces(request.Context(), "")
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "delete_project_failed")
+		return
+	}
+	projectWorkspaces := map[string]bool{}
+	for _, workspace := range workspaces {
+		if workspace.ProjectID == id {
+			projectWorkspaces[workspace.ID] = true
+		}
+	}
 	var active []string
 	for _, task := range tasks {
-		if task.ProjectID != id {
+		// A Task of another Project running in one of this Project's
+		// Workspaces (a channel group host reading it) blocks the delete too.
+		if task.ProjectID != id && !projectWorkspaces[task.WorkspaceID] {
 			continue
 		}
 		ok, err := s.taskHasActiveTurn(request.Context(), task.ID)
@@ -201,16 +218,34 @@ func (s *Server) deleteProject(writer http.ResponseWriter, request *http.Request
 			_ = s.store.DeleteRuntimeSnapshot(request.Context(), task.RuntimeConfigSnapshotID)
 		}
 	}
-	workspaces, _ := s.store.ListWorkspaces(request.Context(), "")
 	for _, workspace := range workspaces {
-		if workspace.ProjectID == id {
-			if workspace.ReadOnly {
-				_ = s.store.DeleteWorkspace(request.Context(), workspace.ID)
-			} else {
-				_ = s.store.DeleteWorkspaceWithSyncTombstone(request.Context(), workspace.ID)
-			}
-			s.cleanupWorkspaceSecret(workspace)
+		if workspace.ProjectID != id {
+			continue
 		}
+		// DeleteWorkspaceWithSyncTombstone also moves channel group hosts
+		// reading the Workspace back to their channel Workspace and resets the
+		// groups that selected it. A refusal stops here instead of leaving the
+		// Project row behind a foreign-key error or orphaned group settings.
+		var deleteErr error
+		if workspace.ReadOnly {
+			deleteErr = s.store.DeleteWorkspace(request.Context(), workspace.ID)
+		} else {
+			deleteErr = s.store.DeleteWorkspaceWithSyncTombstone(request.Context(), workspace.ID)
+		}
+		if deleteErr != nil {
+			switch {
+			case errors.Is(deleteErr, store.ErrWorkspaceHasActiveTurn):
+				writeJSON(writer, http.StatusConflict, map[string]any{
+					"ok": false, "error": "active_turn_exists", "message": "项目下有执行中的任务，请先中断或等待完成后再删除",
+				})
+			case errors.Is(deleteErr, store.ErrWorkspaceInUse):
+				writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "workspace_in_use", "message": "项目的 Workspace 仍被其他 Workspace 的任务或运行记录引用"})
+			default:
+				writeJSON(writer, http.StatusInternalServerError, map[string]any{"ok": false, "error": "delete_project_failed", "message": "删除项目的 Workspace 失败：" + deleteErr.Error()})
+			}
+			return
+		}
+		s.cleanupWorkspaceSecret(workspace)
 	}
 	if err := s.store.DeleteProject(request.Context(), id); err != nil {
 		writeError(writer, http.StatusInternalServerError, "delete_project_failed")

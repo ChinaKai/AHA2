@@ -873,6 +873,11 @@ func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, 
 		item.Config = merged
 	}
 	previousPrimary := channelPrimaryIdentity(previousConfig)
+	if config != nil && channelRuntimeSelectionMoved(previousConfig, item.Config) {
+		if err := s.checkGroupsAllowRuntime(ctx, item); err != nil {
+			return domain.ChannelInstance{}, err
+		}
+	}
 	item.UpdatedAt = s.now().UTC()
 	updated, err := s.store.UpdateChannelInstance(ctx, item, expectedRevision)
 	if err != nil {
@@ -884,6 +889,18 @@ func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, 
 		s.application.SyncChannelHostPrimary(ctx, updated)
 	}
 	return updated, nil
+}
+
+// channelRuntimeSelectionMoved reports whether a settings save changes which
+// model the channel resolves as its primary: another explicit primary, or a
+// switch between inheriting and an explicit choice.
+func channelRuntimeSelectionMoved(previous, next map[string]any) bool {
+	previousRuntime, _ := mapField(previous, "runtime_default")
+	nextRuntime, _ := mapField(next, "runtime_default")
+	if boolField(previousRuntime, "inherit") != boolField(nextRuntime, "inherit") {
+		return true
+	}
+	return channelPrimaryIdentity(previous) != channelPrimaryIdentity(next)
 }
 
 // channelPrimaryIdentity names the explicit primary of runtime_default, or ""

@@ -264,10 +264,19 @@ func (s *Service) primarySnapshot(ctx context.Context, task domain.Task, base do
 // currently runs on another model. It is used when the whole chain is
 // unavailable, on a manual session reset and from the task page. expectedID
 // has the same meaning as in setTaskMainRuntime.
+//
+// An agy primary is refused with errChannelGroupAgy for a channel group host
+// whose next Turn runs in a business read-only Workspace; the Task keeps its
+// current model.
 func (s *Service) returnTaskToPrimary(ctx context.Context, task domain.Task, expectedID string) (domain.RuntimeConfigSnapshot, bool, error) {
 	plan := s.failoverPlanFor(ctx, task)
 	if !plan.HasPrimary {
 		return domain.RuntimeConfigSnapshot{}, false, nil
+	}
+	if plan.Primary.Normalized().ModelSource == domain.ModelSourceAgyNative {
+		if _, refused := s.channelGroupRefusesAgy(ctx, task); refused {
+			return domain.RuntimeConfigSnapshot{}, false, errChannelGroupAgy
+		}
 	}
 	agent, err := s.store.TaskAgent(ctx, task.ID, "main")
 	if err != nil {
@@ -286,6 +295,11 @@ func (s *Service) returnTaskToPrimary(ctx context.Context, task domain.Task, exp
 	next, err := s.primarySnapshot(ctx, task, current, plan)
 	if err != nil {
 		return domain.RuntimeConfigSnapshot{}, false, err
+	}
+	if runtimeIsAgy(next) {
+		if _, refused := s.channelGroupRefusesAgy(ctx, task); refused {
+			return domain.RuntimeConfigSnapshot{}, false, errChannelGroupAgy
+		}
 	}
 	changed, err := s.setTaskMainRuntime(ctx, task.ID, current.ID, next, false)
 	return next, changed, err
@@ -369,6 +383,12 @@ func (s *Service) taskChainSlot(ctx context.Context, task domain.Task, plan fail
 // its next Turn, exactly like a manual model change on the Task page. A running
 // Turn keeps its frozen runtime and is not interrupted. It returns how many
 // Tasks were switched.
+//
+// A group host whose next Turn runs in a business read-only Workspace never
+// switches to an agy primary: it keeps its current model and gets a note
+// saying why. Channel settings refuse such a primary up front
+// (channel.Service.UpdateInstance); this covers a race with a group's
+// workspace change.
 func (s *Service) SyncChannelHostPrimary(ctx context.Context, instance domain.ChannelInstance) int {
 	if strings.TrimSpace(instance.HostProjectID) == "" {
 		return 0
@@ -398,6 +418,16 @@ func (s *Service) SyncChannelHostPrimary(ctx context.Context, instance domain.Ch
 		if err != nil {
 			log.Printf("channel %s: apply new primary to task %s: %v", instance.ID, task.ID, err)
 			continue
+		}
+		if runtimeIsAgy(next) {
+			if workspaceLabel, refused := s.channelGroupRefusesAgy(ctx, task); refused {
+				log.Printf("channel %s: task %s keeps its model; agy primary cannot run in group read-only workspace %q", instance.ID, task.ID, workspaceLabel)
+				label, keep := s.modelLabel(ctx, next.ModelID), s.modelLabel(ctx, current.ModelID)
+				s.noteTaskRuntimeChange(ctx, task.ID, "model_primary_refused",
+					fmt.Sprintf("渠道默认主模型已改为 agy 模型「%s」，但该群使用只读业务工作区，agy 不能在其中运行，本任务继续使用「%s」", label, keep),
+					map[string]any{"to_model_id": next.ModelID, "to_model_name": label, "kept_model_id": current.ModelID, "trigger": "channel_settings", "reason": "agy_in_group_read_only_workspace"})
+				continue
+			}
 		}
 		changed, err := s.setTaskMainRuntime(ctx, task.ID, current.ID, next, false)
 		if err != nil || !changed {
@@ -453,6 +483,11 @@ func (s *Service) applyTaskModelSlot(ctx context.Context, taskID string, agents 
 			view.PrimaryCoolingUntil = &until
 		} else {
 			view.CanReturnToPrimary = view.Slot != 0
+			if view.CanReturnToPrimary && plan.Primary.Normalized().ModelSource == domain.ModelSourceAgyNative {
+				if _, refused := s.channelGroupRefusesAgy(ctx, task); refused {
+					view.CanReturnToPrimary = false
+				}
+			}
 		}
 	}
 	agents[index].ModelSlot = view
@@ -484,6 +519,10 @@ func (s *Service) ReturnTaskToPrimaryModel(ctx context.Context, taskID string) (
 		return nil, codedErrorf("primary_model_cooling", http.StatusConflict, "%s", ErrPrimaryModelCooling.Error())
 	}
 	next, changed, err := s.returnTaskToPrimary(ctx, task, "")
+	if errors.Is(err, errChannelGroupAgy) {
+		return nil, codedErrorf("channel_group_runtime_incompatible", http.StatusConflict,
+			"主模型是 agy 模型，不能在群聊只读业务工作区里运行；请在渠道设置换用其他主模型，或把该群的只读工作区改为「无」")
+	}
 	if err != nil {
 		return nil, wrapModelSelectionError(err)
 	}

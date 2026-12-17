@@ -632,6 +632,8 @@ func writeChannelError(writer http.ResponseWriter, err error, fallback string) {
 		writeError(writer, http.StatusConflict, "channel_instance_not_archived")
 	case errors.Is(err, store.ErrActiveTurn):
 		writeError(writer, http.StatusConflict, "active_turn_exists")
+	case errors.As(err, new(channel.GroupRuntimeIncompatibleError)):
+		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "channel_group_runtime_incompatible", "message": err.Error()})
 	case strings.Contains(err.Error(), "unavailable"):
 		writeError(writer, http.StatusConflict, "channel_provider_unavailable")
 	case strings.Contains(err.Error(), "idempotency key"):

@@ -590,7 +590,7 @@ export function groupAccessControls(access: ChannelGroupAccess | undefined, opti
   const stale = Boolean(access.workspace_id) && !access.workspace_available;
   const selected = access.workspace_available ? access.workspace_id : "";
   const choices = options.map(option => `<option value="${escapeHTML(option.id)}" ${option.id === selected ? "selected" : ""}>${escapeHTML(groupWorkspaceLabel(option))}</option>`).join("");
-  const staleChoice = stale ? `<option value="${escapeHTML(access.workspace_id)}" selected disabled>已失效的工作区</option>` : "";
+  const staleChoice = stale ? `<option value="${escapeHTML(access.workspace_id)}" selected disabled data-group-access-stale>已失效的工作区</option>` : "";
   const workspaceSelected = Boolean(selected);
   return `<div class="channel-group-access" data-group-access="${escapeHTML(access.chat_id)}">
     <label class="channel-check">
@@ -713,6 +713,11 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
       {method: "PUT", body: JSON.stringify({workspace_id: workspace.value, knowledge_enabled: knowledge.checked})},
     ).then(({group_access: saved}) => {
       const selected = saved.workspace_available ? saved.workspace_id : "";
+      // The saved choice is valid (or "none"): the old invalid entry can no
+      // longer be what this group reads, so it leaves the picker.
+      if (!saved.workspace_id || saved.workspace_available) {
+        workspace.querySelectorAll("option[data-group-access-stale]").forEach(option => option.remove());
+      }
       workspace.value = workspace.dataset.groupAccessWorkspace = selected;
       knowledge.checked = saved.knowledge_enabled && Boolean(selected);
       if (hint) hint.textContent = groupKnowledgeHint(saved, Boolean(selected));

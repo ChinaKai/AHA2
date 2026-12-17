@@ -22,6 +22,7 @@ window.hookEvents = [];
 window.groupAccessSaves = [];
 const workspaceOptions = [{id: "ws-api", name: "main", project_id: "p-api", project_name: "API 服务", transport: "native", locality: "local"}];
 let groupAccess = {chat_id: "oc_demo", workspace_id: "", knowledge_enabled: false, workspace_available: false};
+let staleAccess = {chat_id: "oc_stale", workspace_id: "ws-gone", knowledge_enabled: false, workspace_available: false};
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const instance = () => ({
   id: "channel-1", plugin_id: "feishu", provider_key: "feishu", owner_id: "owner-1", runtime_device_id: "device-1",
@@ -57,6 +58,13 @@ window.fetch = async (input, init = {}) => {
     groupAccess = {chat_id: "oc_demo", workspace_id: data.workspace_id, workspace_name: option?.name || "", project_id: option?.project_id || "", project_name: option?.project_name || "", knowledge_enabled: data.knowledge_enabled, workspace_available: Boolean(option)};
     return json({ok: true, group_access: groupAccess});
   }
+  if (path === "/api/v1/channel-instances/channel-1/conversations/groups/oc_stale/access" && method === "PUT") {
+    const data = JSON.parse(init.body);
+    window.groupAccessSaves.push({chat: "oc_stale", ...data});
+    const option = workspaceOptions.find(item => item.id === data.workspace_id);
+    staleAccess = {chat_id: "oc_stale", workspace_id: data.workspace_id, workspace_name: option?.name || "", project_id: option?.project_id || "", project_name: option?.project_name || "", knowledge_enabled: data.knowledge_enabled, workspace_available: Boolean(option)};
+    return json({ok: true, group_access: staleAccess});
+  }
   if (path === "/api/v1/channel-instances/channel-1/conversations/groups/oc_demo/webhook") {
     if (method === "POST") {
       const data = JSON.parse(init.body);
@@ -83,7 +91,8 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/channel-instances/channel-1/conversations" || path === "/api/v1/channel-instances/channel-1/conversations/refresh") return json({conversations: [
     {id: "dm-1", endpoint_kind: "assistant_dm", display_name: "Owner 私聊", status: "active", bound_task_id: "task-1", bound_task_code: "task-001", bound_task_title: "Task One", inbound_count: 3, outbound_count: 2, last_inbound_at: "2026-10-22T00:00:00Z", last_inbound_state: "processed", last_inbound_outcome: "delivered_to_task", last_outbound_at: "2026-10-22T00:00:01Z", last_outbound_state: "delivered"},
     {id: "group-1", group: {chat_id: "oc_demo", receive_all_messages: false}, group_access: groupAccess, endpoint_kind: "group_digital_human", display_name: "研发群", status: "active", inbound_count: 5, outbound_count: 4, last_inbound_at: "2026-10-22T00:00:02Z", last_inbound_state: "processed", last_inbound_outcome: "delivered_to_task", last_outbound_at: "2026-10-22T00:00:03Z", last_outbound_state: "delivered"},
-    {id: "group-2", group: {chat_id: "oc_bound", receive_all_messages: false}, group_access: {chat_id: "oc_bound", workspace_id: "", knowledge_enabled: false, workspace_available: false, managed_by_task: true}, endpoint_kind: "group_digital_human", display_name: "绑定群", status: "active", bound_task_id: "task-2", bound_task_code: "task-002", inbound_count: 1, outbound_count: 0}
+    {id: "group-2", group: {chat_id: "oc_bound", receive_all_messages: false}, group_access: {chat_id: "oc_bound", workspace_id: "", knowledge_enabled: false, workspace_available: false, managed_by_task: true}, endpoint_kind: "group_digital_human", display_name: "绑定群", status: "active", bound_task_id: "task-2", bound_task_code: "task-002", inbound_count: 1, outbound_count: 0},
+    {id: "group-3", group: {chat_id: "oc_stale", receive_all_messages: false}, group_access: staleAccess, endpoint_kind: "group_digital_human", display_name: "旧工作区群", status: "active", inbound_count: 0, outbound_count: 0}
   ], workspace_options: workspaceOptions});
   if (path === "/api/v1/channel-instances/channel-1/runtime-menus/reset" && method === "POST") {
     window.__resetMenus = {revision: channelRevision};
@@ -254,7 +263,19 @@ try {
   assert.equal(await knowledgeSwitch.isChecked(), false);
   assert.equal(await knowledgeSwitch.isDisabled(), true);
   assert.match(await page.locator("#channel-conversations-dialog").innerText(), /已保存，群里下一句起生效。/);
-  assert.equal(await page.locator("[data-group-webhook]").count(), 2);
+  // A group whose saved Workspace was deleted shows it as invalid until the
+  // owner picks a valid one; the invalid entry then leaves the picker.
+  const staleGroup = page.locator('#channel-conversations-dialog [data-group-access="oc_stale"]');
+  const stalePicker = staleGroup.locator("[data-group-access-workspace]");
+  assert.equal(await staleGroup.locator("option[data-group-access-stale]").count(), 1);
+  assert.equal(await stalePicker.inputValue(), "ws-gone");
+  await stalePicker.selectOption("ws-api");
+  await page.waitForFunction(() => window.groupAccessSaves.length === 4 && !document.querySelector('[data-group-access="oc_stale"] [data-group-access-workspace]').disabled);
+  assert.deepEqual((await page.evaluate(() => window.groupAccessSaves))[3], {chat: "oc_stale", workspace_id: "ws-api", knowledge_enabled: false});
+  assert.equal(await staleGroup.locator("option[data-group-access-stale]").count(), 0);
+  assert.equal(await stalePicker.inputValue(), "ws-api");
+  assert.equal(await staleGroup.locator("[data-group-access-knowledge]").isDisabled(), false);
+  assert.equal(await page.locator("[data-group-webhook]").count(), 3);
   await page.click('[data-group-webhook="oc_demo"]');
   const panel = page.locator(".channel-hook-dialog");
   const action = id => panel.locator('[data-hook-action="' + id + '"]').click();

@@ -139,6 +139,61 @@ func (s *Service) checkGroupWorkspaceRuntime(ctx context.Context, instance domai
 	return nil
 }
 
+// checkGroupsAllowRuntime refuses a channel model change that would put an
+// agy primary on a group whose read-only business Workspace is selected. It is
+// the settings-side half of the rule SetGroupAccess enforces when a Workspace
+// is chosen: agy never runs in a business Workspace, whichever of the two is
+// changed second. Groups bound to an ordinary Task and saved Workspaces that
+// are no longer valid do not count; those groups run in the channel Workspace.
+func (s *Service) checkGroupsAllowRuntime(ctx context.Context, instance domain.ChannelInstance) error {
+	if s.application == nil {
+		return nil
+	}
+	rows, err := s.store.ChannelGroupAccessByChat(ctx, instance.ID)
+	if err != nil {
+		return err
+	}
+	// An explicit agy primary is agy on every machine, whether or not this
+	// Workspace could even resolve it; an inherited model depends on the
+	// Workspace and is resolved there.
+	runtimeConfig, _ := mapField(instance.Config, "runtime_default")
+	source, _ := domain.NormalizeModelSource(stringField(runtimeConfig, "model_source"))
+	explicitAgy := runtimeConfig != nil && !boolField(runtimeConfig, "inherit") && source == domain.ModelSourceAgyNative
+	blocked := 0
+	for chatID, access := range rows {
+		if access.WorkspaceID == "" {
+			continue
+		}
+		if _, _, err := s.application.ChannelGroupWorkspace(ctx, access.WorkspaceID); errors.Is(err, app.ErrChannelGroupWorkspaceInvalid) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if managed, err := s.groupManagedByTask(ctx, instance, chatID); err != nil {
+			return err
+		} else if managed {
+			continue
+		}
+		if explicitAgy {
+			blocked++
+			continue
+		}
+		choice, err := s.resolveChannelRuntimeForWorkspace(ctx, instance, access.WorkspaceID)
+		if err != nil {
+			// Other incompatibilities surface when the group next runs; this
+			// check is only about agy.
+			continue
+		}
+		if choice.ModelSource == domain.ModelSourceAgyNative || choice.Model.Backend == "agy" {
+			blocked++
+		}
+	}
+	if blocked > 0 {
+		return GroupRuntimeIncompatibleError{Detail: fmt.Sprintf("已有 %d 个群聊选择了只读业务工作区，agy 模型不能在其中运行；请换用其他主模型，或先把这些群的只读工作区改为「无」", blocked)}
+	}
+	return nil
+}
+
 // groupHostTaskID is the channel-owned Task now answering the group, if any.
 func (s *Service) groupHostTaskID(ctx context.Context, instance domain.ChannelInstance, chatID string) (string, error) {
 	conversation, err := s.groupConversation(ctx, instance, chatID)
