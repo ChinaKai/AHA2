@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/channel"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -475,7 +476,19 @@ func (s *Server) channelConversationSummaries(writer http.ResponseWriter, reques
 		writeChannelError(writer, err, "get_channel_conversations_failed")
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "conversations": items})
+	s.writeChannelConversations(writer, request, session.OwnerID, items)
+}
+
+// writeChannelConversations returns the conversation list together with the
+// Workspaces a group may select, so the group cards can render their
+// read-only Workspace picker from one response.
+func (s *Server) writeChannelConversations(writer http.ResponseWriter, request *http.Request, ownerID string, items []domain.ChannelConversationSummary) {
+	options, err := s.channels.GroupWorkspaceOptions(request.Context(), ownerID, request.PathValue("id"))
+	if err != nil {
+		writeChannelError(writer, err, "get_channel_conversations_failed")
+		return
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "conversations": items, "workspace_options": options})
 }
 
 func (s *Server) channelConversationsRefresh(writer http.ResponseWriter, request *http.Request) {
@@ -489,7 +502,61 @@ func (s *Server) channelConversationsRefresh(writer http.ResponseWriter, request
 		writeChannelError(writer, err, "refresh_channel_conversations_failed")
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "conversations": items})
+	s.writeChannelConversations(writer, request, session.OwnerID, items)
+}
+
+// channelGroupAccess saves one group's read-only business Workspace and its
+// project knowledge switch. Knowledge needs a Workspace, a group bound to an
+// ordinary Task is managed by that Task, and a model that cannot run in the
+// Workspace is refused at save time. Both settings apply from the group's
+// next Turn.
+func (s *Server) channelGroupAccess(writer http.ResponseWriter, request *http.Request) {
+	if s.channels == nil {
+		writeError(writer, http.StatusNotFound, "channel_resource_not_found")
+		return
+	}
+	var payload struct {
+		WorkspaceID      *string `json:"workspace_id"`
+		KnowledgeEnabled *bool   `json:"knowledge_enabled"`
+	}
+	if err := decodeJSON(request, &payload); err != nil || payload.WorkspaceID == nil || payload.KnowledgeEnabled == nil {
+		writeError(writer, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	session, _ := sessionFromContext(request.Context())
+	result, err := s.channels.SetGroupAccess(request.Context(), session.OwnerID, request.PathValue("id"), request.PathValue("chatID"), *payload.WorkspaceID, *payload.KnowledgeEnabled)
+	var runtimeErr channel.GroupRuntimeIncompatibleError
+	switch {
+	case err == nil:
+	case errors.Is(err, channel.ErrGroupKnowledgeNeedsWorkspace):
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "channel_group_knowledge_requires_workspace", "message": "先选择项目工作区，才能开启知识库"})
+		return
+	case errors.Is(err, channel.ErrGroupChatInvalid):
+		writeError(writer, http.StatusBadRequest, "channel_group_chat_invalid")
+		return
+	case errors.Is(err, app.ErrChannelGroupWorkspaceInvalid):
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "channel_group_workspace_invalid", "message": "所选工作区不存在，或不是可选的业务项目工作区"})
+		return
+	case errors.Is(err, channel.ErrGroupManagedByTask):
+		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "channel_group_managed_by_task", "message": "该群已绑定普通任务，工作区和知识库由绑定任务接管"})
+		return
+	case errors.As(err, &runtimeErr):
+		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "channel_group_runtime_incompatible", "message": runtimeErr.Error()})
+		return
+	case errors.Is(err, store.ErrChannelGroupUnknown):
+		writeError(writer, http.StatusNotFound, "channel_group_not_found")
+		return
+	default:
+		writeChannelError(writer, err, "update_channel_group_access_failed")
+		return
+	}
+	if result.Changed {
+		s.audit(request, "channel.group_access.update", "channel_instance", request.PathValue("id"), map[string]any{
+			"chat_id": result.Access.ChatID, "workspace_id": result.Access.WorkspaceID,
+			"project_id": result.Access.ProjectID, "knowledge_enabled": result.Access.KnowledgeEnabled,
+		})
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "group_access": result.Access})
 }
 
 func (s *Server) channelGroupReception(writer http.ResponseWriter, request *http.Request) {
@@ -534,84 +601,8 @@ func (s *Server) channelGroupTopicWake(writer http.ResponseWriter, request *http
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "group": group})
 }
 
-func (s *Server) channelKnowledgePolicy(writer http.ResponseWriter, request *http.Request) {
-	if s.channels == nil {
-		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "policies": []any{}, "configured": false})
-		return
-	}
-	session, _ := sessionFromContext(request.Context())
-	items, err := s.channels.OwnerKnowledgePolicies(request.Context(), session.OwnerID, request.PathValue("id"))
-	if store.IsLegacyKnowledgeTableMissing(err) {
-		// The one-way cutover removed per-entry policies. Bindings now own
-		// channel knowledge; report an explicit unconfigured state instead of
-		// failing the whole channel settings page.
-		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "policies": []any{}, "configured": false, "bindings_required": true})
-		return
-	}
-	if err != nil {
-		writeChannelError(writer, err, "get_channel_knowledge_policy_failed")
-		return
-	}
-	// A channel created while the vault is the read source starts with no group
-	// policy. Return that as an explicit unconfigured state instead of an empty
-	// list the UI cannot explain. The private chat policy is implicit, so
-	// "configured" describes the group policy the owner edits here.
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "policies": items, "configured": len(items) > 0})
-}
-
-func (s *Server) updateChannelKnowledgePolicy(writer http.ResponseWriter, request *http.Request) {
-	if s.channels == nil {
-		writeError(writer, http.StatusServiceUnavailable, "channels_unavailable")
-		return
-	}
-	// Grants point at legacy knowledge roots. A channel created while the vault
-	// is the read source uses project-space bindings instead, and its host
-	// project no longer owns a vault space at all; rewriting grants would keep
-	// steering the channel back to the old tables. Refuse instead of silently
-	// mixing sources.
-	if s.knowledgeVault != nil && s.knowledgeVault.Enabled() {
-		writeKnowledgeVaultManagementConflict(writer)
-		return
-	}
-	revision, ok := channelIfMatchAllowCreate(writer, request)
-	if !ok {
-		return
-	}
-	var payload struct {
-		Endpoint  string                        `json:"endpoint"`
-		ScopeMode string                        `json:"scope_mode"`
-		Grants    []channel.KnowledgeGrantInput `json:"grants"`
-	}
-	if err := decodeJSON(request, &payload); err != nil {
-		writeError(writer, http.StatusBadRequest, "invalid_json")
-		return
-	}
-	session, _ := sessionFromContext(request.Context())
-	items, err := s.channels.ReplaceOwnerKnowledgeGrants(request.Context(), session.OwnerID, request.PathValue("id"), payload.Endpoint, payload.ScopeMode, revision, payload.Grants)
-	if store.IsLegacyKnowledgeTableMissing(err) {
-		writeJSON(writer, http.StatusConflict, map[string]any{
-			"ok": false, "error": "knowledge_bindings_required",
-			"message": "旧知识表已删除，请改用项目空间 binding 配置渠道知识",
-		})
-		return
-	}
-	if err != nil {
-		writeChannelError(writer, err, "update_channel_knowledge_policy_failed")
-		return
-	}
-	s.audit(request, "channel.knowledge_policy.update", "channel_instance", request.PathValue("id"), map[string]any{"endpoint": payload.Endpoint, "scope_mode": payload.ScopeMode, "grant_count": len(payload.Grants)})
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "policies": items, "configured": true})
-}
-
 func channelIfMatch(writer http.ResponseWriter, request *http.Request) (int, bool) {
 	return channelRevisionFromIfMatch(writer, request, 1)
-}
-
-// channelIfMatchAllowCreate additionally accepts revision 0: the client saw an
-// unconfigured endpoint and asks to create its first policy. Other channel
-// resources keep requiring a concrete revision.
-func channelIfMatchAllowCreate(writer http.ResponseWriter, request *http.Request) (int, bool) {
-	return channelRevisionFromIfMatch(writer, request, 0)
 }
 
 func channelRevisionFromIfMatch(writer http.ResponseWriter, request *http.Request, minimum int) (int, bool) {

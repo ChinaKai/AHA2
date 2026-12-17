@@ -1726,10 +1726,34 @@ export interface ChannelConversationSummary {
   last_mention_inbound?: ChannelInboundSummary;
   last_non_mention_inbound?: ChannelInboundSummary;
   group?: FeishuGroup;
+  group_access?: ChannelGroupAccess;
   not_in_bot_group_list?: boolean;
   last_outbound_at?: string;
   last_outbound_state?: string;
   last_outbound_error?: string;
+}
+
+// One group's read-only business Workspace and project-knowledge switch.
+export interface ChannelGroupAccess {
+  chat_id: string;
+  workspace_id: string;
+  workspace_name?: string;
+  project_id?: string;
+  project_name?: string;
+  transport?: string;
+  knowledge_enabled: boolean;
+  workspace_available: boolean;
+  managed_by_task?: boolean;
+  updated_at?: string;
+}
+
+export interface ChannelGroupWorkspaceOption {
+  id: string;
+  name: string;
+  project_id: string;
+  project_name: string;
+  transport: string;
+  locality?: string;
 }
 
 interface ChannelInboundSummary {
@@ -2904,16 +2928,6 @@ export interface KnowledgeVaultTree {
   count: number;
   nodes: KnowledgeVaultTreeNode[];
   warning?: string;
-}
-
-export interface ChannelKnowledgeBinding {
-  consumer_type: string;
-  consumer_id: string;
-  space_project_id: string;
-  access_mode: "read" | "read_write" | string;
-  scope_mode: "all" | "selected" | string;
-  created_at?: string;
-  updated_at?: string;
 }
 
 export interface KnowledgeVaultFileEntry {

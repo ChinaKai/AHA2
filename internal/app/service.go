@@ -635,6 +635,12 @@ type CreateTaskInput struct {
 	// and pet system task) that create Tasks inside system-managed projects.
 	// It is never set from a user/agent HTTP payload.
 	AllowSystemProject bool
+	// ChannelGroupWorkspace lets the channel runtime create a group host Task
+	// in its channel Project while it reads a business Workspace of another
+	// Project (channel_group_access). Only a read-only, never-approve,
+	// single-Agent Task in a channel Project may use it, and the Workspace must
+	// be selectable for a group. Trusted callers only, like AllowSystemProject.
+	ChannelGroupWorkspace bool
 }
 
 func NewService(database *store.Store, secretStore *secrets.FileStore, executor Executor) *Service {
@@ -756,7 +762,12 @@ func (s *Service) CreateTask(ctx context.Context, input CreateTaskInput) (domain
 		return domain.Task{}, fmt.Errorf("workspace: %w", err)
 	}
 	if workspace.ProjectID != project.ID {
-		return domain.Task{}, fmt.Errorf("workspace does not belong to project")
+		if !input.ChannelGroupWorkspace {
+			return domain.Task{}, fmt.Errorf("workspace does not belong to project")
+		}
+		if err := s.validateChannelGroupTaskInput(ctx, project, workspace, input); err != nil {
+			return domain.Task{}, err
+		}
 	}
 	if domain.IsSystemManagedProject(project) && !input.AllowSystemProject {
 		return domain.Task{}, fmt.Errorf("系统托管的项目不允许创建普通任务")
@@ -1663,6 +1674,12 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	if err := s.transitionTurn(ctx, &turn, domain.TurnPreparing, "turn_preparing"); err != nil {
 		return
 	}
+	// A channel group host reads the group's current business Workspace from
+	// this Turn on; a Turn already running keeps the directory it started in.
+	if err := s.prepareChannelGroupHostTurn(ctx, &task, &turn); err != nil {
+		s.failTurn(ctx, &turn, task, err)
+		return
+	}
 	project, err := s.store.Project(ctx, task.ProjectID)
 	if err != nil {
 		s.failTurn(ctx, &turn, task, err)
@@ -1776,7 +1793,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	var skills []domain.Skill
 	var productLine domain.ProductLine
 	kbEnabled := knowledgeEnabled(project, task)
-	if len(channelContext) > 0 && channelRouteMode(channelContext) != "task_route" {
+	if s.channelKnowledgeScoped(ctx, task, channelContext) {
 		kbEnabled = true
 		instanceID := strings.TrimSpace(fmt.Sprint(channelContext["instance_id"]))
 		endpoint := strings.TrimSpace(fmt.Sprint(channelContext["endpoint"]))

@@ -4533,6 +4533,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateModelCooldowns(ctx); err != nil {
 		return fmt.Errorf("apply schema v205 model cooldowns: %w", err)
 	}
+	if err := s.migrateChannelGroupAccess(ctx); err != nil {
+		return fmt.Errorf("apply schema v206 channel group access: %w", err)
+	}
 	return nil
 }
 

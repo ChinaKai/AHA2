@@ -227,28 +227,6 @@ type ChannelPendingAction struct {
 	UpdatedAt           time.Time      `json:"updated_at"`
 }
 
-type ChannelKnowledgePolicy struct {
-	ID                string    `json:"id"`
-	InstanceID        string    `json:"instance_id"`
-	EndpointID        string    `json:"endpoint_id"`
-	FixedIndexEntryID string    `json:"fixed_index_entry_id"`
-	DefaultVisibility string    `json:"default_visibility"`
-	ScopeMode         string    `json:"scope_mode"`
-	Revision          int       `json:"revision"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
-}
-
-type ChannelKnowledgeGrant struct {
-	ID               string    `json:"id"`
-	PolicyID         string    `json:"policy_id"`
-	KnowledgeEntryID string    `json:"knowledge_entry_id"`
-	GrantScope       string    `json:"grant_scope"`
-	GrantedByOwnerID string    `json:"granted_by_owner_id"`
-	CreatedAt        time.Time `json:"created_at"`
-	RevokedAt        time.Time `json:"revoked_at,omitempty"`
-}
-
 type ChannelInboxReceipt struct {
 	ID                string         `json:"id"`
 	InstanceID        string         `json:"instance_id"`
@@ -361,10 +339,57 @@ type ChannelConversationSummary struct {
 	LastMentionInbound    *ChannelInboundSummary `json:"last_mention_inbound,omitempty"`
 	LastNonMentionInbound *ChannelInboundSummary `json:"last_non_mention_inbound,omitempty"`
 	Group                 *FeishuGroup           `json:"group,omitempty"`
-	NotInBotGroupList     bool                   `json:"not_in_bot_group_list,omitempty"`
-	LastOutboundAt        string                 `json:"last_outbound_at,omitempty"`
-	LastOutboundState     string                 `json:"last_outbound_state,omitempty"`
-	LastOutboundError     string                 `json:"last_outbound_error,omitempty"`
+	// GroupAccess is the group digital human's per-group access. It is set on
+	// every group conversation; ManagedByTask marks a group an ordinary Task
+	// is bound to, whose Task then owns Workspace and knowledge.
+	GroupAccess       *ChannelGroupAccess `json:"group_access,omitempty"`
+	NotInBotGroupList bool                `json:"not_in_bot_group_list,omitempty"`
+	LastOutboundAt    string              `json:"last_outbound_at,omitempty"`
+	LastOutboundState string              `json:"last_outbound_state,omitempty"`
+	LastOutboundError string              `json:"last_outbound_error,omitempty"`
+}
+
+// ChannelGroupAccess is one group's read-only business Workspace and its
+// project-knowledge switch, as shown to the owner. The zero value is the
+// default: no business Workspace, knowledge off. WorkspaceAvailable is false
+// when a saved Workspace is gone or no longer selectable; the group then reads
+// no business code and no knowledge until the owner picks again.
+type ChannelGroupAccess struct {
+	ChatID             string `json:"chat_id"`
+	WorkspaceID        string `json:"workspace_id"`
+	WorkspaceName      string `json:"workspace_name,omitempty"`
+	ProjectID          string `json:"project_id,omitempty"`
+	ProjectName        string `json:"project_name,omitempty"`
+	Transport          string `json:"transport,omitempty"`
+	KnowledgeEnabled   bool   `json:"knowledge_enabled"`
+	WorkspaceAvailable bool   `json:"workspace_available"`
+	ManagedByTask      bool   `json:"managed_by_task,omitempty"`
+	UpdatedAt          string `json:"updated_at,omitempty"`
+}
+
+// ChannelGroupWorkspaceOption is one Workspace a group may select.
+type ChannelGroupWorkspaceOption struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ProjectID   string `json:"project_id"`
+	ProjectName string `json:"project_name"`
+	Transport   string `json:"transport"`
+	Locality    string `json:"locality,omitempty"`
+}
+
+// ChannelGroupWorkspaceSelectable reports whether a group digital human may
+// read workspace as its business Workspace: a writable-here Workspace of an
+// ordinary business Project. Channel, system (pet) and knowledge-library
+// Projects are infrastructure, and a read-only mirror of another device's
+// Workspace cannot run a Turn here.
+func ChannelGroupWorkspaceSelectable(project Project, workspace Workspace) bool {
+	if workspace.ID == "" || workspace.ProjectID != project.ID || workspace.ReadOnly || workspace.SystemBuiltIn {
+		return false
+	}
+	if workspace.ChannelInstanceID != "" || IsSystemManagedProject(project) || project.ProjectType == "knowledge" {
+		return false
+	}
+	return workspace.RootPath != ""
 }
 
 type ChannelInboundSummary struct {

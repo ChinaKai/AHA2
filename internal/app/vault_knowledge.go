@@ -99,6 +99,10 @@ type knowledgeReadDecision struct {
 	Err     error
 }
 
+// ErrKnowledgeSpaceNotReady reports a project knowledge space that cannot be
+// read yet (or anymore). It is an explicit failure, never an empty read.
+var ErrKnowledgeSpaceNotReady = errors.New("knowledge_space_not_ready")
+
 // knowledgeReadDecision routes one scope/project. The Web vault switch
 // (manager enabled), the independent runtime read gate and the support
 // rollback allowlist must all agree; for a project the index must be ready and

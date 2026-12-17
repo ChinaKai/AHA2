@@ -4,7 +4,7 @@ import {icon} from "./icons.js";
 import {t, tr} from "./i18n.js";
 import {bindModelSourceFields, buildModelSourceOptions, claudeCatalogFromWorkspace, modelSourceFieldsHTML, readModelSourceClaudeAccount, readModelSourceSelection, runtimeWorkspaceOptionsHTML} from "./model_source_picker.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
-import type {AgyAccount, ChannelConversationSummary, ChannelDelivery, ChannelInstance, ChannelOnboardingOptions, ChannelOnboardingSession, ChannelPlugin, CodexAccount, Knowledge, KnowledgeLibrary, KnowledgeVaultLibrary, Model, Project, Workspace} from "./types.js";
+import type {AgyAccount, ChannelConversationSummary, ChannelDelivery, ChannelGroupAccess, ChannelGroupWorkspaceOption, ChannelInstance, ChannelOnboardingOptions, ChannelOnboardingSession, ChannelPlugin, CodexAccount, Model, Project, Workspace} from "./types.js";
 
 interface ChannelUIContext {
 	models: Model[];
@@ -14,13 +14,6 @@ interface ChannelUIContext {
 	agyAccounts: AgyAccount[];
 	projects: Project[];
 	workspaces: Workspace[];
-	// One verified knowledge root per project, from /knowledge/indexes. Not a page.
-	knowledgeIndexes: Knowledge[];
-	libraries: KnowledgeLibrary[];
-	// True once the owner switched reads to the file vault. The legacy index and
-	// library arrays above then stay unused by the channel page.
-	knowledgeVaultEnabled: boolean;
-	vaultLibraries: KnowledgeVaultLibrary[];
 }
 
 function escapeHTML(value: unknown): string {
@@ -95,8 +88,8 @@ async function completeConversation(taskID: string): Promise<unknown[]> {
 export async function exportRetiredChannelInstance(instanceID: string): Promise<void> {
 	const instanceResult = await api.channelInstance(instanceID);
 	const instance = instanceResult.instance;
-	const [projects, workspaces, tasks, handoffs, deliveries, policies] = await Promise.all([
-		api.projects(), api.workspaces(instance.host_project_id), api.tasks(instance.host_project_id), api.channelHandoffs(instanceID), api.channelDeliveries(instanceID), api.channelKnowledgePolicies(instanceID),
+	const [projects, workspaces, tasks, handoffs, deliveries] = await Promise.all([
+		api.projects(), api.workspaces(instance.host_project_id), api.tasks(instance.host_project_id), api.channelHandoffs(instanceID), api.channelDeliveries(instanceID),
 	]);
 	const taskHistory = await Promise.all(tasks.tasks.map(async task => ({
 		detail: await api.task(task.id),
@@ -111,7 +104,6 @@ export async function exportRetiredChannelInstance(instanceID: string): Promise<
 		tasks: taskHistory,
 		handoffs: handoffs.handoffs,
 		deliveries: deliveries.deliveries,
-		knowledge_policies: policies.policies,
 	};
 	const blobURL = URL.createObjectURL(new Blob([JSON.stringify(content, null, 2)], {type: "application/json"}));
 	const link = document.createElement("a");
@@ -291,139 +283,8 @@ export function channelRuntimeEditor(config: Record<string, unknown>, context: C
   return `<fieldset class="channel-runtime-editor"><legend>运行模型</legend>${modelSourceFieldsHTML("channel-runtime", options, selection)}<small>私聊和群聊共用。官方来源会同时确定账号和模型；不可用的账号或模型不可选。</small>${channelFallbackEditor(config, context, instance, workspaceID || instance?.runtime_workspace_id || instance?.host_workspace_id, chain)}</fieldset>`;
 }
 
-export interface ChannelKnowledgeSource {
-	label: string;
-	root: string;
-	kind: "legacy" | "vault";
-	selectable: boolean;
-	// Vault sources carry the project space ID used by knowledge_bindings.
-	projectId?: string;
-}
-
-export interface ChannelGroupBindingPayload {
-	space_project_id: string;
-	access_mode: string;
-	scope_mode: string;
-}
-
-export interface ChannelGroupKnowledgeSelectionPayload {
-	include_global: boolean;
-	bindings: ChannelGroupBindingPayload[];
-}
-
-export const channelEmptyGroupKnowledgeWarning = "群聊将没有可读知识；保存后会清空当前选择。";
-
-// An empty vault group selection is a legal save that grants the group nothing.
-// The editor warns about it inline instead of blocking the save, and the same
-// check drives the live update as the owner toggles spaces and global knowledge.
-export function channelGroupKnowledgeIsEmpty(selectedProjectSpaces: number, includeGlobal: boolean): boolean {
-	return selectedProjectSpaces <= 0 && !includeGlobal;
-}
-
-// The group picker saves in one atomic request: the server writes the endpoint
-// selection and removes the instance defaults in the same transaction, so an
-// empty group choice cannot fall back to a space list the owner just revoked.
-export function channelGroupKnowledgeSelectionPayload(spaces: ChannelGroupBindingPayload[], includeGlobal: boolean): ChannelGroupKnowledgeSelectionPayload {
-  return {include_global: includeGlobal, bindings: spaces};
-}
-
-type ChannelKnowledgePolicy = {
-	revision: number;
-	scope_mode: "all" | "selected" | string;
-	grants?: Array<{knowledge_entry_id: string; grant_scope: string}>;
-};
-
-// The channel scope picker reads the source that is live. With the vault on it
-// lists the vault project roots (root_id, not the picker key) and never touches
-// /knowledge/indexes or /knowledge/libraries. These roots only scope the group
-// digital human: the private chat has no implicit or explicit restriction. With
-// the vault off the legacy list is unchanged.
-export function channelKnowledgeSources(context: ChannelUIContext): ChannelKnowledgeSource[] {
-  if (context.knowledgeVaultEnabled === true) {
-    return (context.vaultLibraries || [])
-      .filter(library => library.kind === "project" && Boolean(library.root_id))
-      .map(library => ({label: `vault 知识库 · ${library.name}`, root: String(library.root_id), kind: "vault" as const, selectable: true, projectId: library.project_id}));
-  }
-  const rootByProject = new Map(context.knowledgeIndexes.map(entry => [entry.project_id, entry.id]));
-  const projectSources = context.projects
-    .filter(project => !["channel", "system", "knowledge"].includes(project.project_type || ""))
-    .map(project => ({label: `项目知识 · ${project.name}`, root: rootByProject.get(project.id) || ""}))
-    .filter(item => item.root);
-  const librarySources = context.libraries
-    .map(library => ({label: `知识库 · ${library.name}`, root: rootByProject.get(library.container_project_id) || ""}))
-    .filter(item => item.root);
-  return [...projectSources, ...librarySources].map(item => ({...item, kind: "legacy" as const, selectable: true}));
-}
-
-function channelKnowledgePolicyEditor(sources: ChannelKnowledgeSource[], policy: ChannelKnowledgePolicy | undefined, hint = "", includeGlobal?: boolean): string {
-  const granted = new Set((policy?.grants || []).map(grant => grant.knowledge_entry_id));
-  const scopeMode = policy?.scope_mode === "all" ? "all" : "selected";
-  const revision = policy?.revision || 0;
-  const choices = sources.map(source => `<label class="channel-check"><input type="checkbox" name="knowledge_entry_id" value="${escapeHTML(source.root)}" ${granted.has(source.root) ? "checked" : ""}${source.selectable ? "" : " disabled"}>${escapeHTML(source.label)}</label>`).join("");
-  const vaultMode = includeGlobal !== undefined;
-  const globalChoice = vaultMode ? `<label class="channel-check"><input type="checkbox" name="include_global" ${includeGlobal ? "checked" : ""}>全局知识（跨项目共享）</label>` : "";
-  // The vault selection is exactly the checked global and project spaces, so
-  // the legacy all/selected mode switch would be misleading there.
-  const scopeEditor = vaultMode
-    ? ""
-    : `<label>范围模式<select name="knowledge_scope_mode"><option value="all" ${scopeMode === "all" ? "selected" : ""}>全部项目知识与知识库</option><option value="selected" ${scopeMode === "selected" ? "selected" : ""}>限制到所选知识源</option></select></label>`;
-  const selectedHidden = !vaultMode && scopeMode === "all" ? "hidden" : "";
-  const footer = vaultMode ? "" : "<small>固定渠道索引始终可读。</small>";
-  // The warning follows the rendered checkboxes, not the stored policy: the
-  // owner sees it the moment the last project space is cleared.
-  const checkedSpaces = sources.filter(source => granted.has(source.root)).length;
-  const emptyWarning = vaultMode
-    ? `<p class="channel-knowledge-empty-warning" data-channel-knowledge-empty-warning ${channelGroupKnowledgeIsEmpty(checkedSpaces, includeGlobal === true) ? "" : "hidden"}>${channelEmptyGroupKnowledgeWarning}</p>`
-    : "";
-  return `<div data-channel-settings-policy data-revision="${revision}">${hint}${globalChoice}${scopeEditor}${emptyWarning}<div data-channel-knowledge-selected ${selectedHidden}><div class="channel-batch-toolbar"><button type="button" data-channel-policy-select-all>全选</button><button type="button" data-channel-policy-clear>清空</button></div><div class="channel-checkbox-list">${choices || "<small>暂无可选知识源</small>"}</div></div>${footer}</div>`;
-}
-
-export function channelVaultKnowledgeSection(context: ChannelUIContext, bindings: Array<{space_project_id: string}>, includeGlobal: boolean): string {
-  const sources = channelKnowledgeSources(context);
-  const bound = new Set(bindings.map(binding => binding.space_project_id));
-  const policy: ChannelKnowledgePolicy = {
-    revision: 1,
-    scope_mode: "selected",
-    grants: sources
-      .filter(source => source.projectId && bound.has(source.projectId))
-      .map(source => ({knowledge_entry_id: source.root, grant_scope: "subtree"})),
-  };
-  const notice = bindings.length > 0 || includeGlobal
-    ? `<p><strong>文件知识库（vault）已启用</strong></p><p>群聊只读取勾选的知识：全局知识与项目知识库均可选；私聊不受限制，始终读取全部知识。</p>`
-    : `<p><strong>该实例尚未选择群聊知识</strong></p><p>请勾选要授予群聊的全局知识和项目空间；都不勾选时群聊知识为空，私聊仍读取全部知识。</p>`;
-  return `<div data-channel-vault-knowledge>${channelKnowledgePolicyEditor(sources, policy, notice, includeGlobal)}</div>`;
-}
-
 function formatChannelTime(value?: string): string {
   return formatDateTime(value) || "—";
-}
-
-export function bindChannelKnowledgeScope(container: HTMLElement): void {
-  const mode = container.querySelector<HTMLSelectElement>('select[name="knowledge_scope_mode"]');
-  const selected = container.querySelector<HTMLElement>("[data-channel-knowledge-selected]");
-  const emptyWarning = container.querySelector<HTMLElement>("[data-channel-knowledge-empty-warning]");
-  const projectInputs = () => [...container.querySelectorAll<HTMLInputElement>('input[name="knowledge_entry_id"]')];
-  // The vault editor shows an inline warning instead of blocking an empty
-  // save; legacy has no warning element and this stays a no-op there.
-  const syncWarning = () => {
-    if (!emptyWarning) return;
-    const checkedSpaces = projectInputs().filter(input => input.checked).length;
-    const includeGlobal = Boolean(container.querySelector<HTMLInputElement>('input[name="include_global"]')?.checked);
-    emptyWarning.hidden = !channelGroupKnowledgeIsEmpty(checkedSpaces, includeGlobal);
-  };
-  const setAll = (checked: boolean) => {
-    container.querySelectorAll<HTMLInputElement>('input[name="knowledge_entry_id"], input[name="include_global"]').forEach(input => { input.checked = checked; });
-    syncWarning();
-  };
-  container.querySelectorAll<HTMLInputElement>('input[name="knowledge_entry_id"], input[name="include_global"]').forEach(input => input.addEventListener("change", syncWarning));
-  container.querySelector<HTMLElement>("[data-channel-policy-select-all]")?.addEventListener("click", () => setAll(true));
-  container.querySelector<HTMLElement>("[data-channel-policy-clear]")?.addEventListener("click", () => setAll(false));
-  // The vault picker has no scope select: its checkbox list must stay visible.
-  // Only the legacy editor hides the list when the mode is "all".
-  const syncMode = () => { if (selected && mode) selected.hidden = mode.value !== "selected"; };
-  mode?.addEventListener("change", syncMode);
-  syncMode();
-  syncWarning();
 }
 
 function openChannelSettings(instance: ChannelInstance, context: ChannelUIContext, uiOptions: {refresh: () => Promise<void>; setMessage: (kind: "error" | "success", message: string) => void}): void {
@@ -439,7 +300,7 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
       )}</select></label>
       <div data-channel-runtime-editor></div>
       <fieldset><legend>消息通知</legend><label class="channel-check"><input type="checkbox" name="notify_task_status" ${config.notify_task_status === true ? "checked" : ""}>普通 Task 状态变更推送到飞书私聊助手</label><small>仅推送等待处理、完成、失败或中断等状态；不会推送普通消息、过程输出或渠道宿主 Task。</small></fieldset>
-      <section class="channel-settings-knowledge"><div class="panel-head"><strong>Knowledge 访问范围</strong><span>私聊不限制；群聊可选全局知识 + 项目知识库</span></div><div data-channel-settings-knowledge><small>加载中…</small></div></section>
+      <small>群聊的只读工作区和知识库按群在「会话」里配置。</small>
     </div>
     <div class="dialog-actions"><button type="button" data-close>取消</button><button type="button" class="primary" data-save>保存设置</button></div>`;
   document.body.append(dialog);
@@ -474,42 +335,7 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
   const close = () => { dialog.close(); dialog.remove(); };
   dialog.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", close));
   dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
-  const knowledgeHost = dialog.querySelector<HTMLElement>("[data-channel-settings-knowledge]");
   const saveButton = dialog.querySelector<HTMLButtonElement>("[data-save]");
-  // Saving before the group selection has loaded would skip the knowledge
-  // write while still reporting success. A failed load keeps it disabled.
-  if (saveButton) saveButton.disabled = true;
-  if (context.knowledgeVaultEnabled === true) {
-    // The vault picker is editable: the saved rows are project space IDs plus
-    // the global choice. A missing selection is a real empty state, not an
-    // implicit host-space grant.
-    void api.channelKnowledgeBindings(instance.id, "group_digital_human").then(result => {
-      if (!dialog.isConnected || !knowledgeHost) return;
-      knowledgeHost.innerHTML = channelVaultKnowledgeSection(context, result.bindings || [], result.include_global === true);
-      const policyContainer = knowledgeHost.querySelector<HTMLElement>("[data-channel-settings-policy]");
-      if (policyContainer) bindChannelKnowledgeScope(policyContainer);
-      if (saveButton) saveButton.disabled = false;
-    }).catch(error => {
-      if (knowledgeHost) knowledgeHost.textContent = error instanceof Error ? error.message : String(error);
-    });
-  } else {
-    void api.channelKnowledgePolicies(instance.id).then(policies => {
-      if (!dialog.isConnected || !knowledgeHost) return;
-      const groupPolicy = policies.policies.find(policy => policy.endpoint === "group_digital_human");
-      if (!groupPolicy) {
-        knowledgeHost.innerHTML = `<small>暂无群聊 Knowledge 策略。</small>`;
-        if (saveButton) saveButton.disabled = false;
-        return;
-      }
-      const sources = channelKnowledgeSources(context);
-      knowledgeHost.innerHTML = channelKnowledgePolicyEditor(sources, groupPolicy);
-      const policyContainer = knowledgeHost.querySelector<HTMLElement>("[data-channel-settings-policy]");
-      if (policyContainer) bindChannelKnowledgeScope(policyContainer);
-      if (saveButton) saveButton.disabled = false;
-    }).catch(error => {
-      if (knowledgeHost) knowledgeHost.textContent = error instanceof Error ? error.message : String(error);
-    });
-  }
   saveButton?.addEventListener("click", () => {
     void (async () => {
       const runtimeSelection = readModelSourceSelection("channel-runtime");
@@ -524,23 +350,6 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
         const saved = await api.updateChannelInstance(instance.id, {config: configUpdate, runtime_workspace_id: workspaceSelect.value}, instance.revision);
         if (saved.instance.runtime_workspace_id !== instance.runtime_workspace_id) {
           window.dispatchEvent(new Event("aha:runtime-workspace-changed"));
-        }
-        const policy = dialog.querySelector<HTMLElement>("[data-channel-settings-policy]");
-        if (policy && context.knowledgeVaultEnabled === true) {
-          const sourceByRoot = new Map(channelKnowledgeSources(context).map(source => [source.root, source]));
-          const spaces = [...policy.querySelectorAll<HTMLInputElement>('input[name="knowledge_entry_id"]:checked')]
-            .map(input => sourceByRoot.get(input.value)?.projectId)
-            .filter((projectID): projectID is string => Boolean(projectID))
-            .map(projectID => ({space_project_id: projectID, access_mode: "read", scope_mode: "all"}));
-          const includeGlobal = Boolean(policy.querySelector<HTMLInputElement>('input[name="include_global"]')?.checked);
-          // One atomic request writes the group endpoint selection and clears
-          // the instance defaults, so revoking every space fails closed.
-          const selection = channelGroupKnowledgeSelectionPayload(spaces, includeGlobal);
-          await api.replaceChannelGroupKnowledgeBindings(instance.id, selection.bindings, selection.include_global);
-        } else if (policy) {
-          const mode = policy.querySelector<HTMLSelectElement>('select[name="knowledge_scope_mode"]')?.value === "selected" ? "selected" : "all";
-          const grants = [...policy.querySelectorAll<HTMLInputElement>('input[name="knowledge_entry_id"]:checked')].map(input => ({knowledge_entry_id: input.value, grant_scope: "subtree"}));
-          await api.updateChannelKnowledgePolicy(instance.id, "group_digital_human", mode, Number(policy.dataset.revision || 0), grants);
         }
         close();
         uiOptions.setMessage("success", "渠道设置已保存。");
@@ -758,7 +567,44 @@ function topicWakeHint(enabled: boolean, mode: string): string {
   return mode === "mention" ? "话题内也要 @ 机器人。" : "机器人发过消息的话题可免 @ 唤醒。";
 }
 
-export function conversationCard(item: ChannelConversationSummary): string {
+// The workspace picker label: "项目名 / 工作区名".
+export function groupWorkspaceLabel(option: Pick<ChannelGroupWorkspaceOption, "project_name" | "name">): string {
+  return `${option.project_name} / ${option.name}`;
+}
+
+function groupKnowledgeHint(access: ChannelGroupAccess, workspaceSelected: boolean): string {
+  if (!workspaceSelected) return "先选择项目工作区";
+  if (access.workspace_id && !access.workspace_available) return "所选工作区已失效，当前不读代码也不读知识库，请重新选择";
+  return access.project_name ? `只读「${access.project_name}」的项目知识库，不含全局知识` : "只读所选工作区所属项目的知识库，不含全局知识";
+}
+
+// groupAccessControls renders the group digital human's per-group access: one
+// read-only business Workspace and a project-knowledge switch that only works
+// with a Workspace. A group bound to an ordinary Task shows that the Task owns
+// both instead of offering conflicting controls.
+export function groupAccessControls(access: ChannelGroupAccess | undefined, options: ChannelGroupWorkspaceOption[] = []): string {
+  if (!access) return "";
+  if (access.managed_by_task) {
+    return `<div class="channel-group-access managed" data-group-access-managed><strong>只读工作区 · 知识库</strong><small>已绑定普通任务，工作区和知识库由绑定任务接管。</small></div>`;
+  }
+  const stale = Boolean(access.workspace_id) && !access.workspace_available;
+  const selected = access.workspace_available ? access.workspace_id : "";
+  const choices = options.map(option => `<option value="${escapeHTML(option.id)}" ${option.id === selected ? "selected" : ""}>${escapeHTML(groupWorkspaceLabel(option))}</option>`).join("");
+  const staleChoice = stale ? `<option value="${escapeHTML(access.workspace_id)}" selected disabled>已失效的工作区</option>` : "";
+  const workspaceSelected = Boolean(selected);
+  return `<div class="channel-group-access" data-group-access="${escapeHTML(access.chat_id)}">
+    <label class="channel-check">
+      <span><strong>只读工作区</strong><br><small>群聊电子人只读、不改代码；改完下一句生效</small></span>
+      <select aria-label="只读工作区" data-group-access-workspace="${escapeHTML(selected)}"><option value="" ${workspaceSelected || stale ? "" : "selected"}>无（渠道默认空工作区）</option>${staleChoice}${choices}</select>
+    </label>
+    <label class="channel-check">
+      <span><strong>开启知识库</strong><br><small data-group-knowledge-hint>${escapeHTML(groupKnowledgeHint(access, workspaceSelected))}</small></span>
+      <span class="kv-skill-auto"><input type="checkbox" role="switch" aria-label="开启知识库" data-group-access-knowledge ${access.knowledge_enabled && workspaceSelected ? "checked" : ""} ${workspaceSelected ? "" : "disabled"}><span class="kv-skill-auto-track" aria-hidden="true"></span></span>
+    </label>
+  </div>`;
+}
+
+export function conversationCard(item: ChannelConversationSummary, workspaceOptions: ChannelGroupWorkspaceOption[] = []): string {
   const kind = item.endpoint_kind === "group_digital_human" ? "群聊" : "私聊";
   const inbound = item.last_inbound_state
     ? `${item.last_inbound_state}${item.last_inbound_outcome ? ` · ${item.last_inbound_outcome}` : ""} · ${formatChannelTime(item.last_inbound_at)}`
@@ -787,6 +633,7 @@ export function conversationCard(item: ChannelConversationSummary): string {
     <header><strong>${escapeHTML(item.display_name || `${kind}会话`)}</strong><span class="status ${item.status === "active" ? "good" : "warn"}">${kind}</span></header>
     <div class="channel-conversation-bound"><span>绑定任务</span><strong>${escapeHTML(conversationBoundTask(item))}</strong></div>
     ${groupReception}
+    ${item.endpoint_kind === "group_digital_human" ? groupAccessControls(item.group_access, workspaceOptions) : ""}
     ${group && item.endpoint_kind === "group_digital_human" ? `<button type="button" data-group-webhook="${escapeHTML(group.chat_id)}" data-group-name="${escapeHTML(item.display_name)}">备用发送 · Webhook</button>` : ""}
     <div class="channel-conversation-counts"><span>入站 <b>${item.inbound_count}</b></span><span>出站 <b>${item.outbound_count}</b></span></div>
     ${group ? `<small>最近入站（@）：${escapeHTML(formatInbound(item.last_mention_inbound))}</small><small>最近入站（非 @）：${escapeHTML(formatInbound(item.last_non_mention_inbound))}</small>` : `<small>最近入站：${escapeHTML(inbound)}</small>`}
@@ -812,17 +659,20 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
   const status = dialog.querySelector<HTMLElement>("[data-conversations-status]");
   const refreshButton = dialog.querySelector<HTMLButtonElement>("[data-refresh-groups]");
   if (!body || !status) return;
-  const render = (result: {conversations: ChannelConversationSummary[]}) => {
+  let workspaceOptions: ChannelGroupWorkspaceOption[] = [];
+  const render = (result: {conversations: ChannelConversationSummary[]; workspace_options?: ChannelGroupWorkspaceOption[]}) => {
     if (!dialog.isConnected) return;
+    workspaceOptions = result.workspace_options || workspaceOptions;
+    const card = (item: ChannelConversationSummary) => conversationCard(item, workspaceOptions);
     const direct = result.conversations.filter(item => item.endpoint_kind === "assistant_dm");
     const groups = result.conversations.filter(item => item.endpoint_kind === "group_digital_human");
-    const section = (title: string, items: ChannelConversationSummary[]) => `<section class="channel-conversation-section"><header><strong>${title}</strong><span>${items.length}</span></header><div class="channel-conversation-grid">${items.map(conversationCard).join("") || `<small>暂无${title}</small>`}</div></section>`;
+    const section = (title: string, items: ChannelConversationSummary[]) => `<section class="channel-conversation-section"><header><strong>${title}</strong><span>${items.length}</span></header><div class="channel-conversation-grid">${items.map(card).join("") || `<small>暂无${title}</small>`}</div></section>`;
     body.innerHTML = section("私聊", direct) + section("群聊", groups);
   };
   const refreshGroups = async () => {
     if (!refreshButton) return;
     refreshButton.disabled = true;
-    const controls = body.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-group-reception], [data-group-topic-wake]");
+    const controls = body.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-group-reception], [data-group-topic-wake], [data-group-access-workspace], [data-group-access-knowledge]");
     const disabled = Array.from(controls, control => control.disabled);
     controls.forEach(control => { control.disabled = true; });
     status.textContent = "正在刷新群聊…";
@@ -842,6 +692,42 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
     if (feishu && button?.dataset.groupWebhook) openGroupWebhook(instance.id, button.dataset.groupWebhook, button.dataset.groupName || "群聊");
   });
   let pendingSaves = 0;
+  body.addEventListener("change", event => {
+    const target = event.target;
+    const accessHost = target instanceof HTMLElement ? target.closest<HTMLElement>("[data-group-access]") : null;
+    if (!accessHost?.dataset.groupAccess) return;
+    const workspace = accessHost.querySelector<HTMLSelectElement>("[data-group-access-workspace]");
+    const knowledge = accessHost.querySelector<HTMLInputElement>("[data-group-access-knowledge]");
+    const hint = accessHost.querySelector<HTMLElement>("[data-group-knowledge-hint]");
+    if (!workspace || !knowledge) return;
+    const previousWorkspace = workspace.dataset.groupAccessWorkspace || "";
+    const previousKnowledge = target === knowledge ? !knowledge.checked : knowledge.checked;
+    // No Workspace means no knowledge: the server refuses the pair as well.
+    if (!workspace.value) knowledge.checked = false;
+    const chatID = accessHost.dataset.groupAccess;
+    workspace.disabled = knowledge.disabled = true;
+    pendingSaves++;
+    if (refreshButton) refreshButton.disabled = true;
+    void api.request<{group_access: ChannelGroupAccess}>(
+      `/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/access`,
+      {method: "PUT", body: JSON.stringify({workspace_id: workspace.value, knowledge_enabled: knowledge.checked})},
+    ).then(({group_access: saved}) => {
+      const selected = saved.workspace_available ? saved.workspace_id : "";
+      workspace.value = workspace.dataset.groupAccessWorkspace = selected;
+      knowledge.checked = saved.knowledge_enabled && Boolean(selected);
+      if (hint) hint.textContent = groupKnowledgeHint(saved, Boolean(selected));
+      status.textContent = "已保存，群里下一句起生效。";
+    }).catch(error => {
+      workspace.value = previousWorkspace;
+      knowledge.checked = previousKnowledge;
+      status.textContent = `保存只读工作区失败：${channelErrorMessage(error)}`;
+    }).finally(() => {
+      workspace.disabled = false;
+      knowledge.disabled = !workspace.value;
+      pendingSaves--;
+      if (refreshButton && pendingSaves === 0) refreshButton.disabled = false;
+    });
+  });
   body.addEventListener("change", event => {
     const control = event.target;
     const isReception = control instanceof HTMLInputElement && control.hasAttribute("data-group-reception");

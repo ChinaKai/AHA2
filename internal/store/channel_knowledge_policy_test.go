@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -54,81 +53,6 @@ func createVaultChannelPolicyFixture(t *testing.T) (*Store, context.Context, dom
 	return database, ctx, owner, instance
 }
 
-// A channel instance created while the vault is the read source has no legacy
-// policy. That is an explicit unconfigured state, not a bare ErrNoRows.
-func TestChannelKnowledgeSelectionReportsUnconfigured(t *testing.T) {
-	database, ctx, _, instance := createVaultChannelPolicyFixture(t)
-	_, err := database.ChannelKnowledgeSelection(ctx, instance.ID, domain.ChannelEndpointGroupDigitalHuman)
-	if !errors.Is(err, ErrChannelKnowledgeUnconfigured) {
-		t.Fatalf("unconfigured selection error=%v, want ErrChannelKnowledgeUnconfigured", err)
-	}
-	entries, err := database.ChannelAllowedKnowledge(ctx, instance.ID, domain.ChannelEndpointGroupDigitalHuman, "")
-	if err != nil {
-		t.Fatalf("legacy resolver returned an error for an unconfigured channel: %v", err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("unconfigured channel leaked entries: %#v", entries)
-	}
-}
-
-// The first explicit selection creates the policy itself: there is no legacy
-// root to use as the fixed index, so the policy is stored with an empty index
-// and must not create any knowledge_entries row.
-func TestReplaceChannelKnowledgeGrantsCreatesVaultPolicyWithoutLegacyIndex(t *testing.T) {
-	database, ctx, owner, instance := createVaultChannelPolicyFixture(t)
-	now := time.Now().UTC()
-	var knowledgeRowsBefore int
-	if err := database.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_entries`).Scan(&knowledgeRowsBefore); err != nil {
-		t.Fatal(err)
-	}
-	grants := []domain.ChannelKnowledgeGrant{{KnowledgeEntryID: "knowledge_root_project_vault", GrantScope: "subtree"}}
-	if err := database.ReplaceChannelKnowledgeGrants(ctx, instance.ID, domain.ChannelEndpointGroupDigitalHuman, owner.ID, "selected", 0, grants, map[string]bool{"knowledge_root_project_vault": true}, now); err != nil {
-		t.Fatal(err)
-	}
-	selection, err := database.ChannelKnowledgeSelection(ctx, instance.ID, domain.ChannelEndpointGroupDigitalHuman)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !selection.Configured || selection.PolicyID == "" || selection.FixedIndexEntryID != "" || selection.ScopeMode != "selected" {
-		t.Fatalf("created policy=%#v", selection)
-	}
-	if len(selection.Grants) != 1 || selection.Grants[0].KnowledgeEntryID != "knowledge_root_project_vault" {
-		t.Fatalf("created grants=%#v", selection.Grants)
-	}
-	var knowledgeRows int
-	if err := database.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_entries`).Scan(&knowledgeRows); err != nil {
-		t.Fatal(err)
-	}
-	if knowledgeRows != knowledgeRowsBefore {
-		t.Fatalf("creating a vault policy wrote %d legacy knowledge rows", knowledgeRows-knowledgeRowsBefore)
-	}
-	// A stale creation attempt (revision 0 again) must conflict instead of
-	// silently replacing the owner's explicit selection.
-	if err := database.ReplaceChannelKnowledgeGrants(ctx, instance.ID, domain.ChannelEndpointGroupDigitalHuman, owner.ID, "selected", 0, nil, nil, now); !errors.Is(err, ErrChannelRevision) {
-		t.Fatalf("second create error=%v, want ErrChannelRevision", err)
-	}
-}
-
-// The channel host project is not a knowledge source: an empty fixed index
-// stays empty and the policy is still queryable by instance.
-func TestChannelKnowledgePoliciesListsVaultCreatedPolicy(t *testing.T) {
-	database, ctx, owner, instance := createVaultChannelPolicyFixture(t)
-	now := time.Now().UTC()
-	if err := database.ReplaceChannelKnowledgeGrants(ctx, instance.ID, domain.ChannelEndpointGroupDigitalHuman, owner.ID, "selected", 0, nil, nil, now); err != nil {
-		t.Fatal(err)
-	}
-	policies, err := database.ChannelKnowledgePolicies(ctx, instance.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(policies) != 1 || policies[0]["endpoint"] != domain.ChannelEndpointGroupDigitalHuman || policies[0]["fixed_index_entry_id"] != "" {
-		t.Fatalf("policies=%#v", policies)
-	}
-}
-
-// TestChannelKnowledgePolicyMigrationDropsLegacyIndexFK rewinds a live database
-// to the pre-v141 constraint shape, then checks that the upgrade keeps every
-// policy and grant while allowing an empty (vault) fixed index.
 func TestChannelKnowledgePolicyMigrationDropsLegacyIndexFK(t *testing.T) {
 	database, ctx, _, instance := createVaultChannelPolicyFixture(t)
 	now := time.Now().UTC()

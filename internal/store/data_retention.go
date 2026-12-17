@@ -48,7 +48,7 @@ var databaseCatalog = []databaseCategoryDef{
 		"channel_knowledge_policies", "channel_handoffs",
 		"channel_group_listening", "channel_group_receipts", "channel_topic_turns", "channel_feishu_groups",
 		"channel_feishu_webhooks", "channel_feishu_quota", "channel_feishu_hook_rate",
-		"channel_feishu_topics", "channel_feishu_topic_revocations",
+		"channel_feishu_topics", "channel_feishu_topic_revocations", "channel_group_access",
 	}},
 	{"F", "mail", domain.DatabaseSafetyKeep, "", []string{
 		"mail_accounts", "mail_account_aliases", "mail_templates", "mail_template_versions", "mail_bindings",

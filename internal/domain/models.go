@@ -341,19 +341,10 @@ const (
 	KnowledgeStateError         = "error"
 )
 
-// KnowledgeBinding grants a channel consumer (a whole instance or one
-// endpoint of it) access to a project knowledge space. In model A the space is
-// the project itself, so space_project_id is also the space ID.
-type KnowledgeBinding struct {
-	ConsumerType string    `json:"consumer_type"`
-	ConsumerID   string    `json:"consumer_id"`
-	SpaceProject string    `json:"space_project_id"`
-	AccessMode   string    `json:"access_mode"`
-	ScopeMode    string    `json:"scope_mode"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
-}
-
+// KnowledgeBindingChannelInstance and KnowledgeBindingChannelEndpoint are the
+// consumer types of the retired instance-wide group knowledge tables
+// (knowledge_bindings, knowledge_global_bindings). v206 deletes their rows;
+// group knowledge is per group in channel_group_access.
 const (
 	KnowledgeBindingChannelInstance = "channel_instance"
 	KnowledgeBindingChannelEndpoint = "channel_endpoint"

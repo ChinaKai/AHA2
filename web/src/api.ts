@@ -16,6 +16,7 @@ import type {
   CodexLogin,
   ChannelContact,
   ChannelConversationSummary,
+  ChannelGroupWorkspaceOption,
   ChannelDestination,
   ChannelGroupMember,
   ChannelEndpoint,
@@ -47,7 +48,6 @@ import type {
   KnowledgeLibrary,
   KnowledgeProposal,
   KnowledgeReviewSettings,
-  ChannelKnowledgeBinding,
   KnowledgeVaultDoc,
   KnowledgeVaultFileList,
   KnowledgeVaultFileResponse,
@@ -546,7 +546,7 @@ class APIClient {
     return this.request(`/api/v1/channel-onboarding-sessions/${encodeURIComponent(id)}/cancel`, {method: "POST", body: "{}"});
   }
 
-  channelConversations(id: string): Promise<{conversations: ChannelConversationSummary[]}> {
+  channelConversations(id: string): Promise<{conversations: ChannelConversationSummary[]; workspace_options?: ChannelGroupWorkspaceOption[]}> {
     return this.request(`/api/v1/channel-instances/${encodeURIComponent(id)}/conversations`);
   }
 
@@ -568,14 +568,6 @@ class APIClient {
 
   skipChannelDelivery(id: string): Promise<{ok: boolean}> {
     return this.request(`/api/v1/channel-deliveries/${encodeURIComponent(id)}/skip`, {method: "POST", body: "{}"});
-  }
-
-  channelKnowledgePolicies(id: string): Promise<{policies: Array<{id: string; endpoint: string; fixed_index_entry_id: string; scope_mode: "all" | "selected"; revision: number; grants: Array<{knowledge_entry_id: string; grant_scope: string}>}>}> {
-    return this.request(`/api/v1/channel-instances/${encodeURIComponent(id)}/knowledge-policy`);
-  }
-
-  updateChannelKnowledgePolicy(id: string, endpoint: string, scopeMode: "all" | "selected", revision: number, grants: Array<{knowledge_entry_id: string; grant_scope: string}>): Promise<{policies: unknown[]}> {
-    return this.request(`/api/v1/channel-instances/${encodeURIComponent(id)}/knowledge-policy`, {method: "PUT", headers: {"If-Match": `"${revision}"`}, body: JSON.stringify({endpoint, scope_mode: scopeMode, grants})});
   }
 
   syncPreview(): Promise<{preview: SyncPreview}> {
@@ -1350,25 +1342,6 @@ class APIClient {
     if (library) query.set("library", library);
     if (projectID) query.set("project", projectID);
     return this.request(`/api/v1/knowledge-vault/tree?${query}`);
-  }
-
-  channelKnowledgeBindings(instanceID: string, endpoint = ""): Promise<{ok: boolean; endpoint: string; bindings: ChannelKnowledgeBinding[]; include_global: boolean}> {
-    const query = endpoint ? `?endpoint=${encodeURIComponent(endpoint)}` : "";
-    return this.request(`/api/v1/channel-instances/${encodeURIComponent(instanceID)}/knowledge-bindings${query}`);
-  }
-
-  replaceChannelKnowledgeBindings(instanceID: string, endpoint: string, bindings: Array<{space_project_id: string; access_mode?: string; scope_mode?: string}>, includeGlobal = false): Promise<{ok: boolean; bindings: ChannelKnowledgeBinding[]; include_global: boolean}> {
-    return this.request(`/api/v1/channel-instances/${encodeURIComponent(instanceID)}/knowledge-bindings`, {
-      method: "PUT",
-      body: JSON.stringify({endpoint, bindings, include_global: includeGlobal}),
-    });
-  }
-
-  replaceChannelGroupKnowledgeBindings(instanceID: string, bindings: Array<{space_project_id: string; access_mode?: string; scope_mode?: string}>, includeGlobal: boolean): Promise<{ok: boolean; endpoint: string; bindings: ChannelKnowledgeBinding[]; include_global: boolean}> {
-    return this.request(`/api/v1/channel-instances/${encodeURIComponent(instanceID)}/knowledge-bindings/group`, {
-      method: "PUT",
-      body: JSON.stringify({bindings, include_global: includeGlobal}),
-    });
   }
 
   knowledgeVaultFiles(path = ""): Promise<KnowledgeVaultFileList> {

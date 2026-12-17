@@ -57,20 +57,13 @@ func writeProjectKnowledgeDoc(t *testing.T, config knowledgevault.Config, relati
 	}
 }
 
-func TestDeleteProjectArchivesVaultSpaceAndCleansBindings(t *testing.T) {
+func TestDeleteProjectArchivesVaultSpace(t *testing.T) {
 	service, database, manager, config := newSpaceTestService(t)
 	ctx := context.Background()
 	enablePetProjectAdmin(t, service)
 	now := time.Now().UTC()
 	project, err := service.CreateProject(ctx, domain.Project{
 		ID: "p529delete", Name: "Delete Me", ProjectType: "folder",
-		KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherProject, err := service.CreateProject(ctx, domain.Project{
-		ID: "p529keep", Name: "Keep Me", ProjectType: "folder",
 		KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now,
 	})
 	if err != nil {
@@ -88,42 +81,12 @@ func TestDeleteProjectArchivesVaultSpaceAndCleansBindings(t *testing.T) {
 	if _, err := manager.Rebuild(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, consumer := range []struct{ kind, id string }{
-		{domain.KnowledgeBindingChannelInstance, "channel-529"},
-		{domain.KnowledgeBindingChannelEndpoint, "channel-529::assistant_dm"},
-	} {
-		if _, err := database.ReplaceKnowledgeBindings(ctx, consumer.kind, consumer.id, []domain.KnowledgeBinding{{SpaceProject: project.ID}}, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := database.ReplaceKnowledgeBindings(ctx, domain.KnowledgeBindingChannelInstance, "channel-keep", []domain.KnowledgeBinding{{SpaceProject: otherProject.ID}}, nil); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := service.deleteProjectNow(ctx, project.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.Project(ctx, project.ID); err == nil {
 		t.Fatal("project row still exists after deleteProjectNow")
-	}
-	for _, consumer := range []struct{ kind, id string }{
-		{domain.KnowledgeBindingChannelInstance, "channel-529"},
-		{domain.KnowledgeBindingChannelEndpoint, "channel-529::assistant_dm"},
-	} {
-		bindings, err := database.ListKnowledgeBindings(ctx, consumer.kind, consumer.id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(bindings) != 0 {
-			t.Fatalf("%s bindings survived the project delete: %#v", consumer.kind, bindings)
-		}
-	}
-	keptBindings, err := database.ListKnowledgeBindings(ctx, domain.KnowledgeBindingChannelInstance, "channel-keep")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(keptBindings) != 1 || keptBindings[0].SpaceProject != otherProject.ID {
-		t.Fatalf("another project's binding was removed: %#v", keptBindings)
 	}
 	if _, err := os.Stat(filepath.Join(config.VaultPath, "projects", slug)); !os.IsNotExist(err) {
 		t.Fatalf("live knowledge directory still exists: %v", err)

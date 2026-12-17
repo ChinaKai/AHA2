@@ -404,7 +404,9 @@ func (s *Store) TerminalChannelTaskRoutes(ctx context.Context) ([]domain.Channel
 // conversation live in their own Project and are deliberately excluded. The
 // caller passes the Task it just unbound so an unbind never immediately
 // re-selects the same Task. completed/cancelled/blocked Tasks are not reusable
-// because SubmitMessage rejects them.
+// because SubmitMessage rejects them. A group's channel-owned Task may sit in
+// the group's read-only business Workspace (channel_group_access); it stays
+// reusable there, and its next Turn moves it to whatever the group selects.
 func (s *Store) LatestReusableChannelTask(ctx context.Context, conversationID, excludeTaskID string) (string, error) {
 	var taskID string
 	err := s.db.QueryRowContext(ctx, `
@@ -423,9 +425,10 @@ func (s *Store) LatestReusableChannelTask(ctx context.Context, conversationID, e
 		JOIN tasks task ON task.id=candidates.task_id
 		JOIN channel_conversations conversation ON conversation.id=?
 		JOIN channel_instances instance ON instance.id=conversation.instance_id
+		JOIN channel_endpoints endpoint ON endpoint.id=conversation.endpoint_id
 		WHERE instance.retired_at=''
 		  AND task.project_id=instance.host_project_id
-		  AND task.workspace_id=COALESCE(instance.runtime_workspace_id,instance.host_workspace_id)
+		  AND (endpoint.kind='group_digital_human' OR task.workspace_id=COALESCE(instance.runtime_workspace_id,instance.host_workspace_id))
 		  AND task.status IN (?,?,?,?)
 		  AND task.id<>?
 		GROUP BY task.id
@@ -471,9 +474,9 @@ func (s *Store) AdoptChannelConversationHost(ctx context.Context, conversationID
 			FROM tasks task
 			JOIN channel_instances instance ON instance.id=?
 			WHERE task.id=? AND task.project_id=instance.host_project_id
-			  AND task.workspace_id=COALESCE(instance.runtime_workspace_id,instance.host_workspace_id)
+			  AND (?='group_digital_human' OR task.workspace_id=COALESCE(instance.runtime_workspace_id,instance.host_workspace_id))
 			  AND task.status IN (?,?,?,?)
-		)`, instanceID, taskID,
+		)`, instanceID, taskID, endpointKind,
 		domain.TaskPreparing, domain.TaskActive, domain.TaskWaitingUser, domain.TaskFailed,
 	).Scan(&reusable); err != nil {
 		return err

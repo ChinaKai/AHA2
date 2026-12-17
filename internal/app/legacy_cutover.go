@@ -145,19 +145,6 @@ func (s *Service) CutoverLegacyKnowledge(ctx context.Context, projectID string, 
 		// that were already removed.
 		return store.LegacyCutoverReport{Applied: true}, nil
 	}
-	policies, err := s.store.CountChannelKnowledgePolicies(ctx)
-	if err != nil {
-		return store.LegacyCutoverReport{}, err
-	}
-	if policies > 0 {
-		bindings, bindErr := s.store.CountKnowledgeBindings(ctx)
-		if bindErr != nil {
-			return store.LegacyCutoverReport{}, bindErr
-		}
-		if bindings == 0 {
-			return store.LegacyCutoverReport{}, fmt.Errorf("旧渠道仍有 %d 条 per-entry knowledge policy，但没有 knowledge_binding；请先为渠道配置空间绑定再切黑", policies)
-		}
-	}
 	exported, err := s.ExportLegacyKnowledgeToProjectSpace(ctx, projectID)
 	if err != nil {
 		return store.LegacyCutoverReport{}, err

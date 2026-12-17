@@ -61,7 +61,7 @@ func TestCreateInstanceSkipsLegacyKnowledgeRootsWhenVaultReads(t *testing.T) {
 	assertNoVaultChannelSpace(t, vaultConfig, instance.HostProjectID)
 
 	// Replaying the same idempotency key runs the re-ensure branch too; it must
-	// not create the root or policies either.
+	// not create the root either.
 	repeated, err := service.CreateInstance(ctx, "owner-channel-vault", "plugin-feishu-vault", "vault channel", "vault-request")
 	if err != nil || repeated.ID != instance.ID {
 		t.Fatalf("idempotent instance=%#v err=%v", repeated, err)
@@ -85,13 +85,6 @@ func TestCreateInstanceSkipsLegacyKnowledgeRootsWhenVaultReads(t *testing.T) {
 	if _, found := indexes[fallback.HostProjectID]; !found {
 		t.Fatal("legacy fallback did not create the channel knowledge root")
 	}
-	policies, err := database.ChannelKnowledgePolicies(ctx, fallback.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(policies) != 2 {
-		t.Fatalf("fallback channel policies=%#v, want two endpoints", policies)
-	}
 }
 
 func assertNoVaultChannelSpace(t *testing.T, config knowledgevault.Config, projectID string) {
@@ -114,12 +107,5 @@ func assertNoLegacyChannelKnowledge(t *testing.T, ctx context.Context, database 
 	}
 	if root, found := indexes[instance.HostProjectID]; found {
 		t.Fatalf("vault-backed channel project created legacy root %#v", root)
-	}
-	policies, err := database.ChannelKnowledgePolicies(ctx, instance.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(policies) != 0 {
-		t.Fatalf("vault-backed channel instance created legacy policies: %#v", policies)
 	}
 }

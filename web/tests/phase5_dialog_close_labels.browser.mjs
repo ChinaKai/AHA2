@@ -91,7 +91,6 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/channel-providers") return json({providers: [{id: "plugin-1", provider_key: "feishu", display_name: "飞书", package_version: "1.0.0", install_state: "installed", enabled: true, available: true, revision: 1}]});
   if (path === "/api/v1/channel-instances") return json({instances: [instance]});
   if (path === "/api/v1/channel-instances/instance-1/deliveries") return json({deliveries: []});
-  if (path === "/api/v1/channel-instances/instance-1/knowledge-policy") return json({policies: []});
   if (path === "/api/v1/channel-instances/instance-1/conversations") return json({conversations: []});
   if (path === "/api/v1/channel-instances/instance-1/onboarding-options") return json({options: {mode: "register_app", permission_catalog_version: 1, permissions: [{id: "im:message", name: "消息", description: "收发消息", required: false, enabled: false}]}});
   if (path === "/api/v1/channel-instances/instance-1/onboarding-sessions" && method === "POST") return json({onboarding: {id: "onb-1", instance_id: "instance-1", mode: "register_app", registration_command_id: "cmd-1", status: "pending", step: "waiting_scan", expires_at: new Date(Date.now() + 600000).toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString()}});

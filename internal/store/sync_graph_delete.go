@@ -113,6 +113,11 @@ func (s *Store) DeleteWorkspaceWithSyncTombstone(ctx context.Context, id string)
 		return ErrWorkspaceHasActiveTurn
 	}
 	now := time.Now().UTC()
+	// A group host Task only reads a business Workspace; it belongs to the
+	// channel and keeps its conversation when the Workspace goes away.
+	if err := releaseChannelGroupWorkspaceTx(ctx, tx, id, now); err != nil {
+		return err
+	}
 	if err := enqueueOwnedGraphDeleteTx(ctx, tx, "workspace", id, ownerDeviceID, now); err != nil {
 		return err
 	}

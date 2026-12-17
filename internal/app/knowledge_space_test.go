@@ -231,53 +231,6 @@ func TestKnowledgeSpaceMissingVaultWithReadyProjectFailsClosed(t *testing.T) {
 	}
 }
 
-func TestChannelBindingsReplaceAndRejectUnreadySpaces(t *testing.T) {
-	service, database, _, _ := newSpaceTestService(t)
-	ctx := context.Background()
-	now := time.Now().UTC()
-	first, err := service.CreateProject(ctx, domain.Project{
-		ID: "project-bound-one", Name: "Bound One", ProjectType: "folder",
-		KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := service.CreateProject(ctx, domain.Project{
-		ID: "project-bound-two", Name: "Bound Two", ProjectType: "folder",
-		KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bindings, err := service.ReplaceChannelKnowledgeBindings(ctx, "chan-bind", "",
-		[]domain.KnowledgeBinding{{SpaceProject: first.ID, AccessMode: "read_write"}}, boolPointer(false))
-	if err != nil || len(bindings) != 1 || bindings[0].SpaceProject != first.ID {
-		t.Fatalf("instance bindings = %#v err=%v", bindings, err)
-	}
-	// Endpoint-level binding replaces the instance default.
-	bindings, err = service.ReplaceChannelKnowledgeBindings(ctx, "chan-bind", "assistant_dm",
-		[]domain.KnowledgeBinding{{SpaceProject: second.ID}}, boolPointer(false))
-	if err != nil || len(bindings) != 1 || bindings[0].SpaceProject != second.ID {
-		t.Fatalf("endpoint bindings = %#v err=%v", bindings, err)
-	}
-	resolved, err := service.ChannelKnowledgeBindings(ctx, "chan-bind", "assistant_dm")
-	if err != nil || len(resolved) != 1 || resolved[0].SpaceProject != second.ID {
-		t.Fatalf("endpoint resolution = %#v err=%v", resolved, err)
-	}
-	resolved, err = service.ChannelKnowledgeBindings(ctx, "chan-bind", "group_digital_human")
-	if err != nil || len(resolved) != 1 || resolved[0].SpaceProject != first.ID {
-		t.Fatalf("instance fallback = %#v err=%v", resolved, err)
-	}
-	// An uninitialized project is not a valid binding target.
-	if err := database.SetProjectKnowledgeState(ctx, second.ID, domain.KnowledgeStateUninitialized); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.ReplaceChannelKnowledgeBindings(ctx, "chan-bind", "assistant_dm",
-		[]domain.KnowledgeBinding{{SpaceProject: second.ID}}, boolPointer(false)); !errors.Is(err, ErrKnowledgeSpaceNotReady) {
-		t.Fatalf("unready binding error = %v", err)
-	}
-}
-
 func TestReconcileKnowledgeSpacesProvisionsNormalProjectsAndSkipsInfrastructure(t *testing.T) {
 	service, database, _, config := newSpaceTestService(t)
 	ctx := context.Background()

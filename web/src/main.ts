@@ -92,7 +92,6 @@ import type {
   NetworkSettings,
   KnowledgeProposal,
   KnowledgeReviewSettings,
-  KnowledgeVaultLibrary,
   KnowledgeVaultSettings,
   MailAccount,
   MailMessage,
@@ -202,18 +201,12 @@ interface State extends ModelHealthState {
   taskMailError: string;
   tasks: Task[];
   knowledge: Knowledge[];
-  // Every project with a verified knowledge root, for scoping UI. Separate from
-  // `knowledge`, which is only the current page of entries.
-  knowledgeIndexes: Knowledge[];
   knowledgeLibraries: KnowledgeLibrary[];
   knowledgeProposals: KnowledgeProposal[];
   knowledgeReviewSettings: KnowledgeReviewSettings;
   // Phase 2 file-vault page. null means "not probed yet"; false keeps the old
   // knowledge workspace and its API calls completely unchanged.
   knowledgeVaultEnabled: boolean | null;
-  // Channel knowledge sources when the vault is the live read source. The
-  // legacy index/library arrays stay untouched for unbound (fallback) projects.
-  vaultLibraries: KnowledgeVaultLibrary[];
   skills: Skill[];
   // Vault packages are not rows in the legacy skills table. They are merged into
   // the task picker only when runtime reads are on and the project is bound.
@@ -785,12 +778,10 @@ const state: State = {
   taskMailError: "",
   tasks: [],
   knowledge: [],
-  knowledgeIndexes: [],
   knowledgeLibraries: [],
   knowledgeProposals: [],
   knowledgeReviewSettings: {auto_approve: false},
   knowledgeVaultEnabled: null,
-  vaultLibraries: [],
   skills: [],
   vaultSkills: [],
   vaultSkillsOn: false,
@@ -1477,7 +1468,7 @@ function resourcesForView(view: View): ResourceKey[] {
   switch (view) {
     case "projects": return ["projects", "workspaces", "tasks"];
     case "tasks": return ["projects", "workspaces", "tasks", "models", "accounts", "agy-accounts", "claude-accounts", "skills"];
-    case "channels": return ["channels", "projects", "workspaces", "models", "accounts", "knowledge"];
+    case "channels": return ["channels", "projects", "workspaces", "models", "accounts"];
     case "models": return ["providers", "models", "env", "accounts", "agy-accounts", "claude-accounts"];
     case "resources": return ["hardware", "browser", "mail-accounts", "mail-templates", "mail-messages"];
     case "knowledge": return ["projects", "workspaces", "knowledge"];
@@ -2683,23 +2674,6 @@ async function loadCoreData(force = false): Promise<void> {
   });
 }
 
-async function loadKnowledgeData(force = true): Promise<void> {
-  await loadResource("knowledge", force, async () => {
-    const [knowledge, libraries, indexes, pendingProposals] = await Promise.all([
-      api.knowledge("", "", "", {limit: initialListPageSize, summary: true, includeProposals: false}),
-      api.knowledgeLibraries(),
-      api.knowledgeIndexes(),
-      api.knowledgeProposals({status: "pending", limit: 0}).catch(() => ({proposals: []})),
-    ]);
-    state.knowledge = knowledge.knowledge || [];
-    state.knowledgeLibraries = libraries.libraries || [];
-    state.knowledgeIndexes = indexes.indexes || [];
-    state.knowledgeProposals = pendingProposals.proposals || [];
-    state.knowledgeReviewSettings = knowledge.review_settings || {auto_approve: false};
-    listPages.knowledge = {cursor: knowledge.next_cursor || "", hasMore: Boolean(knowledge.has_more), loadingMore: false};
-  });
-}
-
 // The Phase 2 page is opt-in on the server: its data routes answer 404 while
 // the Phase 3 switch is off. Probe once and keep the legacy workspace path
 // (including all of its API calls) byte-for-byte unchanged when it is off.
@@ -2739,7 +2713,6 @@ function applyKnowledgeVaultSettings(settings: KnowledgeVaultSettings): void {
   knowledgeVaultProbe = null;
   state.knowledgeVaultEnabled = settings.enabled;
   projectKnowledgeCount = undefined;
-  state.vaultLibraries = [];
   // Libraries, tree, documents and search all cached data from before the
   // switch/rebuild; drop it so the next visit fetches the current generation.
   knowledgeVaultPage.loaded()?.resetKnowledgeVaultPage();
@@ -2750,26 +2723,6 @@ async function loadKnowledgeViewData(force = true): Promise<void> {
   // the switch is off. Keep the shared probe warm for the channel/task source
   // pickers, but never fetch the legacy workspace lists for this route.
   await detectKnowledgeVault(force);
-}
-
-// The channels page used to load the legacy knowledge lists unconditionally,
-// which kept requesting the old library even after the owner switched to the
-// vault. Keep the legacy calls byte-for-byte when the vault is off, and load
-// only vault libraries when it is on. A vault probe that succeeds but cannot
-// list libraries leaves the list empty; the dialog then shows its notice
-// instead of falling back to legacy sources.
-async function loadChannelKnowledgeSources(force = true): Promise<void> {
-  if (await detectKnowledgeVault(false)) {
-    state.vaultLibraries = [];
-    try {
-      const result = await api.knowledgeVaultLibraries();
-      state.vaultLibraries = result.libraries || [];
-    } catch {
-      // Hard failure stays visible as the empty-source notice.
-    }
-    return;
-  }
-  await loadKnowledgeData(force);
 }
 
 async function loadNextPage(kind: "projects" | "tasks" | "knowledge"): Promise<void> {
@@ -2900,7 +2853,6 @@ async function ensureViewData(view: View, force = false): Promise<void> {
       state.channelProviders = providers.providers || [];
       state.channelInstances = instances.instances || [];
     }));
-    jobs.push(loadChannelKnowledgeSources(force));
   }
   if (view === "knowledge") jobs.push(loadKnowledgeViewData(force));
   if (view === "projects") jobs.push(detectKnowledgeVault(true).then(() => {}));
@@ -7369,7 +7321,7 @@ function render(): void {
   } else {
     const views: Record<View, () => string> = {
       projects: projectsView,
-		channels: () => shell(renderChannels(state.channelProviders, state.channelInstances, {models: state.models, accounts: state.codexAccounts, agyAccounts: state.agyAccounts, projects: state.projects, workspaces: state.workspaces, knowledgeIndexes: state.knowledgeIndexes, libraries: state.knowledgeLibraries, knowledgeVaultEnabled: state.knowledgeVaultEnabled === true, vaultLibraries: state.vaultLibraries})),
+		channels: () => shell(renderChannels(state.channelProviders, state.channelInstances, {models: state.models, accounts: state.codexAccounts, agyAccounts: state.agyAccounts, projects: state.projects, workspaces: state.workspaces})),
       models: modelsView,
       resources: () => shell(renderResourcesPage({
         tab: state.resourcesTab,
@@ -7847,7 +7799,7 @@ function bindCommon(): void {
     conflicts: state.syncConflicts,
   });
   if (state.view === "channels") bindChannels({
-		context: {models: state.models, accounts: state.codexAccounts, agyAccounts: state.agyAccounts, projects: state.projects, workspaces: state.workspaces, knowledgeIndexes: state.knowledgeIndexes, libraries: state.knowledgeLibraries, knowledgeVaultEnabled: state.knowledgeVaultEnabled === true, vaultLibraries: state.vaultLibraries},
+		context: {models: state.models, accounts: state.codexAccounts, agyAccounts: state.agyAccounts, projects: state.projects, workspaces: state.workspaces},
     instances: state.channelInstances,
     refresh: async () => {
       const [providers, instances, projects, workspaces, tasks] = await Promise.all([

@@ -127,11 +127,6 @@ type AgentChannelReplyInput struct {
 	MentionIdentityLinkIDs []string `json:"mention_identity_link_ids,omitempty"`
 }
 
-type KnowledgeGrantInput struct {
-	KnowledgeEntryID string `json:"knowledge_entry_id"`
-	GrantScope       string `json:"grant_scope"`
-}
-
 type Config struct {
 	FeishuWebhookTransport http.RoundTripper
 	// DeliveryProviders overrides the built-in provider delivery adapters when
@@ -1543,128 +1538,14 @@ func (s *Service) OwnerConversationSummaries(ctx context.Context, ownerID, insta
 	if err != nil || instance.OwnerID != ownerID {
 		return nil, sql.ErrNoRows
 	}
-	return s.store.ChannelConversationSummaries(ctx, ownerID, instance)
-}
-
-func (s *Service) OwnerKnowledgePolicies(ctx context.Context, ownerID, instanceID string) ([]map[string]any, error) {
-	instance, err := s.store.ChannelInstance(ctx, instanceID)
-	if err != nil || instance.OwnerID != ownerID {
-		return nil, sql.ErrNoRows
-	}
-	policies, err := s.store.ChannelKnowledgePolicies(ctx, instanceID)
+	items, err := s.store.ChannelConversationSummaries(ctx, ownerID, instance)
 	if err != nil {
 		return nil, err
 	}
-	result := []map[string]any{}
-	for _, policy := range policies {
-		if stringField(policy, "endpoint") != domain.ChannelEndpointAssistantDM {
-			result = append(result, policy)
-		}
-	}
-	return result, nil
-}
-
-func (s *Service) ReplaceOwnerKnowledgeGrants(ctx context.Context, ownerID, instanceID, endpoint, scopeMode string, revision int, inputs []KnowledgeGrantInput) ([]map[string]any, error) {
-	instance, err := s.store.ChannelInstance(ctx, instanceID)
-	if err != nil || instance.OwnerID != ownerID {
-		return nil, sql.ErrNoRows
-	}
-	if instance.Retired {
-		return nil, fmt.Errorf("channel instance is archived")
-	}
-	if endpoint == domain.ChannelEndpointAssistantDM {
-		return nil, fmt.Errorf("private chat knowledge access is always all")
-	}
-	if scopeMode == "" {
-		scopeMode = "selected"
-	}
-	grants := make([]domain.ChannelKnowledgeGrant, 0, len(inputs))
-	allowedRoots, vaultRoots, err := s.channelKnowledgeSourceRoots(ctx)
-	if err != nil {
+	if err := s.decorateGroupAccess(ctx, instance, items); err != nil {
 		return nil, err
 	}
-	for _, input := range inputs {
-		entryID := strings.TrimSpace(input.KnowledgeEntryID)
-		if entryID == "" || !allowedRoots[entryID] {
-			return nil, fmt.Errorf("channel knowledge source is not selectable")
-		}
-		grants = append(grants, domain.ChannelKnowledgeGrant{KnowledgeEntryID: entryID, GrantScope: "subtree"})
-	}
-	if err := s.store.ReplaceChannelKnowledgeGrants(ctx, instanceID, endpoint, ownerID, scopeMode, revision, grants, vaultRoots, s.now().UTC()); err != nil {
-		return nil, err
-	}
-	return s.OwnerKnowledgePolicies(ctx, ownerID, instanceID)
-}
-
-// channelKnowledgeSourceRoots returns the grantable roots of both sources. The
-// vault map is passed to the store so it can skip the legacy status check for
-// IDs that the vault index already validated.
-func (s *Service) channelKnowledgeSourceRoots(ctx context.Context) (map[string]bool, map[string]bool, error) {
-	allowedRoots := map[string]bool{}
-	vaultRoots := map[string]bool{}
-	if s.application != nil {
-		sources, err := s.application.KnowledgeIndexSources(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		projects, err := s.store.ListProjects(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		projectTypes := map[string]string{}
-		for _, project := range projects {
-			projectTypes[project.ID] = project.ProjectType
-		}
-		libraries, err := s.store.ListKnowledgeLibraries(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		libraryProjects := map[string]bool{}
-		for _, library := range libraries {
-			libraryProjects[library.ContainerProjectID] = true
-		}
-		for _, source := range sources {
-			projectID := strings.TrimSpace(source.Entry.ProjectID)
-			if projectID == "" {
-				continue
-			}
-			if libraryProjects[projectID] || (projectTypes[projectID] != "channel" && projectTypes[projectID] != "system" && projectTypes[projectID] != "knowledge") {
-				allowedRoots[source.Entry.ID] = true
-				if source.Vault {
-					vaultRoots[source.Entry.ID] = true
-				}
-			}
-		}
-		return allowedRoots, vaultRoots, nil
-	}
-	// Fallback for a Channel service without an app wiring: the legacy root
-	// listing is the only source it can safely resolve.
-	entries, err := s.store.ListKnowledge(ctx, "", "", []domain.KnowledgeStatus{domain.KnowledgeVerified})
-	if err != nil {
-		return nil, nil, err
-	}
-	libraries, err := s.store.ListKnowledgeLibraries(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	libraryProjects := map[string]bool{}
-	for _, library := range libraries {
-		libraryProjects[library.ContainerProjectID] = true
-	}
-	for _, entry := range entries {
-		if !entry.IsIndex || entry.ProjectID == "" {
-			continue
-		}
-		if libraryProjects[entry.ProjectID] {
-			allowedRoots[entry.ID] = true
-			continue
-		}
-		project, projectErr := s.store.Project(ctx, entry.ProjectID)
-		if projectErr == nil && !domain.IsSystemManagedProject(project) && project.ProjectType != "knowledge" {
-			allowedRoots[entry.ID] = true
-		}
-	}
-	return allowedRoots, vaultRoots, nil
+	return items, nil
 }
 
 func (s *Service) ReplayOwnerDelivery(ctx context.Context, ownerID, id string) (domain.ChannelDelivery, error) {
@@ -2433,7 +2314,10 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		routeMode = "group_qa"
 	}
 	needsDefaultHost := targetTaskID == ""
-	if !needsDefaultHost && routeMode != "task_route" {
+	// A group host follows the group's own read-only Workspace and is moved at
+	// the start of its next Turn, so it is never replaced for a Workspace
+	// difference here.
+	if !needsDefaultHost && routeMode != "task_route" && endpointKind != domain.ChannelEndpointGroupDigitalHuman {
 		// A business route can outlive a workspace switch. Recheck its
 		// default host only when the conversation returns to default routing.
 		if host, err := s.store.Task(ctx, targetTaskID); err == nil && host.ProjectID == instance.HostProjectID {
@@ -3811,7 +3695,7 @@ func (s *Service) continueFinishedChannelTask(ctx context.Context, instance doma
 	task, err := s.store.Task(ctx, continuationID)
 	created := errors.Is(err, sql.ErrNoRows)
 	if created {
-		task, err = s.createChannelContinuation(ctx, instance, endpointKind, finished, continuationID)
+		task, err = s.createChannelContinuation(ctx, instance, conversation.ID, endpointKind, finished, continuationID)
 	}
 	if err != nil {
 		return domain.Task{}, err
@@ -3841,7 +3725,7 @@ func (s *Service) continueFinishedChannelTask(ctx context.Context, instance doma
 	return task, nil
 }
 
-func (s *Service) createChannelContinuation(ctx context.Context, instance domain.ChannelInstance, endpointKind string, finished domain.Task, continuationID string) (domain.Task, error) {
+func (s *Service) createChannelContinuation(ctx context.Context, instance domain.ChannelInstance, conversationID, endpointKind string, finished domain.Task, continuationID string) (domain.Task, error) {
 	previous, snapshotErr := s.store.RuntimeSnapshot(ctx, finished.RuntimeConfigSnapshotID)
 	if snapshotErr != nil && !errors.Is(snapshotErr, sql.ErrNoRows) {
 		return domain.Task{}, fmt.Errorf("continuation runtime is unavailable")
@@ -3856,18 +3740,40 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 	}
 	modelSource := firstNonEmpty(model.Source, domain.ModelSourceProvider)
 	inheritedNative := model.Source == domain.ModelSourceClaudeNative || previous.EnvGroupID == domain.ClaudeNativeEnvGroupID
+	workspaceID, isolation, worktreeDir := finished.WorkspaceID, finished.Isolation, finished.WorktreeDir
+	targetBranch, taskBranch := finished.TargetBranch, finished.TaskBranch
+	collaborationMode, maxAgents := finished.CollaborationMode, finished.MaxAgents
+	groupContinuation := endpointKind == domain.ChannelEndpointGroupDigitalHuman && finished.ProjectID == instance.HostProjectID
+	groupWorkspace := false
+	if groupContinuation {
+		// A group continuation answers the same group: it runs where the
+		// group's access points now, not where the finished Task last ran,
+		// and keeps the group host's read-only single-Agent limits.
+		conversation, err := s.store.ChannelConversation(ctx, conversationID)
+		if err != nil {
+			return domain.Task{}, fmt.Errorf("continuation conversation: %w", err)
+		}
+		if workspaceID, groupWorkspace, err = s.groupExecutionWorkspace(ctx, instance, conversation.ExternalChatID); err != nil {
+			return domain.Task{}, err
+		}
+		if groupWorkspace && modelSource == domain.ModelSourceAgyNative {
+			workspaceID, groupWorkspace = instance.ExecutionWorkspaceID(), false
+		}
+		isolation, worktreeDir, targetBranch, taskBranch = "inplace", "", "", ""
+		collaborationMode, maxAgents = "single", 1
+	}
 	var agyErr error
 	if modelSource == domain.ModelSourceAgyNative {
-		agyErr = s.checkChannelAgyModel(ctx, finished.WorkspaceID, previous.WireModel)
+		agyErr = s.checkChannelAgyModel(ctx, workspaceID, previous.WireModel)
 	}
 	var nativeAuth channelClaudeNativeAuthCache
 	fallbackUsed := false
 	if inheritedNative {
 		modelSource = domain.ModelSourceClaudeNative
-		s.cachedChannelClaudeNativeAvailable(ctx, finished.WorkspaceID, &nativeAuth)
+		s.cachedChannelClaudeNativeAvailable(ctx, workspaceID, &nativeAuth)
 	}
 	if errors.Is(modelErr, sql.ErrNoRows) || (inheritedNative && !nativeAuth.available) || agyErr != nil {
-		fallback, fallbackErr := s.resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx, instance, finished.WorkspaceID, &nativeAuth)
+		fallback, fallbackErr := s.resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx, instance, workspaceID, &nativeAuth)
 		if fallbackErr != nil {
 			if agyErr != nil {
 				return domain.Task{}, fmt.Errorf("continuation runtime is unavailable: %v；回退失败：%w", agyErr, fallbackErr)
@@ -3892,6 +3798,13 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 	effort := previous.ReasoningEffort
 	filesystem := filesystemOf(previous.PermissionsJSON)
 	approval := approvalOf(previous.PermissionsJSON)
+	if groupContinuation {
+		filesystem, approval = "read-only", "never"
+	}
+	if groupWorkspace && modelSource == domain.ModelSourceAgyNative {
+		// A fallback picked agy: it never runs in a business Workspace.
+		workspaceID, groupWorkspace = instance.ExecutionWorkspaceID(), false
+	}
 	if endpointKind == domain.ChannelEndpointAssistantDM && finished.ProjectID == instance.HostProjectID && !inheritedNative {
 		// Keep the private-chat default refresh for non-native predecessors.
 		// Native continuations keep their permissions and use the chosen effort.
@@ -3899,24 +3812,24 @@ func (s *Service) createChannelContinuation(ctx context.Context, instance domain
 		filesystem = privateChatFilesystem
 		approval = "never"
 	}
-	if modelSource == domain.ModelSourceAgyNative && filesystem == "read-only" && finished.WorkspaceID == instance.ExecutionWorkspaceID() {
-		if err := s.prepareAgyChannelHost(ctx, finished.WorkspaceID); err != nil {
+	if modelSource == domain.ModelSourceAgyNative && filesystem == "read-only" && workspaceID == instance.ExecutionWorkspaceID() {
+		if err := s.prepareAgyChannelHost(ctx, workspaceID); err != nil {
 			return domain.Task{}, err
 		}
 	}
 	task, err := s.application.CreateTask(ctx, app.CreateTaskInput{
-		ID: continuationID, ProjectID: finished.ProjectID, WorkspaceID: finished.WorkspaceID,
+		ID: continuationID, ProjectID: finished.ProjectID, WorkspaceID: workspaceID, ChannelGroupWorkspace: groupWorkspace,
 		Title: finished.Title, Request: channelContinuationRequest(finished),
-		Isolation: finished.Isolation, WorktreeDir: finished.WorktreeDir,
-		TargetBranch: finished.TargetBranch, TaskBranch: finished.TaskBranch,
+		Isolation: isolation, WorktreeDir: worktreeDir,
+		TargetBranch: targetBranch, TaskBranch: taskBranch,
 		Backend: previous.Backend, ModelSource: modelSource, ModelID: model.ID, WireModel: previous.WireModel,
 		CodexAccountID: previous.CodexAccountID, ClaudeAccountID: previous.ClaudeAccountID,
 		AgyAccountID: previous.AgyAccountID, AccountMode: previous.AccountMode, ReasoningEffort: effort,
 		RuntimeFallback:     fallbackUsed,
 		StreamIdleTimeoutMS: intPointer(previous.StreamIdleTimeoutMS), StreamMaxRetries: intPointer(previous.StreamMaxRetries),
 		Filesystem: filesystem, Approval: approval,
-		ProxyEnabled: previous.ProxyEnabled, CollaborationMode: finished.CollaborationMode,
-		MaxAgents: finished.MaxAgents, KnowledgePolicy: finished.KnowledgePolicy,
+		ProxyEnabled: previous.ProxyEnabled, CollaborationMode: collaborationMode,
+		MaxAgents: maxAgents, KnowledgePolicy: finished.KnowledgePolicy,
 		SkillIDs: finished.SkillIDs, AllowSystemProject: true,
 	})
 	if err != nil {
@@ -4157,9 +4070,27 @@ func (s *Service) ensureConversation(ctx context.Context, instance domain.Channe
 }
 
 func (s *Service) createChannelHostTask(ctx context.Context, instance domain.ChannelInstance, endpoint domain.ChannelEndpoint, envelope domain.ChannelInboundEnvelope) (domain.Task, error) {
-	runtimeChoice, err := s.resolveChannelRuntimeForWorkspace(ctx, instance, instance.ExecutionWorkspaceID())
+	workspaceID, groupWorkspace := instance.ExecutionWorkspaceID(), false
+	if endpoint.Kind == domain.ChannelEndpointGroupDigitalHuman {
+		// A group that already picked its read-only business Workspace starts
+		// there, including before its first message.
+		var err error
+		if workspaceID, groupWorkspace, err = s.groupExecutionWorkspace(ctx, instance, envelope.ExternalChatID); err != nil {
+			return domain.Task{}, err
+		}
+	}
+	runtimeChoice, err := s.resolveChannelRuntimeForWorkspace(ctx, instance, workspaceID)
 	if err != nil {
 		return domain.Task{}, err
+	}
+	if groupWorkspace && runtimeChoice.ModelSource == domain.ModelSourceAgyNative {
+		// agy keeps its read-only baseline in the channel's own Workspace and
+		// must not touch a business repository. The Task starts there and its
+		// first Turn reports the conflict instead of reading the business code.
+		workspaceID, groupWorkspace = instance.ExecutionWorkspaceID(), false
+		if runtimeChoice, err = s.resolveChannelRuntimeForWorkspace(ctx, instance, workspaceID); err != nil {
+			return domain.Task{}, err
+		}
 	}
 	effort := runtimeChoice.ReasoningEffort
 	filesystem := "read-only"
@@ -4168,12 +4099,12 @@ func (s *Service) createChannelHostTask(ctx context.Context, instance domain.Cha
 		filesystem = privateChatFilesystem
 	}
 	if runtimeChoice.ModelSource == domain.ModelSourceAgyNative && filesystem == "read-only" {
-		if err := s.prepareAgyChannelHost(ctx, instance.ExecutionWorkspaceID()); err != nil {
+		if err := s.prepareAgyChannelHost(ctx, workspaceID); err != nil {
 			return domain.Task{}, err
 		}
 	}
 	task, err := s.application.CreateTask(ctx, app.CreateTaskInput{
-		ProjectID: instance.HostProjectID, WorkspaceID: instance.ExecutionWorkspaceID(),
+		ProjectID: instance.HostProjectID, WorkspaceID: workspaceID, ChannelGroupWorkspace: groupWorkspace,
 		Title:   s.channelConversationTitle(ctx, instance, endpoint.Kind, envelope),
 		Request: "System-managed external channel conversation host.", Isolation: "inplace",
 		Backend: runtimeChoice.Model.Backend, ModelSource: runtimeChoice.ModelSource, ModelID: runtimeChoice.Model.ID, WireModel: runtimeChoice.WireModel,

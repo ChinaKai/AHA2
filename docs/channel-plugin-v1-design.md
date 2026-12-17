@@ -214,7 +214,7 @@ Secret 不走普通 runtime HTTP。核心为每个受管插件进程建立受 OS
 | `GET` | `/api/v1/channel-onboarding-sessions/{id}` | 仅发起 Owner 读取状态；二维码就绪时返回短时 verification URL，响应 `no-store`。 |
 | `POST` | `/api/v1/channel-onboarding-sessions/{id}/cancel` | 幂等取消 SDK polling、撤销 nonce 并清理暂存 Secret。 |
 | `PUT` | `/api/v1/channel-instances/{id}/credentials` | 仅兼容分支接收已有应用 Secret 并立即写 Secret Store；响应只返回 configured。 |
-| `GET/PUT` | `/api/v1/channel-instances/{id}/knowledge-policy` | 读写固定索引和稳定 Knowledge ID grants，PUT 需 ETag。 |
+| `PUT` | `/api/v1/channel-instances/{id}/conversations/groups/{chatID}/access` | 按群保存只读业务 Workspace 和项目知识库开关（`workspace_id`、`knowledge_enabled` 必填；无 Workspace 不能开知识库）；写审计，下一句起生效。 |
 | `POST` | `/api/v1/channel-instances/{id}/actions/preview` | 对 create-task/takeover/exit/status-change/delete 等生成服务端预览和前置条件。 |
 | `POST` | `/api/v1/channel-actions/{id}/confirm` | 原子消费一次性 action；重新校验 Owner、会话、provider card、ETag 和目标状态。 |
 | `POST` | `/api/v1/channel-actions/{id}/cancel` | 幂等取消并使卡片终态化。 |
@@ -402,13 +402,13 @@ Owner 对 Handoff 的三个动作都先生成预览并一次性确认：
 
 ### 11.1 ACL 求值
 
-每个 group endpoint 固定一个渠道知识根/索引。Turn 开始前，服务端按以下顺序求交集：
+私聊（`assistant_dm`）是绑定的 Owner，读取全部普通项目知识、知识库和全局知识。群聊电子人按群配置（`channel_group_access`，schema v206），默认最小权限：
 
-1. 当前 instance、endpoint、conversation 和 actor 必须 active。
-2. 加入固定渠道索引和当前 conversation 的 `conversation_only` 记录。
-3. 加入经人工整理、状态已 verified、visibility=`instance_shared` 的渠道知识。
-4. 加入 Owner grant 的稳定 Knowledge entry ID；`node` 只含该节点，`subtree` 明确展开当前有效后代。
-5. 再应用 Knowledge 自身 status/product-line/bound-project 约束；任一层拒绝即不可读。
+1. 每个群最多选一个只读业务 Workspace（非系统、非渠道、非知识库项目的 Workspace，native/WSL/SSH 均可）；没有记录即“无”，宿主 Task 留在渠道自己的空 Workspace。
+2. 只有选了 Workspace 才能打开知识库开关；打开后只读该 Workspace 所属项目的项目知识，不含全局知识、其他项目和知识库。服务端拒绝无 Workspace 的知识库开关，表约束同样拒绝。
+3. 配置可在群首次说话前设置；首条消息直接在该 Workspace 建宿主 Task。已有宿主 Task 的当前 Turn 不被打断，下一 Turn 开始时把 Task 移到新 Workspace、重置旧 backend session，并且始终保持 `read-only`、`never`、单 Agent；Task 仍在渠道 Project，所以仍算渠道宿主，`aha2_knowledge`/`aha2_workspace`/`aha2_collab` 不挂载。续接 Task 同样使用群的最新配置。
+4. 所选 Workspace 被删除或失效时失败关闭：宿主 Task 回到渠道 Workspace，知识为空；删除 Workspace 时同时清空引用它的群配置。读取源出错时知识块留空，不回退到全部或旧表。
+5. 绑定到普通 Task 的群由该 Task 接管工作区和知识，群配置不可修改。
 
 Agent 只收到允许节点的索引。正文通过 Turn-scoped `/api/v1/agent/channel-knowledge/{entry_id}` 按需读取并再次执行同一 ACL。API 不接受文件路径，物化目录也不包含未授权正文。问答记录创建为 `observed` 且默认 `conversation_only`；只有 Owner/Knowledge 审批流程整理并验证后，才可成为 `instance_shared`，绝不由回答成功自动晋升权威事实。
 
@@ -452,7 +452,7 @@ Prompt Engine 将 Identity 切换为核心维护的 `channel-assistant` 或 `cha
 
 私聊操作范围使用 `ChannelInstance.config.operation_scope_mode=all|selected`。新实例默认 `all`；`all` 仍排除渠道宿主、知识库项目、只读 Workspace 和其他不可写资源。`selected` 才应用 `allowed_project_ids/allowed_workspace_ids`，且 Workspace 必须属于已选 Project。旧实例没有 mode 时，只要存在任一 allowlist 字段就继续按旧限制处理，否则保持旧版“未限制”语义。
 
-Knowledge 范围按 endpoint 存在 `channel_knowledge_policies.scope_mode=all|selected`。新 policy 默认 `all`，读取全部普通项目知识与 Knowledge Library；全局知识和其他渠道宿主知识不自动开放。旧 policy 迁移默认 `selected`，继续使用稳定 Knowledge ID grants，避免升级后静默扩大权限。两类范围互相独立，所有写操作确认、Owner 身份和 endpoint capability 约束保持不变。
+群聊 Knowledge 范围按群存在 `channel_group_access`（见 11.1），默认无 Workspace、无知识；私聊不受限。旧的实例级群知识选择（`knowledge_bindings`/`knowledge_global_bindings` 中渠道消费者的行）在 v206 删除，不推断成按群配置，升级只会收窄群聊可读范围。两类范围互相独立，所有写操作确认、Owner 身份和 endpoint capability 约束保持不变。
 
 ## 12. 一期实施拆分与验收
 

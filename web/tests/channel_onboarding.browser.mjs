@@ -19,6 +19,9 @@ window.__resetMenus = null;
 let channelRevision = 7;
 let hook = {mode: "app", ready: true, revision: "", topics: false, configured: false, verified: false};
 window.hookEvents = [];
+window.groupAccessSaves = [];
+const workspaceOptions = [{id: "ws-api", name: "main", project_id: "p-api", project_name: "API 服务", transport: "native", locality: "local"}];
+let groupAccess = {chat_id: "oc_demo", workspace_id: "", knowledge_enabled: false, workspace_available: false};
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const instance = () => ({
   id: "channel-1", plugin_id: "feishu", provider_key: "feishu", owner_id: "owner-1", runtime_device_id: "device-1",
@@ -46,7 +49,14 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/channel-providers") return json({providers: [{id: "feishu", provider_key: "feishu", display_name: "飞书", package_version: "1.1.3", install_state: "installed", enabled: true, available: true, revision: 1}]});
   if (path === "/api/v1/channel-instances") return json({instances: [instance()]});
   if (path === "/api/v1/channel-instances/channel-1/onboarding-options") return json({options});
-  if (path === "/api/v1/channel-instances/channel-1/knowledge-policy") return json({policies: [{id: "policy-1", endpoint: "group_digital_human", fixed_index_entry_id: "", scope_mode: "all", revision: 1, grants: []}]});
+  if (path === "/api/v1/channel-instances/channel-1/conversations/groups/oc_demo/access" && method === "PUT") {
+    const data = JSON.parse(init.body);
+    window.groupAccessSaves.push(data);
+    if (data.knowledge_enabled && !data.workspace_id) return json({error: "channel_group_knowledge_requires_workspace"}, 400);
+    const option = workspaceOptions.find(item => item.id === data.workspace_id);
+    groupAccess = {chat_id: "oc_demo", workspace_id: data.workspace_id, workspace_name: option?.name || "", project_id: option?.project_id || "", project_name: option?.project_name || "", knowledge_enabled: data.knowledge_enabled, workspace_available: Boolean(option)};
+    return json({ok: true, group_access: groupAccess});
+  }
   if (path === "/api/v1/channel-instances/channel-1/conversations/groups/oc_demo/webhook") {
     if (method === "POST") {
       const data = JSON.parse(init.body);
@@ -72,8 +82,9 @@ window.fetch = async (input, init = {}) => {
   }
   if (path === "/api/v1/channel-instances/channel-1/conversations" || path === "/api/v1/channel-instances/channel-1/conversations/refresh") return json({conversations: [
     {id: "dm-1", endpoint_kind: "assistant_dm", display_name: "Owner 私聊", status: "active", bound_task_id: "task-1", bound_task_code: "task-001", bound_task_title: "Task One", inbound_count: 3, outbound_count: 2, last_inbound_at: "2026-10-22T00:00:00Z", last_inbound_state: "processed", last_inbound_outcome: "delivered_to_task", last_outbound_at: "2026-10-22T00:00:01Z", last_outbound_state: "delivered"},
-    {id: "group-1", group: {chat_id: "oc_demo", receive_all_messages: false}, endpoint_kind: "group_digital_human", display_name: "研发群", status: "active", inbound_count: 5, outbound_count: 4, last_inbound_at: "2026-10-22T00:00:02Z", last_inbound_state: "processed", last_inbound_outcome: "delivered_to_task", last_outbound_at: "2026-10-22T00:00:03Z", last_outbound_state: "delivered"}
-  ]});
+    {id: "group-1", group: {chat_id: "oc_demo", receive_all_messages: false}, group_access: groupAccess, endpoint_kind: "group_digital_human", display_name: "研发群", status: "active", inbound_count: 5, outbound_count: 4, last_inbound_at: "2026-10-22T00:00:02Z", last_inbound_state: "processed", last_inbound_outcome: "delivered_to_task", last_outbound_at: "2026-10-22T00:00:03Z", last_outbound_state: "delivered"},
+    {id: "group-2", group: {chat_id: "oc_bound", receive_all_messages: false}, group_access: {chat_id: "oc_bound", workspace_id: "", knowledge_enabled: false, workspace_available: false, managed_by_task: true}, endpoint_kind: "group_digital_human", display_name: "绑定群", status: "active", bound_task_id: "task-2", bound_task_code: "task-002", inbound_count: 1, outbound_count: 0}
+  ], workspace_options: workspaceOptions});
   if (path === "/api/v1/channel-instances/channel-1/runtime-menus/reset" && method === "POST") {
     window.__resetMenus = {revision: channelRevision};
     channelRevision++;
@@ -196,7 +207,10 @@ try {
   assert.equal(await page.locator("#channel-settings-dialog select[name=\"model_source\"]").count(), 1);
   assert.equal(await page.locator("#channel-settings-dialog select[name=\"model_id\"]").count(), 1);
   assert.equal(await page.locator("#channel-settings-dialog input[name=\"runtime_bot_display_name_override\"]").count(), 0);
-  assert.match(await page.locator("#channel-settings-dialog").innerText(), /Knowledge 访问范围/);
+  const settingsText = await page.locator("#channel-settings-dialog").innerText();
+  assert.doesNotMatch(settingsText, /Knowledge 访问范围/);
+  assert.match(settingsText, /群聊的只读工作区和知识库按群在「会话」里配置/);
+  assert.equal(await page.locator("#channel-settings-dialog [data-channel-vault-knowledge], #channel-settings-dialog [name=\"include_global\"]").count(), 0);
   await page.click("#channel-settings-dialog [data-save]");
   await page.waitForSelector("#channel-settings-dialog", {state: "detached"});
   const savedConfig = await page.evaluate(() => window.__patch?.config || {});
@@ -214,7 +228,33 @@ try {
   assert.match(conversationsText, /出站 4/);
   assert.match(conversationsText, /最近入站/);
   assert.match(conversationsText, /最近出站/);
-  assert.equal(await page.locator("[data-group-webhook]").count(), 1);
+  // Per-group access: a read-only workspace picker and a knowledge switch
+  // that stays disabled until a workspace is picked; the bound group shows the
+  // takeover hint instead.
+  const demoAccess = page.locator('#channel-conversations-dialog [data-group-access="oc_demo"]');
+  assert.match(await demoAccess.innerText(), /只读工作区[\s\S]*开启知识库[\s\S]*先选择项目工作区/);
+  const workspacePicker = demoAccess.locator("[data-group-access-workspace]");
+  const knowledgeSwitch = demoAccess.locator("[data-group-access-knowledge]");
+  assert.equal(await workspacePicker.inputValue(), "");
+  assert.equal(await knowledgeSwitch.isDisabled(), true);
+  assert.match(await page.locator("#channel-conversations-dialog [data-group-access-managed]").innerText(), /已绑定普通任务，工作区和知识库由绑定任务接管/);
+  assert.equal(await page.locator('#channel-conversations-dialog [data-group-access="oc_bound"]').count(), 0);
+  await workspacePicker.selectOption("ws-api");
+  await page.waitForFunction(() => !document.querySelector('[data-group-access="oc_demo"] [data-group-access-knowledge]').disabled);
+  assert.match(await demoAccess.innerText(), /只读「API 服务」的项目知识库，不含全局知识/);
+  await demoAccess.locator(".kv-skill-auto").click();
+  await page.waitForFunction(() => window.groupAccessSaves.length === 2 && !document.querySelector('[data-group-access="oc_demo"] [data-group-access-knowledge]').disabled);
+  await workspacePicker.selectOption("");
+  await page.waitForFunction(() => window.groupAccessSaves.length === 3 && !document.querySelector('[data-group-access="oc_demo"] [data-group-access-workspace]').disabled);
+  assert.deepEqual(await page.evaluate(() => window.groupAccessSaves), [
+    {workspace_id: "ws-api", knowledge_enabled: false},
+    {workspace_id: "ws-api", knowledge_enabled: true},
+    {workspace_id: "", knowledge_enabled: false},
+  ]);
+  assert.equal(await knowledgeSwitch.isChecked(), false);
+  assert.equal(await knowledgeSwitch.isDisabled(), true);
+  assert.match(await page.locator("#channel-conversations-dialog").innerText(), /已保存，群里下一句起生效。/);
+  assert.equal(await page.locator("[data-group-webhook]").count(), 2);
   await page.click('[data-group-webhook="oc_demo"]');
   const panel = page.locator(".channel-hook-dialog");
   const action = id => panel.locator('[data-hook-action="' + id + '"]').click();

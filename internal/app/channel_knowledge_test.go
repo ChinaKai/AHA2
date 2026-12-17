@@ -242,22 +242,6 @@ func knowledgeEntryIDs(items []domain.KnowledgeEntry) map[string]bool {
 	return result
 }
 
-func replaceChannelBindings(t *testing.T, fixture *channelKnowledgeFixture, endpoint string, projectIDs ...string) {
-	t.Helper()
-	replaceChannelBindingsWithGlobal(t, fixture, endpoint, false, projectIDs...)
-}
-
-func replaceChannelBindingsWithGlobal(t *testing.T, fixture *channelKnowledgeFixture, endpoint string, includeGlobal bool, projectIDs ...string) {
-	t.Helper()
-	bindings := make([]domain.KnowledgeBinding, 0, len(projectIDs))
-	for _, projectID := range projectIDs {
-		bindings = append(bindings, domain.KnowledgeBinding{SpaceProject: projectID, AccessMode: "read", ScopeMode: "all"})
-	}
-	if _, err := fixture.service.ReplaceChannelKnowledgeBindings(fixture.ctx, fixture.instance.ID, endpoint, bindings, &includeGlobal); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func channelEntries(t *testing.T, fixture *channelKnowledgeFixture, endpoint string) []domain.KnowledgeEntry {
 	t.Helper()
 	entries, err := fixture.service.channelAllowedKnowledge(fixture.ctx, fixture.instance.ID, endpoint, "")
@@ -267,197 +251,177 @@ func channelEntries(t *testing.T, fixture *channelKnowledgeFixture, endpoint str
 	return entries
 }
 
-// The group digital human falls back to the instance binding while it has no
-// endpoint list of its own, and each bound project resolves through its current
-// read source. Global and the channel host are not implied.
-func TestChannelKnowledgeGroupReadsInstanceBindingAcrossSources(t *testing.T) {
-	fixture := newChannelKnowledgeFixture(t)
-	replaceChannelBindings(t, fixture, "", fixture.vaultProject.ID, fixture.legacyProject.ID)
-	entries := channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman)
-	ids := knowledgeEntryIDs(entries)
-	for _, want := range []string{"knowledge_pet_note", "knowledge_legacy_readable"} {
-		if !ids[want] {
-			t.Fatalf("group knowledge missing %s: %#v", want, entries)
-		}
+// groupConversation opens an active group conversation for chatID on the
+// fixture's group endpoint and returns its ID.
+func groupConversation(t *testing.T, fixture *channelKnowledgeFixture, chatID string) string {
+	t.Helper()
+	now := time.Now().UTC()
+	conversation := domain.ChannelConversation{
+		ID: domain.NewID("channel_conversation"), InstanceID: fixture.instance.ID, EndpointID: "channel-endpoint-group",
+		ScopeKeyVersion: 2, ScopeKey: "group:" + chatID, ExternalChatID: chatID, Status: "active", CreatedAt: now, UpdatedAt: now,
 	}
-	for _, unwanted := range []string{"knowledge_shared", "knowledge_channel_host_note", "knowledge_system_note", "knowledge_pet_legacy_only"} {
-		if ids[unwanted] {
-			t.Fatalf("group knowledge leaked %s: %#v", unwanted, entries)
-		}
+	session := domain.ChannelSession{ID: domain.NewID("channel_session"), Generation: 1, Mode: "group_qa", Status: "active", StartedAt: now}
+	if err := fixture.database.CreateChannelConversation(fixture.ctx, conversation, session); err != nil {
+		t.Fatal(err)
+	}
+	return conversation.ID
+}
+
+func setGroupAccess(t *testing.T, fixture *channelKnowledgeFixture, chatID, workspaceID string, knowledge bool) {
+	t.Helper()
+	if _, err := fixture.database.SetChannelGroupAccess(fixture.ctx, fixture.instance.ID, fixture.owner.ID, chatID, workspaceID, knowledge, time.Now().UTC()); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// An endpoint binding replaces the instance default, and a bound dedicated
-// library contributes only its own space.
-func TestChannelKnowledgeGroupBindingOverridesInstanceAndStaysInOneSpace(t *testing.T) {
+func groupEntries(t *testing.T, fixture *channelKnowledgeFixture, conversationID string) []domain.KnowledgeEntry {
+	t.Helper()
+	entries, err := fixture.service.channelAllowedKnowledge(fixture.ctx, fixture.instance.ID, domain.ChannelEndpointGroupDigitalHuman, conversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entries
+}
+
+// A group reads nothing until it picks a Workspace and switches knowledge on:
+// no row, a Workspace with knowledge off, and an unknown conversation all read
+// empty even though every source holds entries.
+func TestChannelGroupKnowledgeDefaultsToNothing(t *testing.T) {
 	fixture := newChannelKnowledgeFixture(t)
-	replaceChannelBindings(t, fixture, "", fixture.vaultProject.ID)
-	replaceChannelBindings(t, fixture, domain.ChannelEndpointGroupDigitalHuman, channelLibraryProjectID)
-	entries := channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman)
+	conversationID := groupConversation(t, fixture, "oc_default")
+	if entries := groupEntries(t, fixture, conversationID); len(entries) != 0 {
+		t.Fatalf("unconfigured group read %d entries: %#v", len(entries), entries)
+	}
+	setGroupAccess(t, fixture, "oc_default", "workspace-channel-vault", false)
+	if entries := groupEntries(t, fixture, conversationID); len(entries) != 0 {
+		t.Fatalf("group with knowledge off read %d entries: %#v", len(entries), entries)
+	}
+	if entries := groupEntries(t, fixture, ""); len(entries) != 0 {
+		t.Fatalf("group without a conversation read %d entries: %#v", len(entries), entries)
+	}
+}
+
+// With knowledge on, a group reads only the Project that owns its Workspace,
+// from that Project's current read source. Global knowledge, the channel host,
+// dedicated libraries, other Projects and the vault Project's legacy rows stay
+// out. Another group of the same instance is unaffected.
+func TestChannelGroupKnowledgeReadsOnlyTheSelectedWorkspaceProject(t *testing.T) {
+	fixture := newChannelKnowledgeFixture(t)
+	vaultGroup := groupConversation(t, fixture, "oc_vault")
+	legacyGroup := groupConversation(t, fixture, "oc_legacy")
+	otherGroup := groupConversation(t, fixture, "oc_other")
+	setGroupAccess(t, fixture, "oc_vault", "workspace-channel-vault", true)
+	setGroupAccess(t, fixture, "oc_legacy", "workspace-channel-legacy", true)
+
+	entries := groupEntries(t, fixture, vaultGroup)
 	ids := knowledgeEntryIDs(entries)
-	if !ids["knowledge_library_note"] {
-		t.Fatalf("group binding did not read the dedicated library: %#v", entries)
+	if !ids["knowledge_pet_note"] {
+		t.Fatalf("vault group missing its project knowledge: %#v", entries)
 	}
 	for _, entry := range entries {
-		if entry.ProjectID != channelLibraryProjectID {
-			t.Fatalf("group binding leaked another space: %#v", entry)
+		if entry.Scope != "project" || entry.ProjectID != channelVaultProjectID {
+			t.Fatalf("vault group leaked another space: %#v", entry)
 		}
 	}
-	for _, unwanted := range []string{"knowledge_pet_note", "knowledge_legacy_readable", "knowledge_shared", "knowledge_channel_host_note"} {
+	for _, unwanted := range []string{"knowledge_shared", "knowledge_legacy_readable", "knowledge_library_note", "knowledge_channel_host_note", "knowledge_system_note", "knowledge_pet_legacy_only"} {
 		if ids[unwanted] {
-			t.Fatalf("group endpoint binding fell back to %s: %#v", unwanted, entries)
+			t.Fatalf("vault group leaked %s: %#v", unwanted, entries)
+		}
+	}
+
+	entries = groupEntries(t, fixture, legacyGroup)
+	ids = knowledgeEntryIDs(entries)
+	if !ids["knowledge_legacy_readable"] {
+		t.Fatalf("legacy group missing its project knowledge: %#v", entries)
+	}
+	for _, entry := range entries {
+		if entry.ProjectID != channelLegacyProjectID {
+			t.Fatalf("legacy group leaked another space: %#v", entry)
+		}
+	}
+	if ids["knowledge_shared"] || ids["knowledge_pet_note"] {
+		t.Fatalf("legacy group leaked other knowledge: %#v", entries)
+	}
+	if entries := groupEntries(t, fixture, otherGroup); len(entries) != 0 {
+		t.Fatalf("another group's access leaked into an unconfigured group: %#v", entries)
+	}
+}
+
+// A saved Workspace that is gone or no longer selectable (here the channel's
+// own host Workspace) reads as empty instead of widening the scope.
+func TestChannelGroupKnowledgeFailsClosedOnInvalidWorkspace(t *testing.T) {
+	fixture := newChannelKnowledgeFixture(t)
+	for _, workspaceID := range []string{"workspace-does-not-exist", "workspace-channel-host"} {
+		chatID := "oc_" + workspaceID
+		conversationID := groupConversation(t, fixture, chatID)
+		setGroupAccess(t, fixture, chatID, workspaceID, true)
+		if entries := groupEntries(t, fixture, conversationID); len(entries) != 0 {
+			t.Fatalf("invalid workspace %s granted %d entries: %#v", workspaceID, len(entries), entries)
 		}
 	}
 }
 
-// A private chat is the bound Owner and reads everything no matter what
-// bindings exist. Channel and system hosts stay out; a ready dedicated library
-// is included.
-func TestChannelDmKnowledgeReadsAllSpacesRegardlessOfBindings(t *testing.T) {
-	cases := []struct {
-		name  string
-		apply func(t *testing.T, fixture *channelKnowledgeFixture)
-	}{
-		{"no binding", func(*testing.T, *channelKnowledgeFixture) {}},
-		{"instance binding", func(t *testing.T, fixture *channelKnowledgeFixture) {
-			replaceChannelBindings(t, fixture, "", fixture.vaultProject.ID)
-		}},
-		{"endpoint binding", func(t *testing.T, fixture *channelKnowledgeFixture) {
-			replaceChannelBindings(t, fixture, domain.ChannelEndpointAssistantDM, fixture.legacyProject.ID)
-		}},
+// Deleting the selected Workspace resets the group's access row, so the group
+// is back at zero access.
+func TestDeletingGroupWorkspaceResetsAccess(t *testing.T) {
+	fixture := newChannelKnowledgeFixture(t)
+	conversationID := groupConversation(t, fixture, "oc_deleted")
+	setGroupAccess(t, fixture, "oc_deleted", "workspace-channel-legacy", true)
+	if !knowledgeEntryIDs(groupEntries(t, fixture, conversationID))["knowledge_legacy_readable"] {
+		t.Fatal("group did not read its workspace project before deletion")
 	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			fixture := newChannelKnowledgeFixture(t)
-			testCase.apply(t, fixture)
-			entries := channelEntries(t, fixture, domain.ChannelEndpointAssistantDM)
-			ids := knowledgeEntryIDs(entries)
-			if len(ids) != len(entries) {
-				t.Fatalf("private chat returned duplicate entries: %#v", entries)
-			}
-			for _, want := range []string{"knowledge_shared", "knowledge_pet_note", "knowledge_legacy_readable", "knowledge_library_note"} {
-				if !ids[want] {
-					t.Fatalf("private chat missing %s: %#v", want, entries)
-				}
-			}
-			for _, unwanted := range []string{"knowledge_pet_legacy_only", "knowledge_pet_stale", "knowledge_channel_host_note", "knowledge_system_note"} {
-				if ids[unwanted] {
-					t.Fatalf("private chat leaked %s: %#v", unwanted, entries)
-				}
-			}
-		})
+	if err := fixture.database.DeleteWorkspaceWithSyncTombstone(fixture.ctx, "workspace-channel-legacy"); err != nil {
+		t.Fatal(err)
+	}
+	access, err := fixture.database.ChannelGroupAccess(fixture.ctx, fixture.instance.ID, "oc_deleted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if access.WorkspaceID != "" || access.KnowledgeEnabled {
+		t.Fatalf("deleted workspace left group access %#v", access)
+	}
+	if entries := groupEntries(t, fixture, conversationID); len(entries) != 0 {
+		t.Fatalf("group still reads after its workspace was deleted: %#v", entries)
 	}
 }
 
-// The two endpoints on the same instance read different scopes and changing
-// one selection never changes the other.
-func TestChannelDmAndGroupKnowledgeStayIndependent(t *testing.T) {
+// A broken authoritative vault fails the group read instead of serving the
+// legacy rows or anything wider.
+func TestChannelGroupKnowledgeFailsClosedOnReadError(t *testing.T) {
 	fixture := newChannelKnowledgeFixture(t)
-	replaceChannelBindings(t, fixture, "", fixture.vaultProject.ID)
-	groupIDs := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
-	if !groupIDs["knowledge_pet_note"] || groupIDs["knowledge_shared"] || groupIDs["knowledge_legacy_readable"] {
-		t.Fatalf("group scope = %#v", groupIDs)
+	conversationID := groupConversation(t, fixture, "oc_broken")
+	setGroupAccess(t, fixture, "oc_broken", "workspace-channel-vault", true)
+	fixture.service.SetKnowledgeVault(failingKnowledgeVault{err: errors.New("index connection lost")}, true)
+	entries, err := fixture.service.channelAllowedKnowledge(fixture.ctx, fixture.instance.ID, domain.ChannelEndpointGroupDigitalHuman, conversationID)
+	if err == nil {
+		t.Fatalf("broken vault read succeeded with %#v", entries)
 	}
-	dmIDs := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointAssistantDM))
-	for _, want := range []string{"knowledge_shared", "knowledge_pet_note", "knowledge_legacy_readable", "knowledge_library_note"} {
-		if !dmIDs[want] {
-			t.Fatalf("private chat missing %s after group-binding read: %#v", want, dmIDs)
+}
+
+// A private chat is the bound Owner and reads everything whatever the groups
+// selected. Channel and system hosts stay out; a ready dedicated library is
+// included.
+func TestChannelDmKnowledgeReadsAllSpacesRegardlessOfGroupAccess(t *testing.T) {
+	for _, configured := range []bool{false, true} {
+		fixture := newChannelKnowledgeFixture(t)
+		if configured {
+			groupConversation(t, fixture, "oc_dm_case")
+			setGroupAccess(t, fixture, "oc_dm_case", "workspace-channel-legacy", true)
 		}
-	}
-	replaceChannelBindings(t, fixture, domain.ChannelEndpointGroupDigitalHuman, channelLibraryProjectID)
-	dmAfter := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointAssistantDM))
-	if len(dmAfter) != len(dmIDs) {
-		t.Fatalf("group binding change altered the private chat: before=%#v after=%#v", dmIDs, dmAfter)
-	}
-}
-
-// Global is an explicit part of the group selection: it can be chosen alone,
-// together with project spaces, or not at all. An empty selection stays empty.
-func TestChannelKnowledgeGroupGlobalSelection(t *testing.T) {
-	cases := []struct {
-		name          string
-		includeGlobal bool
-		projectIDs    []string
-		want          []string
-		unwanted      []string
-	}{
-		{
-			name: "global only", includeGlobal: true,
-			want: []string{"knowledge_shared"}, unwanted: []string{"knowledge_pet_note", "knowledge_legacy_readable"},
-		},
-		{
-			name: "global and project", includeGlobal: true, projectIDs: []string{channelVaultProjectID},
-			want: []string{"knowledge_shared", "knowledge_pet_note"}, unwanted: []string{"knowledge_legacy_readable", "knowledge_channel_host_note"},
-		},
-		{
-			name: "project only", includeGlobal: false, projectIDs: []string{channelVaultProjectID},
-			want: []string{"knowledge_pet_note"}, unwanted: []string{"knowledge_shared", "knowledge_legacy_readable"},
-		},
-		{
-			name: "nothing selected", includeGlobal: false,
-			want: nil, unwanted: []string{"knowledge_shared", "knowledge_pet_note"},
-		},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			fixture := newChannelKnowledgeFixture(t)
-			replaceChannelBindingsWithGlobal(t, fixture, domain.ChannelEndpointGroupDigitalHuman, testCase.includeGlobal, testCase.projectIDs...)
-			entries := channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman)
-			ids := knowledgeEntryIDs(entries)
-			if len(ids) != len(entries) {
-				t.Fatalf("group returned duplicate entries: %#v", entries)
+		entries := channelEntries(t, fixture, domain.ChannelEndpointAssistantDM)
+		ids := knowledgeEntryIDs(entries)
+		if len(ids) != len(entries) {
+			t.Fatalf("private chat returned duplicate entries: %#v", entries)
+		}
+		for _, want := range []string{"knowledge_shared", "knowledge_pet_note", "knowledge_legacy_readable", "knowledge_library_note"} {
+			if !ids[want] {
+				t.Fatalf("private chat (group configured=%v) missing %s: %#v", configured, want, entries)
 			}
-			for _, want := range testCase.want {
-				if !ids[want] {
-					t.Fatalf("group selection missing %s: %#v", want, entries)
-				}
+		}
+		for _, unwanted := range []string{"knowledge_pet_legacy_only", "knowledge_pet_stale", "knowledge_channel_host_note", "knowledge_system_note"} {
+			if ids[unwanted] {
+				t.Fatalf("private chat leaked %s: %#v", unwanted, entries)
 			}
-			for _, unwanted := range testCase.unwanted {
-				if ids[unwanted] {
-					t.Fatalf("group selection leaked %s: %#v", unwanted, entries)
-				}
-			}
-			if testCase.name == "nothing selected" && len(entries) != 0 {
-				t.Fatalf("empty group selection returned entries: %#v", entries)
-			}
-		})
-	}
-}
-
-// include_global follows endpoint-over-instance precedence, including an
-// endpoint "off" row overriding an instance "on" default.
-func TestChannelKnowledgeGroupGlobalInstanceFallbackAndEndpointOverride(t *testing.T) {
-	fixture := newChannelKnowledgeFixture(t)
-	replaceChannelBindingsWithGlobal(t, fixture, "", true, channelVaultProjectID)
-	ids := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
-	if !ids["knowledge_shared"] || !ids["knowledge_pet_note"] {
-		t.Fatalf("instance include_global fallback = %#v", ids)
-	}
-	// The endpoint list and its explicit off replace the instance defaults.
-	replaceChannelBindingsWithGlobal(t, fixture, domain.ChannelEndpointGroupDigitalHuman, false, channelLibraryProjectID)
-	ids = knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
-	if ids["knowledge_shared"] || ids["knowledge_pet_note"] || !ids["knowledge_library_note"] {
-		t.Fatalf("endpoint override = %#v", ids)
-	}
-	// Global can be turned back on at the endpoint. An empty endpoint space
-	// list still falls back to the instance spaces, so clear the instance
-	// default first (the Web save does the same after writing the endpoint).
-	replaceChannelBindingsWithGlobal(t, fixture, domain.ChannelEndpointGroupDigitalHuman, true)
-	replaceChannelBindingsWithGlobal(t, fixture, "", false)
-	ids = knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
-	if !ids["knowledge_shared"] || ids["knowledge_library_note"] || ids["knowledge_pet_note"] || ids["knowledge_legacy_readable"] {
-		t.Fatalf("endpoint global-only selection = %#v", ids)
-	}
-}
-
-// Group global settings never narrow the private chat, which is unrestricted.
-func TestChannelDmKnowledgeIgnoresGroupGlobalSelection(t *testing.T) {
-	fixture := newChannelKnowledgeFixture(t)
-	replaceChannelBindingsWithGlobal(t, fixture, domain.ChannelEndpointGroupDigitalHuman, false, channelLibraryProjectID)
-	dmIDs := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointAssistantDM))
-	for _, want := range []string{"knowledge_shared", "knowledge_pet_note", "knowledge_legacy_readable", "knowledge_library_note"} {
-		if !dmIDs[want] {
-			t.Fatalf("private chat missing %s after group global off: %#v", want, dmIDs)
 		}
 	}
 }
@@ -484,40 +448,6 @@ func TestChannelDmKnowledgeIncludesLegacyProjectsWithoutReadyState(t *testing.T)
 	}
 }
 
-// The atomic group save writes the endpoint selection and removes the instance
-// defaults together. An empty selection must not fall back to a space list the
-// owner just revoked, and a validation error must leave everything unchanged.
-func TestReplaceChannelGroupKnowledgeBindingsIsAtomic(t *testing.T) {
-	fixture := newChannelKnowledgeFixture(t)
-	replaceChannelBindingsWithGlobal(t, fixture, "", true, channelVaultProjectID)
-	if _, err := fixture.service.ReplaceChannelGroupKnowledgeBindings(fixture.ctx, fixture.instance.ID, nil, true); err != nil {
-		t.Fatal(err)
-	}
-	ids := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
-	if !ids["knowledge_shared"] || ids["knowledge_pet_note"] {
-		t.Fatalf("global-only atomic save = %#v", ids)
-	}
-	instanceBindings, err := fixture.service.ChannelKnowledgeBindings(fixture.ctx, fixture.instance.ID, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(instanceBindings) != 0 {
-		t.Fatalf("atomic save kept instance spaces: %#v", instanceBindings)
-	}
-	if _, found, err := fixture.database.KnowledgeGlobalBinding(fixture.ctx, domain.KnowledgeBindingChannelInstance, fixture.instance.ID); err != nil || found {
-		t.Fatalf("atomic save kept instance global row: found=%v err=%v", found, err)
-	}
-	before := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
-	if _, err := fixture.service.ReplaceChannelGroupKnowledgeBindings(fixture.ctx, fixture.instance.ID,
-		[]domain.KnowledgeBinding{{SpaceProject: "project-does-not-exist"}}, false); err == nil {
-		t.Fatal("invalid group binding was accepted")
-	}
-	after := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
-	if len(after) != len(before) || !after["knowledge_shared"] {
-		t.Fatalf("failed save changed the group selection: before=%#v after=%#v", before, after)
-	}
-}
-
 func TestAppendUniqueKnowledgeEntriesDropsOverlap(t *testing.T) {
 	result := []domain.KnowledgeEntry{}
 	seen := map[string]bool{}
@@ -526,74 +456,6 @@ func TestAppendUniqueKnowledgeEntriesDropsOverlap(t *testing.T) {
 	if len(result) != 3 || result[0].ID != "a" || result[1].ID != "b" || result[2].ID != "c" {
 		t.Fatalf("dedupe result = %#v", result)
 	}
-}
-
-func TestLegacyChannelKnowledgeKeepsDmAllAndGroupSelected(t *testing.T) {
-	fixture := newChannelKnowledgeFixture(t)
-	// A legacy deployment has no vault binding source at all.
-	fixture.service.SetKnowledgeVault(nil, false)
-	now := time.Now().UTC()
-	policies, err := fixture.database.ChannelKnowledgePolicies(fixture.ctx, fixture.instance.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revision := 0
-	for _, policy := range policies {
-		if policy["endpoint"] == domain.ChannelEndpointGroupDigitalHuman {
-			revision = policy["revision"].(int)
-		}
-	}
-	if revision == 0 {
-		t.Fatal("group knowledge policy missing")
-	}
-	grant := []domain.ChannelKnowledgeGrant{{KnowledgeEntryID: knowledgeRootIDForTest(fixture, fixture.legacyProject.ID), GrantScope: "subtree"}}
-	if err := fixture.database.ReplaceChannelKnowledgeGrants(fixture.ctx, fixture.instance.ID, domain.ChannelEndpointGroupDigitalHuman, fixture.owner.ID, "selected", revision, grant, nil, now); err != nil {
-		t.Fatal(err)
-	}
-	groupIDs := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
-	if !groupIDs["knowledge_legacy_readable"] {
-		t.Fatalf("legacy group selection lost its grant: %#v", groupIDs)
-	}
-	if groupIDs["knowledge_pet_legacy_only"] {
-		t.Fatalf("legacy group selection leaked an ungranted project: %#v", groupIDs)
-	}
-	dmIDs := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointAssistantDM))
-	for _, want := range []string{"knowledge_pet_legacy_only", "knowledge_legacy_readable"} {
-		if !dmIDs[want] {
-			t.Fatalf("legacy private chat missing %s: %#v", want, dmIDs)
-		}
-	}
-	if dmIDs["knowledge_channel_host_note"] || dmIDs["knowledge_system_note"] {
-		t.Fatalf("legacy private chat leaked infrastructure: %#v", dmIDs)
-	}
-}
-
-func TestKnowledgeIndexSourcesFollowTheReadSource(t *testing.T) {
-	fixture := newChannelKnowledgeFixture(t)
-	sources, err := fixture.service.KnowledgeIndexSources(fixture.ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	byProject := map[string]KnowledgeIndexSource{}
-	for _, source := range sources {
-		byProject[source.Entry.ProjectID] = source
-	}
-	vaultSource, ok := byProject[fixture.vaultProject.ID]
-	if !ok || !vaultSource.Vault || vaultSource.Entry.ID != "knowledge_root_project_pet" {
-		t.Fatalf("vault project root=%#v", vaultSource)
-	}
-	legacySource, ok := byProject[fixture.legacyProject.ID]
-	if !ok || legacySource.Vault || legacySource.Entry.ID != knowledgeRootIDForTest(fixture, fixture.legacyProject.ID) {
-		t.Fatalf("legacy project root=%#v", legacySource)
-	}
-}
-
-func knowledgeRootIDForTest(fixture *channelKnowledgeFixture, projectID string) string {
-	root, err := fixture.database.KnowledgeRootForProject(fixture.ctx, projectID)
-	if err != nil {
-		return ""
-	}
-	return root.ID
 }
 
 func TestGlobalKnowledgeGateIsIndependentOfProjectBinding(t *testing.T) {
@@ -866,25 +728,14 @@ func TestPetKnowledgeProposalsFollowTheReadSource(t *testing.T) {
 	}
 }
 
-// A channel created while the vault is the read source has no group selection.
-// The group read is an explicit empty selection even though the vault and
-// legacy tables both hold entries; the private chat is never scoped and still
-// reads everything.
+// A channel created while the vault is the read source has no legacy policy
+// rows. Its groups still read nothing until configured, and a configured group
+// reads only its Workspace's Project; the private chat reads everything.
 func TestChannelKnowledgeUnconfiguredVaultInstanceKeepsGroupEmptyAndDmAll(t *testing.T) {
 	fixture := newChannelKnowledgeFixtureWithoutPolicies(t)
-	policies, err := fixture.database.ChannelKnowledgePolicies(fixture.ctx, fixture.instance.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(policies) != 0 {
-		t.Fatalf("fixture unexpectedly seeded policies: %#v", policies)
-	}
-	groupEntries, err := fixture.service.channelAllowedKnowledge(fixture.ctx, fixture.instance.ID, domain.ChannelEndpointGroupDigitalHuman, "")
-	if err != nil {
-		t.Fatalf("unconfigured group read failed instead of returning an empty selection: %v", err)
-	}
-	if len(groupEntries) != 0 {
-		t.Fatalf("unconfigured group read granted %d entries: %#v", len(groupEntries), groupEntries)
+	conversationID := groupConversation(t, fixture, "oc_unconfigured")
+	if entries := groupEntries(t, fixture, conversationID); len(entries) != 0 {
+		t.Fatalf("unconfigured group read granted %d entries: %#v", len(entries), entries)
 	}
 	dmIDs := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointAssistantDM))
 	for _, want := range []string{"knowledge_shared", "knowledge_pet_note", "knowledge_legacy_readable", "knowledge_library_note"} {
@@ -892,34 +743,12 @@ func TestChannelKnowledgeUnconfiguredVaultInstanceKeepsGroupEmptyAndDmAll(t *tes
 			t.Fatalf("unconfigured private chat missing %s: %#v", want, dmIDs)
 		}
 	}
-}
-
-// The owner's first explicit group binding is the only source of the group
-// scope; other spaces stay out of it while the private chat still reads all.
-func TestExplicitGroupBindingConfiguresUnconfiguredChannel(t *testing.T) {
-	fixture := newChannelKnowledgeFixtureWithoutPolicies(t)
-	replaceChannelBindings(t, fixture, domain.ChannelEndpointGroupDigitalHuman, fixture.vaultProject.ID)
-	ids := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointGroupDigitalHuman))
+	setGroupAccess(t, fixture, "oc_unconfigured", "workspace-channel-vault", true)
+	ids := knowledgeEntryIDs(groupEntries(t, fixture, conversationID))
 	if !ids["knowledge_root_project_pet"] || !ids["knowledge_pet_note"] {
-		t.Fatalf("explicit group binding did not read its bound space: %#v", ids)
+		t.Fatalf("configured group did not read its project: %#v", ids)
 	}
 	if ids["knowledge_legacy_readable"] || ids["knowledge_pet_legacy_only"] || ids["knowledge_shared"] {
-		t.Fatalf("explicit group binding leaked unselected knowledge: %#v", ids)
-	}
-	// The private chat is the bound Owner and is never scoped by the group
-	// selection; it still never serves the vault project's legacy rows.
-	dmIDs := knowledgeEntryIDs(channelEntries(t, fixture, domain.ChannelEndpointAssistantDM))
-	if !dmIDs["knowledge_pet_note"] || !dmIDs["knowledge_legacy_readable"] {
-		t.Fatalf("private chat did not read all sources after group configuration: %#v", dmIDs)
-	}
-	if dmIDs["knowledge_pet_legacy_only"] {
-		t.Fatalf("private chat served a vault project's legacy row: %#v", dmIDs)
-	}
-	instanceBindings, err := fixture.service.ChannelKnowledgeBindings(fixture.ctx, fixture.instance.ID, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(instanceBindings) != 0 {
-		t.Fatalf("group selection wrote an instance default: %#v", instanceBindings)
+		t.Fatalf("configured group leaked unselected knowledge: %#v", ids)
 	}
 }

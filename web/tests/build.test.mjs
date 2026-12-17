@@ -1659,26 +1659,16 @@ test("built web contains responsive application", async () => {
   assert.match(api, /channel-instances\/.*\/conversations/);
   assert.match(channels, /权限更新仅做增量授权/);
   assert.doesNotMatch(channels, /name="app_secret" type="password"/);
-	for (const marker of ["渠道设置", "notify_task_status", "普通 Task 状态变更推送到飞书私聊助手", "knowledge_entry_id"]) assert.match(channels, new RegExp(marker));
+	for (const marker of ["渠道设置", "notify_task_status", "普通 Task 状态变更推送到飞书私聊助手"]) assert.match(channels, new RegExp(marker));
 	for (const marker of ["data-channel-settings-open", "data-channel-conversations-open", "channelConversations", "channel-conversation-card", "绑定任务", "最近入站", "最近出站"] ) assert.match(channels, new RegExp(marker));
-	for (const marker of ["data-channel-policy-select-all", "data-channel-policy-clear", "knowledge_scope_mode", "data-channel-knowledge-selected", "全部项目知识与知识库"]) assert.match(channels, new RegExp(marker));
-	assert.match(channels, /私聊不限制；群聊可选全局知识 \+ 项目知识库/);
-	assert.match(channels, /policy\.endpoint === "group_digital_human"/);
-	// The channels view follows the live knowledge source instead of always
-	// loading the legacy lists, and the vault branch hides legacy sources.
-	assert.match(script, /jobs\.push\(loadChannelKnowledgeSources\(force\)\)/);
-	assert.match(channels, /data-channel-vault-knowledge/);
-	assert.match(channels, /全局知识与项目知识库均可选/);
-	assert.match(channels, /name="include_global"/);
-	assert.match(channels, /include_global: includeGlobal/);
-	assert.match(channels, /replaceChannelGroupKnowledgeBindings/);
-	// The group save is one atomic request; the client never writes the
-	// retired instance default or splits the save across two calls.
-	assert.match(channels, /channelGroupKnowledgeSelectionPayload/);
-	// Save stays disabled until the group selection has loaded.
-	assert.match(channels, /if \(saveButton\) saveButton\.disabled = true;/);
-	assert.doesNotMatch(channels, /channelGroupKnowledgeSavePayloads/);
-	assert.doesNotMatch(channels, /replaceChannelKnowledgeBindings\(instance\.id, "",/);
+	// Group knowledge is configured per group in the conversations dialog: one
+	// read-only Workspace and a project-knowledge switch, saved on its own.
+	for (const marker of ["data-group-access-workspace", "data-group-access-knowledge", "data-group-access-managed", "只读工作区", "开启知识库", "先选择项目工作区", "无（渠道默认空工作区）", "已绑定普通任务，工作区和知识库由绑定任务接管"]) assert.match(channels, new RegExp(marker));
+	assert.match(channels, /conversations\/groups\/\$\{encodeURIComponent\(chatID\)\}\/access/);
+	// The instance-wide knowledge selection and its loaders are gone.
+	for (const retired of ["Knowledge 访问范围", "knowledge_entry_id", "data-channel-vault-knowledge", "name=\"include_global\"", "replaceChannelGroupKnowledgeBindings", "channelGroupKnowledgeSelectionPayload", "knowledge_scope_mode", "data-channel-policy-select-all"]) assert.doesNotMatch(channels, new RegExp(retired));
+	assert.doesNotMatch(api, /knowledge-bindings|knowledge-policy/);
+	assert.doesNotMatch(script, /loadChannelKnowledgeSources|vaultLibraries/);
 	assert.doesNotMatch(channels, /group_operation_scope_mode|group_allowed_project_ids|group_allowed_workspace_ids/);
 	assert.doesNotMatch(channels, /name="operation_scope_mode"|name="allowed_project_ids"|name="allowed_workspace_ids"/);
 	assert.doesNotMatch(channels, /data-channel-activity|Owner 收件箱与投递/);
@@ -2961,7 +2951,6 @@ test("startup renders immediately and CRUD actions refresh local state with prog
   assert.match(main, /state\.hydrating = true;\s*render\(\);\s*await loadCoreData\(\)/);
   assert.match(main, /async function loadCoreData/);
   assert.match(main, /async function ensureViewData/);
-  assert.match(main, /loadResource\("knowledge"/);
   assert.doesNotMatch(main, /async function loadDeferredData/);
   assert.match(main, /state\.projects = state\.projects\.filter/);
   assert.match(main, /state\.workspaces = state\.workspaces\.filter/);
@@ -3369,7 +3358,7 @@ test("channel UI context keys match between the interface and every call site", 
   };
 
   // The channel contexts are exactly the literals whose own keys carry models,
-  // accounts and libraries; larger enclosing literals report different keys.
+  // accounts and workspaces; larger enclosing literals report different keys.
   const contexts = [];
   for (let index = 0; index < main.length; index++) {
     if (main[index] !== "{") continue;
@@ -3380,7 +3369,7 @@ test("channel UI context keys match between the interface and every call site", 
       else if (main[end] === "}" && --depth === 0) break;
     }
     const keys = topLevelKeys(main.slice(index + 1, end));
-    if (keys.has("models") && keys.has("accounts") && keys.has("libraries")) contexts.push(keys);
+    if (keys.has("models") && keys.has("accounts") && keys.has("agyAccounts") && keys.has("workspaces")) contexts.push(keys);
     // Do not skip to `end`: the literal we want is often nested inside this one.
   }
   assert.equal(contexts.length, 2, `expected 2 channel contexts, found ${contexts.length}`);
@@ -3862,8 +3851,6 @@ test("knowledge page exposes local search and read-only skill filtering", async 
   assert.match(main, /active\.dataset\.allowRerender/);
   assert.match(agents, /auto_attach/);
   assert.doesNotMatch(knowledge, /PROPOSAL_PAGE_SIZE|data-knowledge-proposal-page/);
-  assert.match(main, /includeProposals: false/);
-  assert.match(main, /knowledgeProposals\(\{status: "pending", limit: 0\}\)/);
 });
 
 test("knowledge navigation hierarchy, mode switching, unsaved guard, and mobile directory are explicit", async () => {

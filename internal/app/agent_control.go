@@ -719,7 +719,7 @@ func (s *Service) ApplicableAgentKnowledge(ctx context.Context, claims agentapi.
 		return []domain.KnowledgeEntry{}, nil
 	}
 	if channelContext, channelErr := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID); channelErr == nil {
-		if channelRouteMode(channelContext) != "task_route" {
+		if s.channelKnowledgeScoped(ctx, call.Task, channelContext) {
 			// Channel endpoints resolve each source project's current read
 			// source; a vault read failure is returned instead of exposing
 			// legacy rows.

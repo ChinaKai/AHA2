@@ -93,12 +93,10 @@ GET /api/v1/browser/profiles/{id}/session	httpapi	internal/httpapi/browser_handl
 GET /api/v1/channel-deliveries/{id}/attempts	httpapi	internal/httpapi/server.go	channelDeliveryAttempts	owner_session	v2:a84663dee584	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances	httpapi	internal/httpapi/server.go	channelInstances	owner_session	v2:4277661e7ff3	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}	httpapi	internal/httpapi/server.go	channelInstance	owner_session	v2:a81aef5aa84a	pending	pending	pending	pending	pending
-GET /api/v1/channel-instances/{id}/conversations	httpapi	internal/httpapi/server.go	channelConversationSummaries	owner_session	v2:5dbba1df092d	pending	pending	pending	pending	pending
+GET /api/v1/channel-instances/{id}/conversations	httpapi	internal/httpapi/server.go	channelConversationSummaries	owner_session	v2:035d8280443e	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/conversations/groups/{chatID}/webhook	httpapi	internal/httpapi/server.go	channelGroupWebhook	owner_session	v2:2f4e971ac3f2	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/deliveries	httpapi	internal/httpapi/server.go	channelDeliveries	owner_session	v2:d97aba430565	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/handoffs	httpapi	internal/httpapi/server.go	channelHandoffs	owner_session	v2:4043b706b133	pending	pending	pending	pending	pending
-GET /api/v1/channel-instances/{id}/knowledge-bindings	httpapi	internal/httpapi/server.go	channelKnowledgeBindings	owner_session	v2:89d25c276e52	pending	pending	pending	pending	pending
-GET /api/v1/channel-instances/{id}/knowledge-policy	httpapi	internal/httpapi/server.go	channelKnowledgePolicy	owner_session	v2:c559dae1ce3a	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/onboarding-options	httpapi	internal/httpapi/server.go	channelOnboardingOptions	owner_session	v2:7f82a3e838e4	pending	pending	pending	pending	pending
 GET /api/v1/channel-instances/{id}/purge-preview	httpapi	internal/httpapi/server.go	channelPurgePreview	owner_session	v2:daa9fd066a0d	pending	pending	pending	pending	pending
 GET /api/v1/channel-onboarding-sessions/{id}	httpapi	internal/httpapi/server.go	channelOnboarding	owner_session	v2:628618f9bbfa	pending	pending	pending	pending	pending
@@ -327,7 +325,7 @@ POST /api/v1/channel-deliveries/{id}/skip	httpapi	internal/httpapi/server.go	ski
 POST /api/v1/channel-instances	httpapi	internal/httpapi/server.go	createChannelInstance	owner_session	v2:31c1763b92fc	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/archive	httpapi	internal/httpapi/server.go	archiveChannelInstance	owner_session	v2:9c5e6143a1e0	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/conversations/groups/{chatID}/webhook	httpapi	internal/httpapi/server.go	channelGroupWebhook	owner_session	v2:2f4e971ac3f2	pending	pending	pending	pending	pending
-POST /api/v1/channel-instances/{id}/conversations/refresh	httpapi	internal/httpapi/server.go	channelConversationsRefresh	owner_session	v2:2ad739fafdd3	pending	pending	pending	pending	pending
+POST /api/v1/channel-instances/{id}/conversations/refresh	httpapi	internal/httpapi/server.go	channelConversationsRefresh	owner_session	v2:0f607eaa1486	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/onboarding-sessions	httpapi	internal/httpapi/server.go	startChannelOnboarding	owner_session	v2:a34da4192511	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/purge	httpapi	internal/httpapi/server.go	purgeChannelInstance	owner_session	v2:56ec2188ecfb	pending	pending	pending	pending	pending
 POST /api/v1/channel-instances/{id}/reset-binding	httpapi	internal/httpapi/server.go	resetChannelBinding	owner_session	v2:0304ede5fbd8	pending	pending	pending	pending	pending
@@ -469,12 +467,10 @@ POST /v1/sync/push	centersync	internal/centersync/service.go	inline	device_token
 PUT /api/channel-runtime/v1/instances/{instance_id}/health	httpapi	internal/httpapi/server.go	channelRuntimeHealth	channel_runtime	v2:3f69b2f50f1c	pending	pending	pending	pending	pending
 PUT /api/v1/agent/skills/{skill}	httpapi	internal/httpapi/server.go	updateAgentSkill	agent_turn	v2:650839b47a25	pending	pending	pending	pending	pending
 PUT /api/v1/assistant	httpapi	internal/httpapi/server.go	updateOwnerAssistant	owner_session	v2:0af5426beb05	pending	pending	pending	pending	pending
+PUT /api/v1/channel-instances/{id}/conversations/groups/{chatID}/access	httpapi	internal/httpapi/server.go	channelGroupAccess	owner_session	v2:974d656b35a9	pending	pending	pending	pending	pending
 PUT /api/v1/channel-instances/{id}/conversations/groups/{chatID}/reception	httpapi	internal/httpapi/server.go	channelGroupReception	owner_session	v2:36d2ef4a0936	pending	pending	pending	pending	pending
 PUT /api/v1/channel-instances/{id}/conversations/groups/{chatID}/topic-wake	httpapi	internal/httpapi/server.go	channelGroupTopicWake	owner_session	v2:7a2fa62ace87	pending	pending	pending	pending	pending
 PUT /api/v1/channel-instances/{id}/credentials	httpapi	internal/httpapi/server.go	updateChannelCredentials	owner_session	v2:2c7448c36826	pending	pending	pending	pending	pending
-PUT /api/v1/channel-instances/{id}/knowledge-bindings	httpapi	internal/httpapi/server.go	updateChannelKnowledgeBindings	owner_session	v2:7bfc0c9c0399	pending	pending	pending	pending	pending
-PUT /api/v1/channel-instances/{id}/knowledge-bindings/group	httpapi	internal/httpapi/server.go	updateChannelGroupKnowledgeBindings	owner_session	v2:0ba17fa269f0	pending	pending	pending	pending	pending
-PUT /api/v1/channel-instances/{id}/knowledge-policy	httpapi	internal/httpapi/server.go	updateChannelKnowledgePolicy	owner_session	v2:f5aad66f0102	pending	pending	pending	pending	pending
 PUT /api/v1/hardware-resources/{id}	httpapi	internal/httpapi/server.go	updateHardwareResource	owner_session	v2:7ff58ee9d509	pending	pending	pending	pending	pending
 PUT /api/v1/knowledge-vault/git/remote	httpapi	internal/httpapi/server.go	updateKnowledgeVaultGitRemote	owner_session	v2:8079dac31ef4	pending	pending	pending	pending	pending
 PUT /api/v1/knowledge-vault/skills/auto-attach	httpapi	internal/httpapi/server.go	updateKnowledgeVaultSkillAutoAttach	owner_session	v2:47838ddf6fb0	pending	pending	pending	pending	pending
