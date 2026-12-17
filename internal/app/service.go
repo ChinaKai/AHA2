@@ -3477,7 +3477,7 @@ func (s *Service) spawnAgentTurns(
 			}
 			requested[requestedID] = true
 		}
-		actualAgentID, assignment, enqueueErr := s.prepareAgentAssignment(ctx, task, parent, action, index+1, batchID)
+		actualAgentID, assignment, enqueueErr := s.prepareAgentAssignment(ctx, task, parent, action, index+1, batchID, routesByAgent)
 		if enqueueErr != nil {
 			var rejection *CollaborationAssignmentRejection
 			if errors.As(enqueueErr, &rejection) {
@@ -3486,6 +3486,10 @@ func (s *Service) spawnAgentTurns(
 				// a within-batch duplicate (for example a blank agent_id that
 				// resolved to the same slot as an explicit one); otherwise it
 				// came from an earlier submission in this Turn.
+				// prepareAgentAssignment already refuses such an action before
+				// it validates or writes anything; this keeps the
+				// classification for a duplicate that surfaces from the
+				// per-Turn check.
 				if routesByAgent[item.AgentID] != nil && item.Code == CollaborationAssignmentDuplicate {
 					item = withinBatchAssignmentRejection(item.AgentID)
 				}

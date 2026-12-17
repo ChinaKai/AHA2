@@ -1285,15 +1285,26 @@ func TestAgentCollabMCPRuntimeOptionsAndModelChoiceOnSubmit(t *testing.T) {
 		t.Fatalf("partial submit payload=%#v", call)
 	}
 	var partial struct {
-		Error         string `json:"error"`
-		BatchID       string `json:"batch_id"`
-		CreatedAgents int    `json:"created_agents"`
+		Error          string `json:"error"`
+		BatchID        string `json:"batch_id"`
+		CreatedAgents  int    `json:"created_agents"`
+		RejectedAgents []struct {
+			AgentID string `json:"agent_id"`
+			Code    string `json:"code"`
+			Reason  string `json:"reason"`
+		} `json:"rejected_agents"`
 	}
 	if err := json.Unmarshal([]byte(call.Text), &partial); err != nil {
 		t.Fatal(err)
 	}
 	if partial.Error != app.CollaborationAssignmentModelRejected || partial.BatchID == "" || partial.CreatedAgents != 1 {
 		t.Fatalf("partial result=%s", call.Text)
+	}
+	// The field the docs name: one entry per refused action.
+	if len(partial.RejectedAgents) != 1 || partial.RejectedAgents[0].AgentID != "sub-002" ||
+		partial.RejectedAgents[0].Code != app.CollaborationAssignmentModelRejected ||
+		partial.RejectedAgents[0].Reason != app.ErrCodeModelNotFound {
+		t.Fatalf("rejected_agents=%+v in %s", partial.RejectedAgents, call.Text)
 	}
 	waitCollabBatchDone(t, url, token, call.Text)
 	chosen, err := h.database.TaskAgent(h.ctx, task.ID, "sub-001")

@@ -130,7 +130,8 @@ Main 先调用 `aha2_collab.collab_runtime_options` 查可选项。它只读，�
 
 - 新子 Agent 直接按所选模型和账号创建。已有的空闲子 Agent 按 `collab_agent_config` 的规则改配置后再派发。
 - 权限不能通过这些字段改。action 不接受 `filesystem`、`approval`、`proxy_enabled` 等字段；子 Agent 的文件权限、审批策略和代理设置始终取 Main 的当前值。
-- 选择被拒绝时，只拒绝这一条 action：返回 `collaboration_model_config_rejected`，`rejected` 里带 `agent_id` 和原因码（如 `model_not_found`、`model_selection_invalid`），不会创建这个子 Agent，也不占名额。同一批里其他 action 照常派发。
+- 选择被拒绝时，只拒绝这一条 action：返回 `collaboration_model_config_rejected`，`rejected_agents` 里每项带 `agent_id`、`code` 和原因码 `reason`（如 `model_not_found`、`model_selection_invalid`），不会创建这个子 Agent，也不占名额。同一批里其他 action 照常派发。
+- 同一批里两条 action 落到同一个子 Agent（包括留空的 `agent_id` 解析到另一条点名的槽位）时，后一条按 `duplicate_in_batch` 拒绝，不校验也不应用它的模型字段，先被接受的那条的模型、账号和标题不受影响。
 
 `GET /api/v1/agent/capabilities` 的 `collab_mcp` 表示本 Turn 能否调用 `aha2_collab`，和工具是否注入用同一条规则。
 

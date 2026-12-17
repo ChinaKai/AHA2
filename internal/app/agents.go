@@ -1855,6 +1855,7 @@ func (s *Service) prepareAgentAssignment(
 	action AgentAction,
 	fallback int,
 	collaborationBatchID string,
+	acceptedInBatch map[string]map[string]any,
 ) (string, store.PreparedCollaborationAssignment, error) {
 	var prepared store.PreparedCollaborationAssignment
 	if task.CollaborationMode != "auto" {
@@ -1870,6 +1871,16 @@ func (s *Service) prepareAgentAssignment(
 		existing[item.AgentID] = item
 	}
 	agentID := resolveAgentActionID(existing, action, fallback)
+	// An earlier action of this same batch already took this sub-agent. The
+	// batch is not enqueued yet, so the per-Turn duplicate check below cannot
+	// see that assignment; without this guard the refused action would first
+	// rewrite the accepted sub-agent's model, managed account and title. A
+	// blank agent_id can resolve to a slot another action named, so this must
+	// run on the resolved ID, before anything is validated or written.
+	if acceptedInBatch[agentID] != nil {
+		rejection := withinBatchAssignmentRejection(agentID)
+		return agentID, prepared, &rejection
+	}
 	sequence, duplicate, err := s.store.AgentAssignmentStateForTurn(ctx, task.ID, agentID, parent.ID)
 	if err != nil {
 		return "", prepared, err
