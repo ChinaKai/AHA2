@@ -807,3 +807,133 @@ func petSettings(input PetSettingsInput) PetSettingsInput {
 	input.IdleMinutes, input.QuietStart, input.QuietEnd, input.HourlyLimit = 5, 22, 8, 2
 	return input
 }
+
+// A Provider model and a native-login model can share a WireModel. The chain
+// entry is matched by source first, so a Provider fallback is never mistaken
+// for a Workspace-login claude_native / agy_native primary (empty account),
+// and vice versa.
+func TestSnapshotMatchesFallbackComparesSource(t *testing.T) {
+	service := &Service{}
+	provider := domain.RuntimeConfigSnapshot{Backend: "claude", ModelID: "model-provider-opus", WireModel: "opus", EnvGroupID: "env-provider"}
+	claudeLogin := domain.RuntimeConfigSnapshot{Backend: "claude", ModelID: domain.ClaudeNativeModelID("opus"), WireModel: "opus", EnvGroupID: domain.ClaudeNativeEnvGroupID}
+	agyProvider := domain.RuntimeConfigSnapshot{Backend: "agy", ModelID: "model-provider-gem", WireModel: "gem", EnvGroupID: "env-provider"}
+	agyLogin := domain.RuntimeConfigSnapshot{Backend: "agy", ModelID: domain.AgyNativeModelID("gem"), WireModel: "gem", EnvGroupID: domain.AgyNativeEnvGroupID}
+	claudePrimary := domain.FallbackModel{ModelSource: domain.ModelSourceClaudeNative, WireModel: "opus"}
+	agyPrimary := domain.FallbackModel{ModelSource: domain.ModelSourceAgyNative, WireModel: "gem"}
+	providerItem := domain.FallbackModel{ModelSource: domain.ModelSourceProvider, ModelID: "model-provider-opus"}
+	for _, test := range []struct {
+		name     string
+		snapshot domain.RuntimeConfigSnapshot
+		item     domain.FallbackModel
+		want     bool
+	}{
+		{"provider snapshot vs claude login primary", provider, claudePrimary, false},
+		{"claude login snapshot vs claude login primary", claudeLogin, claudePrimary, true},
+		{"claude login snapshot vs provider entry", claudeLogin, providerItem, false},
+		{"provider snapshot vs provider entry", provider, providerItem, true},
+		{"provider snapshot vs source-less provider entry", provider, domain.FallbackModel{ModelID: "model-provider-opus"}, true},
+		{"provider snapshot vs agy login primary", agyProvider, agyPrimary, false},
+		{"agy login snapshot vs agy login primary", agyLogin, agyPrimary, true},
+	} {
+		if got := service.snapshotMatchesFallback(test.snapshot, test.item); got != test.want {
+			t.Errorf("%s: snapshotMatchesFallback=%v, want %v", test.name, got, test.want)
+		}
+	}
+}
+
+// A finished Task never runs another Turn, so it carries no model slot (and
+// therefore no "return to primary" action) even when it stopped on a fallback.
+func TestModelSlotHiddenOnTerminalTask(t *testing.T) {
+	primary := "model-pet-task"
+	f := newChainFixture(t, map[string]error{primary: errors.New(syntheticUsageLimitError)})
+	f.sendAndSettle(t, "第一条")
+	f.clock.Advance(modelCooldownBackoffBase + time.Minute)
+	agents, err := f.service.TaskAgents(f.ctx, petTaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slot := agents[0].ModelSlot; slot == nil || slot.Slot != 1 || !slot.CanReturnToPrimary {
+		t.Fatalf("model slot on the open Task=%#v", agents[0].ModelSlot)
+	}
+	task, err := f.database.Task(f.ctx, petTaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := f.clock.Now().Format(time.RFC3339Nano)
+	if err := f.database.UpdateTaskStatus(f.ctx, petTaskID, task.Status, domain.TaskCompleted, at, at); err != nil {
+		t.Fatal(err)
+	}
+	agents, err = f.service.TaskAgents(f.ctx, petTaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agents[0].ModelSlot != nil {
+		t.Fatalf("completed Task still carries a model slot: %#v", agents[0].ModelSlot)
+	}
+}
+
+// The pet's fixed effort belongs to primary 0. A fallback with the same model
+// ID on another account (claude_native and agy_native model IDs are per wire
+// model, not per account) is not the primary, so a plain settings sync must
+// leave its effort alone.
+func TestPetSyncKeepsFallbackEffortOnSameModelOtherAccount(t *testing.T) {
+	f := newPetTaskFixture(t)
+	now := time.Now().UTC()
+	native := domain.Model{
+		ID: domain.ClaudeNativeModelID("opus"), DisplayName: "opus", ProviderID: domain.OfficialClaudeProviderID,
+		Source: domain.ModelSourceClaudeNative, Backend: "claude", WireModel: "opus", WireAPI: "anthropic_messages",
+		DefaultEnvGroupID: domain.ClaudeNativeEnvGroupID, CreatedAt: now, UpdatedAt: now,
+	}
+	nativeEnv := domain.EnvGroup{
+		ID: domain.ClaudeNativeEnvGroupID, Name: "Claude Native", ProviderID: domain.OfficialClaudeProviderID,
+		Backend: "claude", Revision: 1, Environment: map[string]string{}, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := f.database.UpsertEnvGroup(f.ctx, nativeEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpsertModel(f.ctx, native); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"claude-account-a", "claude-account-b"} {
+		if err := f.database.InsertClaudeAccount(f.ctx, domain.ClaudeAccount{
+			ID: id, Label: id, Email: id + "@example.test", Status: "ready", CredentialConfigured: true,
+			CredentialRef: "claude-account/" + id + "/test", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.createPetDraft(t, "宠物需求")
+	agent, err := f.database.TaskAgent(f.ctx, petTaskID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := f.database.RuntimeSnapshot(f.ctx, agent.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback := base
+	fallback.ID = domain.NewID("runtime")
+	fallback.Backend, fallback.ModelID, fallback.WireModel = "claude", native.ID, native.WireModel
+	fallback.EnvGroupID, fallback.CodexAccountID = domain.ClaudeNativeEnvGroupID, ""
+	fallback.ClaudeAccountID, fallback.AccountMode = "claude-account-b", domain.AccountModeManaged
+	fallback.ReasoningEffort, fallback.Fallback, fallback.CreatedAt = "low", true, now
+	// The pet permissions are already in place, so only the effort rule decides.
+	fallback.PermissionsJSON = `{"approval":"never","filesystem":"` + petTaskFilesystem + `"}`
+	if _, err := f.service.setTaskMainRuntime(f.ctx, petTaskID, agent.RuntimeConfigSnapshotID, fallback, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.syncPetTaskRuntime(f.ctx, native.ID, "claude-account-a", "", false); err != nil {
+		t.Fatal(err)
+	}
+	agent, err = f.database.TaskAgent(f.ctx, petTaskID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := f.database.RuntimeSnapshot(f.ctx, agent.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.ClaudeAccountID != "claude-account-b" || current.ReasoningEffort != "low" {
+		t.Fatalf("fallback on another account was treated as primary: account=%q effort=%q", current.ClaudeAccountID, current.ReasoningEffort)
+	}
+}

@@ -70,3 +70,32 @@ func TestChannelPrimaryIdentity(t *testing.T) {
 		}
 	}
 }
+
+// Primary 0 is compared with the chain by its full identity, Antigravity
+// account included: the chain entry that repeats primary 0 on the same account
+// is skipped, while the same wire model on the Workspace login is a different
+// model and must stay reachable.
+func TestResolveChannelFallbackComparesAgyAccountWithPrimary(t *testing.T) {
+	ctx := context.Background()
+	fixture := newChannelAgyFixture(t)
+	normalized, err := fixture.service.normalizeChannelRuntimeConfig(ctx, fixture.workspace.ID, map[string]any{
+		"model_source": "agy_native", "wire_model": "channel-agy-model", "agy_account_id": fixture.first.ID,
+		"fallback_models": []any{
+			map[string]any{"model_source": "agy_native", "wire_model": "channel-agy-model", "agy_account_id": fixture.first.ID},
+			map[string]any{"model_source": "agy_native", "wire_model": "channel-agy-model", "agy_account_id": ""},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := channelFallbackIdentity(channelRuntimePrimaryItem(normalized)); got != "agy_native|channel-agy-model|"+fixture.first.ID {
+		t.Fatalf("primary identity=%q", got)
+	}
+	choice, ok := fixture.service.resolveChannelFallbackRuntime(ctx, normalized, fixture.workspace.ID, nil, map[string]domain.ModelCooldown{})
+	if !ok {
+		t.Fatal("no fallback resolved; the Workspace-login entry was taken for primary 0")
+	}
+	if choice.ModelSource != domain.ModelSourceAgyNative || choice.AgyAccountID != "" || !choice.Fallback {
+		t.Fatalf("fallback choice=%#v, want the Workspace-login entry rather than a repeat of primary 0", choice)
+	}
+}

@@ -294,6 +294,17 @@ func channelSelectionFailoverEligible(err error) bool {
 		strings.Contains(message, "默认登录不可用")
 }
 
+// channelRuntimePrimaryItem reads primary 0 out of a runtime_default map with
+// the same fields a fallback entry uses, so the two identities compare equal
+// exactly when they name the same model on the same account.
+func channelRuntimePrimaryItem(runtimeConfig map[string]any) domain.FallbackModel {
+	return domain.FallbackModel{
+		ModelSource: stringField(runtimeConfig, "model_source"), ModelID: stringField(runtimeConfig, "model_id"),
+		WireModel: stringField(runtimeConfig, "wire_model"), CodexAccountID: stringField(runtimeConfig, "codex_account_id"),
+		AgyAccountID: stringField(runtimeConfig, "agy_account_id"),
+	}
+}
+
 // resolveChannelFallbackRuntime resolves the configured chain in order and
 // returns the first entry that can run on this execution Workspace.
 // Models in cooling are skipped: they share the cooldown table with the pet and
@@ -306,10 +317,7 @@ func (s *Service) resolveChannelFallbackRuntime(ctx context.Context, runtimeConf
 	if len(items) > domain.MaxFallbackModels {
 		items = items[:domain.MaxFallbackModels]
 	}
-	primaryIdentity := channelFallbackIdentity(domain.FallbackModel{
-		ModelSource: stringField(runtimeConfig, "model_source"), ModelID: stringField(runtimeConfig, "model_id"),
-		WireModel: stringField(runtimeConfig, "wire_model"), CodexAccountID: stringField(runtimeConfig, "codex_account_id"),
-	})
+	primaryIdentity := channelFallbackIdentity(channelRuntimePrimaryItem(runtimeConfig))
 	for _, raw := range items {
 		item := raw.Normalized()
 		if channelFallbackIdentity(item) == primaryIdentity {

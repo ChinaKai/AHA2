@@ -898,11 +898,7 @@ func channelPrimaryIdentity(config map[string]any) string {
 	if runtimeConfig == nil || boolField(runtimeConfig, "inherit") {
 		return ""
 	}
-	identity := channelFallbackIdentity(domain.FallbackModel{
-		ModelSource: stringField(runtimeConfig, "model_source"), ModelID: stringField(runtimeConfig, "model_id"),
-		WireModel: stringField(runtimeConfig, "wire_model"), CodexAccountID: stringField(runtimeConfig, "codex_account_id"),
-		AgyAccountID: stringField(runtimeConfig, "agy_account_id"),
-	})
+	identity := channelFallbackIdentity(channelRuntimePrimaryItem(runtimeConfig))
 	if identity == "provider|" {
 		return ""
 	}

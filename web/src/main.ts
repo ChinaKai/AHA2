@@ -55,6 +55,7 @@ import {
   renderMCPOptions,
   renderTaskSkills,
   renderTaskReviewDecision,
+  renderTaskModelSlot,
   renderContextMetrics,
   renderLiveInbox,
   usageNumber,
@@ -3782,15 +3783,39 @@ function bindTaskAgentControls(): void {
   document.querySelectorAll<HTMLElement>("[data-agent-config]").forEach(button => button.addEventListener("click", () => {
     void openTaskAgentConfig(button.dataset.agentConfig || "main");
   }));
-  document.querySelectorAll<HTMLButtonElement>("[data-model-return-primary]").forEach(button => button.addEventListener("click", () => {
-    const taskID = state.selectedTask?.task.id;
-    if (!taskID) return;
-    void runWithFeedback(button, "切换中", async () => {
-      await api.returnTaskToPrimaryModel(taskID);
-      await refreshTaskRuntime(taskID);
-      render();
-    });
-  }));
+  bindModelReturnPrimary();
+}
+
+// The task header's "切回主模型" button. onclick keeps this idempotent: the
+// model-slot region is redrawn live, so the button can appear (cooldown over)
+// or reappear without a full render.
+function bindModelReturnPrimary(): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-model-return-primary]").forEach(button => {
+    button.onclick = () => {
+      const taskID = state.selectedTask?.task.id;
+      if (!taskID) return;
+      void runWithFeedback(button, "切换中", async () => {
+        await api.returnTaskToPrimaryModel(taskID);
+        await refreshTaskRuntime(taskID);
+        render();
+      });
+    };
+  });
+}
+
+// Redraws the header's model-slot region when the slot, the cooldown or the
+// local clock (a cooldown that just ended) changes what it shows.
+// innerHTML reads back normalized (data-model-return-primary=""), so the new
+// markup is normalized the same way before comparing; otherwise an unchanged
+// region would be rewritten, replacing a button mid-click.
+const taskModelSlotScratch = document.createElement("template");
+
+function syncTaskModelSlot(detail: TaskDetail): void {
+  const region = document.querySelector<HTMLElement>("#task-model-slot");
+  if (!region) return;
+  taskModelSlotScratch.innerHTML = renderTaskModelSlot(detail);
+  if (region.innerHTML !== taskModelSlotScratch.innerHTML) region.innerHTML = taskModelSlotScratch.innerHTML;
+  bindModelReturnPrimary();
 }
 
 // Completed Tasks expose exactly one write action: reopening. The button only
@@ -3849,6 +3874,7 @@ function taskRuntimeSignature(detail: TaskDetail | null): string {
     ]),
     agents: (detail.agents || []).map(agent => [
       agent.agent_id, agent.status, agent.runtime_config_snapshot_id, agent.unread_count, agent.updated_at,
+      agent.model_slot,
     ]),
     // Elapsed time is intentionally absent: the card ticks it locally, while a
     // phase or tool change must be able to trigger an incremental re-render.
@@ -6868,7 +6894,7 @@ function taskDetailView(detail: TaskDetail): string {
   const channelVisible = true;
   const viewerConfigured = !remoteReadOnly && !archivedReadOnly && (detail.task.task_workspace_path || (detail.task.isolation !== "worktree" && workspace?.root_path));
   return shell(`<section class="task-screen">
-    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceEntryHTML("task-tool-button", {task: detail.task.id, reason: viewerConfigured ? "" : t("workspaceViewer.unavailable")})}${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount()})}</div></header>
+    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceEntryHTML("task-tool-button", {task: detail.task.id, reason: viewerConfigured ? "" : t("workspaceViewer.unavailable")})}${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount()})}</div></header>
     <div class="task-grid${toolLayout}" style="--task-tool-width:${state.taskToolWidth}%">
       ${chat}
       ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail), desktopTaskContent())}
@@ -7215,6 +7241,7 @@ function updateTaskLiveRegions(): void {
   const count = document.querySelector<HTMLElement>("#conversation-filter-loaded");
   if (count) count.textContent = `${state.taskConversation.length} 条已加载`;
   syncCompletedTaskFrozen(detail);
+  syncTaskModelSlot(detail);
   const textarea = document.querySelector<HTMLTextAreaElement>("#message-form textarea");
   if (textarea) {
     textarea.placeholder = activeTurn ? `${state.selectedTaskAgent} 正在执行，发送后将排队` : detail.task.status === "failed" ? "输入消息重试，或输入 /reopen" : `发送给 ${state.selectedTaskAgent}，输入 / 查看命令`;
@@ -9325,6 +9352,12 @@ function openEvents(taskID: string, after = 0): void {
   taskMonitorTimer = window.setInterval(() => {
     if (state.selectedTask?.task.id === taskID && Date.now() - taskLastSignalAt > 15000) {
       startTaskFallback(taskID);
+    }
+    // A primary cooldown can end with no server event: once the one on screen
+    // has passed, redraw so the return button appears.
+    const cooling = document.querySelector<HTMLElement>("#task-model-slot [data-cooling-until]");
+    if (state.selectedTask?.task.id === taskID && cooling && Number(cooling.dataset.coolingUntil) <= Date.now()) {
+      syncTaskModelSlot(state.selectedTask);
     }
   }, 5000);
   events = new EventSource(`/api/v1/tasks/${taskID}/events?after=${after}`);

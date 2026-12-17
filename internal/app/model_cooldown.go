@@ -412,14 +412,9 @@ func (s *Service) SyncChannelHostPrimary(ctx context.Context, instance domain.Ch
 	return switched
 }
 
-// ActiveModelCooldowns exposes the shared cooldown table to the channel
-// package, which consults it when it picks the runtime of a new host Task.
-func (s *Service) ActiveModelCooldowns(ctx context.Context) map[string]domain.ModelCooldown {
-	return s.activeModelCooldowns(ctx, s.now().UTC())
-}
-
 // applyTaskModelSlot fills ModelSlot on the main Agent of a pet or
-// channel-host Task. Other Tasks and any read error leave it unset.
+// channel-host Task. Other Tasks, finished or read-only Tasks (which never run
+// another Turn from this device) and any read error leave it unset.
 func (s *Service) applyTaskModelSlot(ctx context.Context, taskID string, agents []domain.TaskAgent, snapshots map[string]domain.RuntimeConfigSnapshot) {
 	index := -1
 	for i := range agents {
@@ -432,7 +427,7 @@ func (s *Service) applyTaskModelSlot(ctx context.Context, taskID string, agents 
 		return
 	}
 	task, err := s.store.Task(ctx, taskID)
-	if err != nil || !s.modelFailoverTask(ctx, task) {
+	if err != nil || task.Status.Terminal() || task.ReadOnly || !s.modelFailoverTask(ctx, task) {
 		return
 	}
 	plan := s.failoverPlanFor(ctx, task)
@@ -474,6 +469,9 @@ func (s *Service) ReturnTaskToPrimaryModel(ctx context.Context, taskID string) (
 	task, err := s.store.Task(ctx, taskID)
 	if err != nil {
 		return nil, err
+	}
+	if task.ReadOnly {
+		return nil, codedErrorf(ErrCodeTaskReadOnly, http.StatusForbidden, "只读 Task 不能切换模型")
 	}
 	if !s.modelFailoverTask(ctx, task) {
 		return nil, codedErrorf("model_failover_unsupported", http.StatusBadRequest, "只有宠物和渠道宿主 Task 支持切回主模型")

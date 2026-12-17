@@ -258,8 +258,15 @@ func (s *Service) snapshotFallbackIdentity(ctx context.Context, snapshot domain.
 	})
 }
 
+// snapshotMatchesFallback reports whether snapshot runs the chain entry item.
+// The source is compared first: a Provider model and a native-login model can
+// share a WireModel, and a Provider snapshot carries no native account, so
+// without it a Workspace-login native entry (empty account) would match it.
 func (s *Service) snapshotMatchesFallback(snapshot domain.RuntimeConfigSnapshot, item domain.FallbackModel) bool {
 	item = item.Normalized()
+	if snapshot.ModelSource() != fallbackItemSource(item) {
+		return false
+	}
 	switch item.ModelSource {
 	case domain.ModelSourceOfficial:
 		return snapshot.ModelID == item.ModelID && snapshot.CodexAccountID == item.CodexAccountID
@@ -269,6 +276,18 @@ func (s *Service) snapshotMatchesFallback(snapshot domain.RuntimeConfigSnapshot,
 		return snapshot.WireModel == item.WireModel && snapshot.AgyAccountID == item.AgyAccountID
 	default:
 		return snapshot.ModelID == item.ModelID
+	}
+}
+
+// fallbackItemSource maps a normalized chain entry to the source value
+// RuntimeConfigSnapshot.ModelSource reports; empty or unknown means Provider,
+// matching FallbackModel.Identity.
+func fallbackItemSource(item domain.FallbackModel) string {
+	switch item.ModelSource {
+	case domain.ModelSourceOfficial, domain.ModelSourceClaudeNative, domain.ModelSourceAgyNative:
+		return item.ModelSource
+	default:
+		return domain.ModelSourceProvider
 	}
 }
 

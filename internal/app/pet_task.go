@@ -132,26 +132,30 @@ func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccount
 		return err
 	}
 	runtimeModel, modelFound := s.storeModelForPetRuntime(ctx, modelID)
-	needsModel := false
-	if modelID != "" && syncModel {
+	// differsFromPrimary compares the full identity of the configured model,
+	// account included: the same WireModel on another Claude/Antigravity/Codex
+	// account is a fallback, not the primary.
+	differsFromPrimary := false
+	if modelID != "" {
 		if modelFound {
 			currentSource := snapshot.ModelSource()
 			modelSource := runtimeModel.Source
 			if modelSource == "" {
 				modelSource = domain.ModelSourceProvider
 			}
-			needsModel = snapshot.ModelID != runtimeModel.ID || currentSource != modelSource ||
+			differsFromPrimary = snapshot.ModelID != runtimeModel.ID || currentSource != modelSource ||
 				(modelSource == domain.ModelSourceOfficial && snapshot.CodexAccountID != runtimeModel.CodexAccountID) ||
 				(modelSource == domain.ModelSourceClaudeNative && snapshot.ClaudeAccountID != claudeAccountID) ||
 				(modelSource == domain.ModelSourceAgyNative && snapshot.AgyAccountID != agyAccountID)
 		} else {
-			needsModel = snapshot.ModelID != modelID
+			differsFromPrimary = snapshot.ModelID != modelID
 		}
 	}
+	needsModel := syncModel && differsFromPrimary
 	filesystem, approval := parsePermissionsJSON(snapshot.PermissionsJSON)
 	// A fallback keeps the effort its chain entry asked for; the fixed pet
 	// effort belongs to the primary.
-	onPrimary := needsModel || !modelFound || snapshot.ModelID == runtimeModel.ID
+	onPrimary := needsModel || !modelFound || !differsFromPrimary
 	needsRuntime := filesystem != petTaskFilesystem || approval != "never" ||
 		(onPrimary && snapshot.ReasoningEffort != petTaskReasoningEffort)
 	if !needsModel && !needsRuntime {
