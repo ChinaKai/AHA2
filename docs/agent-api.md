@@ -116,9 +116,27 @@ Main 用 `aha2_collab.collab_batch_wait` 读取子 Agent 结果。当前 Main �
 
 若 Round 已关闭，或在没有待交付兜底消息的情况下父 Main 已中断、后续独立 Main Turn 已接手，恢复只收尾成员和批次状态。旧结果留在已有历史里，未记录的旧结果不会补写或唤醒 Main。
 
+### 派发时选择子 Agent 的模型和托管账号
+
+Main 先调用 `aha2_collab.collab_runtime_options` 查可选项。它只读，返回三部分：
+
+- `agents`：当前 Task 每个 Agent 正在用的 Backend、模型源、模型和托管账号 ID。
+- `models`：可选模型。已入库的模型带 `model_id`；还没用过的 Claude、Agy 原生模型只有 `model_source` 和 `wire_model`，选它时传这两个字段。可传 `backend` 只看某个 Backend 的模型。
+- `codex_accounts`、`agy_accounts`、`claude_accounts`：三类托管账号的 ID、显示名、状态、是否可用和额度摘要。
+
+账号信息不含 token、密码、密钥、cookie、凭据引用、环境变量值或代理地址，也不含完整邮箱。显示名只是一个邮箱时返回打码形式（如 `al***ng@example.com`）；有独立显示名的账号另带打码的 `email_hint`。
+
+然后在 `collab_batch_submit` 的 action 里写模型字段：`backend`、`model_source`、`model_id`、`wire_model`、`codex_account_id`、`agy_account_id`、`claude_account_id`、`account_mode`、`reasoning_effort`、`fast_mode` 和 `inherit_main`。都不写时，新子 Agent 沿用 Main 的配置。
+
+- 新子 Agent 直接按所选模型和账号创建。已有的空闲子 Agent 按 `collab_agent_config` 的规则改配置后再派发。
+- 权限不能通过这些字段改。action 不接受 `filesystem`、`approval`、`proxy_enabled` 等字段；子 Agent 的文件权限、审批策略和代理设置始终取 Main 的当前值。
+- 选择被拒绝时，只拒绝这一条 action：返回 `collaboration_model_config_rejected`，`rejected` 里带 `agent_id` 和原因码（如 `model_not_found`、`model_selection_invalid`），不会创建这个子 Agent，也不占名额。同一批里其他 action 照常派发。
+
+`GET /api/v1/agent/capabilities` 的 `collab_mcp` 表示本 Turn 能否调用 `aha2_collab`，和工具是否注入用同一条规则。
+
 ### 修改已有子 Agent 的模型
 
-当前 Task 的 Main 可以用 `aha2_collab.collab_agent_config` 修改已有子 Agent 后续 Turn 的模型。仅自动协作模式可用，宠物 Task、宠物 Project 和绑定渠道的 Turn 都不能调用。
+当前 Task 的 Main 可以用 `aha2_collab.collab_agent_config` 修改已有子 Agent 后续 Turn 的模型。仅自动协作模式可用，宠物 Task 和宠物 Project 不能调用；`aha2_collab` 只看 Task 的协作模式，渠道消息触发的 Turn 同样可用。
 
 传入目标子 Agent 的 `agent_id`。可编辑的字段是 `backend`、`model_source`、`model_id`、`wire_model`、`codex_account_id`、`agy_account_id`、`claude_account_id`、`account_mode`、`reasoning_effort`、`fast_mode` 和 `inherit_main`。工具只查当前 Task，传入 `task_id`、`filesystem`、`approval` 或 `proxy_enabled` 会被拒绝。
 

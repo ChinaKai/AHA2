@@ -460,11 +460,11 @@ func waitForWorkspaceMCPAudit(t *testing.T, path, tool string) string {
 	}
 }
 
-// TestAgentWorkspaceMCPRejectsChannelBoundTurns covers the shared three-state
-// channel determination: a mixed plain+channel batch is denied in either
-// insertion order and for both channel modes, an unclassifiable batch fails
-// closed, and a plain batch stays allowed.
-func TestAgentWorkspaceMCPRejectsChannelBoundTurns(t *testing.T) {
+// TestAgentWorkspaceMCPRejectsHostedChannelTurns covers the shared channel
+// determination: a batch with a conversation_host message is denied in either
+// insertion order, an unclassifiable batch fails closed, and a plain batch or a
+// task_route batch — an ordinary Task bound to a group — stays allowed.
+func TestAgentWorkspaceMCPRejectsHostedChannelTurns(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	base := createWorkspaceMCPTask(t, h)
 	url := workspaceMCPURL(h)
@@ -525,7 +525,14 @@ func TestAgentWorkspaceMCPRejectsChannelBoundTurns(t *testing.T) {
 				kinds = append(kinds, kind)
 			}
 			seedKnowledgeMCPInbox(t, h.dbPath, task, turn, kinds...)
-			assertDenied(name+" "+order.label, h.issue(task.ID, "main", turn.ID))
+			token := h.issue(task.ID, "main", turn.ID)
+			if mode == "task_route" {
+				if call := coreMCPCallTool(t, url, token, "workspace_list", map[string]any{}); call.Status != http.StatusOK || call.IsError {
+					t.Fatalf("%s %s was refused: %#v", name, order.label, call)
+				}
+				continue
+			}
+			assertDenied(name+" "+order.label, token)
 		}
 	}
 

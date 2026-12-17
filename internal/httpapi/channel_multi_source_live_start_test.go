@@ -15,9 +15,10 @@ import (
 // topic of group A arrives live. Both Turns hold the channel reply tools and
 // the document tools, which take the live message's receipt. Neither holds
 // the topic wake tool, which is offered only to a Turn that starts from a
-// Feishu group topic, nor the knowledge tools, which channel-bound Turns do
-// not get. Discovery during the Turn still follows the starting message, so
-// the live topic adds no tool. This records the limit; nothing is widened.
+// Feishu group topic. Both keep the knowledge tools: this is an ordinary
+// project Task, and binding it to a chat does not take its Project's
+// knowledge away — only a channel-hosted Task goes without. Discovery during
+// the Turn still follows the starting message, so the live topic adds no tool.
 func TestToolsOfAWebOrPrivateChatTurnThatAGroupTopicJoins(t *testing.T) {
 	h := newMultiSourceHarness(t)
 	for _, conversationID := range []string{h.groupA.ID, h.privateChat.ConversationID} {
@@ -41,10 +42,8 @@ func TestToolsOfAWebOrPrivateChatTurnThatAGroupTopicJoins(t *testing.T) {
 		if slices.Contains(request.AllowedTools, prefix+"channel_revoke_topic_wake") {
 			t.Fatalf("start=%s: the topic wake tool is allowed: %v", start, request.AllowedTools)
 		}
-		for _, name := range request.AllowedTools {
-			if strings.HasPrefix(name, "mcp__aha2_knowledge__") {
-				t.Fatalf("start=%s: knowledge tool %s is allowed in a channel-bound Turn", start, name)
-			}
+		if !slices.ContainsFunc(request.AllowedTools, func(name string) bool { return strings.HasPrefix(name, "mcp__aha2_knowledge__") }) {
+			t.Fatalf("start=%s: a bound ordinary Task lost its knowledge tools: %v", start, request.AllowedTools)
 		}
 		var channelTools []string
 		for _, name := range request.AllowedTools {
@@ -52,7 +51,7 @@ func TestToolsOfAWebOrPrivateChatTurnThatAGroupTopicJoins(t *testing.T) {
 				channelTools = append(channelTools, strings.TrimPrefix(name, prefix))
 			}
 		}
-		t.Logf("evidence start=%s allowed channel tools at start: %v; topic wake=no; knowledge=no", start, channelTools)
+		t.Logf("evidence start=%s allowed channel tools at start: %v; topic wake=no; knowledge=yes", start, channelTools)
 
 		var live []domain.LiveInboxMessage
 		var cursor int64

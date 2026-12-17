@@ -300,10 +300,12 @@ func hashVaultTree(t *testing.T, root string) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
-// TestAgentKnowledgeMCPRejectsChannelBoundTurns covers the P2 gate hole: both
-// task_route and conversation_host Turns carry a channel batch, so initialize
-// must be refused even when the route row is no longer active.
-func TestAgentKnowledgeMCPRejectsChannelBoundTurns(t *testing.T) {
+// TestAgentKnowledgeMCPRejectsHostedChannelTurns covers the channel line of the
+// gate: a conversation_host Turn is refused at initialize, tools/list and every
+// call, in either mixed order, and an unclassifiable batch fails closed. A
+// task_route Turn — an ordinary Task bound to a group — is served like a plain
+// one.
+func TestAgentKnowledgeMCPRejectsHostedChannelTurns(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	base := createHardwareAPITask(t, h.database)
 	url := knowledgeMCPURL(h)
@@ -344,9 +346,10 @@ func TestAgentKnowledgeMCPRejectsChannelBoundTurns(t *testing.T) {
 		t.Fatalf("plain Turn knowledge_list payload=%#v", call)
 	}
 
-	// A batch that mixes a plain message with a channel message is
+	// A batch that mixes a plain message with a hosted channel message is
 	// channel-bound regardless of insertion order. The aggregate context
-	// lookup returns sql.ErrNoRows for both orders.
+	// lookup returns sql.ErrNoRows for both orders, so the gate reads the rows.
+	// The same shapes with a task_route message are served.
 	orders := []struct {
 		label string
 		kinds []string
@@ -372,7 +375,14 @@ func TestAgentKnowledgeMCPRejectsChannelBoundTurns(t *testing.T) {
 				kinds = append(kinds, kind)
 			}
 			seedKnowledgeMCPInbox(t, h.dbPath, task, turn, kinds...)
-			assertDenied(name+" "+order.label, h.issue(task.ID, "main", turn.ID))
+			token := h.issue(task.ID, "main", turn.ID)
+			if mode == "task_route" {
+				if call := coreMCPCallTool(t, url, token, "knowledge_list", map[string]any{}); call.Status != http.StatusOK || call.IsError {
+					t.Fatalf("%s %s was refused: %#v", name, order.label, call)
+				}
+				continue
+			}
+			assertDenied(name+" "+order.label, token)
 		}
 	}
 
@@ -389,7 +399,9 @@ func TestAgentKnowledgeMCPRejectsChannelBoundTurns(t *testing.T) {
 // "raw:<payload>" for a deliberately malformed row.
 func seedKnowledgeMCPInbox(t *testing.T, dbPath string, task domain.Task, turn domain.Turn, kinds ...string) {
 	t.Helper()
-	raw, err := sql.Open("sqlite", dbPath)
+	// A Turn another test step started may still be writing; wait for its
+	// lock instead of failing the fixture with SQLITE_BUSY.
+	raw, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

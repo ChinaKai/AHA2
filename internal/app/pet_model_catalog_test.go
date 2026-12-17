@@ -55,6 +55,7 @@ type petCatalogModelExpect struct {
 type petCatalogCodexAccountExpect struct {
 	ID                  string                 `json:"id"`
 	Label               string                 `json:"label"`
+	EmailHint           string                 `json:"email_hint"`
 	Status              string                 `json:"status"`
 	Ready               bool                   `json:"ready"`
 	UnavailableReason   string                 `json:"unavailable_reason"`
@@ -65,6 +66,7 @@ type petCatalogCodexAccountExpect struct {
 type petCatalogAgyAccountExpect struct {
 	ID                string                 `json:"id"`
 	Label             string                 `json:"label"`
+	EmailHint         string                 `json:"email_hint"`
 	Status            string                 `json:"status"`
 	Ready             bool                   `json:"ready"`
 	UnavailableReason string                 `json:"unavailable_reason"`
@@ -423,8 +425,12 @@ func TestPetModelCatalogCodexAndAgyReadOnlyProjectionAndRedaction(t *testing.T) 
 		t.Fatalf("codex-a quota = %+v", accA.Quota)
 	}
 	accB, ok := codexByID["codex-b"]
-	if !ok || !accB.Ready || strings.Contains(accB.Label, "@") || accB.Label == "" {
+	// A named account keeps its name; its address is offered masked, apart.
+	if !ok || !accB.Ready || accB.Label != "Codex Beta" || accB.EmailHint != "be***et@corp.test" {
 		t.Fatalf("codex-b = %+v", accB)
+	}
+	if accA.EmailHint != "al***et@corp.test" {
+		t.Fatalf("codex-a email hint = %q", accA.EmailHint)
 	}
 	if accB.Quota == nil || accB.Quota.Status != "rate_limited" || accB.Quota.Freshness != "fresh" || !accB.Quota.RateLimited || accB.Quota.RateLimitResetAt == "" {
 		t.Fatalf("codex-b quota = %+v", accB.Quota)
@@ -468,8 +474,13 @@ func TestPetModelCatalogCodexAndAgyReadOnlyProjectionAndRedaction(t *testing.T) 
 		t.Fatalf("agy-a quota = %+v", gotAgyA.Quota)
 	}
 	gotAgyB, ok := agyByID["agy-b"]
-	if !ok || !gotAgyB.Ready || strings.Contains(gotAgyB.Label, "@") || gotAgyB.Label == "" {
+	// An account whose label is only its address is told apart by the masked
+	// address instead of an opaque "account:<id>"; the hint is not repeated.
+	if !ok || !gotAgyB.Ready || gotAgyB.Label != "ag***et@corp.test" || gotAgyB.EmailHint != "" {
 		t.Fatalf("agy-b = %+v", gotAgyB)
+	}
+	if gotAgyA.EmailHint != "ag***et@corp.test" {
+		t.Fatalf("agy-a email hint = %q", gotAgyA.EmailHint)
 	}
 	if gotAgyB.Quota == nil || gotAgyB.Quota.Status != "unknown" || gotAgyB.Quota.Freshness != "missing" {
 		t.Fatalf("agy-b quota = %+v, want unknown/missing", gotAgyB.Quota)
@@ -1363,5 +1374,68 @@ func TestPetCreateTaskClaudeNativeWireModelOnlyKeepsBaselineBehavior(t *testing.
 	}
 	if !taskTitleMissing(t, fixture, "Claude baseline") {
 		t.Fatal("claude_native baseline mismatch unexpectedly created a Task")
+	}
+}
+
+// TestPetAccountEmailHintMasksTheAddress pins the masking rule: enough of an
+// address survives for the Owner's wording to be matched to an account, and
+// never the address, its length, or anything that is not a plain address.
+func TestPetAccountEmailHintMasksTheAddress(t *testing.T) {
+	for raw, want := range map[string]string{
+		"huangxiaoming.t2@gmail.com":       "hu***t2@gmail.com",
+		"  Alice.Wong@Example.COM ":        "Al***ng@example.com",
+		"abcdef@corp.test":                 "ab***ef@corp.test",
+		"abcde@corp.test":                  "a***e@corp.test",
+		"abc@corp.test":                    "a***c@corp.test",
+		"ab@corp.test":                     "***@corp.test",
+		"a@corp.test":                      "***@corp.test",
+		"":                                 "",
+		"not an email":                     "",
+		"Work alice@example.com":           "",
+		"alice@example.com bob@corp.test":  "",
+		"user:pass@host.example.com":       "",
+		"https://alice@example.com/x":      "",
+		"alice@secret-vault.example.com":   "",
+		"alice@example.com\nINJECTED":      "",
+		strings.Repeat("a", 250) + "@x.io": "",
+	} {
+		got := petSafeEmailHint(raw)
+		if got != want {
+			t.Fatalf("petSafeEmailHint(%q) = %q, want %q", raw, got, want)
+		}
+		if trimmed := strings.TrimSpace(raw); got != "" && (strings.EqualFold(got, trimmed) || !strings.Contains(got, "***")) {
+			t.Fatalf("petSafeEmailHint(%q) = %q returned the address", raw, got)
+		}
+	}
+	// The masked part does not track the length of what it hides.
+	if short, long := petSafeEmailHint("abcdef@corp.test"), petSafeEmailHint("ab"+strings.Repeat("x", 40)+"ef@corp.test"); short != long {
+		t.Fatalf("hint length leaks the local part length: %q vs %q", short, long)
+	}
+
+	for _, tc := range []struct{ label, email, wantLabel, wantHint string }{
+		{"alice.wong@example.com", "alice.wong@example.com", "al***ng@example.com", ""},
+		{"alice.wong@example.com", "", "al***ng@example.com", ""},
+		{"alice.wong@example.com", "other.name@corp.test", "al***ng@example.com", "ot***me@corp.test"},
+		{"Work", "alice.wong@example.com", "Work", "al***ng@example.com"},
+		{"Work (alice.wong@example.com)", "alice.wong@example.com", "Work", "al***ng@example.com"},
+		{"", "alice.wong@example.com", "account:acct-1", "al***ng@example.com"},
+		{"https://user:pw@proxy.test/x", "", "account:acct-1", ""},
+		{"token=abc alice.wong@example.com", "", "account:acct-1", ""},
+		{"alice.wong@example.com bob@corp.test", "", "account:acct-1", ""},
+		{"Work", "not-an-address", "Work", ""},
+	} {
+		label, hint := petAccountLabelAndHint(tc.label, tc.email, "acct-1")
+		if label != tc.wantLabel || hint != tc.wantHint {
+			t.Fatalf("petAccountLabelAndHint(%q,%q) = (%q,%q), want (%q,%q)", tc.label, tc.email, label, hint, tc.wantLabel, tc.wantHint)
+		}
+	}
+
+	// Without manage_models the Claude projection stays as it was: no hint.
+	account := domain.ClaudeAccount{ID: "claude-1", Label: "alice.wong@example.com", Email: "alice.wong@example.com", Status: "ready", CredentialConfigured: true}
+	if legacy := projectPetClaudeAccount(account, false, time.Now()); legacy.Label != "account:claude-1" || legacy.EmailHint != "" {
+		t.Fatalf("legacy claude brief = %+v", legacy)
+	}
+	if detailed := projectPetClaudeAccount(account, true, time.Now()); detailed.Label != "al***ng@example.com" || detailed.EmailHint != "" {
+		t.Fatalf("detailed claude brief = %+v", detailed)
 	}
 }

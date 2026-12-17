@@ -491,14 +491,21 @@ func TestAgentCollabMCPSubmitAndWait(t *testing.T) {
 		t.Fatalf("reassign after batch wait: payload=%#v", call)
 	}
 
-	if call := coreMCPCallTool(t, url, token, "collab_batch_submit", map[string]any{
-		"actions": []map[string]any{{
-			"agent_id": "sub-002", "title": "Unknown field", "assignment": "work", "model_id": "model-2",
-		}},
-		"integration_instructions": "integrate",
-	}); call.Status != http.StatusOK || !call.IsError ||
-		!strings.Contains(call.Text, "invalid_arguments") {
-		t.Fatalf("unknown field payload=%#v", call)
+	// An action may name a model, but the fields that move a sub-agent's
+	// permissions are not part of this surface and are refused as unknown.
+	for field, value := range map[string]any{
+		"filesystem": "danger-full-access", "approval": "auto", "proxy_enabled": true,
+		"stream_max_retries": 3, "task_id": "task-other",
+	} {
+		if call := coreMCPCallTool(t, url, token, "collab_batch_submit", map[string]any{
+			"actions": []map[string]any{{
+				"agent_id": "sub-002", "title": "Unknown field", "assignment": "work", field: value,
+			}},
+			"integration_instructions": "integrate",
+		}); call.Status != http.StatusOK || !call.IsError ||
+			!strings.Contains(call.Text, "invalid_arguments") {
+			t.Fatalf("unknown field %s payload=%#v", field, call)
+		}
 	}
 	if call := coreMCPCallTool(t, url, token, "collab_batch_submit", map[string]any{
 		"actions": []map[string]any{}, "integration_instructions": "integrate",
@@ -641,11 +648,30 @@ func TestAgentCollabMCPWaitScopesBatches(t *testing.T) {
 	}
 }
 
-// TestAgentCollabMCPRejectsChannelBoundTurns covers the shared three-state
-// channel determination: a mixed plain+channel batch is denied in either order,
-// a malformed payload fails closed, and an active task route denies even a
-// plain batch.
-func TestAgentCollabMCPRejectsChannelBoundTurns(t *testing.T) {
+// collabCapabilities reads the two collaboration flags a Turn is told about.
+func collabCapabilities(t *testing.T, h *coreMCPHarness, token string) (collaboration, collabMCP bool) {
+	t.Helper()
+	response := agentRequest(t, h.server.URL+"/api/v1/agent/capabilities", http.MethodGet, token, nil)
+	var payload struct {
+		Capabilities map[string]bool `json:"capabilities"`
+	}
+	decodeResponse(t, response, &payload)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("capabilities status=%d", response.StatusCode)
+	}
+	if _, reported := payload.Capabilities["collab_mcp"]; !reported {
+		t.Fatalf("capabilities did not report collab_mcp: %v", payload.Capabilities)
+	}
+	return payload.Capabilities["collaboration"], payload.Capabilities["collab_mcp"]
+}
+
+// TestAgentCollabMCPFollowsCollaborationModeOnChannelTurns is the case the
+// domain used to get wrong: an auto-mode Task bound to a group reported
+// collaboration as available while aha2_collab was refused. The collaboration
+// mode is now the only switch, so a channel batch, a mixed batch, a malformed
+// payload and an active route all serve the domain, capabilities says so, and
+// a single-mode Task or a sub-agent is still refused on the same Turns.
+func TestAgentCollabMCPFollowsCollaborationModeOnChannelTurns(t *testing.T) {
 	h := newCoreMCPHarness(t)
 	url := collabMCPURL(h)
 	submit := map[string]any{
@@ -654,67 +680,117 @@ func TestAgentCollabMCPRejectsChannelBoundTurns(t *testing.T) {
 		}},
 		"integration_instructions": "integrate",
 	}
-	newMainTurn := func(batchID string) (domain.Task, domain.Turn, string) {
+	initialize := func(t *testing.T, token string) int {
 		t.Helper()
-		task := collabMCPTask(t, h, "auto", 4)
-		turn := createCoreTurn(t, h.database, task, "main", batchID)
-		return task, turn, h.issue(task.ID, "main", turn.ID)
-	}
-
-	for _, order := range []struct {
-		name  string
-		kinds []string
-	}{
-		{name: "plain-first", kinds: []string{"plain", "channel:task_route"}},
-		{name: "channel-first", kinds: []string{"channel:task_route", "plain"}},
-	} {
-		task, turn, token := newMainTurn("batch-collab-channel-" + order.name)
-		seedKnowledgeMCPInbox(t, h.dbPath, task, turn, order.kinds...)
-		if call := coreMCPCallTool(t, url, token, "collab_batch_submit", submit); call.Status != http.StatusForbidden {
-			t.Fatalf("%s mixed batch payload=%#v", order.name, call)
-		}
-		if call := coreMCPCallTool(t, url, token, "collab_agent_config", map[string]any{
-			"agent_id": "sub-001", "reasoning_effort": "high",
-		}); call.Status != http.StatusForbidden {
-			t.Fatalf("%s channel-bound config payload=%#v", order.name, call)
-		}
 		response := agentRequest(t, url, http.MethodPost, token, map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		})
-		if response.StatusCode != http.StatusForbidden {
-			t.Fatalf("%s initialize status=%d body=%s", order.name, response.StatusCode, readBody(t, response))
-		}
-		response.Body.Close()
+		defer response.Body.Close()
+		return response.StatusCode
 	}
-
-	malformedTask, malformed, malformedToken := newMainTurn("batch-collab-channel-malformed")
-	seedKnowledgeMCPInbox(t, h.dbPath, malformedTask, malformed, "raw:not-json")
-	if call := coreMCPCallTool(t, url, malformedToken, "collab_batch_submit", submit); call.Status != http.StatusForbidden {
-		t.Fatalf("malformed batch payload=%#v", call)
-	}
-
-	plainTask, plain, plainToken := newMainTurn("batch-collab-channel-plain")
-	seedKnowledgeMCPInbox(t, h.dbPath, plainTask, plain, "plain")
-	raw, err := sql.Open("sqlite", h.dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	if _, err := raw.ExecContext(h.ctx, `PRAGMA foreign_keys=OFF`); err != nil {
-		t.Fatal(err)
-	}
-	instance := "collab-mcp-" + plainTask.ID
-	for _, statement := range []string{
-		`INSERT INTO channel_endpoints(id,instance_id,kind,enabled,config_json,created_at,updated_at) VALUES('` + instance + `-endpoint','` + instance + `','group_digital_human',1,'{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
-		`INSERT INTO channel_conversations(id,instance_id,endpoint_id,scope_key_version,scope_key,host_task_id,status,created_at,updated_at) VALUES('` + instance + `-conversation','` + instance + `','` + instance + `-endpoint',1,'` + instance + `-scope','` + plainTask.ID + `','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
-		`INSERT INTO channel_task_routes(id,instance_id,conversation_id,target_task_id,state,revision,activated_at,exited_at,exit_reason) VALUES('` + instance + `-route','` + instance + `','` + instance + `-conversation','` + plainTask.ID + `','active',1,'2026-01-01T00:00:00Z','','')`,
-	} {
-		if _, err := raw.ExecContext(h.ctx, statement); err != nil {
+	route := func(t *testing.T, task domain.Task) {
+		t.Helper()
+		raw, err := sql.Open("sqlite", h.dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
 			t.Fatal(err)
 		}
+		defer raw.Close()
+		raw.SetMaxOpenConns(1)
+		if _, err := raw.ExecContext(h.ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+			t.Fatal(err)
+		}
+		instance := "collab-mcp-" + task.ID
+		for _, statement := range []string{
+			`INSERT INTO channel_endpoints(id,instance_id,kind,enabled,config_json,created_at,updated_at) VALUES('` + instance + `-endpoint','` + instance + `','group_digital_human',1,'{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
+			`INSERT INTO channel_conversations(id,instance_id,endpoint_id,scope_key_version,scope_key,host_task_id,status,created_at,updated_at) VALUES('` + instance + `-conversation','` + instance + `','` + instance + `-endpoint',1,'` + instance + `-scope','host-of-` + task.ID + `','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
+			`INSERT INTO channel_task_routes(id,instance_id,conversation_id,target_task_id,state,revision,activated_at,exited_at,exit_reason) VALUES('` + instance + `-route','` + instance + `','` + instance + `-conversation','` + task.ID + `','active',1,'2026-01-01T00:00:00Z','','')`,
+		} {
+			if _, err := raw.ExecContext(h.ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if routed, err := h.database.HasActiveChannelTaskRoute(h.ctx, task.ID); err != nil || !routed {
+			t.Fatalf("route fixture is not active: routed=%v err=%v", routed, err)
+		}
 	}
-	if call := coreMCPCallTool(t, url, plainToken, "collab_batch_submit", submit); call.Status != http.StatusForbidden {
-		t.Fatalf("active route payload=%#v", call)
+
+	for _, scenario := range []struct {
+		name   string
+		kinds  []string
+		routed bool
+	}{
+		{name: "web-with-route", kinds: []string{"plain"}, routed: true},
+		{name: "channel-with-route", kinds: []string{"channel:task_route"}, routed: true},
+		{name: "plain-first", kinds: []string{"plain", "channel:task_route"}},
+		{name: "channel-first", kinds: []string{"channel:task_route", "plain"}},
+		{name: "hosted-conversation", kinds: []string{"channel:conversation_host"}},
+		{name: "malformed", kinds: []string{"raw:not-json"}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			task := collabMCPTask(t, h, "auto", 4)
+			turn := createCoreTurn(t, h.database, task, "main", "batch-collab-channel-"+scenario.name)
+			token := h.issue(task.ID, "main", turn.ID)
+			seedKnowledgeMCPInbox(t, h.dbPath, task, turn, scenario.kinds...)
+			if scenario.routed {
+				route(t, task)
+			}
+			if collaboration, collabMCP := collabCapabilities(t, h, token); !collaboration || !collabMCP {
+				t.Fatalf("capabilities collaboration=%v collab_mcp=%v, want both", collaboration, collabMCP)
+			}
+			if status := initialize(t, token); status != http.StatusOK {
+				t.Fatalf("initialize status=%d", status)
+			}
+			// The same Turn shape with collaboration switched off, and a
+			// sub-agent on the auto Task: the mode is the switch, not the input.
+			single := collabMCPTask(t, h, "single", 1)
+			singleTurn := createCoreTurn(t, h.database, single, "main", "batch-collab-single-"+scenario.name)
+			singleToken := h.issue(single.ID, "main", singleTurn.ID)
+			seedKnowledgeMCPInbox(t, h.dbPath, single, singleTurn, scenario.kinds...)
+			if collaboration, collabMCP := collabCapabilities(t, h, singleToken); collaboration || collabMCP {
+				t.Fatalf("single mode capabilities collaboration=%v collab_mcp=%v", collaboration, collabMCP)
+			}
+			if status := initialize(t, singleToken); status != http.StatusForbidden {
+				t.Fatalf("single mode initialize status=%d", status)
+			}
+			subTask := collabMCPTask(t, h, "auto", 4)
+			subTurn := createCoreTurn(t, h.database, subTask, "sub-001", "batch-collab-sub-"+scenario.name)
+			subToken := h.issue(subTask.ID, "sub-001", subTurn.ID)
+			seedKnowledgeMCPInbox(t, h.dbPath, subTask, subTurn, scenario.kinds...)
+			if collaboration, collabMCP := collabCapabilities(t, h, subToken); collaboration || collabMCP {
+				t.Fatalf("sub capabilities collaboration=%v collab_mcp=%v", collaboration, collabMCP)
+			}
+			if status := initialize(t, subToken); status != http.StatusForbidden {
+				t.Fatalf("sub initialize status=%d", status)
+			}
+
+			// Last, because the dispatch starts a sub-agent Turn in the
+			// background.
+			call := coreMCPCallTool(t, url, token, "collab_batch_submit", submit)
+			if call.Status != http.StatusOK || call.IsError || !strings.Contains(call.Text, `"created_agents":1`) {
+				t.Fatalf("submit payload=%#v", call)
+			}
+			waitCollabBatchDone(t, url, token, call.Text)
+		})
+	}
+}
+
+// waitCollabBatchDone waits for the batch a submit result names to finish. A
+// dispatched sub-agent Turn writes its context files into the Task's
+// Workspace; a test that returns while it still runs lets that Turn re-create
+// the Workspace's TempDir after cleanup removed it, leaving it behind.
+func waitCollabBatchDone(t *testing.T, url, token, submitResult string) {
+	t.Helper()
+	var submitted struct {
+		BatchID string `json:"batch_id"`
+	}
+	if err := json.Unmarshal([]byte(submitResult), &submitted); err != nil || submitted.BatchID == "" {
+		t.Fatalf("submit result has no batch_id: %s (%v)", submitResult, err)
+	}
+	call := coreMCPCallTool(t, url, token, "collab_batch_wait", map[string]any{
+		"batch_id": submitted.BatchID, "after_cursor": 0, "timeout_seconds": 15,
+	})
+	if call.Status != http.StatusOK || call.IsError || !strings.Contains(call.Text, `"complete":true`) {
+		t.Fatalf("batch %s did not finish: %#v", submitted.BatchID, call)
 	}
 }
 
@@ -1135,4 +1211,118 @@ func TestCollabConcurrentSubmitsHonorDowngradedMaxAgents(t *testing.T) {
 
 	t.Run("mcp", func(t *testing.T) { run(t, "mcp") })
 	t.Run("batches", func(t *testing.T) { run(t, "batches") })
+}
+
+// TestAgentCollabMCPRuntimeOptionsAndModelChoiceOnSubmit drives the loop the
+// way Main does over JSON-RPC: read the options, pick a model from them when a
+// sub-agent is first created, and get a per-action rejection for a choice the
+// server refuses.
+func TestAgentCollabMCPRuntimeOptionsAndModelChoiceOnSubmit(t *testing.T) {
+	h := newCoreMCPHarness(t)
+	task := collabMCPTask(t, h, "auto", 4)
+	// A second Task brings a second catalog model for Main to choose.
+	other := collabMCPTask(t, h, "single", 1)
+	otherSnapshot, err := h.database.RuntimeSnapshot(h.ctx, other.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := createCoreTurn(t, h.database, task, "main", "batch-collab-options")
+	token := h.issue(task.ID, "main", turn.ID)
+	url := collabMCPURL(h)
+
+	call := coreMCPCallTool(t, url, token, "collab_runtime_options", map[string]any{})
+	if call.Status != http.StatusOK || call.IsError {
+		t.Fatalf("options payload=%#v", call)
+	}
+	var options struct {
+		Agents []struct {
+			AgentID string `json:"agent_id"`
+			ModelID string `json:"model_id"`
+		} `json:"agents"`
+		Models []struct {
+			ModelID string `json:"model_id"`
+			Backend string `json:"backend"`
+		} `json:"models"`
+		CodexAccounts  []json.RawMessage `json:"codex_accounts"`
+		AgyAccounts    []json.RawMessage `json:"agy_accounts"`
+		ClaudeAccounts []json.RawMessage `json:"claude_accounts"`
+	}
+	if err := json.Unmarshal([]byte(call.Text), &options); err != nil {
+		t.Fatal(err)
+	}
+	offered := false
+	for _, model := range options.Models {
+		offered = offered || model.ModelID == otherSnapshot.ModelID
+	}
+	if len(options.Agents) != 1 || options.Agents[0].AgentID != "main" || options.Agents[0].ModelID == otherSnapshot.ModelID || !offered {
+		t.Fatalf("options=%s", call.Text)
+	}
+	// The three pools are always present as arrays, so an empty pool reads as
+	// "no managed account", not as a missing feature.
+	for _, key := range []string{`"codex_accounts":[]`, `"agy_accounts":[]`, `"claude_accounts":[]`} {
+		if !strings.Contains(call.Text, key) {
+			t.Fatalf("options miss %s: %s", key, call.Text)
+		}
+	}
+	for _, leak := range []string{"credential", "secret", "token", "password", "env_group", "base_url"} {
+		if strings.Contains(strings.ToLower(call.Text), leak) {
+			t.Fatalf("options mention %q: %s", leak, call.Text)
+		}
+	}
+	if call := coreMCPCallTool(t, url, token, "collab_runtime_options", map[string]any{"task_id": other.ID}); call.Status != http.StatusOK || !call.IsError {
+		t.Fatalf("options accepted another Task's id: %#v", call)
+	}
+
+	call = coreMCPCallTool(t, url, token, "collab_batch_submit", map[string]any{
+		"actions": []map[string]any{
+			{"agent_id": "sub-001", "title": "Chosen", "assignment": "work", "model_id": otherSnapshot.ModelID},
+			{"agent_id": "sub-002", "title": "Refused", "assignment": "work", "model_id": "model-that-does-not-exist"},
+		},
+		"integration_instructions": "integrate",
+	})
+	if call.Status != http.StatusOK || !call.IsError || !strings.Contains(call.Text, app.CollaborationAssignmentModelRejected) ||
+		!strings.Contains(call.Text, "sub-002") || !strings.Contains(call.Text, app.ErrCodeModelNotFound) {
+		t.Fatalf("partial submit payload=%#v", call)
+	}
+	var partial struct {
+		Error         string `json:"error"`
+		BatchID       string `json:"batch_id"`
+		CreatedAgents int    `json:"created_agents"`
+	}
+	if err := json.Unmarshal([]byte(call.Text), &partial); err != nil {
+		t.Fatal(err)
+	}
+	if partial.Error != app.CollaborationAssignmentModelRejected || partial.BatchID == "" || partial.CreatedAgents != 1 {
+		t.Fatalf("partial result=%s", call.Text)
+	}
+	waitCollabBatchDone(t, url, token, call.Text)
+	chosen, err := h.database.TaskAgent(h.ctx, task.ID, "sub-001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := h.database.RuntimeSnapshot(h.ctx, chosen.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainSnapshot, err := h.database.RuntimeSnapshot(h.ctx, task.RuntimeConfigSnapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chosen.InheritMain || snapshot.ModelID != otherSnapshot.ModelID || snapshot.PermissionsJSON != mainSnapshot.PermissionsJSON {
+		t.Fatalf("chosen sub: inherit=%v model=%q permissions=%s", chosen.InheritMain, snapshot.ModelID, snapshot.PermissionsJSON)
+	}
+	if _, err := h.database.TaskAgent(h.ctx, task.ID, "sub-002"); err == nil {
+		t.Fatal("the refused action created its sub-agent")
+	}
+	// The audit row records that a model was chosen, not which one.
+	audit := waitForCollabMCPAudit(t, h.dbPath, "collab_batch_submit")
+	if !strings.Contains(audit, "model_actions") || strings.Contains(audit, otherSnapshot.ModelID) {
+		t.Fatalf("submit audit=%s", audit)
+	}
+
+	// Single-agent Tasks and sub-agents get no options.
+	single := createCoreTurn(t, h.database, other, "main", "batch-collab-options-single")
+	if call := coreMCPCallTool(t, url, h.issue(other.ID, "main", single.ID), "collab_runtime_options", map[string]any{}); call.Status == http.StatusOK && !call.IsError {
+		t.Fatalf("single-mode options payload=%#v", call)
+	}
 }

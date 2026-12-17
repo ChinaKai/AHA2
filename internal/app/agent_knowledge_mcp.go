@@ -28,39 +28,52 @@ var ErrKnowledgeMCPSkillNotFound = errors.New("skill not found")
 // AgentKnowledgeMCPAllowed is the single gate for the knowledge domain MCP.
 // The runtime injects the server only when this returns true, and every tool
 // call re-checks it server-side. Ordinary Tasks with knowledge switched off
-// and channel-bound Turns stay excluded. The pet receives only guide/feedback,
+// and channel-hosted Turns stay excluded. The pet receives only guide/feedback,
 // using its existing knowledge-management permissions and library resolution.
 func (s *Service) AgentKnowledgeMCPAllowed(ctx context.Context, call AgentCallContext) bool {
 	return s.knowledgeMCPInjected(ctx, call.Task, call.Turn.InboxBatchID)
 }
 
-// agentMCPChannelBound is the shared channel-host determination for the
-// project-scoped domain MCPs (knowledge, workspace and collab). Both task_route and
-// conversation_host address the Turn through an external channel host whose
-// Project is not authoritative, so a channel-bound Turn stays outside these
-// domains even after the route row is no longer active. A batch is
-// channel-bound when any message carries a channel context: a batch that
-// mixes plain and channel messages must not be classified by the aggregate
-// context alone, which returns sql.ErrNoRows as soon as one plain message
-// appears. A store error fails closed: a gate that cannot prove the Turn is
-// ordinary must not expose the domain.
-func (s *Service) agentMCPChannelBound(ctx context.Context, taskID, inboxBatchID string) bool {
+// agentMCPChannelBound is the shared channel determination for the knowledge
+// and workspace domain MCPs. The collab domain does not use it: collaboration
+// follows the Task's collaboration mode alone.
+//
+// What it keeps out is the channel-hosted Turn — a digital human or assistant
+// conversation the channel owns. There the speaker is not the owner, the
+// Project is not authoritative, and knowledge is resolved through the
+// channel's own grants. That is the same line the HTTP Agent API draws when it
+// refuses knowledge and collaboration calls on a channel Turn whose route mode
+// is not task_route. Two things make a Turn hosted:
+//
+//   - The Task belongs to a channel host: it lives in a channel host Project or
+//     is the host Task of a conversation. This holds for every Turn, including
+//     one the owner starts from the Web.
+//   - A message in the Turn's starting batch came through a hosted
+//     conversation. The batch is read row by row: the aggregate context returns
+//     sql.ErrNoRows as soon as one plain message appears, which would hide a
+//     hosted message in a mixed batch.
+//
+// An ordinary Task that is bound to a group or a private chat (task_route) is
+// not channel-bound, on a Web Turn or on a Turn the group started: it is still
+// the owner's Task in the owner's Project, and each domain's own switch decides.
+// The pet Task is the exception that keeps the old rule — any channel context
+// in its batch closes the domains — because its channel input is the owner's
+// assistant conversation, not a Task binding.
+//
+// A store error or a malformed payload fails closed: a gate that cannot tell
+// must not expose the domain.
+func (s *Service) agentMCPChannelBound(ctx context.Context, task domain.Task, inboxBatchID string) bool {
 	if batchID := strings.TrimSpace(inboxBatchID); batchID != "" {
-		hasChannel, err := s.store.InboxBatchHasChannelContext(ctx, batchID)
-		if err != nil {
-			// The batch cannot be classified (store failure or a malformed
-			// payload); treat it as channel-bound rather than as plain.
+		channel, hosted, err := s.store.InboxBatchChannelInput(ctx, batchID)
+		if err != nil || hosted {
 			return true
 		}
-		if hasChannel {
+		if channel && (task.ID == petTaskID || task.ProjectID == petProjectID) {
 			return true
 		}
 	}
-	routed, err := s.store.HasActiveChannelTaskRoute(ctx, taskID)
-	if err != nil {
-		return true
-	}
-	return routed
+	hosted, err := s.store.TaskChannelHosted(ctx, task.ID, task.ProjectID)
+	return err != nil || hosted
 }
 
 // knowledgeMCPDomainVisible narrows the broader Agent knowledge read set to

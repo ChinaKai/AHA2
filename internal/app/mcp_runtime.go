@@ -292,7 +292,7 @@ func HardwareMCPToolIsRead(name string) bool {
 // Main-only, so the domain is advertised as a unit rather than split into a
 // read/write subset like the core and knowledge domains.
 var collabMCPToolNames = []string{
-	"collab_batch_submit", "collab_batch_wait", "collab_agent_config",
+	"collab_batch_submit", "collab_batch_wait", "collab_agent_config", "collab_runtime_options",
 }
 
 // CollabMCPToolNames is the exact allowlist for a collab MCP client. It is
@@ -328,7 +328,7 @@ func (s *Service) workspaceMCPInjected(ctx context.Context, task domain.Task, in
 	if err != nil || item.ProjectID != task.ProjectID {
 		return false
 	}
-	return !s.agentMCPChannelBound(ctx, task.ID, inboxBatchID)
+	return !s.agentMCPChannelBound(ctx, task, inboxBatchID)
 }
 
 // browserMCPInjected reports whether the shared-browser domain belongs to this
@@ -373,16 +373,17 @@ func (s *Service) hardwareMCPInjected(ctx context.Context, task domain.Task, inb
 // knowledgeMCPInjected mirrors AgentKnowledgeMCPAllowed for the runtime path,
 // which has no AgentCallContext yet. The pet receives only the missing guide
 // and feedback tools; its existing management tools own the library scope.
-// Channel-bound Turns remain excluded because they resolve another source. inboxBatchID is the Turn's actual batch, not just the Task.
+// Channel-hosted Turns remain excluded because they resolve another source.
+// inboxBatchID is the Turn's actual batch, not just the Task.
 func (s *Service) knowledgeMCPInjected(ctx context.Context, task domain.Task, inboxBatchID string) bool {
 	if task.ID == petTaskID {
 		_, err := s.petKnowledgeReadable(ctx)
-		return task.ProjectID == petProjectID && err == nil && !s.agentMCPChannelBound(ctx, task.ID, inboxBatchID)
+		return task.ProjectID == petProjectID && err == nil && !s.agentMCPChannelBound(ctx, task, inboxBatchID)
 	}
 	if task.ID == petTaskID || task.ProjectID == petProjectID || !knowledgeEnabled(domain.Project{}, task) {
 		return false
 	}
-	return !s.agentMCPChannelBound(ctx, task.ID, inboxBatchID)
+	return !s.agentMCPChannelBound(ctx, task, inboxBatchID)
 }
 
 // mcpRuntimeForTask returns the MCP servers a Turn should receive and the
@@ -637,7 +638,7 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 		}
 	}
 
-	if s.collabMCPInjected(ctx, task, agentID, inboxBatchID) {
+	if collabMCPInjected(task, agentID) {
 		servers = append(servers, backend.MCPServer{
 			Name: collabMCPName, Transport: "http", Builtin: true,
 			URL:            strings.TrimRight(agentAPIURL, "/") + collabMCPPath,

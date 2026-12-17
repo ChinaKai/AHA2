@@ -121,8 +121,12 @@ type PetAccountQuotaBrief struct {
 }
 
 type PetClaudeAccountBrief struct {
-	ID                string                `json:"id"`
-	Label             string                `json:"label"`
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	// EmailHint is a masked address ("al***ce@example.com"), present only with
+	// manage_models and only when Label does not already show it. It lets the
+	// Owner's words be matched to an account; it is never the address itself.
+	EmailHint         string                `json:"email_hint,omitempty"`
 	Status            string                `json:"status"`
 	Ready             *bool                 `json:"ready,omitempty"`
 	UnavailableReason string                `json:"unavailable_reason,omitempty"`
@@ -132,6 +136,7 @@ type PetClaudeAccountBrief struct {
 type PetCodexAccountBrief struct {
 	ID                  string                `json:"id"`
 	Label               string                `json:"label"`
+	EmailHint           string                `json:"email_hint,omitempty"`
 	Status              string                `json:"status"`
 	Ready               bool                  `json:"ready"`
 	UnavailableReason   string                `json:"unavailable_reason,omitempty"`
@@ -142,6 +147,7 @@ type PetCodexAccountBrief struct {
 type PetAgyAccountBrief struct {
 	ID                string                `json:"id"`
 	Label             string                `json:"label"`
+	EmailHint         string                `json:"email_hint,omitempty"`
 	Status            string                `json:"status"`
 	Ready             bool                  `json:"ready"`
 	UnavailableReason string                `json:"unavailable_reason,omitempty"`
@@ -154,7 +160,8 @@ type PetAgyAccountBrief struct {
 // extended read-only projections require both view_tasks and manage_models.
 // Environment values, credential references, emails, URLs with credentials,
 // proxy details, local paths and raw upstream errors are never returned, and no
-// remote/local refresh is triggered.
+// remote/local refresh is triggered. With manage_models an account may carry a
+// masked address (petSafeEmailHint) so the Owner can refer to it by email.
 func (s *Service) PetModelCatalog(ctx context.Context) (PetModelCatalog, error) {
 	assistant, err := s.petAssistant(ctx)
 	if err != nil {
@@ -411,9 +418,11 @@ func projectPetCodexAccount(account domain.CodexAccount, now time.Time) PetCodex
 		wireModels = append(wireModels, wire)
 	}
 	sort.Strings(wireModels)
+	label, emailHint := petAccountLabelAndHint(account.Label, account.Email, account.ID)
 	return PetCodexAccountBrief{
 		ID:                  account.ID,
-		Label:               petSafeAccountLabel(account.Label, account.ID),
+		Label:               label,
+		EmailHint:           emailHint,
 		Status:              status,
 		Ready:               ready,
 		UnavailableReason:   reason,
@@ -438,9 +447,11 @@ func projectPetAgyAccount(account domain.AgyAccount, runtimeAvailable bool, cach
 	default:
 		reason = petSafeStatusCode(rawStatus)
 	}
+	label, emailHint := petAccountLabelAndHint(account.Label, account.Email, account.ID)
 	return PetAgyAccountBrief{
 		ID:                account.ID,
-		Label:             petSafeAccountLabel(account.Label, account.ID),
+		Label:             label,
+		EmailHint:         emailHint,
 		Status:            status,
 		Ready:             ready,
 		UnavailableReason: reason,
@@ -458,6 +469,7 @@ func projectPetClaudeAccount(account domain.ClaudeAccount, includeDetails bool, 
 	if !includeDetails {
 		return brief
 	}
+	brief.Label, brief.EmailHint = petAccountLabelAndHint(account.Label, account.Email, account.ID)
 	ready := status == "ready"
 	brief.Ready = &ready
 	if !ready {
@@ -551,6 +563,54 @@ func petSafeAccountLabel(label, id string) string {
 		return petFallbackAccountLabel(id)
 	}
 	return cleaned
+}
+
+// petSafeEmailHint masks an account address so the Owner can say "the
+// alice@example.com account" and the reader can tell which ID that is, while
+// the address itself stays out of model context: at most the first two and
+// last two characters of the local part survive, the rest becomes a fixed
+// "***" that does not reveal its length. Anything that is not exactly one
+// plain address yields no hint.
+func petSafeEmailHint(raw string) string {
+	email := strings.TrimSpace(raw)
+	if email == "" || len(email) > 254 || petEmailPattern.FindString(email) != email {
+		return ""
+	}
+	at := strings.LastIndex(email, "@")
+	local, domain := []rune(email[:at]), strings.ToLower(email[at+1:])
+	keep := 0
+	switch {
+	case len(local) >= 6:
+		keep = 2
+	case len(local) >= 3:
+		keep = 1
+	}
+	hint := string(local[:keep]) + "***" + string(local[len(local)-keep:]) + "@" + domain
+	if petHasSensitiveTokenOrExt(hint) || strings.ContainsAny(hint, "=\\{}/:") {
+		return ""
+	}
+	return hint
+}
+
+// petAccountLabelAndHint is the manage_models projection of an account's
+// display identity. The label keeps petSafeAccountLabel's rules. When the
+// label is nothing but an address — the default for accounts added by login —
+// the masked address replaces the opaque "account:<id>" fallback, so the list
+// is tellable apart. A named account carries the masked address separately.
+func petAccountLabelAndHint(label, email, id string) (string, string) {
+	safe := petSafeAccountLabel(label, id)
+	hint := petSafeEmailHint(email)
+	if safe != petFallbackAccountLabel(id) {
+		return safe, hint
+	}
+	if own := petSafeEmailHint(label); own != "" {
+		// The label is exactly one address and nothing else.
+		if hint == own {
+			hint = ""
+		}
+		return own, hint
+	}
+	return safe, hint
 }
 
 func petSafeCodexWireModel(raw string) (string, bool) {

@@ -1896,7 +1896,26 @@ func (s *Service) prepareAgentAssignment(
 		}
 		snapshotID := mainAgent.RuntimeConfigSnapshotID
 		inheritMain := true
-		if action.Backend != "" || action.ModelID != "" || action.ReasoningEffort != "" ||
+		if action.SubModel != nil {
+			// Resolve the requested model before the agent row exists, so a
+			// refused selection leaves no idle sub-agent holding a slot.
+			base, baseErr := s.store.RuntimeSnapshot(ctx, mainAgent.RuntimeConfigSnapshotID)
+			if baseErr != nil {
+				return "", prepared, baseErr
+			}
+			snapshot, inherit, deriveErr := s.deriveNewSubModelSnapshot(ctx, task, base, *action.SubModel)
+			if deriveErr != nil {
+				s.recordOrchestrationError(ctx, task.ID, parent, deriveErr.Error())
+				return agentID, prepared, subModelAssignmentRejection(agentID, deriveErr)
+			}
+			if !inherit {
+				if err := s.store.CreateRuntimeSnapshot(ctx, snapshot); err != nil {
+					return "", prepared, err
+				}
+				snapshotID = snapshot.ID
+				inheritMain = false
+			}
+		} else if action.Backend != "" || action.ModelID != "" || action.ReasoningEffort != "" ||
 			action.Filesystem != "" || action.Approval != "" {
 			base, baseErr := s.store.RuntimeSnapshot(ctx, mainAgent.RuntimeConfigSnapshotID)
 			if baseErr != nil {
@@ -1952,6 +1971,14 @@ func (s *Service) prepareAgentAssignment(
 		default:
 			return "", prepared, fmt.Errorf("create task agent %s: unknown outcome %d", agentID, outcome)
 		}
+	} else if action.SubModel != nil {
+		// An existing sub-agent takes the same path as collab_agent_config:
+		// idle only, model settings only, never above Main's permissions.
+		config := modelOnlySubConfig(*action.SubModel)
+		if _, err := s.ApplyAgentConfig(ctx, task.ID, agentID, config); err != nil {
+			s.recordOrchestrationError(ctx, task.ID, parent, err.Error())
+			return agentID, prepared, subModelAssignmentRejection(agentID, err)
+		}
 	} else if action.Backend != "" || action.ModelID != "" || action.ReasoningEffort != "" ||
 		action.Filesystem != "" || action.Approval != "" {
 		_, err := s.UpdateAgentConfig(ctx, task.ID, agentID, UpdateAgentConfigInput{
@@ -1963,11 +1990,16 @@ func (s *Service) prepareAgentAssignment(
 			return "", prepared, nil
 		}
 	}
-	if current, ok := existing[agentID]; ok {
-		if title := strings.TrimSpace(action.Title); title != "" && title != current.Title {
-			current.Title = title
-			current.UpdatedAt = s.now().UTC()
-			_, _ = s.store.UpsertTaskAgent(ctx, current)
+	if listed, ok := existing[agentID]; ok {
+		if title := strings.TrimSpace(action.Title); title != "" && title != listed.Title {
+			// Read the agent again: the upsert writes the whole row, and the
+			// config change above may have just moved it to another runtime
+			// snapshot. Writing the listed copy back would undo that change.
+			if current, err := s.store.TaskAgent(ctx, task.ID, agentID); err == nil {
+				current.Title = title
+				current.UpdatedAt = s.now().UTC()
+				_, _ = s.store.UpsertTaskAgent(ctx, current)
+			}
 		}
 	}
 	if hook := s.assignmentInsertHook; hook != nil {
@@ -1986,6 +2018,43 @@ func (s *Service) prepareAgentAssignment(
 		Status: "pending", CreatedAt: now,
 	}
 	return agentID, prepared, nil
+}
+
+// modelOnlySubConfig reduces an input to the fields a sub-agent model edit may
+// carry and marks it model-only. Permissions, proxy and stream settings are
+// cleared here as well as rejected later, so no caller can pass them through
+// by filling a field the MCP schema does not have.
+func modelOnlySubConfig(input UpdateAgentConfigInput) UpdateAgentConfigInput {
+	input.Filesystem, input.Approval = "", ""
+	input.ProxyEnabled, input.StreamIdleTimeoutMS, input.StreamMaxRetries = nil, nil, nil
+	input.subModelOnly = true
+	return input
+}
+
+// deriveNewSubModelSnapshot resolves the runtime of a sub-agent that does not
+// exist yet from Main's snapshot and a model-only selection. inherit reports
+// that the result is Main's own runtime, so the new agent should follow Main
+// instead of pinning a copy. The checks are the ones collab_agent_config
+// applies to an existing sub-agent: the selection must resolve, stay within
+// Main's permissions, and change nothing but the model settings.
+func (s *Service) deriveNewSubModelSnapshot(
+	ctx context.Context, task domain.Task, main domain.RuntimeConfigSnapshot, input UpdateAgentConfigInput,
+) (snapshot domain.RuntimeConfigSnapshot, inherit bool, err error) {
+	input = modelOnlySubConfig(input)
+	if input.InheritMain != nil && *input.InheritMain {
+		if input.AccountMode != "" || input.CodexAccountID != "" || input.AgyAccountID != nil || input.ClaudeAccountID != nil {
+			return snapshot, false, wrapModelSelectionError(fmt.Errorf("inherit_main cannot specify an account selection"))
+		}
+		return main, true, nil
+	}
+	snapshot, err = s.deriveRuntimeSnapshot(ctx, task, main, input)
+	if err != nil {
+		return snapshot, false, wrapModelSelectionError(err)
+	}
+	if err := validateSubModelConfig(main, main, snapshot); err != nil {
+		return snapshot, false, err
+	}
+	return snapshot, runtimeConfigEquivalent(main, snapshot), nil
 }
 
 // resolveAgentActionID mirrors the ID choice this path has always made: an

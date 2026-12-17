@@ -63,7 +63,12 @@ func (s *Server) agentCapabilityMap(ctx context.Context, claims agentapi.Claims,
 		// These three project-level abilities are available to Main by default;
 		// the Task-stored grants stay in the schema for compatibility only.
 		"workspace_read": main, "task_create": main, "clone_hardware": main,
+		// collaboration is the Task setting; collab_mcp is the gate the
+		// runtime mounts aha2_collab by. Both follow the collaboration mode
+		// only, so "collaboration is on but the tools are missing" has one
+		// place to be read from.
 		"collaboration":    main && call.Task.CollaborationMode == "auto",
+		"collab_mcp":       s.app.AgentCollabMCPAllowed(ctx, call),
 		"channel_outreach": channelOutreach, "channel_reply": channelReply, "channel_reply_decision": channelReplyDecision,
 		"channel_outreach_mcp":      channelOutreachMCP,
 		"channel_revoke_topic_wake": s.app.AgentFeishuTopicRoute(ctx, call) != "",

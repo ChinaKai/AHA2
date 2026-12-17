@@ -119,6 +119,11 @@ type AgentAction struct {
 	ReasoningEffort string `json:"reasoning_effort"`
 	Filesystem      string `json:"filesystem"`
 	Approval        string `json:"approval"`
+	// SubModel is the model and account selection the collab MCP carries for
+	// this sub-agent. It is never decoded from a request body: the MCP facade
+	// builds it from its own schema, and it is applied under the same
+	// model-only rule as collab_agent_config, so it cannot change permissions.
+	SubModel *UpdateAgentConfigInput `json:"-"`
 }
 
 const (
@@ -129,6 +134,11 @@ const (
 
 	CollaborationAssignmentDuplicateInBatch = "duplicate_in_batch"
 	CollaborationAssignmentDuplicateInTurn  = "duplicate_in_turn"
+
+	// CollaborationAssignmentModelRejected is the code for an action whose
+	// requested model or account could not be applied. The sub-agent received
+	// no assignment; Reason carries the stable code of the refusal.
+	CollaborationAssignmentModelRejected = "collaboration_model_config_rejected"
 )
 
 // CollaborationAssignmentRejection describes one action that was not queued.
@@ -162,7 +172,19 @@ func (e *CollaborationAssignmentError) Error() string {
 	for _, rejection := range e.Rejected {
 		agents = append(agents, rejection.AgentID)
 	}
-	return fmt.Sprintf("%s: rejected agent(s) %s", CollaborationAssignmentDuplicate, strings.Join(agents, ", "))
+	return fmt.Sprintf("%s: rejected agent(s) %s", e.Code(), strings.Join(agents, ", "))
+}
+
+// Code is the stable classification of the whole submission. A batch whose
+// rejections are all duplicates keeps the code callers already handle; a
+// refused model selection is named for what it is.
+func (e *CollaborationAssignmentError) Code() string {
+	for _, rejection := range e.Rejected {
+		if rejection.Code == CollaborationAssignmentModelRejected {
+			return CollaborationAssignmentModelRejected
+		}
+	}
+	return CollaborationAssignmentDuplicate
 }
 
 func duplicateAssignmentRejection(agentID, turnID string) *CollaborationAssignmentRejection {
@@ -171,6 +193,19 @@ func duplicateAssignmentRejection(agentID, turnID string) *CollaborationAssignme
 		Code:    CollaborationAssignmentDuplicate,
 		Reason:  CollaborationAssignmentDuplicateInTurn,
 		Message: fmt.Sprintf("子 Agent %s 在当前 Main Turn（%s）已有 assignment 或刚被另一个请求派发。请先确认上一条终态结果。通过 inbox_wait 领取时，用 next_cursor 再轮询一次确认。", agentID, turnID),
+	}
+}
+
+// subModelAssignmentRejection turns a refused model selection into a
+// per-action rejection. Only the stable error code travels to the model; the
+// message stays for the server log and the HTTP response.
+func subModelAssignmentRejection(agentID string, err error) *CollaborationAssignmentRejection {
+	reason := "model_config_failed"
+	if coded, ok := AsCodedError(err); ok && strings.TrimSpace(coded.Code) != "" {
+		reason = coded.Code
+	}
+	return &CollaborationAssignmentRejection{
+		AgentID: agentID, Code: CollaborationAssignmentModelRejected, Reason: reason, Message: err.Error(),
 	}
 }
 
@@ -3451,7 +3486,7 @@ func (s *Service) spawnAgentTurns(
 				// a within-batch duplicate (for example a blank agent_id that
 				// resolved to the same slot as an explicit one); otherwise it
 				// came from an earlier submission in this Turn.
-				if routesByAgent[item.AgentID] != nil {
+				if routesByAgent[item.AgentID] != nil && item.Code == CollaborationAssignmentDuplicate {
 					item = withinBatchAssignmentRejection(item.AgentID)
 				}
 				rejections = append(rejections, item)

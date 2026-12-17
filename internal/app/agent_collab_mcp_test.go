@@ -170,11 +170,12 @@ func collabCreateBatch(t *testing.T, database *store.Store, batchID, taskID, rou
 	}
 }
 
-// TestCollabMCPGateScopesMainAutoAndChannel proves the shared gate is the
-// authority, not tool visibility: Main + auto mode + a plain Turn passes, and
-// every other combination — including any channel context in the Turn's actual
-// batch or an active task route — is denied.
-func TestCollabMCPGateScopesMainAutoAndChannel(t *testing.T) {
+// TestCollabMCPGateFollowsCollaborationModeOnly proves the shared gate is the
+// authority, not tool visibility, and that the collaboration mode is its only
+// switch: Main + auto mode passes on every kind of Turn, including one started
+// or joined by channel input, on a routed Task and on a channel-hosted Task.
+// Only a non-Main Agent, a single-mode Task and the pet Task are denied.
+func TestCollabMCPGateFollowsCollaborationModeOnly(t *testing.T) {
 	f := newCollabMCPFixture(t, "auto", 3)
 	call := f.callContext()
 	if !f.service.AgentCollabMCPAllowed(f.ctx, call) {
@@ -192,68 +193,84 @@ func TestCollabMCPGateScopesMainAutoAndChannel(t *testing.T) {
 	if f.service.AgentCollabMCPAllowed(f.ctx, AgentCallContext{Task: single, Turn: f.turn, Project: call.Project}) {
 		t.Fatal("single-agent Task passed the collab gate")
 	}
-	if f.service.AgentCollabMCPAllowed(f.ctx, AgentCallContext{
-		Task: domain.Task{ID: petTaskID, ProjectID: f.task.ProjectID, CollaborationMode: "auto"},
-		Turn: f.turn, Project: call.Project,
-	}) {
-		t.Fatal("pet Task passed the collab gate")
-	}
-
-	orders := []struct {
-		name  string
-		kinds []string
-	}{
-		{name: "plain-first", kinds: []string{"plain", "channel:task_route"}},
-		{name: "channel-first", kinds: []string{"channel:task_route", "plain"}},
-	}
-	for _, order := range orders {
-		batchID := "batch-collab-gate-" + order.name
-		collabInsertInbox(t, f.database, f.task, f.turn.RoundID, batchID, order.kinds...)
-		turn := f.turn
-		turn.InboxBatchID = batchID
-		if f.service.AgentCollabMCPAllowed(f.ctx, AgentCallContext{Task: f.task, Turn: turn, Project: call.Project}) {
-			t.Fatalf("%s mixed batch passed the collab gate", order.name)
+	for name, pet := range map[string]domain.Task{
+		"pet task":    {ID: petTaskID, ProjectID: f.task.ProjectID, CollaborationMode: "auto"},
+		"pet project": {ID: "task-in-pet-project", ProjectID: petProjectID, CollaborationMode: "auto"},
+	} {
+		if f.service.AgentCollabMCPAllowed(f.ctx, AgentCallContext{Task: pet, Turn: f.turn, Project: call.Project}) {
+			t.Fatalf("%s passed the collab gate", name)
 		}
 	}
 
-	collabInsertInbox(t, f.database, f.task, f.turn.RoundID, "batch-collab-gate-malformed", "raw:not-json")
-	malformedTurn := f.turn
-	malformedTurn.InboxBatchID = "batch-collab-gate-malformed"
-	if f.service.AgentCollabMCPAllowed(f.ctx, AgentCallContext{Task: f.task, Turn: malformedTurn, Project: call.Project}) {
-		t.Fatal("malformed batch did not fail closed")
+	// Channel input does not close the domain, whatever its place in the batch.
+	for name, kinds := range map[string][]string{
+		"plain-first":   {"plain", "channel:task_route"},
+		"channel-first": {"channel:task_route", "plain"},
+		"channel-only":  {"channel:conversation_host"},
+		"malformed":     {"raw:not-json"},
+	} {
+		batchID := "batch-collab-gate-" + name
+		collabInsertInbox(t, f.database, f.task, f.turn.RoundID, batchID, kinds...)
+		turn := f.turn
+		turn.InboxBatchID = batchID
+		channelCall := AgentCallContext{Task: f.task, Turn: turn, Project: call.Project}
+		if !f.service.AgentCollabMCPAllowed(f.ctx, channelCall) {
+			t.Fatalf("%s batch closed the collab gate", name)
+		}
+		for label, denied := range map[string]AgentCallContext{
+			"sub":    {Task: f.task, Turn: func() domain.Turn { turn := turn; turn.AgentID = "sub-001"; return turn }(), Project: call.Project},
+			"single": {Task: single, Turn: turn, Project: call.Project},
+		} {
+			if f.service.AgentCollabMCPAllowed(f.ctx, denied) {
+				t.Fatalf("%s batch let %s through", name, label)
+			}
+		}
 	}
 
-	// An active task route denies the domain even when the Turn's own batch is
-	// plain. Only the three rows hasActiveTaskRoute joins are needed.
-	raw, err := sql.Open("sqlite", filepath.Join(f.database.DataDir(), "aha2.db"))
+	// Neither does a route, nor hosting the conversation itself.
+	collabRouteTask(t, f.database, f.task.ID, f.task.ID)
+	if !f.service.AgentCollabMCPAllowed(f.ctx, call) {
+		t.Fatal("routed, channel-hosted auto Task was denied the collab domain")
+	}
+}
+
+// collabRouteTask gives the Task an active group task_route. hostTaskID is the
+// Task that hosts the conversation: a route target in production is never its
+// own host, so pass another ID for an ordinary routed Task and the Task's own
+// ID for a channel-hosted one. Only the rows hasActiveTaskRoute joins exist.
+func collabRouteTask(t *testing.T, database *store.Store, taskID, hostTaskID string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", filepath.Join(database.DataDir(), "aha2.db")+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if _, err := raw.ExecContext(f.ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+	raw.SetMaxOpenConns(1)
+	if _, err := raw.ExecContext(context.Background(), `PRAGMA foreign_keys=OFF`); err != nil {
 		t.Fatal(err)
 	}
-	for _, statement := range []string{
-		`INSERT INTO channel_endpoints(id,instance_id,kind,enabled,config_json,created_at,updated_at) VALUES('collab-route-endpoint','collab-route-instance','group_digital_human',1,'{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
-		`INSERT INTO channel_conversations(id,instance_id,endpoint_id,scope_key_version,scope_key,host_task_id,status,created_at,updated_at) VALUES('collab-route-conversation','collab-route-instance','collab-route-endpoint',1,'collab-route-scope','` + f.task.ID + `','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
-		`INSERT INTO channel_task_routes(id,instance_id,conversation_id,target_task_id,state,revision,activated_at,exited_at,exit_reason) VALUES('collab-route','collab-route-instance','collab-route-conversation','` + f.task.ID + `','active',1,'2026-01-01T00:00:00Z','','')`,
+	id := "collab-route-" + taskID
+	for _, statement := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO channel_endpoints(id,instance_id,kind,enabled,config_json,created_at,updated_at) VALUES(?,?,'group_digital_human',1,'{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, []any{id, id}},
+		{`INSERT INTO channel_conversations(id,instance_id,endpoint_id,scope_key_version,scope_key,host_task_id,status,created_at,updated_at) VALUES(?,?,?,1,?,?,'active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, []any{id, id, id, id, hostTaskID}},
+		{`INSERT INTO channel_task_routes(id,instance_id,conversation_id,target_task_id,state,revision,activated_at,exited_at,exit_reason) VALUES(?,?,?,?,'active',1,'2026-01-01T00:00:00Z','','')`, []any{id, id, id, taskID}},
 	} {
-		if _, err := raw.ExecContext(context.Background(), statement); err != nil {
+		if _, err := raw.ExecContext(context.Background(), statement.query, statement.args...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	collabInsertInbox(t, f.database, f.task, f.turn.RoundID, "batch-collab-gate-plain-route", "plain")
-	plainTurn := f.turn
-	plainTurn.InboxBatchID = "batch-collab-gate-plain-route"
-	if f.service.AgentCollabMCPAllowed(f.ctx, AgentCallContext{Task: f.task, Turn: plainTurn, Project: call.Project}) {
-		t.Fatal("active task route passed the collab gate")
+	if routed, err := database.HasActiveChannelTaskRoute(context.Background(), taskID); err != nil || !routed {
+		t.Fatalf("route fixture is not active: routed=%v err=%v", routed, err)
 	}
 }
 
-// TestCollabMCPGateFailsClosedOnStoreError closes the database so the shared
-// channel determination cannot classify the batch; the gate must deny rather
-// than assume a plain Turn.
-func TestCollabMCPGateFailsClosedOnStoreError(t *testing.T) {
+// TestCollabMCPGateReadsOnlyTheTask closes the database: the gate must still
+// answer from the Task and the Agent alone. A gate that consulted the store
+// could fail in either direction and disagree with the capabilities report.
+func TestCollabMCPGateReadsOnlyTheTask(t *testing.T) {
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
@@ -268,8 +285,12 @@ func TestCollabMCPGateFailsClosedOnStoreError(t *testing.T) {
 		Turn:    domain.Turn{ID: "turn-store-error", AgentID: "main", InboxBatchID: "batch-store-error"},
 		Project: domain.Project{ID: "project-store-error"},
 	}
+	if !service.AgentCollabMCPAllowed(ctx, call) {
+		t.Fatal("auto Main Turn was denied without a store")
+	}
+	call.Task.CollaborationMode = "single"
 	if service.AgentCollabMCPAllowed(ctx, call) {
-		t.Fatal("store error did not fail closed")
+		t.Fatal("single-mode Task passed without a store")
 	}
 }
 
@@ -355,33 +376,35 @@ func TestCollabMCPRuntimeInjectionScopesTools(t *testing.T) {
 	}
 }
 
-// TestCollabMCPRuntimeExcludesChannelTurns proves the runtime uses the Turn's
-// actual batch: a mixed batch in either order, a malformed payload and an
-// active task route all suppress injection.
-func TestCollabMCPRuntimeExcludesChannelTurns(t *testing.T) {
+// TestCollabMCPRuntimeKeepsChannelTurns proves the runtime injects by the same
+// rule the gate answers by: a mixed batch in either order and a malformed
+// payload still receive the domain, and a single-mode Task never does.
+func TestCollabMCPRuntimeKeepsChannelTurns(t *testing.T) {
 	f := newCollabMCPFixture(t, "auto", 3)
-	servers, allowed := f.service.mcpRuntimeForTurn(f.ctx, f.task, "main", "http://127.0.0.1:8766", "")
-	if !collabRuntimeHas(servers, allowed) {
-		t.Fatalf("plain Turn lost collab MCP: %#v %#v", servers, allowed)
+	single := f.task
+	single.CollaborationMode = "single"
+	batches := map[string][]string{
+		"":                               nil,
+		"batch-collab-runtime-plain":     {"plain", "channel:conversation_host"},
+		"batch-collab-runtime-channel":   {"channel:conversation_host", "plain"},
+		"batch-collab-runtime-malformed": {"raw:not-json"},
 	}
-	for _, order := range []struct {
-		name  string
-		kinds []string
-	}{
-		{name: "plain-first", kinds: []string{"plain", "channel:conversation_host"}},
-		{name: "channel-first", kinds: []string{"channel:conversation_host", "plain"}},
-	} {
-		batchID := "batch-collab-runtime-" + order.name
-		collabInsertInbox(t, f.database, f.task, f.turn.RoundID, batchID, order.kinds...)
-		servers, allowed = f.service.mcpRuntimeForTurn(f.ctx, f.task, "main", "http://127.0.0.1:8766", batchID)
-		if collabRuntimeHas(servers, allowed) {
-			t.Fatalf("%s mixed batch received collab MCP: %#v %#v", order.name, servers, allowed)
+	for batchID, kinds := range batches {
+		if batchID != "" {
+			collabInsertInbox(t, f.database, f.task, f.turn.RoundID, batchID, kinds...)
 		}
-	}
-	collabInsertInbox(t, f.database, f.task, f.turn.RoundID, "batch-collab-runtime-malformed", "raw:not-json")
-	servers, allowed = f.service.mcpRuntimeForTurn(f.ctx, f.task, "main", "http://127.0.0.1:8766", "batch-collab-runtime-malformed")
-	if collabRuntimeHas(servers, allowed) {
-		t.Fatalf("malformed batch received collab MCP: %#v %#v", servers, allowed)
+		servers, allowed := f.service.mcpRuntimeForTurn(f.ctx, f.task, "main", "http://127.0.0.1:8766", batchID)
+		if !collabRuntimeHas(servers, allowed) {
+			t.Fatalf("batch %q lost collab MCP: %#v %#v", batchID, servers, allowed)
+		}
+		servers, allowed = f.service.mcpRuntimeForTurn(f.ctx, single, "main", "http://127.0.0.1:8766", batchID)
+		if collabRuntimeHas(servers, allowed) {
+			t.Fatalf("batch %q gave a single-mode Task collab MCP", batchID)
+		}
+		servers, allowed = f.service.mcpRuntimeForTurn(f.ctx, f.task, "sub-001", "http://127.0.0.1:8766", batchID)
+		if collabRuntimeHas(servers, allowed) {
+			t.Fatalf("batch %q gave a sub-agent collab MCP", batchID)
+		}
 	}
 }
 

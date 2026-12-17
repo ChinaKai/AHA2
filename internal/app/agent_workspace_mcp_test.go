@@ -181,11 +181,12 @@ func TestWorkspaceMCPRuntimeInjectionScopesTools(t *testing.T) {
 	}
 }
 
-// TestWorkspaceMCPRuntimeExcludesChannelTurnContexts proves the runtime uses
-// the Turn's actual inbox batch, not only the Task route. A channel_host or
-// task_route batch is denied in either mixed order, a malformed payload fails
-// closed, and an active task route is denied even with a plain batch.
-func TestWorkspaceMCPRuntimeExcludesChannelTurnContexts(t *testing.T) {
+// TestWorkspaceMCPRuntimeExcludesHostedChannelTurns proves the runtime reads
+// the Turn's actual inbox batch. A conversation_host batch is denied in either
+// mixed order and a malformed payload fails closed; a task_route batch keeps
+// the domain, and a Task that hosts a conversation is denied even with a plain
+// batch.
+func TestWorkspaceMCPRuntimeExcludesHostedChannelTurns(t *testing.T) {
 	ctx, database, service, task, _ := newStreamCompatFixture(t)
 	raw, err := sql.Open("sqlite", filepath.Join(database.DataDir(), "aha2.db"))
 	if err != nil {
@@ -279,6 +280,12 @@ func TestWorkspaceMCPRuntimeExcludesChannelTurnContexts(t *testing.T) {
 			}
 			insertInbox(batchID, kinds...)
 			servers, allowed = service.mcpRuntimeForTurn(ctx, task, "main", "http://127.0.0.1:8766", batchID)
+			if mode == "task_route" {
+				if !hasWorkspace(servers, allowed) {
+					t.Fatalf("%s mixed %s batch lost workspace MCP: %#v %#v", mode, order.name, servers, allowed)
+				}
+				continue
+			}
 			if hasWorkspace(servers, allowed) {
 				t.Fatalf("%s mixed %s batch received workspace MCP: %#v %#v", mode, order.name, servers, allowed)
 			}
@@ -294,10 +301,11 @@ func TestWorkspaceMCPRuntimeExcludesChannelTurnContexts(t *testing.T) {
 		t.Fatalf("malformed batch received workspace MCP: %#v %#v", servers, allowed)
 	}
 
-	// An active task route denies the domain even when the Turn's batch is
-	// plain. The route tables need only the three rows hasActiveTaskRoute joins;
-	// foreign keys are disabled on this inspection connection so no channel
-	// runtime fixture is required.
+	// A Task that hosts a channel conversation is denied even when the Turn's
+	// batch is plain (host_task_id is this Task). The route row alone would not
+	// close the domain: an ordinary routed Task is covered by
+	// TestRoutedTaskKeepsKnowledgeAndWorkspaceDomains. Foreign keys are disabled
+	// on this inspection connection so no channel runtime fixture is required.
 	if _, err := raw.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
 		t.Fatal(err)
 	}
@@ -313,6 +321,6 @@ func TestWorkspaceMCPRuntimeExcludesChannelTurnContexts(t *testing.T) {
 	insertInbox("batch-workspace-runtime-active-route", "plain")
 	servers, allowed = service.mcpRuntimeForTurn(ctx, task, "main", "http://127.0.0.1:8766", "batch-workspace-runtime-active-route")
 	if hasWorkspace(servers, allowed) {
-		t.Fatalf("active-route batch received workspace MCP: %#v %#v", servers, allowed)
+		t.Fatalf("conversation host Task received workspace MCP: %#v %#v", servers, allowed)
 	}
 }

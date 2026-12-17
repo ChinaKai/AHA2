@@ -23,8 +23,8 @@ const agentCollabMCPMaxRequestBytes int64 = 1 << 20
 // method — including initialize and tools/list — is mounted behind
 // withAgentCapability and revalidates AgentCallContext plus the domain gate, so
 // a caller that knows the URL cannot use tool visibility as an authorization
-// shortcut. The domain exists only for a Main agent in auto collaboration mode
-// and is never injected for a channel-hosted Turn.
+// shortcut. The domain exists only for a Main agent in auto collaboration mode;
+// the input that started the Turn, channel or Web, does not change that.
 func (s *Server) agentCollabMCP(writer http.ResponseWriter, request *http.Request) {
 	if agentCoreMCPForwarded(request) {
 		writeError(writer, http.StatusForbidden, "agent_collab_mcp_forwarded")
@@ -151,7 +151,7 @@ func (s *Server) callAgentCollabMCPTool(writer http.ResponseWriter, request *htt
 			// Expose the accepted batch and per-action rejection metadata, but
 			// never the server-side message text.
 			respondJSONError(map[string]any{
-				"error":           app.CollaborationAssignmentDuplicate,
+				"error":           rejected.Code(),
 				"batch_id":        rejected.BatchID,
 				"created_agents":  rejected.Created,
 				"accepted_agents": rejected.Accepted,
@@ -211,6 +211,16 @@ func (s *Server) callAgentCollabMCPTool(writer http.ResponseWriter, request *htt
 			invalidToolError("collab_batch_submit received an unknown field or malformed action")
 			return
 		}
+		// Record which actions asked for a model, never the selection values
+		// of a refused request: the applied runtime is audited by the config
+		// events the service emits.
+		configured := 0
+		for _, action := range args.Actions {
+			if action.AgentModelConfigInput != (app.AgentModelConfigInput{}) {
+				configured++
+			}
+		}
+		auditData["model_actions"] = configured
 		result, err := s.app.AgentCollabMCPSubmit(request.Context(), claims, args)
 		if err != nil {
 			auditResult = "error"
@@ -218,6 +228,23 @@ func (s *Server) callAgentCollabMCPTool(writer http.ResponseWriter, request *htt
 			return
 		}
 		respondJSON(result)
+
+	case "collab_runtime_options":
+		var args struct {
+			Backend string `json:"backend"`
+		}
+		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil {
+			auditResult = "invalid"
+			invalidToolError("collab_runtime_options accepts only backend")
+			return
+		}
+		options, err := s.app.AgentCollabMCPRuntimeOptions(request.Context(), claims, args.Backend)
+		if err != nil {
+			auditResult = "error"
+			fail(err)
+			return
+		}
+		respondJSON(options)
 
 	case "collab_batch_wait":
 		var args struct {
@@ -323,16 +350,36 @@ func agentCollabMCPTools() []mcpTool {
 			"required": required, "additionalProperties": false,
 		}
 	}
-	actionProperties := map[string]any{
+	// The model settings are one set of fields, shared by a batch action and
+	// collab_agent_config so both tools select a runtime the same way.
+	modelProperties := func(properties map[string]any) map[string]any {
+		for name, schema := range map[string]any{
+			"backend":           map[string]any{"type": "string"},
+			"model_source":      map[string]any{"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native", "env", "codex_official"}},
+			"model_id":          map[string]any{"type": "string"},
+			"wire_model":        map[string]any{"type": "string"},
+			"codex_account_id":  map[string]any{"type": "string"},
+			"agy_account_id":    map[string]any{"type": "string"},
+			"claude_account_id": map[string]any{"type": "string"},
+			"account_mode":      map[string]any{"type": "string", "enum": []string{"workspace", "managed"}},
+			"reasoning_effort":  map[string]any{"type": "string"},
+			"fast_mode":         map[string]any{"type": "boolean"},
+			"inherit_main":      map[string]any{"type": "boolean"},
+		} {
+			properties[name] = schema
+		}
+		return properties
+	}
+	actionProperties := modelProperties(map[string]any{
 		"agent_id":   map[string]any{"type": "string", "description": "Empty selects next free slot."},
 		"title":      map[string]any{"type": "string"},
 		"assignment": map[string]any{"type": "string", "description": "Self-contained assignment."},
-		"required":   map[string]any{"type": "boolean", "description": "Legacy field. Every action is required."},
-	}
+		"required":   map[string]any{"type": "boolean", "description": "Legacy field."},
+	})
 	return []mcpTool{
 		{
 			Name:        "collab_batch_submit",
-			Description: "Submit a batch as Main in auto mode. Reassign a sub after confirming its previous terminal outcome.",
+			Description: "Submit a batch as Main in auto mode. Reassign a sub after its terminal outcome. Model fields are optional; omitted, a new sub follows Main.",
 			InputSchema: object(map[string]any{
 				"actions": map[string]any{
 					"type": "array", "minItems": 1, "maxItems": 8,
@@ -361,20 +408,16 @@ func agentCollabMCPTools() []mcpTool {
 		{
 			Name:        "collab_agent_config",
 			Description: "Main edits an existing idle sub in this Task for future Turns. Active sub Turns return agent_turn_active. Only model settings are editable.",
+			InputSchema: object(modelProperties(map[string]any{
+				"agent_id": map[string]any{"type": "string", "minLength": 1},
+			}), "agent_id"),
+		},
+		{
+			Name:        "collab_runtime_options",
+			Description: "Read-only: this Task's agents with their runtime, selectable models, and Codex/Agy/Claude managed accounts (id, label, status, quota). Use the IDs in collab_batch_submit or collab_agent_config.",
 			InputSchema: object(map[string]any{
-				"agent_id":          map[string]any{"type": "string", "minLength": 1},
-				"backend":           map[string]any{"type": "string"},
-				"model_source":      map[string]any{"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native", "env", "codex_official"}},
-				"model_id":          map[string]any{"type": "string"},
-				"wire_model":        map[string]any{"type": "string"},
-				"codex_account_id":  map[string]any{"type": "string"},
-				"agy_account_id":    map[string]any{"type": "string"},
-				"claude_account_id": map[string]any{"type": "string"},
-				"account_mode":      map[string]any{"type": "string", "enum": []string{"workspace", "managed"}},
-				"reasoning_effort":  map[string]any{"type": "string"},
-				"fast_mode":         map[string]any{"type": "boolean"},
-				"inherit_main":      map[string]any{"type": "boolean"},
-			}, "agent_id"),
+				"backend": map[string]any{"type": "string", "description": "Only models of this backend."},
+			}),
 		},
 	}
 }

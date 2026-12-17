@@ -3,7 +3,9 @@
 Task Agent 的运行时模型由「模型源 + 模型」共同决定。Owner 通过 Task 详情页或
 `PATCH /api/v1/tasks/{id}/agents/{agent}` 修改，宠物（pet）通过 MCP 工具
 `aha_task_config` 的 `update_agent` 动作修改。自动协作 Task 的 Main 也可以用
-`aha2_collab.collab_agent_config` 修改自己 Task 内已有子 Agent 的模型。三个入口共用服务端校验、持久化和配置事件逻辑。
+`aha2_collab.collab_agent_config` 修改自己 Task 内已有子 Agent 的模型，或在
+`collab_batch_submit` 派发时用同一组模型字段为子 Agent 选择模型和托管账号（可选项用
+`collab_runtime_options` 查询）。这些入口共用服务端校验、持久化和配置事件逻辑。
 
 模型源切换必须真实生效：请求被拒绝、被忽略或没有产生变化时，API 不会再返回
 看似成功的 200 空操作。

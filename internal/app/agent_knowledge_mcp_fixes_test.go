@@ -12,10 +12,12 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-// TestKnowledgeMCPRuntimeExcludesChannelTurnContexts proves the runtime
-// injection uses the Turn's actual inbox batch, not only the Task route: a
-// conversation_host or task_route batch must not receive the knowledge server.
-func TestKnowledgeMCPRuntimeExcludesChannelTurnContexts(t *testing.T) {
+// TestKnowledgeMCPRuntimeExcludesHostedChannelTurns proves the runtime
+// injection reads the Turn's actual inbox batch: a batch with a
+// conversation_host message must not receive the knowledge server, in either
+// mixed order, while a task_route batch — an ordinary Task bound to a group —
+// keeps it.
+func TestKnowledgeMCPRuntimeExcludesHostedChannelTurns(t *testing.T) {
 	ctx, database, service, task, _ := newStreamCompatFixture(t)
 	raw, err := sql.Open("sqlite", filepath.Join(database.DataDir(), "aha2.db"))
 	if err != nil {
@@ -88,8 +90,9 @@ func TestKnowledgeMCPRuntimeExcludesChannelTurnContexts(t *testing.T) {
 		}
 	}
 	plainPayload := map[string]any{}
-	// A mixed batch is channel-bound in either order: the aggregate context
-	// lookup returns sql.ErrNoRows when a plain message is present.
+	// A mixed batch is classified row by row in either order: the aggregate
+	// context lookup returns sql.ErrNoRows when a plain message is present,
+	// which would hide the hosted message.
 	orders := []struct {
 		name     string
 		payloads func(mode string) []map[string]any
@@ -106,6 +109,12 @@ func TestKnowledgeMCPRuntimeExcludesChannelTurnContexts(t *testing.T) {
 			batchID := "batch-runtime-" + strings.ReplaceAll(mode, "_", "-") + "-" + order.name
 			insertInbox(batchID, order.payloads(mode)...)
 			servers, allowed = service.mcpRuntimeForTurn(ctx, task, "main", "http://127.0.0.1:8766", batchID)
+			if mode == "task_route" {
+				if !hasKnowledge(servers, allowed) {
+					t.Fatalf("%s mixed %s batch lost knowledge MCP: %#v %#v", mode, order.name, servers, allowed)
+				}
+				continue
+			}
 			if hasKnowledge(servers, allowed) {
 				t.Fatalf("%s mixed %s batch received knowledge MCP: %#v %#v", mode, order.name, servers, allowed)
 			}

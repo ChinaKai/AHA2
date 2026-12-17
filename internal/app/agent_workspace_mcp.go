@@ -46,7 +46,6 @@ func (s *Service) SetManagedProcesses(reader ManagedProcessReader) {
 // re-checks it server-side. A Task without a matching bound Workspace and any
 // channel-hosted Turn remain outside the domain; pet access needs view permission.
 func (s *Service) AgentWorkspaceMCPAllowed(ctx context.Context, call AgentCallContext) bool {
-
 	return s.workspaceMCPInjected(ctx, call.Task, call.Turn.InboxBatchID)
 }
 

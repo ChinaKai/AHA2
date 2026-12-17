@@ -603,31 +603,37 @@ func (s *Store) enqueueChannelMessage(
 	return round, inbox, createdRound, true, nil
 }
 
-// InboxBatchHasChannelContext reports whether any message in the batch carries
-// a channel context. It answers a different question than
-// ChannelContextForInboxBatch, which requires every message to share one
-// channel context and returns sql.ErrNoRows as soon as a plain message appears:
-// a batch that mixes a plain message with a channel message must still be
-// treated as channel-bound by the knowledge MCP gate. Malformed payloads are an
-// error so callers fail closed instead of silently classifying the batch as
-// plain.
-func (s *Store) InboxBatchHasChannelContext(ctx context.Context, batchID string) (bool, error) {
+// InboxBatchChannelInput classifies the channel input of a starting batch for
+// the knowledge and workspace domain gate. channel reports that any message
+// carries a channel context; hosted reports that one of them came through a
+// hosted conversation, meaning its route mode is anything other than
+// task_route (a context without a mode counts as hosted).
+//
+// It answers a different question than ChannelContextForInboxBatch, which
+// requires every message to share one channel context and returns
+// sql.ErrNoRows as soon as a plain message appears: a batch that mixes a plain
+// message with a hosted one must still be seen. Malformed payloads are an error
+// so callers fail closed instead of silently classifying the batch as plain.
+func (s *Store) InboxBatchChannelInput(ctx context.Context, batchID string) (channel, hosted bool, err error) {
 	if batchID == "" {
-		return false, nil
+		return false, false, nil
 	}
-	var invalid, channel int64
-	err := s.db.QueryRowContext(ctx, `
+	var invalid, channelRows, hostedRows int64
+	err = s.db.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(CASE WHEN json_valid(payload_json) AND json_type(payload_json)='object' THEN 0 ELSE 1 END),0),
        COALESCE(SUM(CASE WHEN json_valid(payload_json) AND json_type(payload_json)='object'
-                          AND json_type(payload_json,'$.channel_context') IS NOT NULL THEN 1 ELSE 0 END),0)
-FROM agent_inbox WHERE batch_id=?`, batchID).Scan(&invalid, &channel)
+                          AND json_type(payload_json,'$.channel_context') IS NOT NULL THEN 1 ELSE 0 END),0),
+       COALESCE(SUM(CASE WHEN json_valid(payload_json) AND json_type(payload_json)='object'
+                          AND json_type(payload_json,'$.channel_context') IS NOT NULL
+                          AND TRIM(COALESCE(json_extract(payload_json,'$.channel_context.route.mode'),''))<>'task_route' THEN 1 ELSE 0 END),0)
+FROM agent_inbox WHERE batch_id=?`, batchID).Scan(&invalid, &channelRows, &hostedRows)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if invalid > 0 {
-		return false, errors.New("inbox batch contains a malformed payload")
+		return false, false, errors.New("inbox batch contains a malformed payload")
 	}
-	return channel > 0, nil
+	return channelRows > 0, hostedRows > 0, nil
 }
 
 // OwnerWebTurnOnly requires an authenticated Owner Web message in the starting
