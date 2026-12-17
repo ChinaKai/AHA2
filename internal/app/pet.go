@@ -795,6 +795,7 @@ func (s *Service) updateOwnerPetSettingsLocked(ctx context.Context, input PetSet
 	if err != nil {
 		return OwnerAssistantView{}, err
 	}
+	before := assistant
 	workspaceID := strings.TrimSpace(input.WorkspaceID)
 	if workspaceID == "" {
 		workspaceID = assistant.PetWorkspaceID
@@ -969,7 +970,16 @@ func (s *Service) updateOwnerPetSettingsLocked(ctx context.Context, input PetSet
 		settingsErr = s.store.UpdateOwnerPetWakeMode(ctx, assistant.ID, input.WakeMode, assistant.UpdatedAt)
 	}
 	if settingsErr == nil && assistant.PetEnabled {
-		if err := s.syncPetTaskRuntime(ctx, assistant.BrainModelID, assistant.PetClaudeAccountID, assistant.PetAgyAccountID); err != nil {
+		// The pet Task keeps the model it currently runs on (possibly a
+		// fallback after a failover) until the owner changes the primary
+		// model 0. Then the new primary applies from the next Turn, exactly
+		// like a manual model change on the Task page; a running Turn is not
+		// interrupted. Enabling the pet also applies the saved primary.
+		primaryChanged := !before.PetEnabled ||
+			strings.TrimSpace(before.BrainModelID) != strings.TrimSpace(assistant.BrainModelID) ||
+			strings.TrimSpace(before.PetClaudeAccountID) != strings.TrimSpace(assistant.PetClaudeAccountID) ||
+			strings.TrimSpace(before.PetAgyAccountID) != strings.TrimSpace(assistant.PetAgyAccountID)
+		if err := s.syncPetTaskRuntime(ctx, assistant.BrainModelID, assistant.PetClaudeAccountID, assistant.PetAgyAccountID, primaryChanged); err != nil {
 			settingsErr = fmt.Errorf("宠物 Task 模型同步失败：%w", err)
 		}
 	}

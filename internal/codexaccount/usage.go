@@ -111,6 +111,9 @@ func (m *Manager) RefreshAccount(ctx context.Context, id string) (RefreshResult,
 	if err := m.store.UpsertCodexAccount(ctx, account); err != nil {
 		return RefreshResult{}, err
 	}
+	if usageErr == nil && CodexUsageAvailable(account.Usage) {
+		m.clearModelCooldowns(ctx, account.ID)
+	}
 	return RefreshResult{Account: account, Warnings: warnings}, nil
 }
 
@@ -523,4 +526,34 @@ type modelsResponse struct {
 		ServiceTiers         *[]domain.CodexServiceTier `json:"service_tiers"`
 		AdditionalSpeedTiers *[]string                  `json:"additional_speed_tiers"`
 	} `json:"models"`
+}
+
+// CodexUsageAvailable reports whether a fresh usage reply says the account-wide
+// Codex limit allows requests again (allowed=true and limit_reached=false).
+// Only then does a refresh end the shared cooldown of the account's models.
+func CodexUsageAvailable(usage *domain.CodexUsage) bool {
+	if usage == nil {
+		return false
+	}
+	found := false
+	for _, limit := range usage.RateLimits {
+		if limit.ID != "codex" {
+			continue
+		}
+		if !limit.Allowed || limit.LimitReached {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// clearModelCooldowns ends the shared cooldown of every model on the account.
+// The store is optional here so test fakes need not implement it.
+func (m *Manager) clearModelCooldowns(ctx context.Context, accountID string) {
+	if clearer, ok := m.store.(interface {
+		ClearModelCooldownsForCodexAccount(context.Context, string) (bool, error)
+	}); ok {
+		_, _ = clearer.ClearModelCooldownsForCodexAccount(ctx, accountID)
+	}
 }

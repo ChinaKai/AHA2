@@ -128,6 +128,7 @@ func (s *Service) PetUpdateProvider(ctx context.Context, input PetProviderInput)
 	if err := s.store.UpsertProvider(ctx, existing); err != nil {
 		return PetProviderBrief{}, err
 	}
+	_, _ = s.store.ClearModelCooldownsForProvider(ctx, existing.ID)
 	return PetProviderBrief{
 		ID: existing.ID, Name: existing.Name, BaseURL: existing.BaseURL,
 		AnthropicBaseURL: existing.AnthropicBaseURL, AuthStyle: existing.AuthStyle,

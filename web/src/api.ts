@@ -1078,6 +1078,10 @@ class APIClient {
     });
   }
 
+  returnTaskToPrimaryModel(id: string): Promise<{agents: TaskAgent[]}> {
+    return this.request(`/api/v1/tasks/${encodeURIComponent(id)}/model:primary`, {method: "POST", body: "{}"});
+  }
+
   resetAgentSession(id: string, agentID: string): Promise<{old_backend_session_id: string; status: string}> {
     return this.request(`/api/v1/tasks/${id}/agents/${encodeURIComponent(agentID)}/session/reset`, {
       method: "POST", body: "{}",

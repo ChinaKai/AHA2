@@ -17,6 +17,53 @@ export function renderTaskReviewDecision(task: TaskDetail["task"], translate: (t
   return `<span class="task-review-decision" title="${escapeHTML(audit)}"><span class="status ${skipped ? "warn" : "info"}">${escapeHTML(label)}</span>${detail ? ` <span class="task-review-detail" data-i18n-ignore>${escapeHTML(detail)}</span>` : ""}</span>`;
 }
 
+function clockLabel(value: Date): string {
+  return `${String(value.getHours()).padStart(2, "0")}:${String(value.getMinutes()).padStart(2, "0")}`;
+}
+
+// The primary's cooldown end as the server reported it, or null once it has
+// passed on this clock (the server then treats the primary as usable).
+function primaryCoolingUntil(agent: TaskAgent, now: number): Date | null {
+  const raw = agent.model_slot?.primary_cooling_until;
+  if (!raw) return null;
+  const until = new Date(raw);
+  return Number.isNaN(until.getTime()) || until.getTime() <= now ? null : until;
+}
+
+// Pet and channel-host Tasks stay on the model that last worked. The tag says
+// which slot of the 0 → 1 → 2 → 3 chain the main Agent is on.
+export function modelSlotTagHtml(agent: TaskAgent, now = Date.now()): string {
+  const slot = agent.model_slot;
+  if (!slot) return "";
+  const label = slot.slot === 0 ? "主模型" : slot.slot > 0 ? `备用 ${slot.slot}` : "手选模型";
+  const until = primaryCoolingUntil(agent, now);
+  const title = [slot.primary_name ? `主模型：${slot.primary_name}` : "", until ? `主模型冷却至 ${clockLabel(until)}` : ""].filter(Boolean).join("，");
+  return `<em class="model-slot-tag${slot.slot === 0 ? "" : " off-primary"}"${title ? ` title="${escapeHTML(title)}"` : ""}>${label}</em>`;
+}
+
+function taskWritable(task: TaskDetail["task"]): boolean {
+  return task.status !== "completed" && !task.read_only && task.channel_retired !== true && task.read_only_reason !== "channel_retired";
+}
+
+// The task header's model-slot region (#task-model-slot): the main Agent's
+// slot tag, the primary's cooldown end while it is cooling, and the "切回主模型"
+// button once the primary is usable again. The button is a write, so completed
+// and read-only Tasks only get the tag. A cooldown that ends on this clock
+// shows the button without waiting for the server to report it.
+export function renderTaskModelSlot(detail: TaskDetail, now = Date.now()): string {
+  const main = (detail.agents || []).find(agent => agent.agent_id === "main");
+  const slot = main?.model_slot;
+  if (!main || !slot) return "";
+  const until = primaryCoolingUntil(main, now);
+  const expired = Boolean(slot.primary_cooling_until) && !until;
+  const hint = slot.slot !== 0 && until
+    ? `<small class="model-slot-hint" data-cooling-until="${until.getTime()}">主模型冷却至 ${clockLabel(until)}</small>` : "";
+  const canReturn = slot.slot !== 0 && (slot.can_return_to_primary || expired) && taskWritable(detail.task);
+  const button = canReturn
+    ? `<button type="button" class="model-slot-return" data-model-return-primary title="主模型已可用，下一轮起切回">切回主模型</button>` : "";
+  return `${modelSlotTagHtml(main, now)}${hint}${button}`;
+}
+
 export function visibleAgentText(value: string): string {
 	return value.trim();
 }

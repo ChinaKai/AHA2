@@ -4530,6 +4530,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateChannelProjections(ctx); err != nil {
 		return fmt.Errorf("apply schema v204 pending channel projections: %w", err)
 	}
+	if err := s.migrateModelCooldowns(ctx); err != nil {
+		return fmt.Errorf("apply schema v205 model cooldowns: %w", err)
+	}
 	return nil
 }
 

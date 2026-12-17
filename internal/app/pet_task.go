@@ -112,7 +112,12 @@ func (s *Service) reopenPetTaskIfNeeded(ctx context.Context, task domain.Task) d
 //
 // claudeAccountID is the managed Claude account for a claude_native model ("" =
 // the runtime Workspace's Claude Code login). It is ignored for other sources.
-func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccountID, agyAccountID string) error {
+//
+// syncModel is true only when the owner changed the primary model. Otherwise
+// the Task's current model is sticky: after a failover it stays on the
+// fallback, and a model the owner picked on the Task page stays too. Only the
+// fixed pet permissions and effort are enforced then.
+func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccountID, agyAccountID string, syncModel bool) error {
 	modelID = strings.TrimSpace(modelID)
 	claudeAccountID = strings.TrimSpace(claudeAccountID)
 	agyAccountID = strings.TrimSpace(agyAccountID)
@@ -127,7 +132,10 @@ func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccount
 		return err
 	}
 	runtimeModel, modelFound := s.storeModelForPetRuntime(ctx, modelID)
-	needsModel := false
+	// differsFromPrimary compares the full identity of the configured model,
+	// account included: the same WireModel on another Claude/Antigravity/Codex
+	// account is a fallback, not the primary.
+	differsFromPrimary := false
 	if modelID != "" {
 		if modelFound {
 			currentSource := snapshot.ModelSource()
@@ -135,21 +143,27 @@ func (s *Service) syncPetTaskRuntime(ctx context.Context, modelID, claudeAccount
 			if modelSource == "" {
 				modelSource = domain.ModelSourceProvider
 			}
-			needsModel = snapshot.ModelID != runtimeModel.ID || currentSource != modelSource ||
+			differsFromPrimary = snapshot.ModelID != runtimeModel.ID || currentSource != modelSource ||
 				(modelSource == domain.ModelSourceOfficial && snapshot.CodexAccountID != runtimeModel.CodexAccountID) ||
 				(modelSource == domain.ModelSourceClaudeNative && snapshot.ClaudeAccountID != claudeAccountID) ||
 				(modelSource == domain.ModelSourceAgyNative && snapshot.AgyAccountID != agyAccountID)
 		} else {
-			needsModel = snapshot.ModelID != modelID
+			differsFromPrimary = snapshot.ModelID != modelID
 		}
 	}
+	needsModel := syncModel && differsFromPrimary
 	filesystem, approval := parsePermissionsJSON(snapshot.PermissionsJSON)
-	needsRuntime := filesystem != petTaskFilesystem || approval != "never" || snapshot.ReasoningEffort != petTaskReasoningEffort
+	// A fallback keeps the effort its chain entry asked for; the fixed pet
+	// effort belongs to the primary.
+	onPrimary := needsModel || !modelFound || !differsFromPrimary
+	needsRuntime := filesystem != petTaskFilesystem || approval != "never" ||
+		(onPrimary && snapshot.ReasoningEffort != petTaskReasoningEffort)
 	if !needsModel && !needsRuntime {
 		return nil
 	}
-	input := UpdateAgentConfigInput{
-		Filesystem: petTaskFilesystem, Approval: "never", ReasoningEffort: petTaskReasoningEffort,
+	input := UpdateAgentConfigInput{Filesystem: petTaskFilesystem, Approval: "never"}
+	if onPrimary {
+		input.ReasoningEffort = petTaskReasoningEffort
 	}
 	if needsModel {
 		if modelFound {
@@ -282,7 +296,7 @@ func (s *Service) ensureOwnerPetTask(ctx context.Context, assistant *domain.Owne
 		if err := s.ensurePetWorkspaceFiles(ctx); err != nil {
 			log.Printf("prepare pet workspace: %v", err)
 		}
-		_ = s.syncPetTaskRuntime(ctx, petModelID, petClaudeAccountFor(*assistant, petRuntime), petAgyAccountFor(*assistant, petRuntime))
+		_ = s.syncPetTaskRuntime(ctx, petModelID, petClaudeAccountFor(*assistant, petRuntime), petAgyAccountFor(*assistant, petRuntime), false)
 	}
 	for _, id := range []string{assistant.PetTaskID, petTaskID} {
 		if id == "" {

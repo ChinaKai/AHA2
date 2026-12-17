@@ -258,6 +258,7 @@ web/src/api.ts	DELETE	/api/v1/tasks/${encodeURIComponent(id)}/channel-routes/${e
 web/src/api.ts	PUT	/api/v1/tasks/${encodeURIComponent(id)}/hardware-bindings	1
 web/src/api.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(id)}/lifecycle	1
 web/src/api.ts	PUT	/api/v1/tasks/${encodeURIComponent(id)}/mcp-servers	1
+web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(id)}/model:primary	1
 web/src/api.ts	DELETE	/api/v1/tasks/${encodeURIComponent(id)}/remote-mirror	1
 web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(id)}/start	1
 web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(id)}/takeover	1

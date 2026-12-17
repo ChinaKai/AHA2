@@ -352,6 +352,9 @@ func (m *Manager) saveCredential(ctx context.Context, status authStatus, raw, la
 	}
 	if wasExisting {
 		_ = m.secrets.DeleteClaudeCredential(existing.CredentialRef)
+		// A replaced credential may lift an auth or quota failure: the shared
+		// model cooldown of this account starts over.
+		_, _ = m.store.ClearModelCooldownsForClaudeAccount(ctx, item.ID)
 	}
 	return item, nil
 }

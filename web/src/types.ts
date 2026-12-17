@@ -975,6 +975,8 @@ export interface TaskAgent {
   runtime_config_valid: boolean;
   runtime_config_error?: string;
   unread_count: number;
+  // Main Agent of a pet or channel-host Task: 0 primary, 1..3 fallback, -1 hand-picked.
+  model_slot?: {slot: number; primary_name?: string; primary_cooling_until?: string; can_return_to_primary: boolean};
   created_at: string;
   updated_at: string;
 }

@@ -102,6 +102,9 @@ type TaskAgent struct {
 	UnreadCount             int       `json:"unread_count"`
 	CreatedAt               time.Time `json:"created_at"`
 	UpdatedAt               time.Time `json:"updated_at"`
+
+	// ModelSlot is set on the main Agent of a pet or channel-host Task.
+	ModelSlot *TaskModelSlot `json:"model_slot,omitempty"`
 }
 
 type AgentInboxItem struct {

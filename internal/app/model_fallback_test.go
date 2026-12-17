@@ -330,7 +330,7 @@ func TestPetTurnDoesNotFailoverOnOrdinaryError(t *testing.T) {
 	}
 }
 
-func TestPetNewRoundFallbackStartsFromPrimaryAgain(t *testing.T) {
+func TestPetNewRoundStaysOnFallback(t *testing.T) {
 	executor := &failoverExecutor{failures: map[string]error{
 		"model-pet-task": errors.New("authentication_error"),
 	}}
@@ -351,12 +351,15 @@ func TestPetNewRoundFallbackStartsFromPrimaryAgain(t *testing.T) {
 	// Turn and the Round settlement are separate asynchronous steps.
 	waitForRoundTerminal(t, fixture, firstTurn.RoundID)
 
-	// The next Round must try the primary again, then fall back once more.
-	if _, err := fixture.service.SubmitMessage(fixture.ctx, petTaskID, "主人第二条消息"); err != nil {
+	// The next Round stays on the fallback that worked: no request goes to
+	// the primary that just failed.
+	second, err := fixture.service.SubmitMessage(fixture.ctx, petTaskID, "主人第二条消息")
+	if err != nil {
 		t.Fatal(err)
 	}
-	calls := waitForExecutorCalls(t, executor, 4)
-	if len(calls) != 4 || calls[2] != fixture.model.ID || calls[3] != fallback.ID {
+	waitForRoundTerminal(t, fixture, second.RoundID)
+	calls := waitForExecutorCalls(t, executor, 3)
+	if len(calls) != 3 || calls[2] != fallback.ID {
 		t.Fatalf("second round calls=%v", calls)
 	}
 }
@@ -397,14 +400,15 @@ func TestChannelTurnReadsLatestFallbackChain(t *testing.T) {
 		t.Fatalf("channel turn=%#v", turn)
 	}
 	waitForRoundTerminal(t, fixture, firstTurn.RoundID)
-	// The next message starts from the configured primary again even though the
-	// Task was created with (or ran on) a fallback.
+	// The next message stays on the fallback the Round switched to.
 	firstRoundCalls := len(calls)
-	if _, err := fixture.service.SubmitMessage(fixture.ctx, task.ID, "群里又来了一条消息"); err != nil {
+	second, err := fixture.service.SubmitMessage(fixture.ctx, task.ID, "群里又来了一条消息")
+	if err != nil {
 		t.Fatal(err)
 	}
-	calls = waitForExecutorCalls(t, executor, firstRoundCalls+2)
-	if len(calls) != firstRoundCalls+2 || calls[firstRoundCalls] != fixture.model.ID || calls[firstRoundCalls+1] != newFallback.ID {
+	waitForRoundTerminal(t, fixture, second.RoundID)
+	calls = waitForExecutorCalls(t, executor, firstRoundCalls+1)
+	if len(calls) != firstRoundCalls+1 || calls[firstRoundCalls] != newFallback.ID {
 		t.Fatalf("second channel round calls=%v", calls)
 	}
 }
@@ -513,7 +517,7 @@ func TestChannelOwnerManualModelSwitchNeverFallback(t *testing.T) {
 	}
 }
 
-func TestChannelPreparationFallbackReturnsToPrimaryWithConfigFields(t *testing.T) {
+func TestChannelPreparationFallbackStaysAndReturnsToPrimaryWithConfigFields(t *testing.T) {
 	executor := &failoverExecutor{failures: map[string]error{}}
 	fixture := newPetTaskFixtureWithExecutor(t, executor)
 	fallback := fixture.addProviderModel(t, "model-channel-prep-fallback")
@@ -559,17 +563,29 @@ func TestChannelPreparationFallbackReturnsToPrimaryWithConfigFields(t *testing.T
 	}
 	waitForExecutorCalls(t, executor, 2)
 	waitForRoundTerminal(t, fixture, second.RoundID)
+	// A Task created on a fallback stays there: no Round switches back on
+	// its own.
 	calls := executor.modelCalls()
-	if len(calls) != 2 || calls[0] != fallback.ID || calls[1] != fixture.model.ID {
-		t.Fatalf("preparation fallback did not return to primary: %v", calls)
+	if len(calls) != 2 || calls[0] != fallback.ID || calls[1] != fallback.ID {
+		t.Fatalf("preparation fallback did not stay sticky: %v", calls)
 	}
+	// Going back to the primary keeps runtime_default's effort and proxy.
+	if _, err := fixture.service.ReturnTaskToPrimaryModel(fixture.ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	third, err := fixture.service.SubmitMessage(fixture.ctx, task.ID, "第三条")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForExecutorCalls(t, executor, 3)
+	waitForRoundTerminal(t, fixture, third.RoundID)
 	snapshots := executor.requestSnapshots()
-	if len(snapshots) != 2 {
-		t.Fatalf("snapshots=%d", len(snapshots))
+	if len(snapshots) != 3 || snapshots[2].ModelID != fixture.model.ID {
+		t.Fatalf("snapshots=%#v", snapshots)
 	}
-	recovered := snapshots[1]
+	recovered := snapshots[2]
 	if recovered.Fallback || recovered.ReasoningEffort != "xhigh" || !recovered.ProxyEnabled {
-		t.Fatalf("primary refresh lost runtime_default fields: %#v", recovered)
+		t.Fatalf("primary return lost runtime_default fields: %#v", recovered)
 	}
 }
 

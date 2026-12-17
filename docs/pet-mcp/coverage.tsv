@@ -449,6 +449,7 @@ POST /api/v1/tasks/{id}/hardware/{hardware}/disconnect	httpapi	internal/httpapi/
 POST /api/v1/tasks/{id}/hardware/{hardware}/host-key/trust	httpapi	internal/httpapi/server.go	trustHardwareSSHHostKey	owner_session	v2:7e05ce0e6d8a	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/hardware/{hardware}/send	httpapi	internal/httpapi/server.go	sendHardware	owner_session	v2:35b689400089	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/messages	httpapi	internal/httpapi/server.go	submitMessage	owner_session	v2:5a22dc0bf7e4	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/model:primary	httpapi	internal/httpapi/server.go	returnTaskToPrimaryModel	owner_session	v2:b1c5cec5b2c0	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/onboarding-start	httpapi	internal/httpapi/server.go	startOnboardingTask	owner_session	v2:d2db25ab458a	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/permission-requests/{request}/resolve	httpapi	internal/httpapi/server.go	resolveTaskPermissionRequest	owner_session	v2:0e45ed7270fd	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/reopen	httpapi	internal/httpapi/server.go	reopenTask	owner_session	v2:8f44b90a6867	pending	pending	pending	pending	pending
@@ -490,7 +491,7 @@ PUT /api/v1/pet/workbench/core/{name}	httpapi	internal/httpapi/server.go	savePet
 PUT /api/v1/pet/workbench/worklog/{name}	httpapi	internal/httpapi/server.go	savePetWorkbenchDocument	owner_session	v2:4b5b8a3691a7	pending	pending	pending	pending	pending
 PUT /api/v1/projects/{id}	httpapi	internal/httpapi/server.go	updateProject	owner_session	v2:941077222de7	pending	pending	pending	pending	pending
 PUT /api/v1/prompts/templates/{id}	httpapi	internal/httpapi/server.go	updatePromptTemplate	owner_session	v2:e0e7bce3bb21	pending	pending	pending	pending	pending
-PUT /api/v1/providers/{id}	httpapi	internal/httpapi/server.go	updateProvider	owner_session	v2:168d2f2c6dd6	pending	pending	pending	pending	pending
+PUT /api/v1/providers/{id}	httpapi	internal/httpapi/server.go	updateProvider	owner_session	v2:0d464da08c9a	pending	pending	pending	pending	pending
 PUT /api/v1/settings/agent-api	httpapi	internal/httpapi/server.go	updateAgentAPISettings	owner_session	v2:aba13aaaf2f0	pending	pending	pending	pending	pending
 PUT /api/v1/settings/backend	httpapi	internal/httpapi/server.go	updateBackendSettings	owner_session	v2:0687bf16a639	pending	pending	pending	pending	pending
 PUT /api/v1/settings/general	httpapi	internal/httpapi/server.go	updateGeneralSettings	owner_session	v2:bc2c2b51535d	pending	pending	pending	pending	pending
