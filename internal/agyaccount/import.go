@@ -170,6 +170,9 @@ func (m *Manager) saveImportedCredential(ctx context.Context, item domain.AgyAcc
 	}
 	if previous != "" {
 		_ = m.secrets.DeleteAgyCredential(previous)
+		// A replaced credential may lift an auth or quota failure: the shared
+		// model cooldown of this account starts over.
+		_, _ = m.store.ClearModelCooldownsForAgyAccount(ctx, item.ID)
 	}
 	return item, nil
 }

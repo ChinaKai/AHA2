@@ -155,6 +155,10 @@ func (s *Server) updateProvider(writer http.ResponseWriter, request *http.Reques
 		}
 		_ = s.store.DeleteProvider(request.Context(), id)
 	}
+	// An updated Provider (key, endpoint or auth style) may lift an auth or
+	// quota failure: the shared cooldown of its models starts over.
+	_, _ = s.store.ClearModelCooldownsForProvider(request.Context(), id)
+	_, _ = s.store.ClearModelCooldownsForProvider(request.Context(), newID)
 	s.audit(request, "provider.update", "provider", newID, map[string]any{"name": item.Name})
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "provider": item})
 }

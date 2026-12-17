@@ -1883,6 +1883,9 @@ label.model-add-override { margin-block: 10px 4px; }
 .task-agent-selector > button:first-child { display: grid; grid-template-columns: minmax(0,1fr) auto auto; align-items: center; gap: 6px; min-width: 0; padding: 7px 5px 7px 8px; border: 0; border-radius: 0; background: transparent; text-align: left; }
 .task-agent-selector > button:first-child > span:first-child { display: grid; min-width: 0; }
 .task-agent-selector strong, .task-agent-selector small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-slot-tag { margin-left: 6px; padding: 0 5px; border: 1px solid var(--line); border-radius: 3px; font-size: 11px; font-style: normal; font-weight: 500; color: var(--muted, #64748b); }
+.model-slot-tag.off-primary { border-color: #f2c48d; color: #b45309; background: #fff7ed; }
+.model-slot-return { grid-column: 1 / -1; margin: 0 6px 6px; padding: 3px 8px; font-size: 12px; }
 .task-agent-selector strong { font: 700 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .task-agent-selector small { margin-top: 2px; color: var(--muted); font-size: 8px; }
 .task-agent-selector b { min-width: 18px; padding: 2px 4px; border-radius: 9px; background: var(--blue); color: #fff; font-size: 8px; text-align: center; }

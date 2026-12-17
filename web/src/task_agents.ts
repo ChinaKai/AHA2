@@ -304,6 +304,20 @@ function agentSummary(agent: TaskAgent): string {
   return runtime || (agent.inherit_main ? "继承 Main 配置" : "等待配置");
 }
 
+// Pet and channel-host Tasks stay on the model that last worked. The tag says
+// which slot of the 0 → 1 → 2 → 3 chain that is; once the primary is usable
+// again the owner can switch back by hand.
+export function modelSlotTagHtml(agent: TaskAgent): string {
+  const slot = agent.model_slot;
+  if (!slot) return "";
+  const label = slot.slot === 0 ? "主模型" : slot.slot > 0 ? `备用 ${slot.slot}` : "手选模型";
+  const until = slot.primary_cooling_until ? new Date(slot.primary_cooling_until) : null;
+  const cooling = until && !Number.isNaN(until.getTime())
+    ? `主模型冷却至 ${String(until.getHours()).padStart(2, "0")}:${String(until.getMinutes()).padStart(2, "0")}` : "";
+  const title = [slot.primary_name ? `主模型：${slot.primary_name}` : "", cooling].filter(Boolean).join("，");
+  return `<em class="model-slot-tag${slot.slot === 0 ? "" : " off-primary"}"${title ? ` title="${escapeHTML(title)}"` : ""}>${label}</em>`;
+}
+
 export function renderTaskAgentSelectors(
   detail: TaskDetail,
   selectedAgentID: string,
@@ -313,11 +327,12 @@ export function renderTaskAgentSelectors(
   if (!agents.length) return "<p>尚无 Agent</p>";
   return agents.map(agent => `<div class="task-agent-selector ${variant} ${agent.agent_id === selectedAgentID ? "selected" : ""}">
     <button type="button" data-agent-select="${escapeHTML(agent.agent_id)}">
-      <span><strong>${escapeHTML(agent.agent_id)}</strong><small>${escapeHTML(agentSummary(agent))}</small></span>
+      <span><strong>${escapeHTML(agent.agent_id)}${modelSlotTagHtml(agent)}</strong><small>${escapeHTML(agentSummary(agent))}</small></span>
       <span class="agent-selector-state ${statusClass(agent.status)}">${statusLabel(agent.status)}</span>
       ${agent.unread_count ? `<b>${agent.unread_count > 99 ? "99+" : agent.unread_count}</b>` : ""}
     </button>
     <button type="button" data-agent-config="${escapeHTML(agent.agent_id)}" class="icon-button" title="编辑 Agent 配置">${icon("edit")}</button>
+    ${agent.model_slot?.can_return_to_primary ? `<button type="button" class="model-slot-return" data-model-return-primary title="主模型已可用，下一轮起切回">切回主模型</button>` : ""}
   </div>`).join("");
 }
 

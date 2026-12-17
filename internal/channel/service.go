@@ -839,6 +839,7 @@ func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, 
 	if item.Retired {
 		return domain.ChannelInstance{}, fmt.Errorf("channel instance is archived")
 	}
+	previousConfig := item.Config
 	if strings.TrimSpace(name) != "" {
 		item.Name = strings.TrimSpace(name)
 	}
@@ -876,8 +877,36 @@ func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, 
 		}
 		item.Config = merged
 	}
+	previousPrimary := channelPrimaryIdentity(previousConfig)
 	item.UpdatedAt = s.now().UTC()
-	return s.store.UpdateChannelInstance(ctx, item, expectedRevision)
+	updated, err := s.store.UpdateChannelInstance(ctx, item, expectedRevision)
+	if err != nil {
+		return updated, err
+	}
+	// A new primary model 0 applies to the active host Tasks from their next
+	// Turn, like a manual model change; running Turns are not interrupted.
+	if primary := channelPrimaryIdentity(updated.Config); primary != "" && primary != previousPrimary && s.application != nil {
+		s.application.SyncChannelHostPrimary(ctx, updated)
+	}
+	return updated, nil
+}
+
+// channelPrimaryIdentity names the explicit primary of runtime_default, or ""
+// when the instance inherits or has no explicit selection.
+func channelPrimaryIdentity(config map[string]any) string {
+	runtimeConfig, _ := mapField(config, "runtime_default")
+	if runtimeConfig == nil || boolField(runtimeConfig, "inherit") {
+		return ""
+	}
+	identity := channelFallbackIdentity(domain.FallbackModel{
+		ModelSource: stringField(runtimeConfig, "model_source"), ModelID: stringField(runtimeConfig, "model_id"),
+		WireModel: stringField(runtimeConfig, "wire_model"), CodexAccountID: stringField(runtimeConfig, "codex_account_id"),
+		AgyAccountID: stringField(runtimeConfig, "agy_account_id"),
+	})
+	if identity == "provider|" {
+		return ""
+	}
+	return identity
 }
 
 func (s *Service) ResetRuntimeMenus(ctx context.Context, ownerID, id, idempotencyKey string, expectedRevision int) (domain.ChannelPluginCommand, error) {
@@ -4341,14 +4370,24 @@ func (s *Service) resolveChannelRuntimeForWorkspaceWithNativeAuth(ctx context.Co
 			}
 			return channelRuntimeChoice{}, fmt.Errorf("channel runtime: model_source 必须是 provider、official、claude_native 或 agy_native")
 		}()
+		cooling := s.activeModelCooldowns(ctx)
 		if choiceErr == nil {
+			// A primary the shared cooldown table says is rate-limited or
+			// failing auth would only produce a doomed first Turn. Start on
+			// the first chain model that is not cooling down instead; when
+			// every model is cooling the primary is used as configured.
+			if _, isCooling := cooling[channelChoiceIdentity(choice)]; isCooling {
+				if fallback, ok := s.resolveChannelFallbackRuntime(ctx, runtimeConfig, executionWorkspaceID, nativeAuth, cooling); ok {
+					return fallback, nil
+				}
+			}
 			return choice, nil
 		}
 		// A primary that cannot authenticate or is rate-limited retries once
 		// through the configured chain. Structural errors keep their existing
 		// explicit failure so a bad save is not silently masked.
 		if channelSelectionFailoverEligible(choiceErr) {
-			if fallback, ok := s.resolveChannelFallbackRuntime(ctx, runtimeConfig, executionWorkspaceID, nativeAuth); ok {
+			if fallback, ok := s.resolveChannelFallbackRuntime(ctx, runtimeConfig, executionWorkspaceID, nativeAuth, cooling); ok {
 				return fallback, nil
 			}
 		}

@@ -1667,8 +1667,8 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
-	snapshot = s.refreshChannelTurnPrimary(ctx, task, &turn, allTurns, snapshot)
-	snapshot = s.avoidCoolingPetModel(ctx, task, &turn, snapshot)
+	// Pet and channel-host Turns run on the Task's current snapshot as stored:
+	// no model is switched before a request is sent (see model_cooldown.go).
 	if snapshot.AccountMode != "" || snapshot.ClaudeAccountID != "" {
 		source := snapshot.ModelSource()
 		if err := validateRuntimeAccountSelection(source, snapshot.AccountMode, snapshot.CodexAccountID, snapshot.AgyAccountID, snapshot.ClaudeAccountID); err != nil {
@@ -2495,6 +2495,8 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		_ = s.store.ConsumeAgentSessionHandoff(context.Background(), handoff.ID, now)
 	}
 	if turn.Status == domain.TurnSucceeded {
+		// Any success proves the model works again, for every Task sharing it.
+		s.clearModelCooldownAfterSuccess(context.Background(), snapshot)
 		s.recordTurnDuration(context.Background(), turn)
 		s.emitTurn(context.Background(), turn, "turn_succeeded", map[string]any{"exit_code": result.ExitCode})
 	} else {
@@ -2883,7 +2885,7 @@ func (s *Service) failTurn(ctx context.Context, turn *domain.Turn, task domain.T
 		s.settleRound(cleanupCtx, task.ID, turn.RoundID)
 		return
 	}
-	cause = s.failoverExhaustedError(ctx, *turn, task, cause)
+	cause = s.failoverExhausted(ctx, *turn, task, cause)
 	ctx, cancel := terminalWriteContext()
 	defer cancel()
 	now := s.now().UTC()

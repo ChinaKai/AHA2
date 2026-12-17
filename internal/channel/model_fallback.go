@@ -11,17 +11,7 @@ import (
 )
 
 func channelFallbackIdentity(item domain.FallbackModel) string {
-	item = item.Normalized()
-	switch item.ModelSource {
-	case domain.ModelSourceOfficial:
-		return "official|" + item.WireModel + "|" + item.CodexAccountID
-	case domain.ModelSourceClaudeNative:
-		return "claude_native|" + strings.ToLower(item.WireModel) + "|" + item.ClaudeAccountID
-	case domain.ModelSourceAgyNative:
-		return "agy_native|" + item.WireModel + "|" + item.AgyAccountID
-	default:
-		return "provider|" + item.ModelID
-	}
+	return item.Identity()
 }
 
 func sameChannelFallbackEntry(left, right domain.FallbackModel) bool {
@@ -306,7 +296,9 @@ func channelSelectionFailoverEligible(err error) bool {
 
 // resolveChannelFallbackRuntime resolves the configured chain in order and
 // returns the first entry that can run on this execution Workspace.
-func (s *Service) resolveChannelFallbackRuntime(ctx context.Context, runtimeConfig map[string]any, executionWorkspaceID string, nativeAuth *channelClaudeNativeAuthCache) (channelRuntimeChoice, bool) {
+// Models in cooling are skipped: they share the cooldown table with the pet and
+// every other channel instance.
+func (s *Service) resolveChannelFallbackRuntime(ctx context.Context, runtimeConfig map[string]any, executionWorkspaceID string, nativeAuth *channelClaudeNativeAuthCache, cooling map[string]domain.ModelCooldown) (channelRuntimeChoice, bool) {
 	items, present, err := fallbackModelsField(runtimeConfig)
 	if err != nil || !present {
 		return channelRuntimeChoice{}, false
@@ -321,6 +313,9 @@ func (s *Service) resolveChannelFallbackRuntime(ctx context.Context, runtimeConf
 	for _, raw := range items {
 		item := raw.Normalized()
 		if channelFallbackIdentity(item) == primaryIdentity {
+			continue
+		}
+		if _, isCooling := cooling[channelFallbackIdentity(item)]; isCooling {
 			continue
 		}
 		resolved, normalizeErr := s.normalizeChannelFallbackSelection(ctx, executionWorkspaceID, item)
@@ -430,4 +425,29 @@ func storedFallbackModels(instance domain.ChannelInstance) []domain.FallbackMode
 	runtimeConfig, _ := mapField(instance.Config, "runtime_default")
 	items, _, _ := fallbackModelsField(runtimeConfig)
 	return items
+}
+
+// activeModelCooldowns reads the shared cooldown table. A read error yields no
+// cooldown, so the configured primary is used as before.
+func (s *Service) activeModelCooldowns(ctx context.Context) map[string]domain.ModelCooldown {
+	rows, err := s.store.ModelCooldowns(ctx)
+	if err != nil {
+		return nil
+	}
+	now := s.now().UTC()
+	active := make(map[string]domain.ModelCooldown, len(rows))
+	for identity, row := range rows {
+		if row.Active(now) {
+			active[identity] = row
+		}
+	}
+	return active
+}
+
+// channelChoiceIdentity is the cooldown key of a resolved runtime choice.
+func channelChoiceIdentity(choice channelRuntimeChoice) string {
+	return channelFallbackIdentity(domain.FallbackModel{
+		ModelSource: choice.ModelSource, ModelID: choice.Model.ID, WireModel: choice.WireModel,
+		CodexAccountID: choice.CodexAccountID, ClaudeAccountID: choice.ClaudeAccountID, AgyAccountID: choice.AgyAccountID,
+	})
 }

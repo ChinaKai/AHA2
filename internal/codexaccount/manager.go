@@ -314,6 +314,9 @@ func (m *Manager) saveImportedAccount(
 		}
 		return domain.CodexAccount{}, false, err
 	}
+	// New credentials may lift an auth or quota failure: the shared model
+	// cooldown of this account starts over.
+	m.clearModelCooldowns(ctx, account.ID)
 	return account, existing != nil, nil
 }
 

@@ -129,8 +129,46 @@ func (s *Service) rotateAgentSession(
 	s.emit(ctx, taskID, "backend_session", session.ID, kind, map[string]any{
 		"agent_id": agentID, "old_backend_session_id": session.ID, "mode": status,
 	})
+	if !compact && agentID == "main" {
+		s.returnToPrimaryOnSessionReset(ctx, taskID)
+	}
 	s.retryPetNotesAfterRecovery(ctx, taskID, agentID)
 	return session, nil
+}
+
+// returnToPrimaryOnSessionReset moves a pet or channel-host Task that is still
+// on a fallback back to its primary when the owner resets the session and the
+// primary is not cooling down. The reset already drops the warm session, so
+// switching costs nothing extra and the Task is not forgotten on a fallback.
+func (s *Service) returnToPrimaryOnSessionReset(ctx context.Context, taskID string) {
+	task, err := s.store.Task(ctx, taskID)
+	if err != nil || !s.modelFailoverTask(ctx, task) {
+		return
+	}
+	plan := s.failoverPlanFor(ctx, task)
+	if !plan.HasPrimary {
+		return
+	}
+	if _, cooling := s.activeModelCooldowns(ctx, s.now().UTC())[fallbackModelIdentity(plan.Primary)]; cooling {
+		return
+	}
+	// Only a fallback slot returns. A model the owner picked by hand outside
+	// the chain stays: the reset is about the session, not that choice.
+	slot, current, ok := s.taskChainSlot(ctx, task, plan)
+	if !ok || slot.Primary {
+		return
+	}
+	next, changed, err := s.returnTaskToPrimary(ctx, task, current.ID)
+	if err != nil {
+		log.Printf("task %s: return to primary on session reset: %v", taskID, err)
+		return
+	}
+	if changed {
+		label := s.modelLabel(ctx, next.ModelID)
+		s.noteTaskRuntimeChange(ctx, taskID, "model_return_primary",
+			fmt.Sprintf("重置会话时主模型「%s」已不在冷却期，已切回主模型", label),
+			map[string]any{"to_model_id": next.ModelID, "to_model_name": label, "to_primary": true, "trigger": "session_reset"})
+	}
 }
 
 func (s *Service) ResumePending(ctx context.Context) error {
@@ -269,6 +307,7 @@ func (s *Service) TaskAgents(ctx context.Context, taskID string) ([]domain.TaskA
 		agents[index].ModelName = model.DisplayName
 		agents[index].RuntimeConfigValid = true
 	}
+	s.applyTaskModelSlot(ctx, taskID, agents, snapshots)
 	return agents, nil
 }
 

@@ -3782,6 +3782,15 @@ function bindTaskAgentControls(): void {
   document.querySelectorAll<HTMLElement>("[data-agent-config]").forEach(button => button.addEventListener("click", () => {
     void openTaskAgentConfig(button.dataset.agentConfig || "main");
   }));
+  document.querySelectorAll<HTMLButtonElement>("[data-model-return-primary]").forEach(button => button.addEventListener("click", () => {
+    const taskID = state.selectedTask?.task.id;
+    if (!taskID) return;
+    void runWithFeedback(button, "切换中", async () => {
+      await api.returnTaskToPrimaryModel(taskID);
+      await refreshTaskRuntime(taskID);
+      render();
+    });
+  }));
 }
 
 // Completed Tasks expose exactly one write action: reopening. The button only

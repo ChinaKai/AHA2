@@ -2049,3 +2049,33 @@ func writeSSE(writer http.ResponseWriter, event any) {
 	}
 	_, _ = fmt.Fprintf(writer, "event: update\ndata: %s\n\n", data)
 }
+
+// returnTaskToPrimaryModel moves a pet or channel-host Task that runs on a
+// fallback (or a hand-picked model) back to its primary model 0 from the next
+// Turn. It is refused while the primary is still cooling down.
+func (s *Server) returnTaskToPrimaryModel(writer http.ResponseWriter, request *http.Request) {
+	taskID := request.PathValue("id")
+	if s.rejectRetiredChannelTaskWrite(writer, request, taskID) {
+		return
+	}
+	if s.rejectCompletedTaskWrite(writer, request, taskID) {
+		return
+	}
+	agents, err := s.app.ReturnTaskToPrimaryModel(request.Context(), taskID)
+	if err != nil {
+		status, code, message := http.StatusBadRequest, "return_primary_failed", err.Error()
+		if errors.Is(err, sql.ErrNoRows) {
+			status, code = http.StatusNotFound, "task_not_found"
+		}
+		if coded, ok := app.AsCodedError(err); ok {
+			status, code, message = coded.Status, coded.Code, coded.Message
+			if status == 0 {
+				status = http.StatusBadRequest
+			}
+		}
+		writeJSON(writer, status, map[string]any{"ok": false, "error": code, "message": message})
+		return
+	}
+	s.audit(request, "agent.return_primary_model", "task_agent", taskID+":main", nil)
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "agents": agents})
+}
