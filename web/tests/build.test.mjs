@@ -3452,7 +3452,7 @@ test("pet workbench overview exposes unfollow and ignore actions", async () => {
   assert.match(api, /followPetTask/);
   assert.match(api, /removePetTaskWatch/);
   assert.match(api, /setPetTaskWatchIgnored/);
-  assert.match(i18n, /"petWorkbench\.followTask": "关注"/);
+  assert.match(i18n, /"petWorkbench\.followTask": "加入跟进"/);
   assert.match(i18n, /"petWorkbench\.followTask": "Follow"/);
   assert.doesNotMatch(i18n, /petWorkbench\.restore(?:Follow|Ignored)/);
   assert.match(workbench, /cancelIgnore: "取消忽略"/);

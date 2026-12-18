@@ -156,8 +156,8 @@ function watchReasonLabel(reason: string, translate: Translate): string {
 }
 
 const PET_WATCH_COPY = {
-  "zh-CN": {followed: "关注", unfollowed: "非关注", ignored: "忽略", cancelIgnore: "取消忽略", ignoredAt: "忽略于 {time}", count: "{state}（{count}）", handedBack: "已交还，宠物不催办"},
-  "en-US": {followed: "Following", unfollowed: "Not following", ignored: "Ignored", cancelIgnore: "Stop ignoring", ignoredAt: "Ignored at {time}", count: "{state} ({count})", handedBack: "Handed back; the pet does not nudge it"},
+  "zh-CN": {followed: "宠物跟进", unfollowed: "仅展示", ignored: "已忽略", all: "全部", cancelIgnore: "取消忽略", ignoredAt: "忽略于 {time}", count: "{state}（{count}）", handedBack: "已交还，宠物不催办", handedBackTag: "已交还", filters: "筛选"},
+  "en-US": {followed: "Pet follows", unfollowed: "Display only", ignored: "Ignored", all: "All", cancelIgnore: "Stop ignoring", ignoredAt: "Ignored at {time}", count: "{state} ({count})", handedBack: "Handed back; the pet does not nudge it", handedBackTag: "Handed back", filters: "Filter"},
 };
 
 function watchCopy(key: keyof typeof PET_WATCH_COPY["en-US"], values: Record<string, string> = {}): string {
@@ -1071,6 +1071,7 @@ function fitProgressApprovals(root: ParentNode): void {
 // reply's expand button swaps the preview line for the full text.
 export function bindPetDesk(root: ParentNode): void {
   fitProgressApprovals(root);
+  bindPetProgressFilters(root);
   root.querySelectorAll<HTMLButtonElement>("[data-pet-desk-reply-toggle]").forEach(button => {
     const section = button.closest(".pet-desk-reply");
     const preview = section?.querySelector<HTMLElement>(".pet-desk-reply-text");
@@ -1260,7 +1261,7 @@ const PROGRESS_COPY = {
     waiting_others: "等别人", running: "在跑", idle: "等你下一句话",
     stream: "线", owner: "谁负责", step: "走到哪", blocker: "卡点", plan: "怎么解",
     you: "你", selfDoing: "任务自己（在做）", selfPending: "任务自己（待做）", other: "别人", now: "现在：", next: "下一步：", questions: "等你定：",
-    petMessage: "宠物 {n} 分钟前：",
+    petMessage: "宠物 {n} 分钟前：", review: "代码评审", reviewTarget: "评审对象：",
   },
   "en-US": {
     tasks: "Tasks", table: "Work in progress", approvals: "Approvals for you", empty: "No work in progress.",
@@ -1269,7 +1270,7 @@ const PROGRESS_COPY = {
     waiting_others: "Waiting for others", running: "Running", idle: "Waiting for your next message",
     stream: "Workstream", owner: "Responsible", step: "Current step", blocker: "Blocker", plan: "How to unblock",
     you: "You", selfDoing: "Task itself (doing)", selfPending: "Task itself (to do)", other: "Someone else", now: "Now: ", next: "Next: ", questions: "For you: ",
-    petMessage: "Pet {n} min ago: ",
+    petMessage: "Pet {n} min ago: ", review: "Code review", reviewTarget: "Reviewing: ",
   },
 };
 function progressCopy(key: keyof typeof PROGRESS_COPY["en-US"], n?: number): string {
@@ -1328,6 +1329,78 @@ function progressLineTable(lines: NonNullable<PetDeskProgress["lines"]>, running
     }).join("")}</tbody></table>`;
 }
 
+// Failed / blocked work is the most urgent, then what waits on the owner,
+// then waiting on others, then running, then the rest. Array.sort is stable,
+// so the server's order holds inside one rank.
+const PROGRESS_STATE_RANK: Record<string, number> = {failed: 0, blocked: 0, stopped: 0, needs_owner: 1, stalled: 1, waiting_others: 2, running: 3};
+export function sortPetProgress<T extends {state?: string}>(items: T[]): T[] {
+  return [...items].sort((a, b) => (PROGRESS_STATE_RANK[a.state ?? ""] ?? 4) - (PROGRESS_STATE_RANK[b.state ?? ""] ?? 4));
+}
+
+// Drops markdown punctuation so a pet message reads as plain prose on a card.
+export function petCleanMarkdown(text: string): string {
+  return text
+    .replace(/```[^\n]*\n?/g, " ").replace(/`+/g, "")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/^\s*(?:[-*+]|\d+[.)])\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2").replace(/(^|[\s(])[*_]([^*_\n]+)[*_](?=[\s).,;:]|$)/g, "$1$2")
+    .replace(/\s+/g, " ").trim();
+}
+
+const REVIEW_TITLE = /(代码评审|评审|审查|code\s*review|\breview\b)/i;
+export function petReviewTarget(title: string): string | null {
+  if (!REVIEW_TITLE.test(title)) return null;
+  return title.replace(/^[\s\[【(（]*(?:AHA2[：:\s]*)?(?:独立)?(?:代码)?(?:评审|审查|review)[\]】)）]?[：:\s-]*/i, "").trim() || title;
+}
+
+type PetProgressFilter = "all" | "followed" | "unfollowed" | "ignored";
+const PROGRESS_FILTERS: readonly PetProgressFilter[] = ["all", "followed", "unfollowed", "ignored"];
+// Survives the overview's repaints; the page shows "all" on first load.
+let petProgressFilter: PetProgressFilter = "all";
+export function resetPetProgressFilter(): void { petProgressFilter = "all"; }
+
+function progressWatchState(item: PetDeskProgress, watches: PetTaskWatch[]): PetWatchState {
+  const row = watches.find(watch => watch.task_id === item.task_id);
+  return row ? petWatchState(row) : item.watched ? "followed" : "unfollowed";
+}
+
+function renderProgressFilters(counts: Record<PetProgressFilter, number>): string {
+  return `<div class="pet-progress-filters" role="group" aria-label="${escapeHTML(watchCopy("filters"))}">${PROGRESS_FILTERS.map(key =>
+    `<button type="button" class="pet-progress-filter" data-pet-progress-filter="${key}" aria-pressed="${petProgressFilter === key}" aria-controls="pet-progress-pane-${key}">${escapeHTML(watchCopy("count", {state: watchCopy(key), count: String(counts[key])}))}</button>`).join("")}</div>`;
+}
+
+function renderProgressPanes(progress: PetDeskProgress[], total: number, options: PetOverviewOptions, now: number): string {
+  const watches = options.watches || [];
+  const translate = options.translate;
+  const panes: string[] = [];
+  // "All" leaves out what the owner ignored; the Ignored pane lists it.
+  progress = progress.filter(item => progressWatchState(item, watches) !== "ignored");
+  const pane = (key: PetProgressFilter, body: string) =>
+    `<div class="pet-desk-scroll pet-progress-list" id="pet-progress-pane-${key}" data-pet-progress-pane="${key}" tabindex="0" role="region" aria-labelledby="pet-progress-title"${petProgressFilter === key ? "" : " hidden"}>${body}</div>`;
+  panes.push(pane("all", progress.length ? sortPetProgress(progress).map(item => renderProgressTask(item, options, now)).join("") + deskTruncated(total, progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`));
+  const empties = {followed: translate("petWorkbench.emptyFollows"), unfollowed: deskCopy("emptyUnfollowed"), ignored: translate("petWorkbench.emptyIgnored")};
+  for (const key of ["followed", "unfollowed", "ignored"] as const) {
+    const rows = watches.filter(item => petWatchState(item) === key);
+    panes.push(pane(key, rows.length ? rows.map(item => renderWatchRow(item, options)).join("") : `<p class="field-help pet-follow-empty">${escapeHTML(empties[key])}</p>`));
+  }
+  return panes.join("");
+}
+
+// Filter pills swap the visible pane; every pane is already in the page.
+export function bindPetProgressFilters(root: ParentNode): void {
+  const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-pet-progress-filter]"));
+  for (const button of buttons) {
+    button.addEventListener("click", () => {
+      const key = button.dataset.petProgressFilter as PetProgressFilter;
+      if (!PROGRESS_FILTERS.includes(key)) return;
+      petProgressFilter = key;
+      for (const other of buttons) other.setAttribute("aria-pressed", String(other === button));
+      root.querySelectorAll<HTMLElement>("[data-pet-progress-pane]").forEach(node => { node.hidden = node.dataset.petProgressPane !== key; });
+    });
+  }
+}
+
 function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, now: number): string {
   const translate = options.translate;
   const id = escapeHTML(item.task_id);
@@ -1341,23 +1414,33 @@ function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, 
   const approval = item.approval;
   const message = item.pet_last_message;
   const minutes = petDeskElapsedMinutes(message?.at, now);
+  const watchState = progressWatchState(item, options.watches || []);
+  const handedBack = options.watches?.find(watch => watch.task_id === item.task_id)?.handed_back === true;
+  const failed = state === "failed" || state === "blocked" || state === "stopped";
+  const review = petReviewTarget(item.title || "");
+  // The note is the pet's raw dispatch text. A card that already says what is
+  // happening (now / error) or is a review does not repeat it.
+  const showNote = message && minutes !== null && now - Date.parse(message.at) <= 24 * 60 * 60_000 && !item.now && !item.error && !review;
   return `<section class="pet-progress-task" data-progress-state="${escapeHTML(state)}" aria-labelledby="${label}"${state === "stalled" ? ` data-pet-desk-stalled="${id}"` : ""}>
     <header class="pet-progress-task-head">
       <h4><button class="pet-desk-item-main" id="${label}" type="button" ${deskLifecycleTarget(item.task_id)}>${progressText([item.task_code || item.task_id, item.title].filter(Boolean).join(" · "))}</button></h4>
       <span class="pet-progress-chip">${escapeHTML(progressCopy(state))}${state === "waiting_others" && item.who ? `: ${progressText(item.who)}` : ""}</span>
       ${elapsed ? `<small class="pet-progress-age">${elapsed}</small>` : ""}
       <div class="pet-progress-actions pet-desk-item-actions">
+        <span class="pet-progress-watch-tag" data-pet-progress-watch-tag="${watchState}">${escapeHTML(handedBack ? watchCopy("handedBackTag") : watchCopy(watchState))}</span>
         ${state === "stalled" ? `<button class="pet-progress-continue" type="button" data-pet-desk-continue="${id}" aria-expanded="false">${escapeHTML(deskCopy("continueTask"))}</button>` : ""}
         ${deskOpenTaskButton(item.task_id, translate)}
+        ${watchActionButtons(item.task_id, watchState, translate)}
       </div>
     </header>
+    ${failed && item.error ? `<p class="pet-progress-error" role="alert"><strong>${escapeHTML(progressCopy(state))}</strong> ${progressText(item.error)}</p>` : ""}
     ${approval ? `<ul class="pet-desk-list pet-progress-linked">${renderDeskNeed({kind: "approval", approval_id: approval.id, approval_kind: approval.kind, mentions: approval.mentions, title: approval.title, risk: approval.risk, since: ""}, null, options, now)}</ul>` : ""}
-    ${item.now || (!lines.length && (item.next || !item.lines_recorded)) ? `<p class="pet-progress-now">${item.now ? `<span>${escapeHTML(progressCopy("now"))}</span> ${progressText(item.now)}` : ""}
-      ${!lines.length && item.next ? `<span>${escapeHTML(progressCopy("next"))}</span> ${progressText(item.next)}` : ""}
-      ${!lines.length && !item.lines_recorded ? `<span class="pet-progress-age">${escapeHTML(deskCopy("noLines"))}</span>` : ""}</p>` : ""}
+    ${item.now || (!lines.length && item.next) ? `<p class="pet-progress-now">${item.now ? `<span>${escapeHTML(progressCopy("now"))}</span> ${progressText(item.now)}` : ""}
+      ${!lines.length && item.next ? `<span>${escapeHTML(progressCopy("next"))}</span> ${progressText(item.next)}` : ""}</p>` : ""}
     ${lines.length ? progressLineTable(lines, state === "running") : `${questions.length ? `<p class="pet-progress-prose"><span>${escapeHTML(progressCopy("questions"))}</span> ${questions.map(value => progressText(value)).join(" · ")}</p>` : ""}
-      ${item.error ? `<p class="pet-progress-prose">${progressText(item.error)}</p>` : ""}`}
-    ${message && minutes !== null && now - Date.parse(message.at) <= 24 * 60 * 60_000 ? `<p class="pet-progress-note">${escapeHTML(progressCopy("petMessage", minutes))}<strong>${progressText(message.text)}</strong></p>` : ""}
+      ${item.error && !failed ? `<p class="pet-progress-prose">${progressText(item.error)}</p>` : ""}`}
+    ${review ? `<p class="pet-progress-note pet-progress-review"><span class="pet-progress-tag">${escapeHTML(progressCopy("review"))}</span> <span>${escapeHTML(progressCopy("reviewTarget"))}</span>${progressText(review)}</p>` : ""}
+    ${showNote ? `<p class="pet-progress-note">${escapeHTML(progressCopy("petMessage", minutes!))}<strong>${progressText(petCleanMarkdown(message!.text))}</strong></p>` : ""}
     ${state === "stalled" ? deskContinueForm(item.task_id) : ""}
   </section>`;
 }
@@ -1393,14 +1476,13 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
   const healthClass = health === "ok" ? "ok" : health === "degraded" ? "degraded" : "unknown";
   const checkedAt = textValue(options.inspection?.checked_at);
   const reply = desk.last_reply;
-  let side = "";
-  if (reply?.noop) {
-    const time = petDeskElapsedMinutes(reply.finished_at, now) === null
-      ? "" : deskCopy("wakeSummaryTime", {time: options.formatTime(reply.finished_at)});
-    side = deskText(deskCopy("wakeNoopSummary", {time}));
-  } else if (reply?.text) {
-    side = deskText(petDeskReplyFirstSentence(reply.full_text ?? reply.text));
-  }
+  const watchRows = options.watches || [];
+  const filterCounts: Record<PetProgressFilter, number> = {
+    all: total - progress.filter(item => progressWatchState(item, watchRows) === "ignored").length,
+    followed: watchRows.filter(item => petWatchState(item) === "followed").length,
+    unfollowed: watchRows.filter(item => petWatchState(item) === "unfollowed").length,
+    ignored: watchRows.filter(item => petWatchState(item) === "ignored").length,
+  };
   const recordedWaits = deskTotal(desk.ledger_waits_total, deskList<PetDeskWait>(desk.waiting_others).filter(item => item.kind === "loop").length);
   const waitSummary = recordedWaits
     ? `<p class="field-help pet-ledger-wait-total">${escapeHTML(deskCopy("ledgerWaitTotal", {count: String(recordedWaits)}))}</p>` : "";
@@ -1421,15 +1503,11 @@ function renderPetProgress(desk: PetDesk, options: PetOverviewOptions): string {
       ${approvals.length ? `<ul class="pet-desk-list pet-desk-scroll" tabindex="0" aria-labelledby="pet-progress-approvals-title">${approvals.map(item => renderDeskNeed(item, null, options, now)).join("")}</ul>` : ""}
     </section>` : ""}
     <section class="pet-desk-section pet-progress-table" id="pet-progress-table" aria-labelledby="pet-progress-title">
-      <header><h3 tabindex="-1" id="pet-progress-title">${escapeHTML(progressCopy("table"))}</h3></header>
-      <div class="pet-desk-scroll pet-progress-list" tabindex="0" role="region" aria-labelledby="pet-progress-title">
-        ${progress.length ? progress.map(item => renderProgressTask(item, options, now)).join("") + deskTruncated(total, progress.length, translate) : `<p class="field-help">${escapeHTML(progressCopy("empty"))}</p>`}
-      </div>
+      <header><h3 tabindex="-1" id="pet-progress-title">${escapeHTML(progressCopy("table"))}</h3>${renderProgressFilters(filterCounts)}</header>
+      ${renderProgressPanes(progress, total, options, now)}
     </section>
-    ${renderOverviewWatchLists(options.watches || [], options)}
     <details class="pet-progress-footer" id="pet-progress-footer">
       <summary id="pet-progress-toggle">
-        <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.desk.petSide"))}</strong> <span class="pet-progress-summary-text">${side}</span></span>
         <span class="pet-progress-summary"><strong>${escapeHTML(translate("petWorkbench.insights.title"))}</strong> <span class="pet-progress-summary-text" data-pet-progress-week>${renderPetProgressWeek(options.insights, translate)}</span></span>
         <span class="pet-progress-expand">${escapeHTML(deskCopy("expand"))}</span><span class="pet-progress-collapse">${escapeHTML(deskCopy("collapse"))}</span>
       </summary>

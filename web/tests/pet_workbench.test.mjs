@@ -4,7 +4,7 @@ import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
 import {createPetApprovalCounter, petApprovalFilterCount, petPendingApprovalBadge, renderPetApprovalFilters, renderPetApprovalList, sortPetApprovals} from "../build/pet_approvals.js";
 import {createPetWorkbenchLoader, createPetWorkbenchPageKeeper, mapPetWorkbenchTab, PET_APPROVAL_MAX_LIMIT, petApprovalMatches, petApprovalPage, renderPetApprovalLoadMore, renderPetWorkbenchLoadError, swapPetWorkbenchPage} from "../build/pet_workbench.js";
-import {bindPetDocEditorButtons, countPetWatchAnomalies, renderPetOverview, renderPetRecords, sortPetWorklog} from "../build/pet_desk.js";
+import {bindPetDocEditorButtons, bindPetProgressFilters, resetPetProgressFilter, countPetWatchAnomalies, petCleanMarkdown, petReviewTarget, renderPetOverview, renderPetRecords, sortPetProgress, sortPetWorklog} from "../build/pet_desk.js";
 
 const root = resolve(import.meta.dirname, "../..");
 
@@ -1055,14 +1055,14 @@ test("overview counts pending approvals, watched anomalies and degraded channels
   assert.match(html, /2 channels/);
   assert.match(html, /id="pet-overview-follows"/);
   // The three follow lists are always open: a plain heading, no <details>.
-  assert.match(html, /<section class="pet-overview-follows pet-follow-list" id="pet-overview-follows" aria-labelledby="pet-overview-follows-title"><h3 class="pet-follow-title" id="pet-overview-follows-title">关注（2）<\/h3>/);
+  assert.match(html, /<section class="pet-overview-follows pet-follow-list" id="pet-overview-follows" aria-labelledby="pet-overview-follows-title"><h3 class="pet-follow-title" id="pet-overview-follows-title">宠物跟进（2）<\/h3>/);
   assert.doesNotMatch(html, /<details|<summary/);
   const ignoredList = html.match(/<section [^>]*id="pet-overview-ignored"[\s\S]*?<\/section>/)?.[0] ?? "";
   const unfollowedList = html.match(/<section [^>]*id="pet-overview-unfollowed"[\s\S]*?<\/section>/)?.[0] ?? "";
-  assert.match(ignoredList, /<h3 class="pet-follow-title" id="pet-overview-ignored-title">忽略（1）<\/h3>/);
+  assert.match(ignoredList, /<h3 class="pet-follow-title" id="pet-overview-ignored-title">已忽略（1）<\/h3>/);
   assert.match(ignoredList, /data-pet-watch-ignore="false" data-pet-watch-task="t-ignored"/);
   assert.doesNotMatch(ignoredList, /t-unwatched/);
-  assert.match(unfollowedList, /<h3 class="pet-follow-title" id="pet-overview-unfollowed-title">非关注（1）<\/h3>/);
+  assert.match(unfollowedList, /<h3 class="pet-follow-title" id="pet-overview-unfollowed-title">仅展示（1）<\/h3>/);
   assert.match(unfollowedList, /data-pet-watch-ignore="true" data-pet-watch-task="t-unwatched"/);
   assert.doesNotMatch(unfollowedList, /t-ignored/);
   // A handed-back Task says so; following and handing back are separate.
@@ -1104,12 +1104,12 @@ test("empty watch lists stay open with a one-line empty state and zero counts", 
     translate: overviewText,
     formatTime: identityTime,
   });
-  assert.match(html, /id="pet-overview-follows-title">关注（0）<\/h3><div class="pet-overview-follows-body pet-follow-body"><div class="field-help pet-follow-empty">暂无关注的任务。<\/div><\/div>/);
-  assert.match(html, /id="pet-overview-ignored-title">忽略（0）<\/h3>/);
+  assert.match(html, /id="pet-overview-follows-title">宠物跟进（0）<\/h3><div class="pet-overview-follows-body pet-follow-body"><div class="field-help pet-follow-empty">暂无关注的任务。<\/div><\/div>/);
+  assert.match(html, /id="pet-overview-ignored-title">已忽略（0）<\/h3>/);
   assert.match(html, /没有忽略的任务。/);
   // The unfollowed list is always present now, with its own empty line; an
   // empty list is not a focusable scroll area.
-  assert.match(html, /id="pet-overview-unfollowed-title">非关注（0）<\/h3><div class="pet-overview-other-body pet-follow-body"><div class="field-help pet-follow-empty">/);
+  assert.match(html, /id="pet-overview-unfollowed-title">仅展示（0）<\/h3><div class="pet-overview-other-body pet-follow-body"><div class="field-help pet-follow-empty">/);
   assert.doesNotMatch(html, /pet-follow-body" tabindex/);
   assert.doesNotMatch(html, /<details|<summary/);
   assert.doesNotMatch(html, /class="pet-overview-inspection"/);
@@ -1210,8 +1210,8 @@ test("watch list labels and actions are localized", async () => {
   try {
     const html = renderPetOverview({watches: [{task_id: "t-1", title: "Older ignored", watched: true, ignored: true}],
       channels: [], translate: i18n.t, formatTime: identityTime});
-    assert.match(html, /Following \(0\)/);
-    assert.match(html, /Not following \(0\)/);
+    assert.match(html, /Pet follows \(0\)/);
+    assert.match(html, /Display only \(0\)/);
     assert.match(html, /Ignored \(1\)/);
     assert.match(html, />Follow<\/button>/);
     assert.match(html, />Stop ignoring<\/button>/);
@@ -1420,7 +1420,7 @@ test("desk layout replaces the cards and recent activity but keeps the follow li
   assert.ok(order.every(index => index >= 0), `every block renders: ${order}`);
   assert.deepEqual([...order].sort((a, b) => a - b), order, "top-to-bottom order");
   assert.doesNotMatch(html, /pet-overview-cards|pet-overview-card\b|pet-overview-recent|pet-overview-activity/);
-  assert.match(html, /id="pet-overview-follows-title">关注（1）<\/h3>/);
+  assert.match(html, /id="pet-overview-follows-title">宠物跟进（1）<\/h3>/);
   assert.doesNotMatch(html, /<details class="pet-overview/);
   assert.match(html, /data-pet-watch-ignore="false" data-pet-watch-task="t-i"/, "follow actions are unchanged");
 });
@@ -2089,8 +2089,8 @@ test("recent activity honors explicit state, escapes titles and preserves the ta
     assert.match(html, /data-pet-record-group="tasks" aria-current="page">\s*<span>Recent activity<\/span><small data-pet-record-count="tasks">5/);
     assert.match(html, /<table class="pet-record-table pet-recent-table pet-mobile-table" role="table">/);
     assert.doesNotMatch(html, /<img>|pet-follow-list|Restore|Resume|[一-鿿]/u);
-    assert.match(rows[0], /data-i18n-ignore>task-1 · &lt;img&gt;[\s\S]+pet-mobile-cell-value">Following<\/div>[\s\S]+data-pet-watch-unfollow[\s\S]+data-pet-watch-ignore="true"/);
-    assert.match(rows[1], /pet-mobile-cell-value">Not following<\/div>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="true"/);
+    assert.match(rows[0], /data-i18n-ignore>task-1 · &lt;img&gt;[\s\S]+pet-mobile-cell-value">Pet follows<\/div>[\s\S]+data-pet-watch-unfollow[\s\S]+data-pet-watch-ignore="true"/);
+    assert.match(rows[1], /pet-mobile-cell-value">Display only<\/div>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="true"/);
     assert.match(rows[2], /pet-mobile-cell-value">Ignored<\/div>[\s\S]+data-pet-watch-follow[\s\S]+data-pet-watch-ignore="false"/);
   } finally {
     i18n.applyLocale("zh-CN");
@@ -2168,7 +2168,8 @@ test("progress payload selects the new overview and leaves unrecorded fields emp
       }],
     };
     const html = renderPetOverview({...options, desk: progress});
-    assert.match(html, /pet-progress-table[\s\S]+pet-desk-follows[\s\S]+pet-progress-footer/);
+    assert.match(html, /pet-progress-table[\s\S]+pet-progress-footer/);
+    assert.doesNotMatch(html, /pet-desk-follows/);
     assert.doesNotMatch(html, /pet-desk-board/);
     assert.match(html, /QA &lt;Lab&gt;/);
     assert.match(html, /scope="col">How to unblock/);
@@ -2414,26 +2415,116 @@ test("live ledger rows sort by age and leave archive order untouched", async () 
   }
 });
 
-test("the overview watch groups include tasks already shown in progress", async () => {
+test("progress overview has no bottom watch lists; filter pills carry counts and panes", async () => {
   const i18n = await deskCatalog("en-US");
   try {
-    const groups = [
-      ["followed", "follows", "Following", "unfollow"],
-      ["unfollowed", "unfollowed", "Not following", "follow"],
-      ["ignored", "ignored", "Ignored", 'ignore="false"'],
-    ];
-    const progress = groups.map(([state]) => ({task_id: "p-" + state, title: state, state: "idle"}));
-    const watches = groups.map(([state]) => ({task_id: "p-" + state, title: state, state, status: "waiting_user"}));
+    const states = ["followed", "unfollowed", "ignored"];
+    const progress = states.map(state => ({task_id: "p-" + state, title: state, state: "idle", watched: state === "followed"}));
+    const watches = states.map(state => ({task_id: "p-" + state, title: state, state, status: "waiting_user"}));
     const html = renderPetOverview({...deskOptions(i18n, {...deskFixture(), progress}), watches});
-    const table = html.slice(html.indexOf('id="pet-progress-table"'), html.indexOf('class="pet-desk-follows"'));
-    assert.doesNotMatch(table, /data-pet-watch-task/);
-    for (const [state, id, title, control] of groups) {
-      assert.match(table, new RegExp(`data-pet-task-lifecycle="p-${state}"`));
-      const list = section(html, "pet-overview-" + id);
-      assert.ok(list.includes(`${title} (1)</h3>`), list);
-      assert.ok(list.includes(`data-pet-watch-${control} data-pet-watch-task="p-${state}"`), list);
-    }
+    assert.doesNotMatch(html, /pet-desk-follows|pet-overview-follows|pet-follow-list/);
+    for (const label of ["All (2)", "Pet follows (1)", "Display only (1)", "Ignored (1)"]) assert.ok(html.includes(label + "</button>"), label);
+    assert.match(html, /data-pet-progress-filter="all" aria-pressed="true"/);
+    const pane = key => { const at = html.indexOf(`data-pet-progress-pane="${key}"`); const next = html.indexOf("data-pet-progress-pane=", at + 1); return html.slice(at, next < 0 ? html.indexOf("<details", at) : next); };
+    // "All" leaves out the ignored task; the other panes list their own state.
+    assert.match(pane("all"), /p-followed/);
+    assert.match(pane("all"), /p-unfollowed/);
+    assert.doesNotMatch(pane("all"), /p-ignored/);
+    assert.match(pane("followed"), /hidden/);
+    assert.ok(pane("followed").includes('data-pet-watch-unfollow data-pet-watch-task="p-followed"'));
+    assert.ok(pane("unfollowed").includes('data-pet-watch-follow data-pet-watch-task="p-unfollowed"'));
+    assert.ok(pane("ignored").includes('data-pet-watch-ignore="false" data-pet-watch-task="p-ignored"'));
+    // Inline state tag and actions on a card.
+    const all = pane("all");
+    assert.match(all, /data-pet-progress-watch-tag="followed">Pet follows</);
+    assert.match(all, /data-pet-progress-watch-tag="unfollowed">Display only</);
+    assert.ok(all.includes('data-pet-watch-unfollow data-pet-watch-task="p-followed"') && all.includes('data-pet-watch-ignore="true" data-pet-watch-task="p-followed"'));
+    assert.ok(all.includes('data-pet-watch-follow data-pet-watch-task="p-unfollowed"'));
+    const handed = renderPetOverview({...deskOptions(i18n, {...deskFixture(), progress: [progress[1]]}), watches: [{...watches[1], handed_back: true}]});
+    assert.match(handed, /data-pet-progress-watch-tag="unfollowed">Handed back</);
   } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("progress cards sort failed and blocked first, then waiting on you, others, running, rest", () => {
+  const states = ["idle", "running", "waiting_others", "needs_owner", "failed", "blocked", "needs_owner"];
+  const rows = states.map((state, i) => ({task_id: "t" + i, state}));
+  assert.deepEqual(sortPetProgress(rows).map(row => row.task_id), ["t4", "t5", "t3", "t6", "t2", "t1", "t0"]);
+  assert.deepEqual(rows.map(row => row.task_id), ["t0", "t1", "t2", "t3", "t4", "t5", "t6"], "input is not mutated");
+});
+
+test("progress cards drop the no-workstreams line, clean markdown and show failures and reviews compactly", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const now = Date.parse("2026-11-26T13:30:00Z");
+    const message = {at: "2026-11-26T13:20:00Z", text: "## Plan\n**Fix** the `parser` now"};
+    const base = {task_id: "a", title: "Fix parser", state: "idle", since: "2026-11-26T13:00:00Z", last_active: "2026-11-26T13:00:00Z", lines_recorded: false, pet_last_message: message};
+    const render = item => renderPetOverview({...deskOptions(i18n, {...deskFixture(), progress: [item]}), now});
+    let html = render(base);
+    assert.doesNotMatch(html, /No workstreams recorded/);
+    assert.ok(html.includes("Plan Fix the parser now"), "markdown noise is stripped");
+    assert.doesNotMatch(html, /## Plan|\*\*Fix|`parser`/);
+    html = render({...base, now: "Reading the log"});
+    assert.doesNotMatch(html, /Pet \d+ min ago/, "no raw prompt under a card that states what is happening");
+    html = render({...base, title: "Review: task-12 parser", pet_last_message: {at: message.at, text: "你是独立的高级代码评审 Agent，请评审"}});
+    assert.match(html, /pet-progress-review/);
+    assert.match(html, /Code review/);
+    assert.doesNotMatch(html, /你是独立的高级代码评审/);
+    html = render({...base, state: "failed", error: "exit status 2: boom"});
+    assert.match(html, /<p class="pet-progress-error" role="alert"><strong>Failed<\/strong> <span class="" title="exit status 2: boom"/);
+    assert.doesNotMatch(render({...base, lines_recorded: true, lines: [{title: "L", owner: "self", state: "open"}]}), /No workstreams recorded/);
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("markdown cleaning and review target helpers", () => {
+  assert.equal(petCleanMarkdown("# Title\n- **bold** and [link](http://x) `code`"), "Title bold and link code");
+  assert.equal(petReviewTarget("普通任务"), null);
+  assert.equal(petReviewTarget("评审：task-9 迁移"), "task-9 迁移");
+});
+
+test("the footer summary drops the pet's long sentence and keeps one week line", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const html = renderPetOverview(deskOptions(i18n, {...deskFixture(), progress: [], last_reply: {text: "A long sentence about the pet.", finished_at: "2026-11-26T13:00:00Z"}}));
+    const summary = html.slice(html.indexOf("<summary"), html.indexOf("</summary>"));
+    assert.doesNotMatch(summary, /pet-progress-summary-text">[^<]*long sentence/);
+    assert.equal((summary.match(/class="pet-progress-summary"/g) || []).length, 1);
+    assert.match(summary, /data-pet-progress-week/);
+  } finally {
+    i18n.applyLocale("zh-CN");
+  }
+});
+
+test("sidebar version stays on one line with the full text as a title", async () => {
+  const css = await readFile(resolve(root, "web/src/styles.css"), "utf8");
+  const main = await readFile(resolve(root, "web/src/main.ts"), "utf8");
+  assert.match(css, /\.system-meta > span:first-child \{(?=[^}]*white-space: nowrap)(?=[^}]*text-overflow: ellipsis)(?=[^}]*overflow: hidden)/);
+  assert.match(main, /<span title="AHA2 \$\{escapeHTML\(state\.system\.web_version/);
+});
+
+test("filter pills switch the visible pane and keep the choice across a repaint", async () => {
+  const i18n = await deskCatalog("en-US");
+  try {
+    const mk = (attr, key) => { const n = {dataset: {[attr]: key}, hidden: false, attrs: {}, listeners: {}, setAttribute(k, v) { this.attrs[k] = v; }, addEventListener(t, f) { this.listeners[t] = f; }}; return n; };
+    const keys = ["all", "followed", "unfollowed", "ignored"];
+    const buttons = keys.map(k => mk("petProgressFilter", k));
+    const panes = keys.map(k => mk("petProgressPane", k));
+    const root = {querySelectorAll: selector => selector.includes("filter") ? buttons : panes};
+    bindPetProgressFilters(root);
+    buttons[3].listeners.click();
+    assert.deepEqual(buttons.map(b => b.attrs["aria-pressed"]), ["false", "false", "false", "true"]);
+    assert.deepEqual(panes.map(p => p.hidden), [true, true, true, false]);
+    // A repaint renders the remembered filter as the visible one.
+    const html = renderPetOverview({...deskOptions(i18n, {...deskFixture(), progress: []}), watches: []});
+    assert.match(html, /data-pet-progress-filter="ignored" aria-pressed="true"/);
+    assert.match(html, /id="pet-progress-pane-all"[^>]* hidden/);
+    resetPetProgressFilter();
+    assert.match(renderPetOverview({...deskOptions(i18n, {...deskFixture(), progress: []}), watches: []}), /data-pet-progress-filter="all" aria-pressed="true"/);
+  } finally {
+    resetPetProgressFilter();
     i18n.applyLocale("zh-CN");
   }
 });
