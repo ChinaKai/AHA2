@@ -924,14 +924,6 @@ export function petDeskReplyPreview(text: string): string {
   return text.replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim();
 }
 
-function petDeskReplyFirstSentence(text: string): string {
-  const firstLine = text.trim().split(/[\r\n]/, 1)[0];
-  const plain = petDeskReplyPreview(firstLine.replace(/^\s*(?:#{1,6}\s+|[-+*]\s+|>\s*)/, ""));
-  const end = plain.search(/。|\.(?=\s|$)/u);
-  const chars = Array.from(end < 0 ? plain : plain.slice(0, end + 1));
-  return chars.length > 60 ? chars.slice(0, 59).join("") + "…" : chars.join("");
-}
-
 // The expand control's copy lives in this chunk, like the records copy, so
 // the shared first-screen catalog does not grow for a desk-only button.
 export const PET_DESK_COPY = {

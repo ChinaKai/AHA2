@@ -920,9 +920,6 @@ async function checkOverviewSpace(browser) {
     const tasks = select(".pet-progress-list");
     const footer = select(".pet-progress-footer");
     const tableRight = rect(table).right - parseFloat(getComputedStyle(table).paddingRight) - table.clientLeft;
-    const ignored = select("#pet-overview-ignored");
-    const ignoredRow = ignored.querySelector(".pet-watch-row");
-    const watchPadding = ignoredRow ? parseFloat(getComputedStyle(ignoredRow).paddingRight) : 0;
     const cornerButton = select(footer.open ? ".pet-progress-collapse" : ".pet-progress-expand");
     const avatar = rect(select(".assistant-pet:not([hidden], .character-loading)"));
     const button = rect(cornerButton);
@@ -938,11 +935,8 @@ async function checkOverviewSpace(browser) {
       firstTask: !tasks.firstElementChild.matches(".pet-progress-task") || complete(rect(tasks.firstElementChild), rect(tasks)),
       alignButton: Math.abs(tableRight - button.right),
       alignCard: footer.open ? Math.abs(tableRight - rect(select("#pet-desk-insights")).right) : null,
-      alignWatch: footer.open ? null : Math.abs(rect(table).right - rect(ignored).right),
-      watchPadding,
       avatar: Boolean(avatar?.width),
       buttonClear: !avatar?.width || button.right <= avatar.left || button.bottom <= avatar.top || button.top >= avatar.bottom,
-      watchHidden: getComputedStyle(select(".pet-desk-follows")).display === "none",
       footerLabels: select("#pet-progress-toggle").innerText,
       cardTopDiff: Math.abs(rect(select("#pet-desk-pet")).top - rect(select("#pet-desk-insights")).top),
       cardHeightDiff: rect(select("#pet-desk-pet")).height - rect(select("#pet-desk-insights")).height,
@@ -977,7 +971,7 @@ async function checkOverviewSpace(browser) {
       await week.locator(".pet-week-grid").waitFor();
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const expanded = await metrics();
-      assert.ok(expanded.firstTask && expanded.watchHidden && expanded.scroll <= 1, label+" expanded "+JSON.stringify(expanded));
+      assert.ok(expanded.firstTask && expanded.scroll <= 1, label+" expanded "+JSON.stringify(expanded));
       assert.match(expanded.footerLabels.trim(), /^(Collapse|收起)$/);
       assert.ok(expanded.cardTopDiff <= 1 && expanded.cardAlign === "start" && (height < 900 || expanded.cardHeightDiff > 5), label+" shorter week card "+JSON.stringify(expanded));
       assert.equal(await page.locator("#pet-desk-pet .pet-ledger-entry").count(),15);
@@ -993,7 +987,7 @@ async function checkOverviewSpace(browser) {
   await open("footerFewTasks", "&phase7=overview9");
   await page.locator(".assistant-pet:not([hidden], .character-loading)").waitFor();
   const withAvatar = await metrics();
-  assert.ok(withAvatar.buttonClear && withAvatar.avatar && withAvatar.alignButton > 40 && withAvatar.watchPadding > 40);
+  assert.ok(withAvatar.buttonClear && withAvatar.avatar && withAvatar.alignButton > 40);
   // Change the real setting in the same document. Layout must follow the
   // avatar element's visibility as soon as the save response is applied.
   await page.evaluate(() => { window.__layoutOwnerDocument = true; });
@@ -1005,7 +999,7 @@ async function checkOverviewSpace(browser) {
   await page.locator(".assistant-pet").waitFor({state:"hidden"});
   assert.equal(await page.evaluate(() => window.__layoutOwnerDocument),true);
   const withoutAvatar = await metrics();
-  assert.ok(!withoutAvatar.avatar && withoutAvatar.alignButton <= 2 && withoutAvatar.alignWatch <= 2 && withoutAvatar.watchPadding < 20, JSON.stringify(withoutAvatar));
+  assert.ok(!withoutAvatar.avatar && withoutAvatar.alignButton <= 2, JSON.stringify(withoutAvatar));
   if (shots) {
     await mkdir(shots,{recursive:true});
     await page.screenshot({path:resolve(shots,"overview-2552x1227-collapsed.png"),animations:"disabled"});
@@ -1041,14 +1035,11 @@ async function checkWatchLists(browser) {
     const task = list.firstElementChild;
     const scale = Number(document.documentElement.style.getPropertyValue("--ui-scale")) || 1;
     const bounds = node => node.getBoundingClientRect();
-    const groups = [...document.querySelectorAll(".pet-desk-follows > section")].map(section => {
-      const body = section.querySelector(".pet-follow-body");
-      const r = bounds(section);
-      return {title:section.querySelector("h3").innerText, count:body.querySelectorAll("article").length,
-        x:r.x/scale, y:r.y/scale, width:r.width/scale, height:r.height/scale,
-        visible:r.height>0 && r.top>=0 && r.bottom<=innerHeight+1 && body.clientHeight>0,
-        scroll:body.scrollHeight-body.clientHeight};
+    const pills = [...document.querySelectorAll("[data-pet-progress-filter]")].map(button => {
+      const r = bounds(button);
+      return {text:button.innerText, pressed:button.getAttribute("aria-pressed"), visible:r.width>0 && r.height>0 && r.left>=0 && r.right<=innerWidth+1};
     });
+    const groups = pills;
     return {
       pageOverflow:[doc.scrollHeight-doc.clientHeight, doc.scrollWidth-doc.clientWidth,
         work.scrollHeight-work.clientHeight, work.scrollWidth-work.clientWidth],
@@ -1057,33 +1048,27 @@ async function checkWatchLists(browser) {
       mainHeight:bounds(list).height/scale,
     };
   });
-  const titles = shots ? ["关注","非关注","忽略"] : ["Following","Not following","Ignored"];
+  const titles = shots ? ["宠物跟进","仅展示","已忽略"] : ["Pet follows","Display only","Ignored"];
   const verify = async (width, height, mode, count) => {
     const label = `${width}×${height} ${mode}`;
     const m = await geom();
     assert.ok(m.pageOverflow.every(x => x <= 1), label + " document/workspace " + m.pageOverflow);
     assert.ok(m.complete, label + " first progress task must fit");
-    assert.deepEqual(m.groups.map(group => group.count), [count,count,count], label);
-    assert.deepEqual(m.groups.map(group => group.title),
+    assert.equal(m.groups.length, 4, label + " four filter pills");
+    assert.ok(m.groups.every(pill => pill.visible), label + " every pill is visible");
+    assert.equal(m.groups[0].pressed, "true", label + " All is the default");
+    assert.deepEqual(m.groups.slice(1).map(pill => pill.text),
       titles.map(title => shots ? title + "（" + count + "）" : title + " (" + count + ")"), label);
-    assert.ok(m.groups.every(group => group.visible && group.y === m.groups[0].y &&
-      Math.abs(group.width - m.groups[0].width) <= 1), label + " three equal-width, visible headings");
-    if (count === 30) assert.ok(m.groups.every(group => group.scroll > 0), label + " three independent scrollers");
+    assert.equal(await page.locator(".pet-desk-follows").count(), 0, label + " no bottom watch strip");
     if (mode === "busy") assert.equal(m.visibleTaskCount, 15);
     return m;
   };
   if (!shots) {
     for (const [width,height] of [[1920,1080],[1440,900],[1280,720],[1100,640]]) {
       await page.setViewportSize({width,height});
-      let smallHeight = 0;
       for (const [mode,count] of [["empty",0],["one",1],["many",30],["busy",30]]) {
         await open(mode);
         const m = await verify(width,height,mode,count);
-        if (mode === "one") {
-          smallHeight = m.groups[0].height;
-          assert.ok(m.groups.every(group => group.scroll <= 1), "one row per group fits without scrolling");
-        }
-        if (mode === "many") assert.ok(smallHeight < m.groups[0].height, `${width}×${height}: short lists shrink with their content (${smallHeight} vs ${m.groups[0].height})`);
       }
     }
     let normalized;
@@ -1092,7 +1077,7 @@ async function checkWatchLists(browser) {
       await open("busy");
       const m = await verify(width,height,"busy",30);
       assert.ok(Math.abs(m.scale-scale)<.001);
-      const sizes = [m.mainHeight, ...m.groups.flatMap(group => [group.x,group.y,group.width,group.height])];
+      const sizes = [m.mainHeight];
       normalized ??= sizes;
       assert.ok(sizes.every((size,i) => Math.abs(size-normalized[i])<=4), "scaled geometry " + sizes + " vs " + normalized);
     }
@@ -1101,9 +1086,9 @@ async function checkWatchLists(browser) {
     const narrow = await geom();
     assert.ok(narrow.pageOverflow[0]>0 || narrow.pageOverflow[2]>0);
     assert.ok(narrow.pageOverflow[1]<=1 && narrow.pageOverflow[3]<=1);
-    assert.ok(narrow.groups.every((group,i) => i===0 || group.y>narrow.groups[i-1].y));
+    assert.ok(narrow.groups.every(pill => pill.visible), "pills stay inside a phone viewport");
 
-    await page.setViewportSize({width:1920,height:1080});
+    await page.setViewportSize({width:1920,height:700});
     await open("sample");
     const row = (section,id) => page.locator(section).locator("article, .pet-progress-task").filter({has:page.locator(`[data-pet-task-lifecycle="${id}"]`)});
     const actions = (section,id) => row(section,id).locator("[data-pet-watch-task]");
@@ -1111,57 +1096,66 @@ async function checkWatchLists(browser) {
       await button.evaluate(el => el.focus({preventScroll:true}));
       await page.keyboard.press("Enter");
     };
-    assert.deepEqual(await actions("#pet-overview-ignored","t-fi0").allInnerTexts(), ["Follow","Stop ignoring"]);
-    const groups = ["#pet-overview-follows", "#pet-overview-unfollowed", "#pet-overview-ignored"];
-    const groupTitles = () => page.locator(".pet-desk-follows h3").allInnerTexts();
-    assert.deepEqual(await groupTitles(), ["Following (4)", "Not following (7)", "Ignored (3)"]);
-    for (const [section, id, controls] of [
-      [groups[0], "t-276", ["Unfollow","Ignore"]],
-      [groups[1], "t-813", ["Follow","Ignore"]],
-    ]) {
-      assert.deepEqual(await actions(section,id).allInnerTexts(), controls);
-      assert.equal(await row(".pet-progress-list",id).count(), 1);
-    }
-    assert.equal(await page.locator(".pet-progress-list [data-pet-watch-task]").count(), 0);
-    assert.match(await row(groups[2],"t-fi0").innerText(), /Ignored at/);
-    const list = page.locator(".pet-progress-list");
+    const pane = key => `#pet-progress-pane-${key}`;
+    const choose = async key => {
+      await page.locator(`[data-pet-progress-filter="${key}"]`).click();
+      await page.locator(pane(key)).waitFor({state:"visible"});
+    };
+    const groupTitles = () => page.locator("[data-pet-progress-filter]").allInnerTexts();
+    const pills = (follow, other, ignoredCount) => ["Pet follows (" + follow + ")", "Display only (" + other + ")", "Ignored (" + ignoredCount + ")"];
+    const watchPills = async () => (await groupTitles()).slice(1);
+    await choose("ignored");
+    assert.deepEqual(await actions(pane("ignored"),"t-fi0").allInnerTexts(), ["Follow","Stop ignoring"]);
+    assert.deepEqual(await watchPills(), pills(4, 7, 3));
+    await choose("followed");
+    assert.deepEqual(await actions(pane("followed"),"t-276").allInnerTexts(), ["Unfollow","Ignore"]);
+    await choose("unfollowed");
+    assert.deepEqual(await actions(pane("unfollowed"),"t-813").allInnerTexts(), ["Follow","Ignore"]);
+    await choose("ignored");
+    assert.match(await row(pane("ignored"),"t-fi0").innerText(), /Ignored at/);
+    await choose("all");
+    assert.equal(await row(pane("all"),"t-813").count(), 1);
+    assert.deepEqual(await actions(pane("all"),"t-813").allInnerTexts(), ["Follow","Ignore"]);
+    assert.equal(await row(pane("all"),"t-fi0").count(), 0, "ignored tasks are not under All");
+    const list = page.locator(pane("all"));
     const scrollTop = await list.evaluate(el => { el.scrollTop = 10; return el.scrollTop; });
     assert.ok(scrollTop > 0, "the progress list was scrolled before the watch action");
     // Start a GET with an old snapshot before the mutation. The action must
-    // move the task between groups immediately and survive that response.
+    // move the task between states immediately and survive that response.
     await page.evaluate(() => {
       window.__holdWatchReads = true;
       window.__emit("task_status_changed");
     });
     await page.waitForFunction(() => window.__watchReadWaiters.length > 0);
-    await click(actions(groups[1],"t-813").first());
-    await row(groups[0],"t-813").getByText("Unfollow", {exact: true}).waitFor();
-    assert.equal(await row(groups[1],"t-813").count(), 0);
-    assert.equal(await row(".pet-progress-list","t-813").count(), 1);
-    assert.deepEqual(await groupTitles(), ["Following (5)", "Not following (6)", "Ignored (3)"]);
-    assert.equal(await page.locator(':focus[data-pet-task-lifecycle="t-813"]').count(), 1);
+    await click(actions(pane("all"),"t-813").first());
+    await row(pane("all"),"t-813").getByText("Unfollow", {exact: true}).first().waitFor();
+    assert.deepEqual(await watchPills(), pills(5, 6, 3));
+    assert.equal(await row(pane("followed"),"t-813").count(), 1);
+    assert.equal(await row(pane("unfollowed"),"t-813").count(), 0);
+    assert.equal(await page.locator(`${pane("all")} :focus[data-pet-task-lifecycle="t-813"]`).count(), 1);
+    assert.equal(await page.locator('[data-pet-progress-filter="all"]').getAttribute("aria-pressed"), "true", "the filter survives the repaint");
     assert.equal(await list.evaluate(el => el.scrollTop), scrollTop);
     await page.evaluate(() => window.__watchReadWaiters.shift()());
     await page.waitForFunction(() => window.__watchReadWaiters.length > 0);
-    assert.deepEqual(await actions(groups[0],"t-813").allInnerTexts(), ["Unfollow","Ignore"]);
+    assert.deepEqual(await actions(pane("all"),"t-813").allInnerTexts(), ["Unfollow","Ignore"]);
     assert.equal(await list.evaluate(el => el.scrollTop), scrollTop);
     await page.evaluate(() => {
       window.__holdWatchReads = false;
       window.__watchReadWaiters.shift()();
     });
-    await actions(groups[0],"t-813").first().click();
-    await row(groups[1],"t-813").waitFor();
-    assert.equal(await row(".pet-progress-list","t-813").count(), 1);
-    assert.deepEqual(await groupTitles(), ["Following (4)", "Not following (7)", "Ignored (3)"]);
-    await actions(groups[1],"t-813").last().click();
-    await row(groups[2],"t-813").waitFor();
-    assert.deepEqual(await groupTitles(), ["Following (4)", "Not following (6)", "Ignored (4)"]);
-    assert.equal(await row(".pet-progress-list","t-813").count(), 0);
-    assert.deepEqual(await actions("#pet-overview-ignored","t-813").allInnerTexts(), ["Follow","Stop ignoring"]);
-    await actions("#pet-overview-ignored","t-813").last().click();
-    await row("#pet-overview-unfollowed","t-813").waitFor();
-    await actions("#pet-overview-ignored","t-fi0").first().click();
-    await row("#pet-overview-follows","t-fi0").waitFor();
+    await actions(pane("all"),"t-813").first().click();
+    await row(pane("unfollowed"),"t-813").waitFor({state:"attached"});
+    assert.deepEqual(await watchPills(), pills(4, 7, 3));
+    await actions(pane("all"),"t-813").last().click();
+    await row(pane("ignored"),"t-813").waitFor({state:"attached"});
+    assert.deepEqual(await watchPills(), pills(4, 6, 4));
+    assert.equal(await row(pane("all"),"t-813").count(), 0);
+    await choose("ignored");
+    assert.deepEqual(await actions(pane("ignored"),"t-813").allInnerTexts(), ["Follow","Stop ignoring"]);
+    await actions(pane("ignored"),"t-813").last().click();
+    await row(pane("unfollowed"),"t-813").waitFor({state:"attached"});
+    await actions(pane("ignored"),"t-fi0").first().click();
+    await row(pane("followed"),"t-fi0").waitFor({state:"attached"});
     assert.doesNotMatch(await page.locator(".pet-progress-desk").innerText(), /\b(?:Restore|Resume)\b/);
     assert.deepEqual(await untranslated(page), []);
 
@@ -1176,7 +1170,7 @@ async function checkWatchLists(browser) {
     assert.equal(await recentRow.locator("th[scope=row]").evaluate(el => getComputedStyle(el).textTransform), "none");
     await page.evaluate(() => { window.__holdWatchReads = true; });
     await click(recentRow.locator('[data-pet-watch-ignore="false"]'));
-    await recentRow.getByText("Not following",{exact:true}).waitFor();
+    await recentRow.getByText("Display only",{exact:true}).waitFor();
     assert.deepEqual(await recentRow.locator("[data-pet-watch-task]").allInnerTexts(), ["Follow","Ignore"]);
     assert.equal(await recentRow.locator(':focus[data-pet-task-lifecycle="t-fi1"]').count(), 1);
     assert.equal(await recent.locator(".pet-record-scroll").getAttribute("tabindex"), "0");
@@ -1187,10 +1181,11 @@ async function checkWatchLists(browser) {
     });
     // Reserve enough clearance for the default pet at the bottom right.
     await open("many");
-    const ignored = page.locator("#pet-overview-ignored .pet-follow-body");
+    await page.locator('[data-pet-progress-filter="ignored"]').click();
+    const ignored = page.locator("#pet-progress-pane-ignored");
     await ignored.focus();
     await page.keyboard.press("End");
-    await page.waitForFunction(() => document.querySelector("#pet-overview-ignored .pet-follow-body").scrollTop > 100);
+    await page.waitForFunction(() => document.querySelector("#pet-progress-pane-ignored").scrollTop > 100);
     const lastButton = ignored.locator("[data-pet-watch-ignore]").last();
     await lastButton.click({trial:true});
   } else {
@@ -1622,7 +1617,6 @@ async function checkChannelMentions(browser) {
 async function checkOverviewEleven(browser) {
   const page = await browser.newPage({viewport:{width:1440,height:900},timezoneId:"UTC"});
   const footer = page.locator("#pet-progress-footer");
-  const conclusion = footer.locator(".pet-progress-summary-text").first();
   const tokenNote = footer.locator(".pet-week-wake-tokens");
   const go = (language, extra = "") => openOverview(page, `?desk=overview11&language=${language}${extra}`);
   for (const language of ["zh-CN","en-US"]) {
@@ -1664,8 +1658,8 @@ async function checkOverviewEleven(browser) {
       [document.scrollingElement,document.querySelector(".workspace"),document.querySelector(".pet-workbench-body")]
         .every(el=>el.scrollHeight<=el.clientHeight+1)));
 
-    assert.equal(await conclusion.innerText(),"巡检完成。");
-    assert.equal(await conclusion.locator("[data-i18n-ignore]").count(),1);
+    assert.equal(await footer.locator(".pet-progress-summary").count(),1,"the footer keeps only the last-7-days line");
+    assert.doesNotMatch(await footer.locator("summary").innerText(),/巡检完成/);
     await footer.locator("summary").press("Enter");
     const full = footer.locator(".pet-sweep-markdown[data-i18n-ignore]");
     assert.equal(await full.locator("strong").count(),2);
@@ -1680,15 +1674,10 @@ async function checkOverviewEleven(browser) {
     assert.equal(await tokenNote.locator("xpath=..").locator("strong").innerText(),"40");
 
     await go(language,"&reply11=noop&token11=cumulative");
-    assert.match(await conclusion.innerText(),zh ? /上次巡检（.+）：没有执行动作/ : /Last check \(.+\): no action taken/);
     await footer.locator("summary").press("Enter");
     await tokenNote.waitFor();
     assert.equal(await tokenNote.innerText(),zh ? "用了约 12.35 万 token（全部历史）" : "About 123.46k tokens (all history)");
   }
-  await go("en-US","&reply11=newline");
-  assert.equal(await conclusion.innerText(),"First line");
-  await go("zh-CN","&reply11=limit");
-  assert.equal(await conclusion.innerText(),"🐾".repeat(59)+"…");
   await page.close();
   console.log("pet overview step eleven browser checks passed");
 }
@@ -1785,13 +1774,14 @@ async function checkMobileEleven(browser) {
     assert.deepEqual(await task.locator(".pet-progress-self-pending").allTextContents(),Array(3).fill("任务自己（待做）"));
     assert.equal(await overview.locator(".pet-progress-task").nth(1).getByText("任务自己（在做）",{exact:true}).count(),1);
     assert.equal(await task.locator(".pet-progress-clamp").first().evaluate(node=>getComputedStyle(node).webkitLineClamp),"2");
-    assert.equal(await task.locator("[data-pet-watch-task]").count(), 0);
+    assert.ok(await task.locator("[data-pet-watch-task]").count() > 0, "the card carries its follow and ignore actions");
     const completedApproval = overview.locator('.pet-progress-approvals [data-pet-approval-open="records9-pending-0"]');
     assert.match(await completedApproval.innerText(), /task-830/);
     await approvalClick(completedApproval);
-    for (const id of ["#pet-overview-follows","#pet-overview-unfollowed","#pet-overview-ignored"]) {
-      const list = overview.locator(id);
-      await list.waitFor();
+    for (const key of ["followed","unfollowed","ignored"]) {
+      await overview.locator(`[data-pet-progress-filter="${key}"]`).click();
+      const list = overview.locator(`#pet-progress-pane-${key}`);
+      await list.waitFor({state:"visible"});
       await list.locator("[data-pet-watch-task]:enabled").first().click({trial:true});
     }
     await overview.locator("#pet-progress-toggle").click();
@@ -3216,7 +3206,7 @@ try {
   assert.deepEqual(visited,["records","pet-desk-pet-title","https://example.com","pet-desk-insights-title"]);
   assert.match(await petSide.locator(".pet-sweep-markdown").innerText(),/完整巡检尾句/);
   await footerToggle.click();
-  assert.equal(await footer.locator(".pet-progress-summary:visible").count(),2);
+  assert.equal(await footer.locator(".pet-progress-summary:visible").count(),1);
   assert.match(await footer.locator("[data-pet-progress-week]").textContent(),/283/);
 
   await openFooter("footerLong");
