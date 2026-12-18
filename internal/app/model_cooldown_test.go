@@ -937,3 +937,21 @@ func TestPetSyncKeepsFallbackEffortOnSameModelOtherAccount(t *testing.T) {
 		t.Fatalf("fallback on another account was treated as primary: account=%q effort=%q", current.ClaudeAccountID, current.ReasoningEffort)
 	}
 }
+
+func TestFormatCooldownUntilShowsFullLocalDate(t *testing.T) {
+	now := time.Date(2026, 12, 18, 15, 54, 0, 0, time.Local)
+	for _, until := range []time.Time{
+		now.Add(30 * time.Minute),
+		time.Date(2026, 12, 22, 6, 3, 0, 0, time.Local),
+		time.Date(2027, 1, 3, 2, 9, 0, 0, time.Local),
+		now.Add(-time.Minute),
+	} {
+		got := formatCooldownUntil(until.UTC(), now)
+		if want := until.Format("2006-01-02 15:04") + "（约 "; !strings.HasPrefix(got, want) {
+			t.Errorf("formatCooldownUntil(%v) = %q, want prefix %q", until, got, want)
+		}
+	}
+	if got := formatCooldownUntil(now.Add(-time.Minute), now); !strings.HasSuffix(got, "（约 1 分钟后）") {
+		t.Errorf("expired cooldown = %q, want clamped to 1 minute", got)
+	}
+}

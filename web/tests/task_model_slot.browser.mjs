@@ -120,7 +120,7 @@ try {
   const {page, errors} = await openTask(browser, state);
   const region = page.locator(".task-head #task-model-slot");
   await region.locator(".model-slot-tag.off-primary", {hasText: "备用 1"}).waitFor();
-  assert.match(await region.locator(".model-slot-hint").innerText(), /^主模型冷却至 \d\d:\d\d$/);
+  assert.match(await region.locator(".model-slot-hint").innerText(), /^主模型冷却至 \d{4}-\d\d-\d\d \d\d:\d\d$/);
   assert.equal(await region.locator("[data-model-return-primary]").count(), 0, "no return while the primary cools down");
 
   // An unchanged region is never rewritten by the periodic/live sync.

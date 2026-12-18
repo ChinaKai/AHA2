@@ -20,7 +20,7 @@ test("the main Agent of a pet or channel Task shows its chain slot", () => {
   assert.match(modelSlotTagHtml(agent({slot: 2, can_return_to_primary: false})), /off-primary[^>]*>备用 2</);
   assert.match(modelSlotTagHtml(agent({slot: -1, can_return_to_primary: false})), />手选模型</);
   const cooling = modelSlotTagHtml(agent({slot: 1, primary_name: "GPT <A>", primary_cooling_until: coolingUntil, can_return_to_primary: false}), now);
-  assert.match(cooling, /title="主模型：GPT &lt;A&gt;，主模型冷却至 \d\d:\d\d"/);
+  assert.match(cooling, /title="主模型：GPT &lt;A&gt;，主模型冷却至 \d{4}-\d\d-\d\d \d\d:\d\d"/);
 });
 
 test("the task header region shows the slot, the cooldown end and the return button", () => {
@@ -31,10 +31,37 @@ test("the task header region shows the slot, the cooldown end and the return but
   assert.doesNotMatch(onPrimary, /data-model-return-primary|model-slot-hint/);
   const cooling = renderTaskModelSlot(detail({slot: 1, primary_name: "P", primary_cooling_until: coolingUntil, can_return_to_primary: false}), now);
   assert.match(cooling, /off-primary[^>]*>备用 1</);
-  assert.match(cooling, new RegExp(`<small class="model-slot-hint" data-cooling-until="${Date.parse(coolingUntil)}">主模型冷却至 \\d\\d:\\d\\d</small>`));
+  assert.match(cooling, new RegExp(`<small class="model-slot-hint" data-cooling-until="${Date.parse(coolingUntil)}">主模型冷却至 \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d</small>`));
   assert.doesNotMatch(cooling, /data-model-return-primary/);
   assert.match(renderTaskModelSlot(detail({slot: 2, primary_name: "P", can_return_to_primary: true}), now), returnButton);
   assert.match(renderTaskModelSlot(detail({slot: -1, primary_name: "P", can_return_to_primary: true}), now), returnButton);
+});
+
+const pad = n => String(n).padStart(2, "0");
+const localLabel = iso => {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+test("the cooldown end always shows the local YYYY-MM-DD HH:MM in the title and the hint", () => {
+  const base = Date.parse("2026-12-18T07:00:00Z");
+  // same day, next day, multi-day, across the new year
+  for (const iso of ["2026-12-18T07:30:00Z", "2026-12-19T07:00:00Z", "2026-12-22T06:03:00Z", "2027-01-03T02:09:00Z"]) {
+    const slot = {slot: 1, primary_name: "P", primary_cooling_until: iso, can_return_to_primary: false};
+    const want = `主模型冷却至 ${localLabel(iso)}`;
+    assert.match(want, /冷却至 \d{4}-\d\d-\d\d \d\d:\d\d$/);
+    assert.ok(modelSlotTagHtml(agent(slot), base).includes(`，${want}"`), iso);
+    assert.ok(renderTaskModelSlot(detail(slot), base).includes(`${want}</small>`), iso);
+  }
+});
+
+test("an invalid or already passed cooldown end shows no cooldown text", () => {
+  for (const raw of ["not-a-date", "2026-12-18T06:59:00Z", "2026-12-18T07:00:00Z"]) {
+    const slot = {slot: 1, primary_name: "P", primary_cooling_until: raw, can_return_to_primary: false};
+    const at = Date.parse("2026-12-18T07:00:00Z");
+    assert.doesNotMatch(modelSlotTagHtml(agent(slot), at), /冷却至/, raw);
+    assert.doesNotMatch(renderTaskModelSlot(detail(slot), at), /冷却至/, raw);
+  }
 });
 
 test("a cooldown that ends on the local clock shows the return button without a server refresh", () => {

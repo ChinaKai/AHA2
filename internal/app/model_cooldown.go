@@ -335,7 +335,7 @@ func formatCooldownUntil(until, now time.Time) string {
 	if minutes < 1 {
 		minutes = 1
 	}
-	return fmt.Sprintf("%s（约 %d 分钟后）", until.Local().Format("01-02 15:04"), minutes)
+	return fmt.Sprintf("%s（约 %d 分钟后）", until.Local().Format("2006-01-02 15:04"), minutes)
 }
 
 func (s *Service) fallbackLabel(ctx context.Context, item domain.FallbackModel) string {

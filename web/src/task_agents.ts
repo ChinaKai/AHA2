@@ -17,8 +17,10 @@ export function renderTaskReviewDecision(task: TaskDetail["task"], translate: (t
   return `<span class="task-review-decision" title="${escapeHTML(audit)}"><span class="status ${skipped ? "warn" : "info"}">${escapeHTML(label)}</span>${detail ? ` <span class="task-review-detail" data-i18n-ignore>${escapeHTML(detail)}</span>` : ""}</span>`;
 }
 
+// Local full date and minute (YYYY-MM-DD HH:MM): a multi-day cooldown must not
+// read as "later today".
 function clockLabel(value: Date): string {
-  return `${String(value.getHours()).padStart(2, "0")}:${String(value.getMinutes()).padStart(2, "0")}`;
+  return formatDateTime(value, "minute");
 }
 
 // The primary's cooldown end as the server reported it, or null once it has
