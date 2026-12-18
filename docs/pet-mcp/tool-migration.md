@@ -63,13 +63,22 @@ request, or asks the pet to `hand_back` or `reclaim`.
 has no Turn and no workspace binding: the Task moves through the normal
 `draft` → `cancelled` transition (the same statement re-checks Turns and the
 binding), keeps its row and can be reopened. It needs `create_tasks`, like
-`start`. The pet's and the Owner's follow of that Task is removed, the pet
-work history records `task_cancelled`, and the Web list shows it as
-cancelled. Anything else is refused with `task_not_cancellable_draft` and the
-reason: a non-draft status, an existing Turn, a workspace binding, the pet
-Task, a channel host Task or a system-managed project. Read-only and remote
-mirrors are refused by the shared Task checks. Deleting a Task still uses
-`request_delete` and owner approval.
+`start`. The pet's and the Owner's follow of that Task is removed, but an
+Owner ignore is kept, as on every other path that ends a follow: reopening
+the Task does not let the pet `watch` it again. The pet work history records
+`task_cancelled`, and the Web list shows it as cancelled. Anything else is
+refused with `task_not_cancellable_draft` and the reason: a non-draft
+status, an existing Turn, a workspace binding, the pet Task, a channel host
+Task or a system-managed project. Remote mirrors are read-only copies the
+lifecycle never resolves, so their IDs return `task_not_found`; a local Task
+marked read-only is refused with `task_read_only`. Deleting a Task still
+uses `request_delete` and owner approval.
+
+`reopen` on a cancelled draft returns it to `waiting_user`, not `draft`:
+nothing runs and the original request is not sent again. `start` is then
+refused (only drafts start) and so is a second `cancel_draft`. To run the
+Task, send it a message (`aha_send_task_message`, needs `message_tasks`); that
+queues its first Turn.
 
 `aha_knowledge_read` action `list` accepts `query` (case-insensitive match
 on title, slug or vault path) and `offset` next to `scope`, `project_id` and
@@ -93,11 +102,17 @@ current follow, newest first, including finished Tasks a follow still points
 at, with `id`, `code`, `title`, `project`, `status`, `created_by_pet`,
 `watch_source`, `followup` and `watched_at`. Without `view_tasks`, rows for
 Tasks the pet did not create keep only identity and source. Ignored Tasks
-stay in `ignored_tasks`. When the default 16 KB briefing still overflows
-after the other trims, `watched_tasks` rows of still-open Tasks shrink to
-`id`, `created_by_pet` and `watch_source`, and as a last resort are left out
-with `watched_open_tasks_omitted: true`; those Tasks remain in `open_tasks`
-with their `watch_source`, and `history_limit` above 8 returns the full list. The pet's own `watch` is stored with reason
+stay in `ignored_tasks`. When the default 16 KB briefing overflows, the
+first thing trimmed is the `watched_tasks` rows of still-open Tasks, before
+any history or notification: they repeat `open_tasks`, so they shrink to
+`id`, `created_by_pet` and `watch_source` (`watched_tasks_truncated: true`)
+and, if that is not enough, are left out with
+`watched_open_tasks_omitted: true`; those Tasks remain in `open_tasks` with
+their `watch_source`. After history and notification trims, finished
+follows shrink to `id`, `code`, `status`, `created_by_pet`, `watch_source`
+and `followup`, also under `watched_tasks_truncated`, and are never dropped.
+`open_task_details_truncated` only reports trimmed `open_tasks` rows.
+`history_limit` above 8 returns the full list. The pet's own `watch` is stored with reason
 `pet_watch`, and a later pet action never replaces an Owner follow's
 `manual` reason. Follows the pet made with `watch` before this change were
 stored as `manual` and still read as `owner`.

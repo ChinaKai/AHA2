@@ -242,6 +242,12 @@ type PetWorkState struct {
 	// OpenTaskDetailsTruncated reports that the default budget shortened
 	// details of followed Tasks. Every row and its ID, code and status remain.
 	OpenTaskDetailsTruncated bool `json:"open_task_details_truncated,omitempty"`
+	// WatchedTasksTruncated reports that the default budget shortened
+	// watched_tasks rows: a row for a Task still in open_tasks keeps id,
+	// created_by_pet and watch_source; a finished follow keeps id, code,
+	// status, created_by_pet, watch_source and followup. It is independent of
+	// OpenTaskDetailsTruncated.
+	WatchedTasksTruncated bool `json:"watched_tasks_truncated,omitempty"`
 	// WatchedOpenTasksOmitted reports that the default budget dropped
 	// watched_tasks rows already in open_tasks; their watch_source is there.
 	WatchedOpenTasksOmitted   bool `json:"watched_open_tasks_omitted,omitempty"`
@@ -536,9 +542,17 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 // fitDefaultBudget trims history and optional details. When mandatory fields
 // alone exceed the target, the full open-task list, stalled-task rows and notification references
 // still take priority.
+//
+// Order: watched_tasks rows that repeat an open_tasks row go first, because
+// they carry nothing open_tasks does not; then older history, notification
+// prose, finished follows, followed-Task prose and stalled-Task prose.
 func (state *PetWorkState) fitDefaultBudget(limit int) {
 	data, err := json.Marshal(state)
 	if err != nil || len(data) <= limit {
+		return
+	}
+	state.fitWatchedOpenDuplicates(limit)
+	if data, err = json.Marshal(state); err != nil || len(data) <= limit {
 		return
 	}
 	fullApprovals, fullWork := len(state.Approvals), len(state.Work)
@@ -589,9 +603,76 @@ func (state *PetWorkState) fitDefaultBudget(limit int) {
 		state.HistoryTruncated = false
 	}
 	if len(data) > limit {
+		state.fitFinishedWatchedTasks(limit)
 		state.fitFollowedTaskDetails(limit)
 		state.fitStuckTaskDetails(limit)
 	}
+}
+
+func (state *PetWorkState) openTaskIDs() map[string]bool {
+	open := make(map[string]bool, len(state.OpenTasks))
+	for _, task := range state.OpenTasks {
+		open[task.ID] = true
+	}
+	return open
+}
+
+// fitWatchedOpenDuplicates shrinks, and if that is not enough drops, the
+// watched_tasks rows of Tasks that open_tasks already lists with the same
+// watch_source. It runs before any history is dropped: those rows repeat
+// open_tasks, so a long follow list cannot push history out of the briefing.
+func (state *PetWorkState) fitWatchedOpenDuplicates(limit int) {
+	open := state.openTaskIDs()
+	truncated := state.WatchedTasksTruncated
+	// Set the marker before measuring so its bytes count against the budget;
+	// clearing it afterwards only shrinks the payload.
+	state.WatchedTasksTruncated = true
+	changed := false
+	for i := range state.WatchedTasks {
+		task := &state.WatchedTasks[i]
+		if !open[task.ID] {
+			continue
+		}
+		reference := PetWatchedTask{ID: task.ID, CreatedByPet: task.CreatedByPet, WatchSource: task.WatchSource}
+		changed = changed || *task != reference
+		*task = reference
+	}
+	state.WatchedTasksTruncated = truncated || changed
+	if data, err := json.Marshal(state); err != nil || len(data) <= limit {
+		return
+	}
+	kept := state.WatchedTasks[:0]
+	for _, task := range state.WatchedTasks {
+		if !open[task.ID] {
+			kept = append(kept, task)
+		}
+	}
+	state.WatchedOpenTasksOmitted = len(kept) != len(state.WatchedTasks)
+	state.WatchedTasks = kept
+	// The shortened rows were the dropped ones; what is left is untouched.
+	state.WatchedTasksTruncated = truncated
+}
+
+// fitFinishedWatchedTasks reduces the remaining watched_tasks rows (finished
+// follows, which open_tasks does not list) to identity, status, source and
+// followup. Rows are never dropped: nothing else lists those follows.
+func (state *PetWorkState) fitFinishedWatchedTasks(limit int) {
+	if data, err := json.Marshal(state); err != nil || len(data) <= limit || len(state.WatchedTasks) == 0 {
+		return
+	}
+	truncated := state.WatchedTasksTruncated
+	state.WatchedTasksTruncated = true
+	changed := false
+	for i := range state.WatchedTasks {
+		task := &state.WatchedTasks[i]
+		reference := PetWatchedTask{
+			ID: task.ID, Code: task.Code, Status: task.Status, CreatedByPet: task.CreatedByPet,
+			WatchSource: task.WatchSource, Followup: task.Followup,
+		}
+		changed = changed || *task != reference
+		*task = reference
+	}
+	state.WatchedTasksTruncated = truncated || changed
 }
 
 // Keep each task and every open line addressable when prose alone would
@@ -665,42 +746,6 @@ func (state *PetWorkState) fitFollowedTaskDetails(limit int) {
 		state.OpenTaskDetailsTruncated = state.OpenTaskDetailsTruncated || *task != reference
 		*task = reference
 	}
-	// A followed Task that is still open is already in open_tasks with the
-	// same source, so its watched_tasks row falls back to identity and source.
-	// Finished follows keep their status: open_tasks does not list them.
-	if data, err := json.Marshal(state); err != nil || len(data) <= limit {
-		return
-	}
-	open := make(map[string]bool, len(state.OpenTasks))
-	for _, task := range state.OpenTasks {
-		open[task.ID] = true
-	}
-	for i := range state.WatchedTasks {
-		task := &state.WatchedTasks[i]
-		reference := PetWatchedTask{
-			ID: task.ID, Code: task.Code, Status: task.Status, CreatedByPet: task.CreatedByPet,
-			WatchSource: task.WatchSource, Followup: task.Followup,
-		}
-		if open[task.ID] {
-			reference = PetWatchedTask{ID: task.ID, CreatedByPet: task.CreatedByPet, WatchSource: task.WatchSource}
-		}
-		state.OpenTaskDetailsTruncated = state.OpenTaskDetailsTruncated || *task != reference
-		*task = reference
-	}
-	// Last resort for very long follow lists: open follows are only listed
-	// once, in open_tasks, whose rows keep watch_source. Finished follows
-	// stay because nothing else lists them.
-	if data, err := json.Marshal(state); err != nil || len(data) <= limit {
-		return
-	}
-	kept := state.WatchedTasks[:0]
-	for _, task := range state.WatchedTasks {
-		if !open[task.ID] {
-			kept = append(kept, task)
-		}
-	}
-	state.WatchedOpenTasksOmitted = len(kept) != len(state.WatchedTasks)
-	state.WatchedTasks = kept
 }
 
 // trimNotificationDetails halves every detail that is still longer than the

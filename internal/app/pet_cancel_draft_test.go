@@ -42,7 +42,7 @@ func setPetCancelDraftPermissions(t *testing.T, f *petTaskFixture, createTasks b
 		Enabled: true, ChatModelID: f.model.ID, Actions: []string{"walk"},
 		IdleMinutes: 5, QuietStart: 22, QuietEnd: 8, HourlyLimit: 2,
 		AllowViewTasks: boolPointer(true), AllowCreateTasks: boolPointer(createTasks),
-		AllowCreateWorkspaces: boolPointer(true),
+		AllowCreateWorkspaces: boolPointer(true), AllowMessageTasks: boolPointer(true),
 	}); err != nil {
 		t.Fatal(err)
 	}

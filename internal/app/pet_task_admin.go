@@ -321,9 +321,15 @@ func (s *Service) PetCancelDraftTask(ctx context.Context, taskID, reason string)
 		return task, err
 	}
 	// The pet closed it itself, so the status listener sends no wake and the
-	// follow would otherwise linger on a closed Task.
-	if err := s.store.DeletePetTaskWatch(ctx, task.ID); err != nil {
-		log.Printf("remove pet watch for cancelled draft %s: %v", task.ID, err)
+	// follow would otherwise linger on a closed Task. Only the follow goes:
+	// an Owner ignore stays, exactly like the final-notification cleanup
+	// (RemoveFinalWatch) and the unwatch paths, so a later reopen cannot be
+	// used to follow a Task the Owner told the pet to leave alone.
+	s.petTaskMu.Lock()
+	_, err = s.store.RemovePetTaskFollow(ctx, task.ID)
+	s.petTaskMu.Unlock()
+	if err != nil {
+		log.Printf("remove pet follow for cancelled draft %s: %v", task.ID, err)
 	}
 	status := "draft_cancelled"
 	if reason != "" {
