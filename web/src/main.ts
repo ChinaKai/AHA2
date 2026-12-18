@@ -6603,7 +6603,7 @@ function syncCompletedTaskFrozen(detail: TaskDetail): void {
   const frozenSlot = document.querySelector<HTMLElement>("#task-frozen-slot");
   if (frozenSlot) frozenSlot.innerHTML = completedTaskBannerHtml(detail);
   const turnSlot = document.querySelector<HTMLElement>("#agent-turn-slot");
-  const nextTurn = renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics);
+  const nextTurn = renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics, state.selectedTaskAgent);
   if (turnSlot && turnSlot.innerHTML !== nextTurn) turnSlot.innerHTML = nextTurn;
 }
 
@@ -6835,7 +6835,7 @@ function taskDetailView(detail: TaskDetail): string {
     <div id="task-failure-slot">${taskFailureBannerHtml(detail)}</div>
     ${draft ? `<div class="task-failure-banner task-draft-banner"><strong>任务尚未启动</strong><span>可以先配置 Agent、Skill 和硬件调试，准备好后再启动。</span><button type="button" id="start-task" class="primary">${icon("play")}启动任务</button></div>` : ""}
     <div class="conversation-stream">${renderConversationFilter(state.taskCategories, state.taskConversation.length)}<div class="messages" id="conversation-list">${loadingDetail ? `<div class="task-detail-loading" role="status">${icon("spinner", true)}<strong>正在打开任务</strong><small>加载最近 ${initialConversationPageSize} 条消息…</small></div>` : conversationListHtml()}</div><button type="button" id="conversation-new-messages" class="conversation-new-messages" hidden>${t("conversation.newMessagesFallback")}</button><button class="command-palette-fab task-search-fab" data-command-palette-open aria-label="${t("palette.search")}">${icon("search")}</button></div>
-    <div id="agent-turn-slot">${renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics)}</div>
+    <div id="agent-turn-slot">${renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics, state.selectedTaskAgent)}</div>
     <div id="task-frozen-slot">${completedTaskBannerHtml(detail)}</div>
     ${messageComposerOpenTag(detail, {runtimeError})}${messageComposerHtml(detail, {activeTurn: Boolean(activeTurn), runtimeError})}</${messageComposerElement(detail)}>
   </section>`;
@@ -7155,7 +7155,7 @@ function updateTaskLiveRegions(): void {
     scrollConversationToBottom = false;
   }
   const turnSlot = document.querySelector<HTMLElement>("#agent-turn-slot");
-  if (turnSlot) replaceRegionHTML(turnSlot, renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics));
+  if (turnSlot) replaceRegionHTML(turnSlot, renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics, state.selectedTaskAgent));
   const failureSlot = document.querySelector<HTMLElement>("#task-failure-slot");
   const nextFailure = taskFailureBannerHtml(detail);
   if (failureSlot && failureSlot.innerHTML !== nextFailure) failureSlot.innerHTML = nextFailure;

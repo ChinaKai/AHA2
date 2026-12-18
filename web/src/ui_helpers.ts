@@ -670,6 +670,16 @@ function isRegionControl(element: HTMLElement): element is HTMLInputElement | HT
   return ["INPUT", "SELECT", "TEXTAREA"].includes(element.tagName);
 }
 
+// A closed dialog is not a draft in progress: its fields get re-filled from the
+// current data when it opens, so carrying them across renders would only paste
+// the previous scope's values (e.g. another Agent's model) into it.
+function insideClosedDialog(element: HTMLElement): boolean {
+  for (let node = element.parentElement; node; node = node.parentElement) {
+    if (node.tagName === "DIALOG" && !(node as HTMLDialogElement).open) return true;
+  }
+  return false;
+}
+
 function shouldCaptureControl(element: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement): boolean {
   if (element.tagName !== "INPUT") return true;
   return !["button", "submit", "reset", "file", "hidden", "password"].includes((element as HTMLInputElement).type);
@@ -690,7 +700,13 @@ function controlIsPristine(element: HTMLInputElement | HTMLSelectElement | HTMLT
       const defaults = [...select.options].filter(option => option.defaultSelected).map(option => option.value);
       return selected.length === defaults.length && selected.every((value, index) => value === defaults[index]);
     }
-    return select.value === select.defaultValue;
+    // HTMLSelectElement has no defaultValue, so compare against the option the
+    // markup selected: the first defaultSelected one, else the first enabled
+    // option (what a browser shows for a select with no selected attribute).
+    const options = [...select.options];
+    const rendered = options.find(option => option.defaultSelected)
+      ?? options.find(option => !option.disabled) ?? options[0];
+    return select.value === (rendered?.value ?? "");
   }
   if (element.tagName === "INPUT") {
     const input = element as HTMLInputElement;
@@ -720,7 +736,7 @@ export function captureInteractiveRegion(root: HTMLElement | null): InteractiveR
     details: elements.filter(element => element.tagName === "DETAILS").map(element => ({
       key: regionElementKey(root, element), open: (element as HTMLDetailsElement).open,
     })),
-    controls: elements.filter(isRegionControl).filter(shouldCaptureControl).map(element => {
+    controls: elements.filter(isRegionControl).filter(shouldCaptureControl).filter(element => !insideClosedDialog(element)).map(element => {
       const input = element as HTMLInputElement;
       const select = element as HTMLSelectElement;
       return {

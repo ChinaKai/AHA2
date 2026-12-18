@@ -274,6 +274,7 @@ export function renderAgentTurnCard(
   detail: TaskDetail,
   realtimeState: TaskRealtimeState,
   contextMetrics?: TaskContextDetail["context"]["metrics"],
+  selectedAgentID = "",
 ): string {
   const round = detail.latest_round;
   const turns = latestAgentTurns(detail.turns || []);
@@ -291,6 +292,8 @@ export function renderAgentTurnCard(
     round.started_at_ms || round.started_at || round.created_at_ms || round.created_at,
     round.finished_at_ms || round.finished_at,
   ));
+  const multi = turns.length > 1;
+  const selectedTurn = multi ? turns.find(turn => turn.agent_id === selectedAgentID) : undefined;
   const rows = turns.map(turn => {
     const percent = contextPercent(turn);
     const stalled = isActiveTurn(turn.status) && timestampMs(turn.stalled_at_ms || turn.stalled_at) > 0;
@@ -299,7 +302,8 @@ export function renderAgentTurnCard(
       turn.started_at_ms || turn.started_at || turn.queued_at_ms || turn.queued_at,
       turn.finished_at_ms || turn.finished_at,
     ));
-    return `<div class="agent-turn-row">
+    const picked = multi && turn.agent_id === selectedAgentID;
+    return `<div class="agent-turn-row${picked ? " selected" : ""}"${picked ? ' aria-current="true"' : ""}>
       <strong>${escapeHTML(turn.agent_id)}</strong>
       <span class="agent-state ${statusClass(state)}">${escapeHTML(state)}</span>
       <time${liveElapsedAttributes(elapsed, isActiveTurn(turn.status))}>${formatDuration(elapsed)}</time>
@@ -308,12 +312,18 @@ export function renderAgentTurnCard(
       ${turn.attempt > 1 ? `<small>Attempt ${turn.attempt}</small>` : "<small></small>"}
     </div>`;
   }).join("");
-  const focus = active.find(turn => turn.agent_id === "main") || active[0] || turns[0];
+  const focus = selectedTurn || active.find(turn => turn.agent_id === "main") || active[0] || turns[0];
   const usage = focus.usage || {};
   const inputTokens = Number(contextMetrics?.input_tokens ?? roundInputTokens(usage));
   const outputTokens = Number(contextMetrics?.output_tokens ?? usageNumber(usage, "output_tokens"));
   const activity = detail.activity || null;
-  const liveActivity = active.length && activity && activity.phase !== "done" && activity.phase !== "failed" ? activity : null;
+  // In a multi-Agent round the summary describes one Agent: the selected one, or
+  // the focus Agent when the selection has no Turn this round. Activity is
+  // server-wide for the Task, so it only counts when it belongs to that Agent;
+  // otherwise another Agent's tool name would read as this Agent's.
+  const subjectActive = multi ? isActiveTurn(focus.status) : active.length > 0;
+  const subjectOwnsActivity = !multi || !activity?.agent_id || activity.agent_id === focus.agent_id;
+  const liveActivity = subjectActive && subjectOwnsActivity && activity && activity.phase !== "done" && activity.phase !== "failed" ? activity : null;
   const activityElapsed = Number(liveActivity?.elapsed_ms);
   const focusElapsed = Number(focus.elapsed_ms || durationMs(
     focus.started_at_ms || focus.started_at || focus.queued_at_ms || focus.queued_at,
@@ -322,8 +332,14 @@ export function renderAgentTurnCard(
   const stepElapsed = Number.isFinite(activityElapsed) && activityElapsed >= 0 ? activityElapsed : focusElapsed;
   // Both clocks tick every second through updateLiveDurations. The live region
   // only wraps the event word, so the clocks are never announced repeatedly.
-  const summaryLine = active.length
-    ? `<span class="round-summary-phase"><span class="round-activity" data-round-event="${escapeHTML(liveActivity?.phase || "thinking")}" role="status" aria-live="polite"><span class="round-activity-text">${escapeHTML(liveEventLabel(liveActivity))}</span></span><span class="round-summary-sep">·</span><time class="round-step-time" data-round-time="step"${liveElapsedAttributes(stepElapsed, true)}>${formatDuration(stepElapsed)}</time><span class="round-summary-sep">·</span><time class="round-total-time" data-round-time="total"${liveElapsedAttributes(roundElapsed, true)}>${formatDuration(roundElapsed)}</time></span>`
+  const subjectName = multi && (selectedTurn || active.length)
+    ? `<strong class="round-summary-agent">${escapeHTML(focus.agent_id)}</strong><span class="round-summary-sep">·</span>` : "";
+  const summaryLine = multi && !selectedTurn && !active.length && selectedAgentID
+    ? `<span class="round-summary-phase"><strong class="round-summary-agent">${escapeHTML(selectedAgentID)}</strong><span class="round-summary-sep">·</span>${t("round.summary.noTurn")}<span class="round-summary-sep">·</span><time class="round-total-time" data-round-time="total">${formatDuration(roundElapsed)}</time></span>`
+    : multi && !subjectActive
+    ? `<span class="round-summary-phase">${subjectName}${escapeHTML(terminalRoundLabel(focus.status === "succeeded" ? "completed" : focus.status, null))}<span class="round-summary-sep">·</span><time class="round-total-time" data-round-time="total">${formatDuration(focusElapsed)}</time></span>`
+    : subjectActive
+    ? `<span class="round-summary-phase">${subjectName}<span class="round-activity" data-round-event="${escapeHTML(liveActivity?.phase || "thinking")}" role="status" aria-live="polite"><span class="round-activity-text">${escapeHTML(liveEventLabel(liveActivity))}</span></span><span class="round-summary-sep">·</span><time class="round-step-time" data-round-time="step"${liveElapsedAttributes(stepElapsed, true)}>${formatDuration(stepElapsed)}</time><span class="round-summary-sep">·</span><time class="round-total-time" data-round-time="total"${liveElapsedAttributes(roundElapsed, true)}>${formatDuration(roundElapsed)}</time></span>`
     : `<span class="round-summary-phase">${escapeHTML(terminalRoundLabel(round.status, activity))}<span class="round-summary-sep">·</span><time class="round-total-time" data-round-time="total">${formatDuration(roundElapsed)}</time></span>`;
   return `<section class="agent-turn-card ${active.length ? "active" : ""}">
     <details>

@@ -1092,6 +1092,7 @@ const zhCN: Record<string, string> = {
   "round.summary.failed": "失败",
   "round.summary.interrupted": "已中断",
   "round.summary.running": "执行中",
+  "round.summary.noTurn": "本轮无记录",
   "conversation.newMessages": "有新消息（{count}）",
   "conversation.newMessagesFallback": "有新消息",
 
@@ -2330,6 +2331,7 @@ const enUS: Record<string, string> = {
   "round.summary.failed": "Failed",
   "round.summary.interrupted": "Interrupted",
   "round.summary.running": "Running",
+  "round.summary.noTurn": "No turn this round",
   "conversation.newMessages": "New messages ({count})",
   "conversation.newMessagesFallback": "New messages",
 };
