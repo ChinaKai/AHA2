@@ -143,6 +143,7 @@ type HardwareResource struct {
 	ADBPairedAt        string                `json:"adb_paired_at,omitempty"`
 	Access             string                `json:"access"`
 	BindingCount       int                   `json:"binding_count"`
+	ActiveTaskCount    int                   `json:"active_task_count"`
 	CreatedAt          time.Time             `json:"created_at"`
 	UpdatedAt          time.Time             `json:"updated_at"`
 }

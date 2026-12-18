@@ -114,6 +114,20 @@ export function matchesHardwareResource(resource: HardwareResource, search: stri
   return search.trim().toLowerCase().split(/\s+/).every(term => searchable.includes(term));
 }
 
+export function hardwareBindingSummaryHTML(
+  resource: Pick<HardwareResource, "binding_count" | "active_task_count">,
+): string {
+  const total = Math.max(0, Number(resource.binding_count || 0));
+  if (typeof resource.active_task_count === "number" && Number.isFinite(resource.active_task_count)) {
+    const active = Math.max(0, Math.round(resource.active_task_count));
+    const totalCount = Math.max(active, total);
+    const tooltip = escapeHTML(t("hardware.bindingsTooltip", {active, total: totalCount}));
+    const activeClass = `hardware-resource-binding-active${active > 0 ? " is-active" : ""}${active > 1 ? " is-shared" : ""}`;
+    return `<span class="${activeClass}" data-hardware-active-bindings title="${tooltip}">${escapeHTML(t("hardware.activeBindings", {count: active}))}</span><span class="hardware-resource-binding-total" data-hardware-total-bindings title="${tooltip}">${escapeHTML(t("hardware.totalBindings", {count: totalCount}))}</span>`;
+  }
+  return `<span data-hardware-total-bindings>${escapeHTML(t("hardware.enabledBindings", {count: total}))}</span>`;
+}
+
 export function renderHardwareResources(resources: HardwareResource[]): string {
   const rows = resources.map(resource => {
     const network = networkConfig(resource);
@@ -126,7 +140,7 @@ export function renderHardwareResources(resources: HardwareResource[]): string {
     const notes = resource.notes ? `<small data-hardware-resource-notes data-i18n-ignore title="${escapeHTML(resource.notes)}">${escapeHTML(resource.notes)}</small>` : "";
     return `<article class="hardware-resource-row" data-hardware-resource="${escapeHTML(resource.id)}">
     <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("hardware")}</span><div><strong>${escapeHTML(resource.description || resource.id)}</strong><small>${escapeHTML(modeLabel(resource.mode))}${resource.mode === "network" ? ` · ${escapeHTML(networkProtocolLabel(network))}` : ""} · ${escapeHTML(endpointLabel(resource))}</small>${notes}</div></div>
-    <div class="hardware-resource-meta">${pairState}<span>${escapeHTML(accessLabel(resource.access))}</span><span>${resource.password_configured ? "凭据已配置" : "无保存凭据"}</span><span>${resource.binding_count} 个任务启用</span></div>
+    <div class="hardware-resource-meta">${pairState}<span>${escapeHTML(accessLabel(resource.access))}</span><span>${resource.password_configured ? "凭据已配置" : "无保存凭据"}</span>${hardwareBindingSummaryHTML(resource)}</div>
     <div class="hardware-resource-actions"><button type="button" data-hardware-resource-test="${escapeHTML(resource.id)}">${t("hardware.probe")}</button>${adbPair}<button type="button" class="icon-button" data-hardware-resource-edit="${escapeHTML(resource.id)}" title="编辑硬件资源" aria-label="编辑硬件资源">${icon("edit")}</button><button type="button" class="icon-button danger" data-hardware-resource-delete="${escapeHTML(resource.id)}" title="删除硬件资源" aria-label="删除硬件资源">${icon("close")}</button></div>
     <small class="hardware-probe-status" role="status" hidden></small>
   </article>`;
@@ -460,7 +474,11 @@ export function bindHardwareResources(
   document.querySelectorAll<HTMLElement>("[data-hardware-resource-delete]").forEach(button => button.addEventListener("click", () => {
     const resource = resources.find(item => item.id === button.dataset.hardwareResourceDelete);
     if (!resource) return;
-    const detail = resource.binding_count ? `\n\n当前有 ${resource.binding_count} 个任务启用它，删除后这些任务会立即失去该硬件。` : "";
+    const detail = typeof resource.active_task_count === "number" && resource.active_task_count > 0
+      ? `\n\n当前有 ${resource.active_task_count} 个活动任务（历史共 ${Math.max(resource.active_task_count, resource.binding_count)} 个）启用它，删除后这些任务会立即失去该硬件。`
+      : resource.binding_count
+        ? `\n\n当前有 ${resource.binding_count} 个任务启用它，删除后这些任务会立即失去该硬件。`
+        : "";
     if (!window.confirm(`删除硬件资源“${resource.description || resource.id}”？${detail}`)) return;
     void api.deleteHardwareResource(resource.id).then(async () => {
       await reload();

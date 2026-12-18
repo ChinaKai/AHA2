@@ -3799,7 +3799,7 @@ test("models page paginates accounts, providers and models", async () => {
   assert.match(main, /paginateItems\(state\.codexAccounts, state\.codexAccountPage, CODEX_ACCOUNT_PAGE_SIZE\)/);
   assert.match(main, /id="model-search"/);
   assert.match(main, /data-1p-ignore/);
-  assert.match(main, /readonly placeholder="搜索模型/);
+  assert.match(main, /readonly placeholder="\$\{escapeHTML\(t\("models\.searchPlaceholder"\)\)\}"/);
   assert.match(main, /backendsPanelHTML\(\)/);
   assert.match(main, /modelSearchUserInput/);
   assert.match(main, /nextView === "models"/);

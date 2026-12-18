@@ -114,6 +114,52 @@ export function showProjectWorkspaces(project: Project, workspaces: Workspace[],
   });
 }
 
+function projectTimestampMs(value?: string): number {
+  if (!value || value.startsWith("0001-01-01")) return 0;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function sortProjectsByActivity(projects: readonly Project[]): Project[] {
+  return [...projects].sort((left, right) => {
+    const leftArchived = left.channel_retired === true ? 1 : 0;
+    const rightArchived = right.channel_retired === true ? 1 : 0;
+    if (leftArchived !== rightArchived) return leftArchived - rightArchived;
+    const leftActive = left.active_task_count || 0;
+    const rightActive = right.active_task_count || 0;
+    const leftHasActive = leftActive > 0 ? 1 : 0;
+    const rightHasActive = rightActive > 0 ? 1 : 0;
+    if (leftHasActive !== rightHasActive) return rightHasActive - leftHasActive;
+    const leftTaskAt = projectTimestampMs(left.last_task_active_at);
+    const rightTaskAt = projectTimestampMs(right.last_task_active_at);
+    if (leftTaskAt !== rightTaskAt) return rightTaskAt - leftTaskAt;
+    if (leftActive !== rightActive) return rightActive - leftActive;
+    const leftTasks = left.task_count || 0;
+    const rightTasks = right.task_count || 0;
+    if (leftTasks !== rightTasks) return rightTasks - leftTasks;
+    const leftUpdated = projectTimestampMs(left.updated_at);
+    const rightUpdated = projectTimestampMs(right.updated_at);
+    if (leftUpdated !== rightUpdated) return rightUpdated - leftUpdated;
+    return left.name.localeCompare(right.name) || left.id.localeCompare(right.id);
+  });
+}
+
+export function partitionAndSortProjects(
+  projects: readonly Project[],
+  isSystemProject: (project: Project) => boolean,
+): {business: Project[]; system: Project[]} {
+  const business: Project[] = [];
+  const system: Project[] = [];
+  for (const project of projects) {
+    if (isSystemProject(project) || project.channel_retired === true) system.push(project);
+    else business.push(project);
+  }
+  return {
+    business: sortProjectsByActivity(business),
+    system: sortProjectsByActivity(system),
+  };
+}
+
 export function renderProjectList({projects, workspaces, activeTaskCount, knowledgeCount, isSystemProject, projectTypeLabel, header, form, pagination, ...entry}: WorkspaceEntry & {
   projects: Project[];
   workspaces: Workspace[];
@@ -126,22 +172,28 @@ export function renderProjectList({projects, workspaces, activeTaskCount, knowle
   pagination: string;
 }): string {
   const {escapeHTML} = entry;
-  const rows = projects.map(project => {
+  const renderRows = (list: Project[]) => list.map(project => {
     const projectWorkspaces = workspaces.filter(item => item.project_id === project.id);
     const archived = project.channel_retired === true;
     const system = isSystemProject(project);
     return `<article class="list-row project-row" data-project="${escapeHTML(project.id)}">
       <div class="item-title"><span class="square-icon">${icon("projects")}</span><div><strong>${escapeHTML(project.name)}</strong><small>${projectTypeLabel(project.project_type)}${archived ? " · 渠道归档" : ""}</small></div><span class="row-actions">${projectWorkspaceAction(project, projectWorkspaces, entry)}${system ? `<span class="status warn">系统托管</span>` : ""}${archived ? `<span class="status warn">已归档</span><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button danger project-del" title="永久删除归档">${icon("close")}</button>` : system ? "" : `<button type="button" data-edit-project="${escapeHTML(project.id)}" class="icon-button" title="编辑项目">${icon("edit")}</button><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button project-del" title="删除项目">${icon("close")}</button>`}</span></div>
       <div class="chips">${projectWorkspaces.map(item => `<span>${item.locality === "remote" ? icon("server") : icon("monitor")}${escapeHTML([item.name, projectWorkspaceStatus(item), item.health === "error" ? label("health.error") : ""].filter(Boolean).join(" · "))}</span>`).join("") || "<span>暂无 Workspace</span>"}</div>
-      <div class="project-task-count"><strong>${project.task_count ?? "—"}</strong><small>任务 · ${label("activeTasks", {count: project.active_task_count ?? "—"})}</small></div>
+      <div class="project-task-count"><strong>${project.task_count ?? "—"}</strong><small>${t("projects.taskLabel")} · ${label("activeTasks", {count: project.active_task_count ?? "—"})}</small></div>
       <div><strong>${projectWorkspaces.filter(item => item.health === "ready").length}/${projectWorkspaces.length}</strong><small>Workspace Ready</small></div>
     </article>`;
   }).join("");
+  const {business, system} = partitionAndSortProjects(projects, isSystemProject);
+  const businessRows = renderRows(business);
+  const systemSection = system.length
+    ? `<section class="panel spaced system-projects-panel" data-system-projects-panel><div class="panel-head"><strong>${t("projects.systemTitle")}</strong><span>${t("projects.systemSubtitle", {count: system.length})}</span></div>${renderRows(system)}</section>`
+    : "";
   return `<section class="page">
     ${header}
     <div data-onboarding-host></div>
     <div class="metrics"><div><small>项目</small><strong>${projects.length}</strong></div><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><small>活动任务</small><strong>${activeTaskCount ?? "—"}</strong></div><div title="${escapeHTML(t("projects.knowledgeCountHint"))}"><small>知识</small><strong data-project-knowledge-count>${knowledgeCount ?? "—"}</strong></div></div>
-    <div class="panel"><div class="panel-head"><strong>所有项目</strong><button id="refresh">${icon("refresh")}刷新</button></div>${rows || `<div class="empty">创建第一个项目，随后点开配置 Workspace。</div>`}${pagination}</div>
+    <div class="panel" data-business-projects-panel><div class="panel-head"><strong>${t("projects.businessTitle")}</strong><button id="refresh">${icon("refresh")}刷新</button></div>${businessRows || `<div class="empty">创建第一个项目，随后点开配置 Workspace。</div>`}${pagination}</div>
+    ${systemSection}
     ${form}
     <dialog id="project-workspace-dialog" aria-labelledby="project-workspace-title">
       <div class="dialog-head"><h2 id="project-workspace-title">${label("choose")}</h2><button type="button" class="icon-button" data-close autofocus aria-label="${t("common.closeDialog")}">${icon("close")}</button></div>

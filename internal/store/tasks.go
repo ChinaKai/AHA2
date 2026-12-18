@@ -389,10 +389,11 @@ func (s *Store) ListTasksAttentionPage(ctx context.Context, projectID string, cu
 
 // TaskFacetCounts holds the total number of Tasks behind each list filter.
 type TaskFacetCounts struct {
-	Status        map[string]int
-	Project       map[string]int
-	ActiveProject map[string]int
-	Device        map[string]int
+	Status           map[string]int
+	Project          map[string]int
+	ActiveProject    map[string]int
+	LastTaskActiveAt map[string]time.Time
+	Device           map[string]int
 }
 
 // Device filter keys. They must stay identical to the Web client's
@@ -419,7 +420,8 @@ func TaskDeviceFilterKey(readOnly bool, ownerDeviceID string) string {
 // column cannot filter object_type, so it walks every mirror row (~133k on the
 // production database) instead of the ~50 Task rows.
 const taskFacetMirrorCountsQuery = `
-	SELECT owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status'),COUNT(*)
+	SELECT owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status'),COUNT(*),
+	       MAX(COALESCE(NULLIF(json_extract(payload_json,'$.updated_at'),''),updated_at))
 	FROM sync_remote_task_objects INDEXED BY idx_sync_remote_task_objects_task_updated
 	WHERE object_type='task'
 	GROUP BY owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status')`
@@ -428,7 +430,8 @@ const taskFacetMirrorCountsQuery = `
 // It is slower when the planner chooses the unfiltered task index, but it still
 // returns the right rows if the v119 partial index is missing.
 const taskFacetMirrorCountsFallbackQuery = `
-	SELECT owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status'),COUNT(*)
+	SELECT owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status'),COUNT(*),
+	       MAX(COALESCE(NULLIF(json_extract(payload_json,'$.updated_at'),''),updated_at))
 	FROM sync_remote_task_objects
 	WHERE object_type='task'
 	GROUP BY owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status')`
@@ -457,16 +460,25 @@ func (s *Store) queryWithIndexFallback(ctx context.Context, query, fallback stri
 // loaded page reports wrong numbers as soon as the list outgrows one page;
 // these totals always cover the whole set, remote mirrors included.
 func (s *Store) TaskFacetCounts(ctx context.Context) (TaskFacetCounts, error) {
-	counts := TaskFacetCounts{Status: map[string]int{}, Project: map[string]int{}, ActiveProject: map[string]int{}, Device: map[string]int{}}
-	add := func(project, status, device string, total int) {
+	counts := TaskFacetCounts{
+		Status:           map[string]int{},
+		Project:          map[string]int{},
+		ActiveProject:    map[string]int{},
+		LastTaskActiveAt: map[string]time.Time{},
+		Device:           map[string]int{},
+	}
+	add := func(project, status, device string, total int, lastActiveRaw string) {
 		counts.Status[status] += total
 		counts.Project[project] += total
 		counts.Device[device] += total
 		if status == string(domain.TaskActive) {
 			counts.ActiveProject[project] += total
 		}
+		if lastActive := parseTime(lastActiveRaw); !lastActive.IsZero() && lastActive.After(counts.LastTaskActiveAt[project]) {
+			counts.LastTaskActiveAt[project] = lastActive
+		}
 	}
-	local, err := s.db.QueryContext(ctx, `SELECT project_id,status,COUNT(*) FROM tasks GROUP BY project_id,status`)
+	local, err := s.db.QueryContext(ctx, `SELECT project_id,status,COUNT(*),MAX(updated_at) FROM tasks GROUP BY project_id,status`)
 	if err != nil {
 		return counts, err
 	}
@@ -474,10 +486,11 @@ func (s *Store) TaskFacetCounts(ctx context.Context) (TaskFacetCounts, error) {
 	for local.Next() {
 		var projectID, status string
 		var total int
-		if err := local.Scan(&projectID, &status, &total); err != nil {
+		var lastActive sql.NullString
+		if err := local.Scan(&projectID, &status, &total, &lastActive); err != nil {
 			return counts, err
 		}
-		add(projectID, status, TaskDeviceLocalKey, total)
+		add(projectID, status, TaskDeviceLocalKey, total, lastActive.String)
 	}
 	if err := local.Err(); err != nil {
 		return counts, err
@@ -490,12 +503,12 @@ func (s *Store) TaskFacetCounts(ctx context.Context) (TaskFacetCounts, error) {
 	}
 	defer mirrors.Close()
 	for mirrors.Next() {
-		var owner, projectID, status sql.NullString
+		var owner, projectID, status, lastActive sql.NullString
 		var total int
-		if err := mirrors.Scan(&owner, &projectID, &status, &total); err != nil {
+		if err := mirrors.Scan(&owner, &projectID, &status, &total, &lastActive); err != nil {
 			return counts, err
 		}
-		add(projectID.String, status.String, TaskDeviceFilterKey(true, owner.String), total)
+		add(projectID.String, status.String, TaskDeviceFilterKey(true, owner.String), total, lastActive.String)
 	}
 	return counts, mirrors.Err()
 }

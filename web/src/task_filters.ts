@@ -157,3 +157,75 @@ export function taskInDefaultTaskScope(task: Task): boolean {
     DEFAULT_TASK_DEVICE_FILTERS,
   );
 }
+
+export function isPetSystemTask(task: Pick<Task, "id">): boolean {
+  return task.id === "task_pet";
+}
+
+function hasValidTimestamp(value?: string | null): boolean {
+  if (!value || value.startsWith("0001-01-01")) return false;
+  return Number.isFinite(new Date(value).getTime());
+}
+
+// Task cards display last-active time (updated_at, falling back to created_at)
+// so long-lived tasks reflect recent activity rather than their creation date.
+export function taskListActivityTimestamp(
+  task: Pick<Task, "updated_at" | "created_at">,
+): {at: string; isUpdated: boolean} {
+  if (hasValidTimestamp(task.updated_at)) return {at: task.updated_at, isUpdated: true};
+  if (hasValidTimestamp(task.created_at)) return {at: task.created_at, isUpdated: false};
+  return {at: "", isUpdated: false};
+}
+
+// Compact token formatting for the Task list card only. Keeps exact numbers in
+// tooltips and leaves Task detail rendering untouched.
+export function formatCompactTokenCount(value: number): string {
+  const raw = Number(value || 0);
+  const n = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  if (n < 1_000) return String(n);
+  const trim = (formatted: string) => formatted.replace(/\.0+$|(\.\d*[1-9])0+$/, "$1");
+  if (n < 1_000_000) {
+    const rounded = Number((n / 1_000).toFixed(1));
+    if (rounded < 1_000) return `${trim(rounded.toFixed(1))}K`;
+  }
+  if (n < 1_000_000_000) {
+    const scaled = n / 1_000_000;
+    const digits = scaled < 10 ? 2 : 1;
+    const rounded = Number(scaled.toFixed(digits));
+    if (rounded < 1_000) return `${trim(rounded.toFixed(digits))}M`;
+  }
+  const scaled = n / 1_000_000_000;
+  const digits = scaled < 100 ? 2 : 1;
+  return `${trim(scaled.toFixed(digits))}B`;
+}
+
+export interface TaskFilterSummaryInput {
+  kind: "project" | "status" | "device";
+  selectedLabels: string[];
+  selectedCount: number;
+  totalCount: number;
+  allLabel: string;
+  selectedCountText: (count: number) => string;
+  separator?: string;
+}
+
+export function formatTaskFilterSummary({
+  kind,
+  selectedLabels,
+  selectedCount,
+  totalCount,
+  allLabel,
+  selectedCountText,
+  separator = "、",
+}: TaskFilterSummaryInput): string {
+  if (selectedCount <= 0) return allLabel;
+  if (kind === "status") {
+    if (totalCount > 0 && selectedCount >= totalCount) return allLabel;
+    if (selectedLabels.length >= 1 && selectedLabels.length <= 2) {
+      return selectedLabels.join(separator);
+    }
+    return selectedCountText(selectedCount);
+  }
+  if (selectedLabels.length === 1) return selectedLabels[0];
+  return selectedCountText(selectedCount);
+}

@@ -148,7 +148,8 @@ function protocolTagsHTML(protocols: BackendProtocol[]): string {
 }
 
 // backendsPanelHTML renders the read-only "supported backends" panel for the
-// Models page. Links open in a new tab; installation is left to the linked docs.
+// Models page. Collapsed by default so official accounts, providers and models
+// lead above the fold; links open in a new tab.
 export function backendsPanelHTML(): string {
   const cards = SUPPORTED_BACKENDS.map(backend => `<article class="backend-card" data-backend-id="${escapeHTML(backend.id)}">
       <div class="backend-card-head">
@@ -159,7 +160,12 @@ export function backendsPanelHTML(): string {
       ${backend.protocols.length ? `<div class="backend-protocols">${protocolTagsHTML(backend.protocols)}</div>` : ""}
     </article>`).join("");
   return `<section class="panel spaced supported-backends-panel" id="supported-backends" aria-labelledby="supported-backends-title">
-    <div class="panel-head"><strong id="supported-backends-title">AHA 支持的 Backend</strong><span>Agent 运行时，不是 Provider 或模型协议</span></div>
-    <div class="supported-backends-list">${cards}</div>
+    <details class="supported-backends-details">
+      <summary class="panel-head supported-backends-summary">
+        <span class="supported-backends-summary-main"><strong id="supported-backends-title">AHA 支持的 Backend</strong><span>Agent 运行时，不是 Provider 或模型协议</span></span>
+        <span class="supported-backends-toggle" aria-hidden="true"></span>
+      </summary>
+      <div class="supported-backends-list">${cards}</div>
+    </details>
   </section>`;
 }

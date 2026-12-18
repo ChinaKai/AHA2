@@ -314,7 +314,7 @@ try {
   assert.equal(initialState.countRole, "status");
   assert.equal(initialState.countLive, "polite");
   assert.equal(initialState.activeDesc, "command-palette-option-0");
-  assert.deepEqual(initialState.groupHeadings, ["页面", "动作", "最近打开"]);
+  assert.deepEqual(initialState.groupHeadings, ["最近打开", "页面", "动作"]);
   // Stale "task-deleted" filtered out; remaining unique tasks capped at 4 or 5 from the 5 stored valid IDs.
   // readRecentTaskIDs takes the first 5 unique IDs from storage:
   // ["task-deleted", "task-g", "task-f", "task-e", "task-d"] -> after filtering deleted => 4 live tasks.

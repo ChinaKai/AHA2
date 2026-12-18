@@ -36,9 +36,11 @@ func (s *Store) HardwareResources(ctx context.Context) ([]domain.HardwareResourc
 		SELECT r.id,r.description,r.notes,r.mode,r.serial_device,r.serial_baudrate,
 		       r.network_host,r.network_port,r.network_protocol,r.ssh_auth,r.username,
 		       r.credential_ref,r.password_configured,r.adb_paired_at,r.access,r.created_at,r.updated_at,
-		       r.adb_connection,r.adb_serial,COUNT(b.task_id)
+		       r.adb_connection,r.adb_serial,COUNT(b.task_id),
+		       COUNT(CASE WHEN t.id IS NOT NULL AND t.status NOT IN ('completed','failed','cancelled') THEN 1 END)
 		FROM hardware_resources r
 		LEFT JOIN task_hardware_bindings b ON b.resource_id=r.id
+		LEFT JOIN tasks t ON t.id=b.task_id
 		GROUP BY r.id
 		ORDER BY r.description,r.id`)
 	if err != nil {
@@ -54,7 +56,7 @@ func (s *Store) HardwareResources(ctx context.Context) ([]domain.HardwareResourc
 			&item.ID, &item.Description, &item.Notes, &item.Mode, &item.Serial.Device, &item.Serial.Baudrate,
 			&item.Network.Host, &item.Network.Port, &item.Network.Protocol, &item.Network.SSHAuth,
 			&item.Username, &item.CredentialRef, &passwordConfigured, &item.ADBPairedAt, &item.Access,
-			&createdAt, &updatedAt, &item.Network.ADBConnection, &item.Network.ADBSerial, &item.BindingCount,
+			&createdAt, &updatedAt, &item.Network.ADBConnection, &item.Network.ADBSerial, &item.BindingCount, &item.ActiveTaskCount,
 		); err != nil {
 			return nil, err
 		}
@@ -73,7 +75,12 @@ func (s *Store) HardwareResource(ctx context.Context, id string) (domain.Hardwar
 	if err != nil {
 		return domain.HardwareResource{}, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_hardware_bindings WHERE resource_id=?`, id).Scan(&item.BindingCount); err != nil {
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(b.task_id),
+		       COUNT(CASE WHEN t.id IS NOT NULL AND t.status NOT IN ('completed','failed','cancelled') THEN 1 END)
+		FROM task_hardware_bindings b
+		LEFT JOIN tasks t ON t.id=b.task_id
+		WHERE b.resource_id=?`, id).Scan(&item.BindingCount, &item.ActiveTaskCount); err != nil {
 		return domain.HardwareResource{}, err
 	}
 	return item, nil

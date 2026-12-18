@@ -308,6 +308,68 @@ func TestDualTransportResourceSplitsIntoIndependentBindings(t *testing.T) {
 	}
 }
 
+func TestHardwareResourcesCountActiveVsHistoricalBindings(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	base := createStoreTestTask(t, database)
+	now := time.Now().UTC()
+	resource := domain.HardwareResource{
+		ID: "hw-uart-1", Description: "Shared UART", Mode: domain.HardwareModeSerial,
+		Serial: domain.HardwareSerialConfig{Device: "/dev/ttyUSB0", Baudrate: 115200},
+		Access: domain.HardwareAccessReadWrite, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.UpsertHardwareResource(ctx, resource); err != nil {
+		t.Fatal(err)
+	}
+	statuses := []domain.TaskStatus{
+		domain.TaskActive,
+		domain.TaskWaitingUser,
+		domain.TaskBlocked,
+		domain.TaskCompleted,
+		domain.TaskFailed,
+		domain.TaskCancelled,
+	}
+	for index, status := range statuses {
+		task := base
+		task.ID = domain.NewID("task")
+		task.Code = ""
+		task.Status = status
+		task.CreatedAt = now.Add(time.Duration(index) * time.Second)
+		task.UpdatedAt = task.CreatedAt
+		if err := database.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.ReplaceTaskHardwareBindings(ctx, task.ID, []domain.TaskHardwareBinding{{
+			TaskID: task.ID, ID: "uart", ResourceID: resource.ID, Position: 0, CreatedAt: now, UpdatedAt: now,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resources, err := database.HardwareResources(ctx)
+	if err != nil || len(resources) != 1 {
+		t.Fatalf("HardwareResources() = %#v, err = %v", resources, err)
+	}
+	if resources[0].BindingCount != 6 || resources[0].ActiveTaskCount != 3 {
+		t.Fatalf("list counts = binding:%d active:%d, want binding:6 active:3",
+			resources[0].BindingCount, resources[0].ActiveTaskCount)
+	}
+	single, err := database.HardwareResource(ctx, resource.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single.BindingCount != 6 || single.ActiveTaskCount != 3 {
+		t.Fatalf("single counts = binding:%d active:%d, want binding:6 active:3",
+			single.BindingCount, single.ActiveTaskCount)
+	}
+}
+
 func createStoreTestTask(t *testing.T, database *Store) domain.Task {
 	t.Helper()
 	ctx := context.Background()

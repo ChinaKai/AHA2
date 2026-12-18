@@ -242,6 +242,12 @@ func TestTaskFacetCountsStillCountsMirrorsAndLocalTasks(t *testing.T) {
 		counts.Device[TaskDeviceRemoteUnknown] != 1 {
 		t.Fatalf("device counts = %#v", counts.Device)
 	}
+	if counts.LastTaskActiveAt[local.ProjectID].IsZero() {
+		t.Fatalf("missing local LastTaskActiveAt: %#v", counts.LastTaskActiveAt)
+	}
+	if counts.LastTaskActiveAt["project-mirror"].IsZero() || counts.LastTaskActiveAt["project-mirror-2"].IsZero() {
+		t.Fatalf("missing mirror LastTaskActiveAt: %#v", counts.LastTaskActiveAt)
+	}
 }
 
 // The INDEXED BY hint is an optimization, not a correctness requirement: if the

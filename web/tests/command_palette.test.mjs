@@ -148,13 +148,13 @@ test("the task code, project name, workspace name and status all filter", () => 
   assert.deepEqual(palette.buildCommandSections({query: "没有这个任务", items, recent: []}), []);
 });
 
-test("empty input shows page entries, actions and at most five recent Tasks", () => {
+test("empty input shows recent Tasks first, then page entries and actions", () => {
   const items = sampleItems();
   const recent = [1, 2, 3, 4, 5, 6].map(index => commandItem("task", `recent-${index}`, `最近任务 ${index}`, "", `recent-${index}`));
   const sections = palette.buildCommandSections({query: "   ", items, recent});
-  assert.deepEqual(sections.map(section => section.id), ["pages", "actions", "recent"]);
-  assert.deepEqual(sections.map(section => section.label), ["页面", "动作", "最近打开"]);
-  assert.equal(sections[2].items.length, 5);
+  assert.deepEqual(sections.map(section => section.id), ["recent", "pages", "actions"]);
+  assert.deepEqual(sections.map(section => section.label), ["最近打开", "页面", "动作"]);
+  assert.equal(sections[0].items.length, 5);
   assert.ok(!sections.some(section => section.id === "tasks"), "an empty query must not dump every Task");
 });
 

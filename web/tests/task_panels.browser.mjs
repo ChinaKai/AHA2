@@ -151,7 +151,7 @@ try {
 
   // 1. Status filtering is three buckets, counted from the server totals.
   const statusFilter = page.locator('[data-task-filter="status"]');
-  assert.equal(await statusFilter.locator("summary strong").innerText(), "已选 2 项", "status filter does not open on 未完成 + 异常");
+  assert.equal(await statusFilter.locator("summary strong").innerText(), "未完成、异常", "status filter does not open on 未完成 + 异常");
   await statusFilter.locator("summary").click();
   const statusRows = await statusFilter.locator(".task-filter-option strong").allInnerTexts();
   assert.deepEqual(statusRows, ["未完成", "已完成", "异常"], "status options are not the three groups");

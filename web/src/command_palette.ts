@@ -77,9 +77,9 @@ export function buildCommandSections({
   const needle = query.trim().toLowerCase();
   if (!needle) {
     return [
+      makeSection("recent", recent.slice(0, 5), labels),
       makeSection("pages", items.filter(item => item.kind === "page"), labels),
       makeSection("actions", items.filter(item => item.kind === "action"), labels),
-      makeSection("recent", recent.slice(0, 5), labels),
     ].filter(section => section.items.length > 0);
   }
   const maxTasks = Math.max(1, taskLimit);

@@ -273,8 +273,9 @@ func paginateTasksByAttention(items []domain.Task, options listOptions) (listPag
 }
 
 type projectTaskCounts struct {
-	TaskCount       int `json:"task_count"`
-	ActiveTaskCount int `json:"active_task_count"`
+	TaskCount        int        `json:"task_count"`
+	ActiveTaskCount  int        `json:"active_task_count"`
+	LastTaskActiveAt *time.Time `json:"last_task_active_at,omitempty"`
 }
 
 type projectListItem struct {
@@ -283,7 +284,12 @@ type projectListItem struct {
 }
 
 func countsForProject(counts store.TaskFacetCounts, id string) projectTaskCounts {
-	return projectTaskCounts{TaskCount: counts.Project[id], ActiveTaskCount: counts.ActiveProject[id]}
+	result := projectTaskCounts{TaskCount: counts.Project[id], ActiveTaskCount: counts.ActiveProject[id]}
+	if lastActive := counts.LastTaskActiveAt[id]; !lastActive.IsZero() {
+		at := lastActive.UTC()
+		result.LastTaskActiveAt = &at
+	}
+	return result
 }
 
 type projectSummary struct {

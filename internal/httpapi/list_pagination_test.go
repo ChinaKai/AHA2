@@ -114,8 +114,33 @@ func TestProjectCountsAndTaskSearchBeyondFirstPage(t *testing.T) {
 	}
 	decodeResponse(t, response, &projects)
 	if response.StatusCode != http.StatusOK || len(projects.Projects) != 1 ||
-		projects.Projects[0].TaskCount != 57 || projects.Projects[0].ActiveTaskCount != 1 || projects.ActiveTaskCount != 1 {
+		projects.Projects[0].TaskCount != 57 || projects.Projects[0].ActiveTaskCount != 1 || projects.ActiveTaskCount != 1 ||
+		projects.Projects[0].LastTaskActiveAt == nil || projects.Projects[0].LastTaskActiveAt.IsZero() {
 		t.Fatalf("project counts status=%d data=%+v", response.StatusCode, projects)
+	}
+	emptyProject := domain.Project{ID: domain.NewID("project"), Name: "No Tasks", CreatedAt: old.CreatedAt, UpdatedAt: old.CreatedAt}
+	if err := database.CreateProject(ctx, emptyProject); err != nil {
+		t.Fatal(err)
+	}
+	fullProjectsResp := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/projects", nil, "")
+	var fullProjects struct {
+		Projects []struct {
+			ID               string     `json:"id"`
+			LastTaskActiveAt *time.Time `json:"last_task_active_at"`
+		} `json:"projects"`
+	}
+	decodeResponse(t, fullProjectsResp, &fullProjects)
+	seenActive, seenEmpty := false, false
+	for _, project := range fullProjects.Projects {
+		if project.ID == old.ProjectID {
+			seenActive = project.LastTaskActiveAt != nil && !project.LastTaskActiveAt.IsZero()
+		}
+		if project.ID == emptyProject.ID {
+			seenEmpty = project.LastTaskActiveAt == nil
+		}
+	}
+	if !seenActive || !seenEmpty {
+		t.Fatalf("unexpected project last_task_active_at flags: seenActive=%t seenEmpty=%t projects=%+v", seenActive, seenEmpty, fullProjects.Projects)
 	}
 	for _, query := range []string{"hardware+REGRESSION", "hardware+" + current.Code, "%E4%BD%A0%E5%A5%BD"} {
 		response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/tasks?order=attention&limit=50&q="+query, nil, "")

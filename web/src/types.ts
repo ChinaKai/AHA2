@@ -380,6 +380,7 @@ export interface SyncConflict {
 export interface Project {
   task_count?: number;
   active_task_count?: number;
+  last_task_active_at?: string;
   id: string;
   name: string;
   description: string;
@@ -1095,6 +1096,7 @@ export interface HardwareResource {
   adb_paired_at?: string;
   access: "read_only" | "read_write";
   binding_count: number;
+  active_task_count?: number;
   created_at: string;
   updated_at: string;
 }

@@ -32,7 +32,7 @@ import type {ClaudeOfficialCatalog} from "./runtime_picker.js";
 import {createCommandItem, createCommandPaletteController, createDebouncer, isPetWorkbenchShortcut, paletteShortcutLabel, petWorkbenchShortcutLabel, safeLocalStorage} from "./command_palette.js";
 import type {CommandItem} from "./command_palette.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
-import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, taskDeviceFilterOptions, taskInDefaultTaskScope, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
+import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
 import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel} from "./task_tools.js";
@@ -2358,7 +2358,6 @@ function commandPaletteAllItems(): CommandItem[] {
     createCommandItem("action", id, label, detail, keywords, target, run, focusAfter);
   const projectByID = (id: string) => state.projects.find(item => item.id === id);
   const openPendingApprovals = () => openPetWorkbenchFor("handle-pending");
-  const approvalsDetail = t("palette.page.approvalsDetail");
   const modelsLabel = t("nav.models");
   return [
     ...state.tasks.map(task => {
@@ -2388,10 +2387,10 @@ function commandPaletteAllItems(): CommandItem[] {
         workspace.project_id,
       );
     }),
-    page("models", modelsLabel, "models", ["model", "models", "模型"]),
+    page("models", modelsLabel, "models", ["model", "models", "open models", "模型", "打开模型页"]),
     // The workbench page entry is "Approvals (Pet workbench)": pending
     // approvals are on the overview.
-    page("pet-workbench", t("palette.petApprovalsPage"), "approvals", ["approval", "approvals", "审批", "pet", "宠物"], openPendingApprovals),
+    page("pet-workbench", t("palette.petApprovalsPage"), "approvals", ["approval", "approvals", "open approvals", "审批", "打开审批", "pet", "宠物"], openPendingApprovals),
     page("pet-approval-history", t("palette.petApprovalHistory"), "approvalHistory", ["approval", "approvals", "history", "审批", "记录", "历史"], () => openPetWorkbenchFor("approval-history")),
     page("knowledge", t("nav.knowledge"), "knowledge", ["knowledge", "doc", "知识", "文档"]),
     page("channels", t("nav.channels"), "channels", ["channel", "channels", "bot", "渠道"]),
@@ -2399,10 +2398,7 @@ function commandPaletteAllItems(): CommandItem[] {
     page("advanced", t("nav.advancedSettings"), "advanced", ["settings", "advanced", "设置", "高级"]),
     page("data", t("advanced.data.title"), "data", ["data", "storage", "数据", "清理"]),
     action("new-task", t("palette.newTask"), t("palette.newTaskDetail"), ["new", "create", "task", "新建", "任务"], "new-task", openTaskCreateDialog),
-    action("open-models", t("palette.openModels"), modelsLabel, ["model", "models", "模型"], "models", () => switchView("models")),
     action("open-onboarding", t("onboarding.open"), t("onboarding.openDetail"), ["onboarding", "setup", "guide", "getting started", "首装", "引导"], "onboarding", openOnboardingChecklist, () => { onboarding?.focus(); return true; }),
-    // "Open approvals" means handle what is pending: the overview's "for you".
-    action("open-approvals", t("palette.openApprovals"), approvalsDetail, ["approval", "approvals", "审批"], "approvals", openPendingApprovals),
     action("open-pet-workbench", t("palette.openPetWorkbench"), `${t("petWorkbench.title")} · ${petWorkbenchShortcutText()}`, ["pet", "workbench", "宠物", "工作台", "alt+p"], "pet-workbench", () => openPetWorkbenchFor("overview")),
   ];
 }
@@ -4479,7 +4475,7 @@ function modelsView(): string {
       </div>
       <div class="provider-main">
         <section class="panel provider-panel"><div class="panel-head"><strong>${t("models.providers")}</strong><button data-dialog="provider">${icon("plus")}添加 Provider</button></div>${providers || `<div class="empty">先添加 Provider（API Base URL + API Key）。</div>`}${paginationHTML("providers", providerPage)}</section>
-        <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="搜索模型 / Provider / Backend" value="${escapeHTML(state.modelSearch)}"></div><div id="model-results">${modelResultsHTML()}</div></section>
+        <section class="panel model-panel"><div class="panel-head"><strong>${t("nav.models")}</strong><input id="model-search" name="model-query" class="model-search" type="search" autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false" readonly placeholder="${escapeHTML(t("models.searchPlaceholder"))}" aria-label="${escapeHTML(t("models.searchPlaceholder"))}" value="${escapeHTML(state.modelSearch)}"></div><div id="model-results">${modelResultsHTML()}</div></section>
       </div>
     </div>
     ${providerDialog()}<div id="model-add-slot"></div>${editModelDialog()}
@@ -4493,9 +4489,9 @@ const fontScaleOptions = ["100", "110", "120", "130", "150", "175", "200"];
 function advancedSettingsView(): string {
   if (!systemUpdatePage.loaded()) void systemUpdatePage.load();
   const language = normalizeLanguagePreference(state.generalSettings.language);
-  return shell(`<section class="page advanced-settings-page">
+  return shell(`<section class="page advanced-settings-page advanced-settings-home">
     <header class="page-head"><div><h1>${t("advanced.title")}</h1><p>${t("advanced.subtitle")}</p></div><button type="button" data-onboarding-return>${t("onboarding.open")}</button></header>
-    <section id="system-update" class="panel" style="width:min(900px,100%);margin-bottom:16px">${systemUpdatePage.loaded() ? "" : lazyPageState(systemUpdatePage)}</section>
+    <section id="system-update" class="panel system-update-panel">${systemUpdatePage.loaded() ? "" : lazyPageState(systemUpdatePage)}</section>
     <section class="panel language-settings-panel">
       <div class="language-settings-copy">${icon("settings")}<div><strong>${t("language.title")}</strong><small>${t("language.desc")}</small></div></div>
       <div class="language-settings-field"><label class="language-settings-control"><span>${t("language.select")}</span><select id="language-setting">
@@ -5324,17 +5320,22 @@ function taskFilterPopover(
 ): string {
   const selected = taskFilterSelection(kind);
   const selectedLabels = options.filter(option => selected.has(option.value)).map(option => option.label);
-  const summary = selected.size === 0
-    ? allLabel
-    : selectedLabels.length === 1
-      ? selectedLabels[0]
-      : `已选 ${selected.size} 项`;
+  const summary = formatTaskFilterSummary({
+    kind,
+    selectedLabels,
+    selectedCount: selected.size,
+    totalCount: options.length,
+    allLabel,
+    selectedCountText: count => t("tasks.filter.selectedCount", {count}),
+    separator: t("tasks.filter.joinSeparator"),
+  });
+  const triggerTitle = selectedLabels.length ? `${label}: ${selectedLabels.join(t("tasks.filter.joinSeparator"))}` : `按${label}筛选`;
   const rows = options.map(option => `<label class="task-filter-option" title="${escapeHTML(option.label)}">
     <input type="checkbox" data-task-filter-option="${kind}" value="${escapeHTML(option.value)}" ${selected.has(option.value) ? "checked" : ""}>
     <span><strong>${escapeHTML(option.label)}</strong>${option.count === undefined ? "" : `<small>${option.count}</small>`}</span>
   </label>`).join("");
   return `<details class="task-filter-popover" data-task-filter="${kind}" ${state.taskOpenFilter === kind ? "open" : ""}>
-    <summary class="task-filter-trigger" title="按${label}筛选">${icon("filter")}<span><small>${label}</small><strong>${escapeHTML(summary)}</strong></span></summary>
+    <summary class="task-filter-trigger" title="${escapeHTML(triggerTitle)}">${icon("filter")}<span><small>${label}</small><strong>${escapeHTML(summary)}</strong></span></summary>
     <div class="task-filter-menu">
       <header><strong>${label}筛选</strong><button type="button" data-task-filter-clear="${kind}" ${selected.size ? "" : "disabled"}>全部</button></header>
       <div>${rows || `<div class="empty">暂无可选项</div>`}</div>
@@ -5358,7 +5359,20 @@ function taskCardHtml(task: Task): string {
   const readonlyBadge = archived || task.read_only || task.status === "completed";
   // The card body is the keyboard entry point; the edit/delete buttons are
   // siblings so they stay independently operable and never open the Task.
-  const goal = markdownSummary(task.current_goal);
+  const goal = isPetSystemTask(task)
+    ? t(task.status === "active" ? "tasks.petSummaryActive" : "tasks.petSummaryIdle")
+    : markdownSummary(task.current_goal);
+  const exactTokens = formatTokenCount(task.total_tokens);
+  const compactTokens = formatCompactTokenCount(task.total_tokens);
+  const activity = taskListActivityTimestamp(task);
+  const activityDisplay = activity.at ? formatDateTime(activity.at, "minute") : "";
+  const updatedFull = formatDateTime(task.updated_at);
+  const createdFull = formatDateTime(task.created_at);
+  const activityTitle = activity.isUpdated
+    ? (createdFull && createdFull !== updatedFull
+      ? t("tasks.lastActiveWithCreated", {updated: updatedFull, created: createdFull})
+      : t("tasks.lastActive", {updated: updatedFull}))
+    : (createdFull ? t("tasks.createdAt", {created: createdFull}) : "");
   const openLabel = [task.code, task.title, tr(statusLabel(task.status))].filter(Boolean).join(" ");
   return `<article class="task-card" data-task="${task.id}" data-task-signature="${taskCardSignature(task, project, ws)}">
     <div class="task-card-main" role="button" tabindex="0" data-task-open aria-label="${escapeHTML(openLabel)}">
@@ -5368,8 +5382,8 @@ function taskCardHtml(task: Task): string {
         <span title="所属项目">${icon("projects")}<span>${escapeHTML(project?.name || task.project_id)}</span></span>
         <span title="工作目录">${icon("monitor")}<span>${escapeHTML(ws?.root_path || "-")}</span></span>
         ${task.task_branch ? `<span title="任务分支">${icon("branch")}<span>${escapeHTML(task.task_branch)}</span></span>` : ""}
-        <span title="Main 与 Sub Agent 累计 Token">${icon("model")}<span>${formatTokenCount(task.total_tokens)} tokens</span></span>
-        ${task.created_at ? `<span title="${escapeHTML(formatDateTime(task.created_at))}">${icon("clock")}<span>${formatDateTime(task.created_at, "minute")}</span></span>` : ""}
+        <span data-task-tokens title="${escapeHTML(t("tasks.tokensTooltip", {exact: exactTokens}))}">${icon("model")}<span>${compactTokens} tokens</span></span>
+        ${activityDisplay ? `<span data-task-activity-time title="${escapeHTML(activityTitle)}">${icon("clock")}<span>${activityDisplay}</span></span>` : ""}
       </div>
     </div>
     <div class="task-card-actions${readonlyBadge ? "" : " has-status"}">
@@ -5518,7 +5532,7 @@ function tasksPageHTML(): string {
   }));
   const groupedStatus = taskStatusGroupCounts(counts?.status || {});
   const statusOptions = (Object.keys(TASK_STATUS_GROUP_LABELS) as TaskStatusGroup[]).map(group => ({
-    value: group, label: TASK_STATUS_GROUP_LABELS[group], count: groupedStatus[group],
+    value: group, label: t(`tasks.filter.status.${group}`), count: groupedStatus[group],
   }));
   const deviceOptions = taskDeviceFilterOptions(counts?.device || {});
   const filtered = filteredTasks();
@@ -5544,7 +5558,7 @@ function tasksPageHTML(): string {
     <div class="task-search-bar"><input id="task-list-search" type="search" autocomplete="off" data-allow-rerender="true" placeholder="${t("tasks.search")}" aria-label="${t("tasks.search")}" value="${escapeHTML(taskSearchQuery)}"><span class="task-search-status" aria-live="polite">${escapeHTML(searchStatus)}</span></div>
     <div class="task-filters">
       ${taskFilterPopover("project", "项目", "全部项目", projectOptions)}
-      ${taskFilterPopover("status", "状态", "全部状态", statusOptions)}
+      ${taskFilterPopover("status", "状态", t("tasks.filter.status.all"), statusOptions)}
       ${taskFilterPopover("device", "设备", "全部设备", deviceOptions)}
       <span class="task-count" title="${escapeHTML(countTitle)}">匹配 ${filtered.length} / 已加载 ${loaded}${counts ? ` / 全部 ${totalTasks}` : ""}</span>
     </div>

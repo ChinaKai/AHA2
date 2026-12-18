@@ -236,7 +236,7 @@ function render(): void {
       <div class="field-help">${view ? escape(label("current", {version: view.current_version})) : ""}${checked ? ` · ${escape(checked)}` : ""}</div>
       ${report ? `<div><strong ${view?.has_update ? 'style="color:var(--color-accent)"' : ""}>${escape(report)}</strong>
         ${view?.published_at ? ` <small>${escape(label("published", {date: formatLocaleDateTime(view.published_at)}))}</small>` : ""}
-        ${release ? ` <a href="${escape(release)}" target="_blank" rel="noopener noreferrer">${label(view?.can_upgrade ? "release" : "manual")}</a>` : ""}</div>` : ""}
+        ${release ? ` <a class="system-update-link" href="${escape(release)}" target="_blank" rel="noopener noreferrer">${label(view?.can_upgrade ? "release" : "manual")}</a>` : ""}</div>` : ""}
       ${notesMarkup(notesOpen)}
       ${reason ? `<div class="field-help">${escape(reason)}</div>` : ""}
       ${view?.has_update && view.can_upgrade ? `<div><button type="button" class="primary" data-update-apply ${busy ? "disabled" : ""}>${label("upgrade")}</button></div>` : ""}
