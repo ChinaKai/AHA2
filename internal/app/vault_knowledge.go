@@ -626,6 +626,7 @@ func mapVaultKnowledgeEntry(entry knowledgevault.IndexEntry) (domain.KnowledgeEn
 		ContentHash: entry.ContentHash, FeedbackState: feedback,
 		SourceTaskID: entry.SourceTask, SourceTurnID: entry.SourceTurn,
 		CreatedAt: parseVaultTime(entry.Created), UpdatedAt: parseVaultTime(entry.Updated),
+		VaultPath: path,
 	}, true
 }
 

@@ -620,6 +620,12 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	}
 	query += ` WHERE id=? AND status=?`
 	args = append(args, id, from)
+	if from == domain.TaskDraft && to == domain.TaskCancelled {
+		// Cancelling a draft is only safe while it never ran and never got a
+		// workspace: check both in the same statement so a concurrent start
+		// that already prepared it cannot be closed behind its back.
+		query += ` AND task_workspace_path='' AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.task_id=tasks.id)`
+	}
 	if guardNoActiveTurn {
 		query += ` AND NOT EXISTS (
 			SELECT 1 FROM turns
@@ -677,6 +683,13 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 		listener(ctx, change)
 	}
 	return nil
+}
+
+// CancelDraftTask closes a draft that never ran (no Turn, no workspace
+// binding) through the normal draft -> cancelled transition, so status
+// listeners and the compare-and-set behave as for any other status write.
+func (s *Store) CancelDraftTask(ctx context.Context, id, updatedAt string, source TaskStatusSource) error {
+	return s.updateTaskStatus(ctx, id, domain.TaskDraft, domain.TaskCancelled, updatedAt, "", nil, nil, false, source, nil)
 }
 
 // ResetTaskToDraft returns a system-managed Task to draft when it has no

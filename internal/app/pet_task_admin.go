@@ -240,6 +240,102 @@ func (s *Service) PetDeleteTask(ctx context.Context, taskID string, reason ...st
 	})
 }
 
+// petCancelDraftTool is the aha_task_lifecycle cancel_draft action. It has
+// no standalone tool name, so the live permission is checked here as well as
+// in PetCancelDraftTask.
+func (s *Service) petCancelDraftTool(ctx context.Context, args json.RawMessage) (string, error) {
+	assistant, err := s.petAssistant(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !petToolAllowed(assistant, petTaskCancelDraft) {
+		return "", codedErrorf(ErrCodePetPermissionDenied, http.StatusForbidden, "owner 未开启主动创建/管理任务权限")
+	}
+	var input struct {
+		TaskID string `json:"task_id"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(args, &input); err != nil {
+		return "", fmt.Errorf("invalid cancel draft request")
+	}
+	if strings.TrimSpace(input.TaskID) == "" {
+		return "", fmt.Errorf("task_id 不能为空")
+	}
+	task, err := s.PetCancelDraftTask(ctx, input.TaskID, input.Reason)
+	if err != nil {
+		return "", err
+	}
+	data, _ := json.Marshal(map[string]any{
+		"ok": true, "task_id": task.ID, "code": task.Code, "title": task.Title,
+		"status": task.Status, "previous_status": domain.TaskDraft,
+	})
+	return string(data), nil
+}
+
+// PetCancelDraftTask closes a draft Task the owner withdrew before it ever
+// ran. It needs the same create_tasks permission as start/reopen and never
+// deletes anything: the Task stays as cancelled and can be reopened. Anything
+// that ran, got a workspace or is system-managed is refused; deleting such a
+// Task still goes through request_delete and owner approval.
+func (s *Service) PetCancelDraftTask(ctx context.Context, taskID, reason string) (domain.Task, error) {
+	task, _, err := s.petManageableTask(ctx, taskID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	reason = strings.TrimSpace(reason)
+	if len([]rune(reason)) > 500 {
+		return task, fmt.Errorf("reason 不能超过 500 个字符")
+	}
+	refuse := func(format string, args ...any) (domain.Task, error) {
+		return task, codedErrorf(ErrCodeTaskNotCancellableDraft, http.StatusConflict, format, args...)
+	}
+	if IsPetTaskID(task.ID) {
+		return refuse("不能取消宠物自己的 Task")
+	}
+	if s.store.IsManagedChannelTask(ctx, task.ID) {
+		return refuse("渠道宿主 Task 是系统托管任务，不能取消")
+	}
+	if project, projectErr := s.store.Project(ctx, task.ProjectID); projectErr != nil {
+		return task, projectErr
+	} else if domain.IsSystemManagedProject(project) {
+		return refuse("系统托管项目里的 Task 不能取消")
+	}
+	if task.Status != domain.TaskDraft {
+		return refuse("Task 状态为 %s，只能取消从未启动的草稿；已启动的 Task 用 interrupt，删除用 request_delete", task.Status)
+	}
+	turns, err := s.store.TaskTurnCount(ctx, task.ID)
+	if err != nil {
+		return task, err
+	}
+	if turns > 0 {
+		return refuse("草稿已有 %d 个 Turn 记录，不能取消；删除请用 request_delete", turns)
+	}
+	if strings.TrimSpace(task.TaskWorkspacePath) != "" {
+		return refuse("草稿已绑定工作目录，不能直接取消；删除请用 request_delete")
+	}
+	now := s.now().UTC()
+	if err := s.store.CancelDraftTask(ctx, task.ID, timeString(now), store.TaskStatusSourcePetControl); err != nil {
+		if current, readErr := s.store.Task(ctx, task.ID); readErr == nil && current.Status != domain.TaskDraft {
+			return refuse("Task 状态已变为 %s，只能取消从未启动的草稿", current.Status)
+		}
+		return task, err
+	}
+	// The pet closed it itself, so the status listener sends no wake and the
+	// follow would otherwise linger on a closed Task.
+	if err := s.store.DeletePetTaskWatch(ctx, task.ID); err != nil {
+		log.Printf("remove pet watch for cancelled draft %s: %v", task.ID, err)
+	}
+	status := "draft_cancelled"
+	if reason != "" {
+		status += ": " + truncateAssistantText(reason, 200)
+	}
+	s.recordPetWork(ctx, "task_cancelled", task.ID, status)
+	s.emit(ctx, task.ID, "task", task.ID, "task_cancelled", map[string]any{
+		"previous_status": string(domain.TaskDraft), "by": "pet", "reason": reason,
+	})
+	return s.store.Task(ctx, task.ID)
+}
+
 func (s *Service) deleteTaskNow(ctx context.Context, taskID string) error {
 	task, _, err := s.petManageableTask(ctx, taskID)
 	if err != nil {

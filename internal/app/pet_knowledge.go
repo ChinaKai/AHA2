@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ type PetKnowledgeBrief struct {
 	ProjectID    string `json:"project_id,omitempty"`
 	Title        string `json:"title"`
 	Slug         string `json:"slug,omitempty"`
+	Path         string `json:"path,omitempty"`
 	Type         string `json:"type"`
 	Status       string `json:"status"`
 	Revision     int    `json:"revision"`
@@ -41,8 +43,15 @@ type PetKnowledgeProposalBrief struct {
 }
 
 type PetKnowledgeView struct {
-	Entries   []PetKnowledgeBrief         `json:"entries"`
-	Proposals []PetKnowledgeProposalBrief `json:"proposals,omitempty"`
+	Entries []PetKnowledgeBrief `json:"entries"`
+	// Total counts the entries matching query; Entries is the page starting
+	// at Offset. NextOffset is set only when another page exists.
+	Total      int                         `json:"total"`
+	Offset     int                         `json:"offset"`
+	Query      string                      `json:"query,omitempty"`
+	HasMore    bool                        `json:"has_more"`
+	NextOffset *int                        `json:"next_offset,omitempty"`
+	Proposals  []PetKnowledgeProposalBrief `json:"proposals,omitempty"`
 }
 
 type PetKnowledgeDetail struct {
@@ -178,26 +187,40 @@ func (s *Service) petKnowledgeTriage(ctx context.Context, claims agentapi.Claims
 	return string(raw), nil
 }
 
+// PetKnowledgeListInput is the aha_knowledge_read list request. Query and
+// Offset are optional; without them the call behaves like the original list.
+type PetKnowledgeListInput struct {
+	Scope     string `json:"scope"`
+	ProjectID string `json:"project_id"`
+	Limit     int    `json:"limit"`
+	// Query keeps entries whose title, slug or vault path contains it,
+	// ignoring case.
+	Query  string `json:"query"`
+	Offset int    `json:"offset"`
+}
+
 func (s *Service) PetListKnowledge(ctx context.Context, scope, projectID string, limit int) (PetKnowledgeView, error) {
-	if _, err := s.petKnowledgeReadable(ctx); err != nil {
-		return PetKnowledgeView{}, err
-	}
+	return s.PetSearchKnowledge(ctx, PetKnowledgeListInput{Scope: scope, ProjectID: projectID, Limit: limit})
+}
+
+// petKnowledgeEntries reads one library exactly like the list always did:
+// the same read-source decision, the same fail-closed vault errors and the
+// same project/global boundary. Both list and slug lookup use it, so a slug
+// can only resolve to an entry the list could already show.
+func (s *Service) petKnowledgeEntries(ctx context.Context, scope, projectID string) (string, string, []domain.KnowledgeEntry, error) {
 	scope = strings.TrimSpace(scope)
 	projectID = strings.TrimSpace(projectID)
 	if scope == "" {
 		scope = "project"
 	}
 	if scope != "global" && scope != "project" {
-		return PetKnowledgeView{}, fmt.Errorf("scope 必须是 global 或 project")
+		return "", "", nil, fmt.Errorf("scope 必须是 global 或 project")
 	}
 	if scope == "project" && projectID == "" {
-		return PetKnowledgeView{}, fmt.Errorf("project_id 不能为空")
+		return "", "", nil, fmt.Errorf("project_id 不能为空")
 	}
 	if scope == "global" {
 		projectID = ""
-	}
-	if limit <= 0 || limit > 50 {
-		limit = 20
 	}
 	var entries []domain.KnowledgeEntry
 	var err error
@@ -205,10 +228,10 @@ func (s *Service) PetListKnowledge(ctx context.Context, scope, projectID string,
 		if s.projectHasNoKnowledgeSpace(ctx, projectID) {
 			// Infrastructure projects have no knowledge space; an empty result
 			// is the honest answer, not an unbound error.
-			return PetKnowledgeView{}, nil
+			return scope, projectID, nil, nil
 		}
 		if snapshot, vault, readErr := s.readVaultProjectKnowledge(ctx, projectID); readErr != nil {
-			return PetKnowledgeView{}, readErr
+			return "", "", nil, readErr
 		} else if vault {
 			entries = append(entries, snapshot.Project...)
 			entries = append(entries, snapshot.Stale...)
@@ -217,7 +240,7 @@ func (s *Service) PetListKnowledge(ctx context.Context, scope, projectID string,
 		}
 	} else {
 		if active, stale, vault, readErr := s.readVaultGlobalKnowledge(ctx); readErr != nil {
-			return PetKnowledgeView{}, readErr
+			return "", "", nil, readErr
 		} else if vault {
 			entries = append(entries, active...)
 			entries = append(entries, stale...)
@@ -226,14 +249,55 @@ func (s *Service) PetListKnowledge(ctx context.Context, scope, projectID string,
 		}
 	}
 	if err != nil {
+		return "", "", nil, err
+	}
+	return scope, projectID, entries, nil
+}
+
+func (s *Service) PetSearchKnowledge(ctx context.Context, input PetKnowledgeListInput) (PetKnowledgeView, error) {
+	if _, err := s.petKnowledgeReadable(ctx); err != nil {
 		return PetKnowledgeView{}, err
 	}
-	view := PetKnowledgeView{Entries: make([]PetKnowledgeBrief, 0, limit)}
-	for _, entry := range entries {
-		if len(view.Entries) == limit {
-			break
+	if input.Offset < 0 {
+		return PetKnowledgeView{}, fmt.Errorf("offset 必须是非负整数")
+	}
+	limit := input.Limit
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	scope, projectID, entries, err := s.petKnowledgeEntries(ctx, input.Scope, input.ProjectID)
+	if err != nil {
+		return PetKnowledgeView{}, err
+	}
+	query := strings.ToLower(strings.TrimSpace(input.Query))
+	if len(entries) == 0 && scope == "project" && s.projectHasNoKnowledgeSpace(ctx, projectID) {
+		// No knowledge space means no proposals either.
+		return PetKnowledgeView{Entries: []PetKnowledgeBrief{}, Offset: input.Offset, Query: strings.TrimSpace(input.Query)}, nil
+	}
+	matched := entries
+	if query != "" {
+		matched = make([]domain.KnowledgeEntry, 0, len(entries))
+		for _, entry := range entries {
+			if petKnowledgeMatchesQuery(entry, query) {
+				matched = append(matched, entry)
+			}
 		}
-		view.Entries = append(view.Entries, petKnowledgeBrief(entry))
+	}
+	view := PetKnowledgeView{
+		Entries: make([]PetKnowledgeBrief, 0, limit),
+		Total:   len(matched), Offset: input.Offset, Query: strings.TrimSpace(input.Query),
+	}
+	if input.Offset < len(matched) {
+		page := matched[input.Offset:]
+		if len(page) > limit {
+			page = page[:limit]
+		}
+		for _, entry := range page {
+			view.Entries = append(view.Entries, petKnowledgeBrief(entry))
+		}
+	}
+	if next := input.Offset + len(view.Entries); next < len(matched) && len(view.Entries) > 0 {
+		view.HasMore, view.NextOffset = true, &next
 	}
 	proposals, err := s.store.ListKnowledgeProposals(ctx, scope, projectID)
 	if err == nil {
@@ -259,6 +323,157 @@ func (s *Service) PetListKnowledge(ctx context.Context, scope, projectID string,
 		}
 	}
 	return view, nil
+}
+
+func petKnowledgeMatchesQuery(entry domain.KnowledgeEntry, query string) bool {
+	for _, field := range []string{entry.Title, entry.Slug, entry.VaultPath} {
+		if field != "" && strings.Contains(strings.ToLower(field), query) {
+			return true
+		}
+	}
+	return false
+}
+
+// PetKnowledgeLookupInput is the aha_knowledge_read get request. KnowledgeID
+// wins when present; otherwise Slug is resolved inside scope/project_id.
+type PetKnowledgeLookupInput struct {
+	KnowledgeID string `json:"knowledge_id"`
+	Slug        string `json:"slug"`
+	Scope       string `json:"scope"`
+	ProjectID   string `json:"project_id"`
+}
+
+const petKnowledgeSlugCandidateLimit = 10
+
+// PetKnowledgeLookup reads one entry by ID, or by slug / relative Markdown
+// link inside one library. The slug is only compared with entries that
+// library already lists, never opened as a path, so it cannot reach files
+// outside the pet's existing read boundary. Several matches are an error that
+// names the candidates instead of a guess.
+func (s *Service) PetKnowledgeLookup(ctx context.Context, input PetKnowledgeLookupInput) (PetKnowledgeDetail, error) {
+	if id := strings.TrimSpace(input.KnowledgeID); id != "" {
+		return s.PetKnowledgeDetail(ctx, id)
+	}
+	if _, err := s.petKnowledgeReadable(ctx); err != nil {
+		return PetKnowledgeDetail{}, err
+	}
+	ref, err := parsePetKnowledgeRef(input.Slug)
+	if err != nil {
+		return PetKnowledgeDetail{}, err
+	}
+	_, _, entries, err := s.petKnowledgeEntries(ctx, input.Scope, input.ProjectID)
+	if err != nil {
+		return PetKnowledgeDetail{}, err
+	}
+	var matches []domain.KnowledgeEntry
+	for _, entry := range entries {
+		if ref.matches(entry) {
+			matches = append(matches, entry)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return PetKnowledgeDetail{}, newCodedError(ErrCodeKnowledgeNotFound,
+			fmt.Sprintf("知识条目不存在：该范围内没有 slug 或路径为 %q 的条目", strings.TrimSpace(input.Slug)), http.StatusNotFound)
+	case 1:
+		return petKnowledgeDetailFromEntry(matches[0])
+	}
+	candidates := make([]string, 0, petKnowledgeSlugCandidateLimit)
+	for _, entry := range matches {
+		if len(candidates) == petKnowledgeSlugCandidateLimit {
+			candidates = append(candidates, fmt.Sprintf("…共 %d 条", len(matches)))
+			break
+		}
+		label := entry.ID
+		if entry.VaultPath != "" {
+			label += " (" + entry.VaultPath + ")"
+		} else if entry.Slug != "" {
+			label += " (slug " + entry.Slug + ")"
+		}
+		candidates = append(candidates, label)
+	}
+	return PetKnowledgeDetail{}, newCodedError(ErrCodeKnowledgeAmbiguous,
+		fmt.Sprintf("%q 命中 %d 条知识条目，请改用 knowledge_id 或带目录的相对路径：%s",
+			strings.TrimSpace(input.Slug), len(matches), strings.Join(candidates, "; ")), http.StatusConflict)
+}
+
+// petKnowledgeRef is a normalized slug or relative link. stem is the file
+// name without .md; suffix, when the link had directories, is the path tail
+// an entry's vault path must end with.
+type petKnowledgeRef struct {
+	stem   string
+	suffix string
+}
+
+func parsePetKnowledgeRef(raw string) (petKnowledgeRef, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return petKnowledgeRef{}, fmt.Errorf("knowledge_id 或 slug 必填其一")
+	}
+	if strings.ContainsAny(value, "\x00") || strings.Contains(value, "://") {
+		return petKnowledgeRef{}, fmt.Errorf("slug 只能是条目 slug 或知识库内的相对链接")
+	}
+	// Markdown links may carry an anchor or a query; neither names a file.
+	if index := strings.IndexAny(value, "#?"); index >= 0 {
+		value = value[:index]
+	}
+	value = strings.ReplaceAll(value, "\\", "/")
+	if strings.HasPrefix(value, "/") {
+		return petKnowledgeRef{}, fmt.Errorf("slug 只能是条目 slug 或知识库内的相对链接")
+	}
+	// A relative link is written from its source document. Leading ./ and
+	// ../ only climb towards a shared ancestor, so drop them and match the
+	// remaining tail; ".." anywhere else is not a link this lookup follows.
+	segments := strings.Split(value, "/")
+	for len(segments) > 0 && (segments[0] == "." || segments[0] == ".." || segments[0] == "") {
+		segments = segments[1:]
+	}
+	clean := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		switch segment {
+		case "", ".":
+			continue
+		case "..":
+			return petKnowledgeRef{}, fmt.Errorf("slug 只能是条目 slug 或知识库内的相对链接")
+		}
+		clean = append(clean, segment)
+	}
+	if len(clean) == 0 {
+		return petKnowledgeRef{}, fmt.Errorf("knowledge_id 或 slug 必填其一")
+	}
+	name := clean[len(clean)-1]
+	stem := name
+	if strings.HasSuffix(strings.ToLower(stem), ".md") {
+		stem = stem[:len(stem)-3]
+	}
+	if stem == "" {
+		return petKnowledgeRef{}, fmt.Errorf("slug 只能是条目 slug 或知识库内的相对链接")
+	}
+	ref := petKnowledgeRef{stem: stem}
+	if len(clean) > 1 {
+		clean[len(clean)-1] = stem + ".md"
+		ref.suffix = strings.Join(clean, "/")
+	}
+	return ref, nil
+}
+
+func (ref petKnowledgeRef) matches(entry domain.KnowledgeEntry) bool {
+	entryPath := strings.TrimPrefix(strings.ReplaceAll(entry.VaultPath, "\\", "/"), "./")
+	if ref.suffix != "" {
+		if entryPath == "" {
+			return false
+		}
+		lowerPath, suffix := strings.ToLower(entryPath), strings.ToLower(ref.suffix)
+		return lowerPath == suffix || strings.HasSuffix(lowerPath, "/"+suffix)
+	}
+	if strings.EqualFold(entry.Slug, ref.stem) {
+		return true
+	}
+	if entryPath == "" {
+		return false
+	}
+	base := path.Base(entryPath)
+	return strings.EqualFold(strings.TrimSuffix(base, path.Ext(base)), ref.stem)
 }
 
 func (s *Service) PetKnowledgeDetail(ctx context.Context, id string) (PetKnowledgeDetail, error) {
@@ -313,7 +528,7 @@ func petKnowledgeTime(value time.Time) string {
 func petKnowledgeBrief(entry domain.KnowledgeEntry) PetKnowledgeBrief {
 	return PetKnowledgeBrief{
 		ID: entry.ID, Scope: entry.Scope, ProjectID: entry.ProjectID, Title: entry.Title,
-		Slug: entry.Slug, Type: entry.Type, Status: string(entry.Status), Revision: entry.Revision,
+		Slug: entry.Slug, Path: entry.VaultPath, Type: entry.Type, Status: string(entry.Status), Revision: entry.Revision,
 		UpdatedAt: petKnowledgeTime(entry.UpdatedAt), SourceTaskID: entry.SourceTaskID,
 	}
 }

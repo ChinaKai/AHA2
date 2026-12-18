@@ -58,6 +58,60 @@ The Owner uses `PATCH /api/v1/pet/watches/{task}` with
 `{"handed_back": true|false}` or `{"ignored": true|false}`, one switch per
 request, or asks the pet to `hand_back` or `reclaim`.
 
+`aha_task_lifecycle` action `cancel_draft` takes `task_id` and an optional
+`reason` (at most 500 characters). It closes a Task that is still `draft`,
+has no Turn and no workspace binding: the Task moves through the normal
+`draft` → `cancelled` transition (the same statement re-checks Turns and the
+binding), keeps its row and can be reopened. It needs `create_tasks`, like
+`start`. The pet's and the Owner's follow of that Task is removed, the pet
+work history records `task_cancelled`, and the Web list shows it as
+cancelled. Anything else is refused with `task_not_cancellable_draft` and the
+reason: a non-draft status, an existing Turn, a workspace binding, the pet
+Task, a channel host Task or a system-managed project. Read-only and remote
+mirrors are refused by the shared Task checks. Deleting a Task still uses
+`request_delete` and owner approval.
+
+`aha_knowledge_read` action `list` accepts `query` (case-insensitive match
+on title, slug or vault path) and `offset` next to `scope`, `project_id` and
+`limit`. The response adds `total` (matches), `offset`, `has_more` and,
+only when another page exists, `next_offset`; vault entries also carry their
+vault-relative `path`. Action `get` still reads by `knowledge_id`. Without
+it, `slug` resolves an entry inside `scope`/`project_id` (same defaults as
+`list`): a slug, a file name with or without `.md`, or a relative Markdown
+link such as `../topic/name.md#anchor`. Leading `./` and `../` are dropped
+and the remaining directories must match the end of the entry path. The
+value is only compared with entries that library already lists, never opened
+as a file; absolute paths, URLs and `..` after a directory are refused.
+Several matches return `knowledge_ambiguous` with up to ten candidate IDs
+and paths; none returns `knowledge_not_found`.
+
+`aha_pet_work_state` marks every `open_tasks` row with `watch_source`:
+`owner` for a follow the Owner chose in the workbench, `pet` for one the pet
+created (create, start, message, takeover, review or `watch`), `none` when
+the pet created the Task but nothing follows it. `watched_tasks` lists every
+current follow, newest first, including finished Tasks a follow still points
+at, with `id`, `code`, `title`, `project`, `status`, `created_by_pet`,
+`watch_source`, `followup` and `watched_at`. Without `view_tasks`, rows for
+Tasks the pet did not create keep only identity and source. Ignored Tasks
+stay in `ignored_tasks`. When the default 16 KB briefing still overflows
+after the other trims, `watched_tasks` rows of still-open Tasks shrink to
+`id`, `created_by_pet` and `watch_source`, and as a last resort are left out
+with `watched_open_tasks_omitted: true`; those Tasks remain in `open_tasks`
+with their `watch_source`, and `history_limit` above 8 returns the full list. The pet's own `watch` is stored with reason
+`pet_watch`, and a later pet action never replaces an Owner follow's
+`manual` reason. Follows the pet made with `watch` before this change were
+stored as `manual` and still read as `owner`.
+
+`aha_task_detail` returns `agents`: every local Agent, `main` first, with
+`agent_id`, `role`, `title`, `status`, `inherit_main`,
+`runtime_config_snapshot_id`, `backend`, `model_source`, `model_id`,
+`model_name`, `wire_model`, `reasoning_effort`, `account_mode`, the opaque
+`codex_account_id`/`claude_account_id`/`agy_account_id`, `filesystem`,
+`approval`, `proxy_enabled`, `fast_mode`, `runtime_config_valid` and
+`runtime_config_error`. The list is built field by field; env group IDs and
+values, provider keys, account e-mail or labels and paths are never included.
+Remote mirrors have no local Agents and omit it.
+
 Ordinary project Tasks use `aha2_knowledge.knowledge_submit` or
 `POST /api/v1/agent/knowledge/entries` with `mode: "move"` or
 `mode: "archive"` and an `entry_id`. A move also takes a topic index

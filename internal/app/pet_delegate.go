@@ -1024,7 +1024,62 @@ type PetTaskDetail struct {
 	// StateCard is the Task's own status note, including the decisions it says
 	// are waiting on the Owner. Nil when the Task never wrote one.
 	StateCard *PetTaskStateCard `json:"state_card,omitempty"`
+	// Agents is every local Agent (main first) with its resolved runtime.
+	// Remote mirrors carry no Agent rows and omit it.
+	Agents []PetTaskAgentSummary `json:"agents,omitempty"`
 	*PetTurnResultMeta
+}
+
+// PetTaskAgentSummary is the allow-listed runtime view of one Task Agent.
+// It is built field by field from the resolved TaskAgent so that nothing
+// secret can ride along: no env group values, provider keys, tokens,
+// passwords, account e-mail/labels or filesystem paths. Account fields are
+// the opaque IDs the pet already passes to aha_task_config.
+type PetTaskAgentSummary struct {
+	AgentID                 string `json:"agent_id"`
+	Role                    string `json:"role"`
+	Title                   string `json:"title,omitempty"`
+	Status                  string `json:"status"`
+	InheritMain             bool   `json:"inherit_main"`
+	RuntimeConfigSnapshotID string `json:"runtime_config_snapshot_id,omitempty"`
+	Backend                 string `json:"backend,omitempty"`
+	ModelSource             string `json:"model_source,omitempty"`
+	ModelID                 string `json:"model_id,omitempty"`
+	ModelName               string `json:"model_name,omitempty"`
+	WireModel               string `json:"wire_model,omitempty"`
+	ReasoningEffort         string `json:"reasoning_effort,omitempty"`
+	AccountMode             string `json:"account_mode,omitempty"`
+	CodexAccountID          string `json:"codex_account_id,omitempty"`
+	ClaudeAccountID         string `json:"claude_account_id,omitempty"`
+	AgyAccountID            string `json:"agy_account_id,omitempty"`
+	Filesystem              string `json:"filesystem,omitempty"`
+	Approval                string `json:"approval,omitempty"`
+	ProxyEnabled            bool   `json:"proxy_enabled"`
+	FastMode                bool   `json:"fast_mode"`
+	RuntimeConfigValid      bool   `json:"runtime_config_valid"`
+	RuntimeConfigError      string `json:"runtime_config_error,omitempty"`
+}
+
+func petTaskAgentSummaries(agents []domain.TaskAgent) []PetTaskAgentSummary {
+	if len(agents) == 0 {
+		return nil
+	}
+	result := make([]PetTaskAgentSummary, 0, len(agents))
+	for _, agent := range agents {
+		result = append(result, PetTaskAgentSummary{
+			AgentID: agent.AgentID, Role: agent.Role, Title: agent.Title, Status: agent.Status,
+			InheritMain: agent.InheritMain, RuntimeConfigSnapshotID: agent.RuntimeConfigSnapshotID,
+			Backend: agent.Backend, ModelSource: agent.ModelSource, ModelID: agent.ModelID,
+			ModelName: agent.ModelName, WireModel: agent.WireModel, ReasoningEffort: agent.ReasoningEffort,
+			AccountMode: agent.AccountMode, CodexAccountID: agent.CodexAccountID,
+			ClaudeAccountID: agent.ClaudeAccountID, AgyAccountID: agent.AgyAccountID,
+			Filesystem: agent.Filesystem, Approval: agent.Approval,
+			ProxyEnabled: agent.ProxyEnabled, FastMode: agent.FastMode,
+			RuntimeConfigValid: agent.RuntimeConfigValid,
+			RuntimeConfigError: truncateAssistantText(agent.RuntimeConfigError, 200),
+		})
+	}
+	return result
 }
 
 // PetTaskDetail exposes one task to the pet only when the owner enabled the
@@ -1089,6 +1144,13 @@ func (s *Service) petTaskDetail(ctx context.Context, taskID, turnID string, page
 	detail.RecentChannelDeliveries, err = s.store.RecentTaskChannelDeliveries(ctx, task.ID)
 	if err != nil {
 		return PetTaskDetail{}, err
+	}
+	if remote.Task.ID == "" {
+		agents, agentsErr := s.TaskAgents(ctx, task.ID)
+		if agentsErr != nil {
+			return PetTaskDetail{}, agentsErr
+		}
+		detail.Agents = petTaskAgentSummaries(agents)
 	}
 	var turn domain.Turn
 	if turnID = strings.TrimSpace(turnID); turnID != "" {

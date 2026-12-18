@@ -1161,6 +1161,14 @@ func TestPetWorkStateCompacts400FollowedTasksWithoutDroppingRows(t *testing.T) {
 		t.Fatalf("expanded briefing size=%d bytes, rows=%d, details truncated=%t", len(expandedRaw), len(expanded.OpenTasks), expanded.OpenTaskDetailsTruncated)
 	}
 	t.Logf("briefing for %d tasks: %d bytes compact, %d bytes expanded", taskCount, len(raw), len(expandedRaw))
+	// Every follow is still addressable: the compact briefing lists open
+	// follows once (open_tasks with watch_source), the expanded one in both.
+	if !state.WatchedOpenTasksOmitted || len(state.WatchedTasks) != 0 || state.OpenTasks[0].WatchSource != domain.PetWatchSourceOwner {
+		t.Fatalf("compact watched rows=%d omitted=%t source=%q", len(state.WatchedTasks), state.WatchedOpenTasksOmitted, state.OpenTasks[0].WatchSource)
+	}
+	if expanded.WatchedOpenTasksOmitted || len(expanded.WatchedTasks) != taskCount || expanded.WatchedTasks[0].WatchSource != domain.PetWatchSourceOwner {
+		t.Fatalf("expanded watched rows=%d omitted=%t", len(expanded.WatchedTasks), expanded.WatchedOpenTasksOmitted)
+	}
 	if len(state.OpenTasks) != taskCount || state.Inspection.OpenTasks != taskCount {
 		t.Fatalf("wake open rows=%d, inspection open count=%d, want %d", len(state.OpenTasks), state.Inspection.OpenTasks, taskCount)
 	}

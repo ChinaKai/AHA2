@@ -993,6 +993,10 @@ type KnowledgeEntry struct {
 	CreatedAt          time.Time       `json:"created_at"`
 	UpdatedAt          time.Time       `json:"updated_at"`
 	LastVerifiedAt     time.Time       `json:"last_verified_at,omitempty"`
+	// VaultPath is the vault-relative Markdown path of a vault entry (empty
+	// for legacy rows). It is never serialized; pet lookups use it to resolve
+	// relative links and report candidates.
+	VaultPath string `json:"-"`
 }
 
 type KnowledgeProposal struct {

@@ -1545,7 +1545,8 @@ func petToolAllowed(assistant domain.OwnerAssistant, name string) bool {
 		return assistant.PetAllowManageSystem
 	case "aha_list_projects":
 		return assistant.PetAllowViewTasks || assistant.PetAllowCreateTasks || assistant.PetAllowCreateWorkspaces
-	case "aha_create_task", "aha_start_task", "aha_takeover_remote_task", "aha_complete_task", "aha_finalize_task_worktree", "aha_request_code_review", "aha_delete_task", "aha_reopen_task", "aha_interrupt_task", "aha_update_task", "aha_update_task_agent", "aha_upload_task_attachment", "aha_delete_task_attachment", "aha_copy_task_attachment", "aha_update_task_hardware", "aha_bind_task_channel", "aha_unbind_task_channel", "aha_retire_remote_task_mirror", "aha_compact_task_session", "aha_reset_task_session":
+	case "aha_create_task", "aha_start_task", "aha_takeover_remote_task", "aha_complete_task", "aha_finalize_task_worktree", "aha_request_code_review", "aha_delete_task", "aha_reopen_task", "aha_interrupt_task", "aha_update_task", "aha_update_task_agent", "aha_upload_task_attachment", "aha_delete_task_attachment", "aha_copy_task_attachment", "aha_update_task_hardware", "aha_bind_task_channel", "aha_unbind_task_channel", "aha_retire_remote_task_mirror", "aha_compact_task_session", "aha_reset_task_session",
+		petTaskCancelDraft:
 		return assistant.PetAllowCreateTasks
 	case "aha_create_project", "aha_create_workspace", "aha_takeover_remote_workspace", "aha_update_project", "aha_delete_project", "aha_update_workspace", "aha_delete_workspace", "aha_detect_workspace", "aha_retire_remote_workspace_mirror":
 		return assistant.PetAllowCreateWorkspaces
@@ -1579,13 +1580,11 @@ func ahaPetTools() []gateway.ChatTool {
 		{Name: "aha_pet_work_state", Description: "Read work state, approvals and agenda on wake. Inspection: waiting_user_total is global; pet_* counts followed Tasks.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"history_limit": map[string]any{
-					"type": "integer", "minimum": 0, "maximum": 50, "description": "Per-list history limit. Default 8, zero omits it.",
+					"type": "integer", "minimum": 0, "maximum": 50, "description": "Per list. Default 8; 0 omits.",
 				},
-				"include_turn_results": map[string]any{
-					"type": "boolean", "description": "Include last_turn_result.",
-				},
+				"include_turn_results": map[string]any{"type": "boolean"},
 				"turn_result_chars": map[string]any{
-					"type": "integer", "minimum": 0, "maximum": 20000, "description": "Code points per result. Zero is unlimited.",
+					"type": "integer", "minimum": 0, "maximum": 20000, "description": "Code points per result; 0 = unlimited.",
 				},
 			},
 		}},
@@ -1615,7 +1614,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"reason":  map[string]any{"type": "string"},
 			}, "required": []string{"permission", "enabled", "reason"},
 		}},
-		{Name: "aha_task_detail", Description: "Read Task, state card and Turn result. Continue with turn_id and offset=next_offset (code points).", Parameters: map[string]any{
+		{Name: "aha_task_detail", Description: "Read Task, agents, state card and Turn result. Continue with turn_id and offset=next_offset.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id": map[string]any{"type": "string"},
 				"turn_id": map[string]any{"type": "string", "description": "Default: latest Turn."},
@@ -1636,10 +1635,17 @@ func ahaPetTools() []gateway.ChatTool {
 				"scope":      map[string]any{"type": "string", "enum": []string{"project", "global"}},
 				"project_id": map[string]any{"type": "string"},
 				"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": 50},
+				"query":      map[string]any{"type": "string"},
+				"offset":     map[string]any{"type": "integer", "minimum": 0},
 			},
 		}},
-		{Name: "aha_knowledge_detail", Description: "Read one knowledge entry.", Parameters: map[string]any{
-			"type": "object", "properties": map[string]any{"knowledge_id": map[string]any{"type": "string"}}, "required": []string{"knowledge_id"},
+		{Name: "aha_knowledge_detail", Description: "Read one knowledge entry by ID, or by slug or relative .md link in scope.", Parameters: map[string]any{
+			"type": "object", "properties": map[string]any{
+				"knowledge_id": map[string]any{"type": "string"},
+				"slug":         map[string]any{"type": "string"},
+				"scope":        map[string]any{"type": "string", "enum": []string{"project", "global"}},
+				"project_id":   map[string]any{"type": "string"},
+			},
 		}},
 		{Name: "aha_submit_knowledge", Description: "Submit knowledge candidates for owner review.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
@@ -2546,8 +2552,11 @@ func (s *Service) petMCPTool(ctx context.Context, claims agentapi.Claims, name s
 			}
 		}()
 	}
-	if _, groupedOnly := petMCPGroupedInputs[name]; groupedOnly {
+	switch name {
+	case petKnowledgeMove, petKnowledgeArchive, petKnowledgeCreateTopic:
 		return s.petKnowledgeTriage(ctx, claims, name, args)
+	case petTaskCancelDraft:
+		return s.petCancelDraftTool(ctx, args)
 	}
 	if isAhaPetTool(name) {
 		assistant, err := s.petAssistant(ctx)
@@ -2770,28 +2779,22 @@ func (s *Service) petMCPTool(ctx context.Context, claims agentapi.Claims, name s
 		data, _ := json.Marshal(tasks)
 		return string(data), nil
 	case "aha_list_knowledge":
-		var input struct {
-			Scope     string `json:"scope"`
-			ProjectID string `json:"project_id"`
-			Limit     int    `json:"limit"`
-		}
+		var input PetKnowledgeListInput
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid list knowledge request")
 		}
-		view, err := s.PetListKnowledge(ctx, input.Scope, input.ProjectID, input.Limit)
+		view, err := s.PetSearchKnowledge(ctx, input)
 		if err != nil {
 			return "", err
 		}
 		data, _ := json.Marshal(view)
 		return string(data), nil
 	case "aha_knowledge_detail":
-		var input struct {
-			KnowledgeID string `json:"knowledge_id"`
-		}
+		var input PetKnowledgeLookupInput
 		if err := json.Unmarshal(args, &input); err != nil {
 			return "", fmt.Errorf("invalid knowledge detail request")
 		}
-		detail, err := s.PetKnowledgeDetail(ctx, input.KnowledgeID)
+		detail, err := s.PetKnowledgeLookup(ctx, input)
 		if err != nil {
 			return "", err
 		}

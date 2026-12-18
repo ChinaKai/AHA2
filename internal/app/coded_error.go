@@ -76,4 +76,7 @@ const (
 	ErrCodeAgentRuntimeExceedsMain = "agent_runtime_exceeds_main"
 	ErrCodeTaskReadOnly            = "task_read_only"
 	ErrCodeTaskNotEditable         = "task_not_editable"
+	ErrCodeKnowledgeNotFound       = "knowledge_not_found"
+	ErrCodeKnowledgeAmbiguous      = "knowledge_ambiguous"
+	ErrCodeTaskNotCancellableDraft = "task_not_cancellable_draft"
 )

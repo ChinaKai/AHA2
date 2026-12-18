@@ -178,7 +178,32 @@ const (
 	PetWatchUnfollowed    PetWatchState = "unfollowed"
 	PetWatchIgnored       PetWatchState = "ignored"
 	PetWatchIgnoredReason               = "ignored"
+	// PetWatchOwnerReason marks a follow the Owner chose in the workbench.
+	// Every other follow reason was written by the pet (created, started,
+	// messaged, takeover, review, pet_watch).
+	PetWatchOwnerReason = "manual"
+	PetWatchPetReason   = "pet_watch"
 )
+
+// Follow sources reported to the pet. They complement created_by_pet: a
+// Task can be created by the pet and still be followed by the Owner.
+const (
+	PetWatchSourceOwner = "owner"
+	PetWatchSourcePet   = "pet"
+	PetWatchSourceNone  = "none"
+)
+
+// Source reports who chose the current follow; ignored or missing rows have
+// none.
+func (watch PetTaskWatch) Source() string {
+	if watch.State() != PetWatchFollowed {
+		return PetWatchSourceNone
+	}
+	if watch.Reason == PetWatchOwnerReason {
+		return PetWatchSourceOwner
+	}
+	return PetWatchSourcePet
+}
 
 // PetTaskWatch is a Task the pet wants status notifications for. The watch is
 // created automatically when the pet creates, starts, or messages a Task, and

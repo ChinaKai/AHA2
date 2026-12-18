@@ -32,7 +32,7 @@ var petMCPGroups = []petMCPGroup{
 	{"aha_knowledge_sync", "Acknowledge sync notices or resume auto-sync after repair without clearing notices. Neither runs Git.", []petMCPAction{
 		{"acknowledge", "aha_ack_knowledge_sync_notification"}, {"recover", "aha_recover_knowledge_sync"},
 	}},
-	{"aha_knowledge_read", "List knowledge metadata or read one entry.", []petMCPAction{
+	{"aha_knowledge_read", "List/search knowledge or get one by ID or slug (relative .md link ok).", []petMCPAction{
 		{"list", "aha_list_knowledge"}, {"get", "aha_knowledge_detail"},
 	}},
 	{"aha_knowledge_write", "Write knowledge.", []petMCPAction{
@@ -90,6 +90,7 @@ var petMCPGroups = []petMCPGroup{
 		{"interrupt", "aha_interrupt_task"}, {"request_delete", "aha_delete_task"},
 		{"watch", "pet_watch_task"}, {"unwatch", "pet_unwatch_task"},
 		{"hand_back", "pet_hand_back_task"}, {"reclaim", "pet_reclaim_task"}, {"recheck", "pet_recheck_work"},
+		{"cancel_draft", petTaskCancelDraft},
 	}},
 	{"aha_task_session", "Reset the Main Agent session with optional compaction.", []petMCPAction{
 		{"compact", "aha_compact_task_session"}, {"reset", "aha_reset_task_session"},
@@ -140,6 +141,7 @@ const (
 	petKnowledgeMove        = "knowledge_move"
 	petKnowledgeArchive     = "knowledge_archive"
 	petKnowledgeCreateTopic = "knowledge_create_topic"
+	petTaskCancelDraft      = "task_cancel_draft"
 )
 
 // These handlers have no standalone MCP name or legacy alias.
@@ -167,6 +169,13 @@ var petMCPGroupedInputs = map[string]map[string]any{
 		"properties": map[string]any{
 			"knowledge_id": map[string]any{"type": "string"},
 			"reason":       map[string]any{"type": "string"},
+		},
+	},
+	petTaskCancelDraft: {
+		"required": []string{"task_id"},
+		"properties": map[string]any{
+			"task_id": map[string]any{"type": "string"},
+			"reason":  map[string]any{"type": "string"},
 		},
 	},
 }

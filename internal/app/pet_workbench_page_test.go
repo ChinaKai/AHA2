@@ -375,7 +375,11 @@ func TestPetWorkbenchInspectionSnapshot(t *testing.T) {
 		}
 		for i := 3; i < len(private.OpenTasks); i++ {
 			full := state.OpenTasks[i]
-			want := PetOpenTask{ID: full.ID, Code: full.Code, NeedsAttention: full.NeedsAttention}
+			// The follow source stays visible without view_tasks, like the ID.
+			want := PetOpenTask{ID: full.ID, Code: full.Code, NeedsAttention: full.NeedsAttention, WatchSource: full.WatchSource}
+			if want.WatchSource == "" || want.WatchSource == domain.PetWatchSourceNone {
+				t.Fatalf("followed task has no follow source: %+v", full)
+			}
 			if private.OpenTasks[i] != want {
 				t.Fatalf("private followed task = %+v, want %+v", private.OpenTasks[i], want)
 			}

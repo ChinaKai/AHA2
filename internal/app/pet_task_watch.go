@@ -284,7 +284,9 @@ func (s *Service) PetWatchTask(ctx context.Context, taskID string) (domain.PetTa
 		return domain.PetTaskWatch{}, fmt.Errorf("该任务已被 owner 忽略，不能重新关注")
 	}
 	now := s.now().UTC()
-	if err := s.store.UpsertPetTaskWatch(ctx, task.ID, "manual", now); err != nil {
+	// The pet's own follow is recorded as such; an existing Owner follow keeps
+	// its source (see UpsertPetTaskWatch).
+	if err := s.store.UpsertPetTaskWatch(ctx, task.ID, domain.PetWatchPetReason, now); err != nil {
 		return domain.PetTaskWatch{}, err
 	}
 	watch, err := s.store.PetTaskWatch(ctx, task.ID)
@@ -440,7 +442,7 @@ func (s *Service) FollowPetTask(ctx context.Context, taskID string) (domain.PetT
 		if err := s.ownerWatchableTask(ctx, taskID, "关注"); err != nil {
 			return domain.PetTaskWatch{}, err
 		}
-		if err := s.store.UpsertPetTaskWatch(ctx, taskID, "manual", now); err != nil {
+		if err := s.store.UpsertPetTaskWatch(ctx, taskID, domain.PetWatchOwnerReason, now); err != nil {
 			return domain.PetTaskWatch{}, err
 		}
 	case err != nil:

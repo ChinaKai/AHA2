@@ -28,13 +28,18 @@ func scanPetTaskWatch(scanner interface{ Scan(...any) error }) (domain.PetTaskWa
 // UpsertPetTaskWatch creates or updates a real follow. Ignored rows are never
 // overwritten: the conditional update closes the check-then-upsert race where a
 // concurrent ignore could otherwise be turned into a follow (or vice versa).
+// An Owner follow (reason "manual") keeps its reason when the pet later
+// starts, messages or follows the same Task, so the follow source the pet
+// reads back stays the Owner's.
 func (s *Store) UpsertPetTaskWatch(ctx context.Context, taskID, reason string, at time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO pet_task_watches(task_id,reason,created_at,updated_at)
 		VALUES(?,?,?,?)
-		ON CONFLICT(task_id) DO UPDATE SET reason=excluded.reason,updated_at=excluded.updated_at
+		ON CONFLICT(task_id) DO UPDATE SET
+			reason=CASE WHEN pet_task_watches.reason=? THEN pet_task_watches.reason ELSE excluded.reason END,
+			updated_at=excluded.updated_at
 		WHERE pet_task_watches.ignored_at='' AND pet_task_watches.reason<>?`,
-		taskID, reason, timeString(at), timeString(at), domain.PetWatchIgnoredReason)
+		taskID, reason, timeString(at), timeString(at), domain.PetWatchOwnerReason, domain.PetWatchIgnoredReason)
 	return err
 }
 
