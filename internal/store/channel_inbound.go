@@ -293,7 +293,8 @@ func (s *Store) PreferredChannelGroupConversation(ctx context.Context, endpointI
 
 func (s *Store) PromoteChannelConversationScope(ctx context.Context, id string, scopeVersion int, scopeKey, displayName string, at time.Time) error {
 	// A placeholder name must not replace the name the group already has.
-	if name := strings.TrimSpace(displayName); name != "" {
+	displayName = strings.TrimSpace(displayName)
+	if name := displayName; name != "" {
 		var instanceID, chatID string
 		if err := s.db.QueryRowContext(ctx, `SELECT instance_id,external_chat_id FROM channel_conversations WHERE id=?`, id).Scan(&instanceID, &chatID); err == nil &&
 			domain.IsChannelFallbackDisplayName(name, instanceID, chatID) {

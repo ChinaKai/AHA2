@@ -17,6 +17,10 @@ const (
 	ChannelFallbackQuoted = "引用消息发送者"
 )
 
+// ChannelLegacyFallbackBot is the name older Feishu plugins invented for a bot
+// whose name lookup failed. It identifies nobody, so it counts as unresolved.
+const ChannelLegacyFallbackBot = "其他机器人"
+
 var channelFallbackPrefixes = []string{
 	ChannelFallbackMember, ChannelFallbackBot, ChannelFallbackChat, ChannelFallbackOwner, ChannelFallbackQuoted,
 }
@@ -55,6 +59,9 @@ func IsChannelFallbackDisplayName(value, instanceID, externalID string) bool {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return false
+	}
+	if value == ChannelLegacyFallbackBot {
+		return true
 	}
 	suffix := channelFallbackSuffix(instanceID, externalID)
 	for _, prefix := range channelFallbackPrefixes {

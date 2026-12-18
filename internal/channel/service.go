@@ -1859,9 +1859,9 @@ func (s *Service) applyChannelMemberSync(ctx context.Context, command domain.Cha
 		}
 		seen[externalID] = true
 		isBot, _ := member["is_bot"].(bool)
-		fallback := "群成员"
+		fallback := domain.ChannelFallbackMember
 		if isBot {
-			fallback = "群机器人"
+			fallback = domain.ChannelFallbackBot
 		}
 		displayName := strings.TrimSpace(fmt.Sprint(member["display_name"]))
 		if displayName == "<nil>" {
@@ -2387,9 +2387,9 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		if strings.TrimSpace(mention.ExternalUserID) == "" {
 			continue
 		}
-		fallback := "群成员"
+		fallback := domain.ChannelFallbackMember
 		if mention.IsBot {
-			fallback = "群机器人"
+			fallback = domain.ChannelFallbackBot
 		}
 		mentionDisplayName := strings.TrimSpace(mention.DisplayName)
 		if mention.ExternalUserID == stringField(instance.Config, "runtime_bot_open_id") {
@@ -2441,7 +2441,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 	}
 	if envelope.ReplyContext != nil {
 		replyContext := *envelope.ReplyContext
-		replyContext.Sender.DisplayName = safeChannelDisplayName(replyContext.Sender.DisplayName, "引用消息发送者", instance.ID, replyContext.ParentMessageID)
+		replyContext.Sender.DisplayName = safeChannelDisplayName(replyContext.Sender.DisplayName, domain.ChannelFallbackQuoted, instance.ID, replyContext.ParentMessageID)
 		provenance["reply_context"] = replyContext
 	}
 	if endpointKind == domain.ChannelEndpointGroupDigitalHuman && envelope.SenderIsBot {
@@ -4158,8 +4158,15 @@ func (s *Service) updateChannelConversationIdentity(ctx context.Context, convers
 	} else {
 		envelope.SenderDisplayName = displayName
 	}
-	// A group without a resolved name keeps whatever title and name it has.
-	nameResolved := !group || displayName != ""
+	// A group without a resolved name keeps whatever title and name it has. A
+	// private chat does the same once it has a real name: an empty or
+	// placeholder sender name must not rewrite the host title back to a
+	// fallback (the Owner's username).
+	nameResolved := displayName != ""
+	if !group && !nameResolved {
+		known := strings.TrimSpace(conversation.DisplayName)
+		nameResolved = known == "" || domain.IsChannelFallbackDisplayName(known, instance.ID, envelope.ExternalSenderID)
+	}
 	desiredTitle := s.channelConversationTitle(ctx, instance, endpointKind, envelope)
 	if task, taskErr := s.store.Task(ctx, conversation.HostTaskID); taskErr == nil && nameResolved && desiredTitle != "" && task.Title != desiredTitle {
 		_ = s.store.UpdateTaskTitle(ctx, task.ID, desiredTitle, timeStringUTC(s.now().UTC()))
@@ -4501,7 +4508,7 @@ func (s *Service) channelConversationTitle(ctx context.Context, instance domain.
 				ownerName = owner.Username
 			}
 		}
-		return "飞书私聊 · " + clean(ownerName, "Owner")
+		return "飞书私聊 · " + clean(ownerName, domain.ChannelFallbackOwner)
 	}
 	return "飞书群聊 · " + clean(envelope.ChatDisplayName, "未命名群聊")
 }

@@ -30,6 +30,9 @@ func TestChannelDisplayNameHelpers(t *testing.T) {
 			t.Fatalf("%q treated as a placeholder", name)
 		}
 	}
+	if !IsChannelFallbackDisplayName(ChannelLegacyFallbackBot, "inst", "ou_1") {
+		t.Fatal("legacy bot placeholder not recognised")
+	}
 	if got := ResolvedChannelDisplayName(" "+placeholder+"\n", "inst", "ou_1"); got != "" {
 		t.Fatalf("placeholder resolved as a name: %q", got)
 	}

@@ -172,9 +172,9 @@ func (s *Store) ChannelMembersForConversation(ctx context.Context, instanceID, c
 		item.DisplayName = strings.TrimSpace(item.DisplayName)
 		if item.DisplayName == "" {
 			if item.IsBot {
-				item.DisplayName = "群机器人"
+				item.DisplayName = domain.ChannelFallbackBot
 			} else {
-				item.DisplayName = "群成员"
+				item.DisplayName = domain.ChannelFallbackMember
 			}
 		}
 		item.LastSeenAt = parseTime(seenAt)
@@ -220,7 +220,7 @@ func (s *Store) TaskChannelContacts(ctx context.Context, taskID, instanceID, con
 		}
 		item.DisplayName = strings.TrimSpace(item.DisplayName)
 		if item.DisplayName == "" {
-			item.DisplayName = "群成员"
+			item.DisplayName = domain.ChannelFallbackMember
 		}
 		item.LastSeenAt = parseTime(seenAt)
 		items = append(items, item)

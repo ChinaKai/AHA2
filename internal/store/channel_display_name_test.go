@@ -228,3 +228,117 @@ func TestListeningMessageNamesSenderFromLearnedNameNotPlaceholder(t *testing.T) 
 		t.Fatalf("unknown sender listened as %q, want %q", got, want)
 	}
 }
+
+func TestListenPendingFeishuTopicUsesReceiptInstanceForSenderName(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	instance, conversation := createDeliveryTestInstance(t, database)
+	task := createStoreTestTask(t, database)
+	now := time.Now().UTC()
+	route, err := database.ActivateOwnerChannelTaskRoute(ctx, instance.ID, conversation.ID, task.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.UpsertObservedChannelParticipant(ctx, domain.ChannelIdentityLink{
+		ID: domain.NewID("identity"), InstanceID: instance.ID, ExternalUserID: "ou_known",
+		Role: "participant", DisplayName: "张三", Status: "active", LinkedAt: now,
+	}, "x"); err != nil {
+		t.Fatal(err)
+	}
+	listen := func(id, sender, name string) string {
+		t.Helper()
+		envelope := domain.ChannelInboundEnvelope{
+			InstanceID: instance.ID, ExternalChatID: conversation.ExternalChatID, ExternalMessageID: id, ThreadID: "omt_pending",
+			Content: "pending " + id, ExternalSenderID: sender, SenderDisplayName: name, MentionedBot: true, SenderType: "user",
+		}
+		if _, _, err := database.ReceiveChannelGroupMessage(ctx, domain.ChannelInboxReceipt{
+			ID: id, InstanceID: instance.ID, ExternalEventID: id, EventType: "message",
+			State: "received", ReceivedAt: now, OccurredAt: now, PayloadDigest: id,
+			NormalizedPayload: map[string]any{"external_chat_id": conversation.ExternalChatID, "thread_id": "omt_pending"},
+		}, route, envelope); err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := database.ClaimChannelInbox(ctx, 10, now, time.Minute)
+		if err != nil || len(claimed) != 1 || claimed[0].ID != id {
+			t.Fatalf("claim %s: %v, %v", id, claimed, err)
+		}
+		group, err := database.ChannelGroupReceipt(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if listened, err := database.ListenPendingFeishuTopic(ctx, claimed[0], group, envelope, now); err != nil || !listened {
+			t.Fatalf("listen %s: %v, %v", id, listened, err)
+		}
+		var stored string
+		if err := database.db.QueryRowContext(ctx, `SELECT sender_name FROM channel_group_listening WHERE message_id=?`, id).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	if got := listen("om_empty", "ou_known", ""); got != "张三" {
+		t.Fatalf("empty name listened as %q", got)
+	}
+	historical := domain.ChannelFallbackDisplayName(domain.ChannelFallbackMember, instance.ID, "ou_known")
+	if got := listen("om_historical", "ou_known", historical); got != "张三" {
+		t.Fatalf("historical placeholder listened as %q", got)
+	}
+	if got, want := listen("om_unknown", "ou_unknown", ""), domain.ChannelFallbackDisplayName(domain.ChannelFallbackMember, instance.ID, "ou_unknown"); got != want {
+		t.Fatalf("unknown member listened as %q, want %q", got, want)
+	}
+	if got := listen("om_legacy_bot", "ou_known", domain.ChannelLegacyFallbackBot); got != "张三" {
+		t.Fatalf("legacy bot placeholder listened as %q", got)
+	}
+}
+
+func TestChannelConversationSummariesKeepRealNameOverCachedPlaceholder(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	instance, conversation := createDeliveryTestInstance(t, database)
+	now := time.Now().UTC()
+	if err := database.UpdateChannelConversationDisplayName(ctx, conversation.ID, "BULBCAM全功能联调群", now); err != nil {
+		t.Fatal(err)
+	}
+	instance, err = database.ChannelInstance(ctx, instance.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed the group cache directly so it holds a placeholder under the real name.
+	seed := func(name string) {
+		t.Helper()
+		if _, err := database.db.ExecContext(ctx, `INSERT INTO channel_feishu_groups(instance_id,chat_id,display_name,provider_listed)
+			VALUES(?,?,?,1) ON CONFLICT(instance_id,chat_id) DO UPDATE SET display_name=excluded.display_name`,
+			instance.ID, conversation.ExternalChatID, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shown := func() string {
+		t.Helper()
+		items, err := database.ChannelConversationSummaries(ctx, instance.OwnerID, instance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range items {
+			if item.ID == conversation.ID {
+				return item.DisplayName
+			}
+		}
+		t.Fatal("conversation not listed")
+		return ""
+	}
+	seed(domain.ChannelFallbackDisplayName(domain.ChannelFallbackChat, instance.ID, conversation.ExternalChatID))
+	if got := shown(); got != "BULBCAM全功能联调群" {
+		t.Fatalf("placeholder cache hid the real name: %q", got)
+	}
+	seed("群里改的新名字")
+	if got := shown(); got != "群里改的新名字" {
+		t.Fatalf("real cached name not shown: %q", got)
+	}
+}

@@ -126,7 +126,7 @@ func (s *Store) ChannelContactsForConversation(ctx context.Context, instanceID, 
 		}
 		item.DisplayName = strings.TrimSpace(item.DisplayName)
 		if item.DisplayName == "" {
-			item.DisplayName = "群成员"
+			item.DisplayName = domain.ChannelFallbackMember
 		}
 		item.LastSeenAt = parseTime(seenAt)
 		items = append(items, item)
@@ -563,7 +563,12 @@ func (s *Store) ChannelConversationSummaries(ctx context.Context, ownerID string
 				group.TopicWakeMode = domain.FeishuTopicWakeFull
 			}
 			summary.Group = &group
-			if group.DisplayName != "" {
+			// The cached group name only replaces the conversation's own name
+			// when it is a real one: a placeholder must not hide a resolved name.
+			groupName := strings.TrimSpace(group.DisplayName)
+			if groupName != "" && !(domain.IsChannelFallbackDisplayName(groupName, instance.ID, destination.ExternalChatID) &&
+				strings.TrimSpace(summary.DisplayName) != "" &&
+				!domain.IsChannelFallbackDisplayName(summary.DisplayName, instance.ID, destination.ExternalChatID)) {
 				summary.DisplayName = group.DisplayName
 			}
 		}

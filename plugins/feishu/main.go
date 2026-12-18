@@ -639,9 +639,8 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 			}
 			resources = files
 		}
-		if senderName == "" && senderIsBot {
-			senderName = "其他机器人"
-		}
+		// An unresolved name stays empty: the server keeps the name it already
+		// learned for this sender or falls back to its own placeholder.
 		payload := map[string]any{"schema_version": 1, "request_id": message.EventID, "instance_id": runtime.instanceID, "external_event_id": message.EventID, "event_type": "message", "occurred_at": time.UnixMilli(message.CreateTimeMs).UTC(), "chat_type": message.ChatType, "external_chat_id": message.ChatID, "external_sender_id": message.UserID, "external_message_id": message.MessageID, "content": content, "chat_display_name": chatName, "sender_display_name": senderName, "sender_is_bot": senderIsBot, "sender_type": inboundSenderType(message), "thread_id": threadID, "root_id": rootID, "mentions": normalizedInboundMentions(message, selfBotOpenID), "mentioned_bot": message.MentionedBot, "resources": resources}
 		if replyContext := <-replyContextResult; replyContext != nil {
 			payload["reply_context"] = replyContext

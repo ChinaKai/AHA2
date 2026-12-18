@@ -214,7 +214,7 @@ func storeListeningMessage(ctx context.Context, tx *sql.Tx, receipt domain.Chann
 	if messageID == "" {
 		messageID = envelope.ExternalEventID
 	}
-	senderName, err := listeningSenderName(ctx, tx, route.InstanceID, envelope)
+	senderName, err := listeningSenderName(ctx, tx, receipt.InstanceID, envelope)
 	if err != nil {
 		return domain.ChannelInboxReceipt{}, false, err
 	}
@@ -268,7 +268,7 @@ func (s *Store) ListenPendingFeishuTopic(ctx context.Context, receipt domain.Cha
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		return false, ErrChannelRevision
 	}
-	route := domain.ChannelTaskRoute{ConversationID: group.ConversationID, ID: group.RouteID, TargetTaskID: group.TargetTaskID}
+	route := domain.ChannelTaskRoute{InstanceID: receipt.InstanceID, ConversationID: group.ConversationID, ID: group.RouteID, TargetTaskID: group.TargetTaskID}
 	if _, _, err := storeListeningMessage(ctx, tx, receipt, route, envelope); err != nil {
 		return false, err
 	}

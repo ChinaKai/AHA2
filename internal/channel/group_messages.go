@@ -58,7 +58,7 @@ func (s *Service) ensureFeishuGroupMetadata(ctx context.Context, instance domain
 	conversation := domain.ChannelConversation{
 		ID: domain.NewID("channel_conversation"), InstanceID: instance.ID, EndpointID: endpoint.ID,
 		ScopeKeyVersion: 2, ScopeKey: scopeKey, ExternalChatID: envelope.ExternalChatID,
-		DisplayName: safeChannelDisplayName(envelope.ChatDisplayName, "群聊", instance.ID, envelope.ExternalChatID),
+		DisplayName: safeChannelDisplayName(envelope.ChatDisplayName, domain.ChannelFallbackChat, instance.ID, envelope.ExternalChatID),
 		Status:      "active", CreatedAt: now, UpdatedAt: now,
 	}
 	session := domain.ChannelSession{ID: domain.NewID("channel_session"), ConversationID: conversation.ID,

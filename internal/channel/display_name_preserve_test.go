@@ -313,3 +313,47 @@ func startFeishuMentionHostLookup(t *testing.T, service *Service, instance domai
 	}
 	return conversation
 }
+
+// A private chat keeps its host title once the Owner's real name is known; an
+// empty or placeholder sender name must not rewrite it to the AHA username.
+func TestFeishuUnresolvedOwnerNameKeepsPrivateChatTitle(t *testing.T) {
+	service, instance, claims := mediaTestService(t)
+	ctx := context.Background()
+	send := func(event, name string) {
+		t.Helper()
+		receiveAndProcess(t, service, claims, domain.ChannelInboundEnvelope{
+			SchemaVersion: 1, InstanceID: instance.ID, EventType: "message", ChatType: "p2p",
+			ExternalChatID: "owner-chat", ExternalSenderID: "owner-open", SenderDisplayName: name,
+			ExternalEventID: "dm-" + event, ExternalMessageID: "om-dm-" + event, Content: "hi " + event,
+			OccurredAt: time.Now().UTC(),
+		})
+	}
+	state := func() (string, string) {
+		t.Helper()
+		conversation, err := service.store.OwnerChannelConversation(ctx, instance.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := service.store.Task(ctx, conversation.HostTaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForTaskTurnsTerminal(t, service, task.ID)
+		return conversation.DisplayName, task.Title
+	}
+	send("first", "张三")
+	if name, title := state(); name != "张三" || title != "飞书私聊 · 张三" {
+		t.Fatalf("first private chat: name=%q title=%q", name, title)
+	}
+	placeholder := domain.ChannelFallbackDisplayName(domain.ChannelFallbackOwner, instance.ID, "owner-open")
+	for index, name := range []string{"", placeholder} {
+		send("later-"+string(rune('a'+index)), name)
+		if got, title := state(); got != "张三" || title != "飞书私聊 · 张三" {
+			t.Fatalf("sender name %q: name=%q title=%q", name, got, title)
+		}
+	}
+	send("renamed", "张三丰")
+	if name, title := state(); name != "张三丰" || title != "飞书私聊 · 张三丰" {
+		t.Fatalf("real rename: name=%q title=%q", name, title)
+	}
+}
