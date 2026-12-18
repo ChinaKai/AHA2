@@ -934,3 +934,102 @@ func waitForCoreAudit(t *testing.T, path, tool string) string {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// A caller can only fix a rejected state card if the tool says why. The text
+// mentions "constraint", which an older filter mistook for a SQLite error.
+func TestAgentCoreMCPMemoryUpdateExplainsValidationFailures(t *testing.T) {
+	h := newCoreMCPHarness(t)
+	task := createHardwareAPITask(t, h.database)
+	turn := createCoreTurn(t, h.database, task, "main", "batch-core-memory-limits")
+	token := h.issue(task.ID, "main", turn.ID)
+	url := h.server.URL + "/api/v1/agent/core/mcp"
+
+	fill := make([]string, domain.TaskMemoryMaxConstraints)
+	for i := range fill {
+		fill[i] = fmt.Sprintf("rule-%02d", i)
+	}
+	if call := coreMCPCallTool(t, url, token, "memory_update", map[string]any{"add_constraints": fill}); call.IsError {
+		t.Fatalf("filling the card failed: %#v", call)
+	}
+
+	rejected := func(name string, arguments map[string]any, want ...string) {
+		t.Helper()
+		call := coreMCPCallTool(t, url, token, "memory_update", arguments)
+		if !call.IsError || call.Text == "operation failed" {
+			t.Fatalf("%s: want an explained rejection, got %#v", name, call)
+		}
+		for _, text := range want {
+			if !strings.Contains(call.Text, text) {
+				t.Fatalf("%s: %q lacks %q", name, call.Text, text)
+			}
+		}
+	}
+	rejected("card full", map[string]any{"add_constraints": []string{"one more"}}, "12", "remove one that no longer applies")
+	rejected("entry too long", map[string]any{"add_constraints": []string{strings.Repeat("x", domain.TaskMemoryItemMaxRunes+1)}}, "add_constraints", "240")
+	tooMany := make([]string, domain.TaskMemoryMaxConstraints+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("batch-%02d", i)
+	}
+	rejected("too many in one call", map[string]any{"add_constraints": tooMany}, "add_constraints", "12")
+
+	// The same HTTP endpoint keeps its plain message.
+	response := agentRequest(t, h.server.URL+"/api/v1/agent/turn/memory", http.MethodPatch, token, map[string]any{"add_constraints": []string{"one more"}})
+	if body := readBody(t, response); response.StatusCode != http.StatusBadRequest ||
+		!strings.Contains(body, `"message":"constraints hold at most 12 entries; remove one that no longer applies first"`) {
+		t.Fatalf("HTTP message changed: status=%d body=%s", response.StatusCode, body)
+	}
+
+	// Removing one and adding one in the same call works on a full card.
+	if call := coreMCPCallTool(t, url, token, "memory_update", map[string]any{
+		"remove_constraints": []string{"rule-00"}, "add_constraints": []string{"replacement"},
+	}); call.IsError {
+		t.Fatalf("replace on a full card failed: %#v", call)
+	}
+	memory, err := h.database.TaskMemory(h.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(memory.Constraints) != domain.TaskMemoryMaxConstraints {
+		t.Fatalf("constraints=%#v", memory.Constraints)
+	}
+	var texts []string
+	for _, note := range memory.Constraints {
+		texts = append(texts, note.Text)
+	}
+	if containsString(texts, "rule-00") || !containsString(texts, "replacement") {
+		t.Fatalf("replace did not apply: %v", texts)
+	}
+}
+
+func TestSafeCoreToolMessageKeepsValidationAndHidesStorageErrors(t *testing.T) {
+	for _, message := range []string{
+		"constraints hold at most 12 entries; remove one that no longer applies first",
+		"add_constraints holds at most 12 entries; keep only what still matters",
+		"add_constraints entries hold at most 240 characters each",
+	} {
+		if got := safeCoreToolMessage(fmt.Errorf("%s", message)); got != message {
+			t.Fatalf("plain validation text changed: %q", got)
+		}
+	}
+	for _, message := range []string{
+		"UNIQUE constraint failed: tasks.id",
+		"FOREIGN KEY constraint failed",
+		"CHECK constraint failed: status",
+		"NOT NULL constraint failed: turns.id",
+		"constraint failed: SQLITE_CONSTRAINT_PRIMARYKEY",
+		"SQLITE_CONSTRAINT",
+		"database is locked",
+		"disk I/O error",
+		"",
+	} {
+		if got := safeCoreToolMessage(fmt.Errorf("%s", message)); got != "operation failed" {
+			t.Fatalf("%q leaked as %q", message, got)
+		}
+		// A real store error stays hidden when something wraps it.
+		if message != "" {
+			if got := safeCoreToolMessage(fmt.Errorf("update memory: %w", fmt.Errorf("%s", message))); got != "operation failed" {
+				t.Fatalf("wrapped %q leaked as %q", message, got)
+			}
+		}
+	}
+}

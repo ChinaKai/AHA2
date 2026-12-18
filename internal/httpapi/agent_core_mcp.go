@@ -436,14 +436,28 @@ func safeCoreToolMessage(err error) string {
 	}
 	message := strings.TrimSpace(err.Error())
 	lower := strings.ToLower(message)
-	if message == "" ||
-		strings.Contains(lower, "sql") ||
-		strings.Contains(lower, "database") ||
-		strings.Contains(lower, "constraint") ||
-		strings.Contains(lower, "disk") {
+	if message == "" || coreToolMessageLooksInternal(lower) {
 		return "operation failed"
 	}
 	return message
+}
+
+// coreToolStorageMarkers are the phrases SQLite and the store layer put in
+// their errors. The bare word "constraint" is not one of them: plain business
+// validation ("constraints hold at most 12 entries") uses it too.
+var coreToolStorageMarkers = []string{
+	"sql", "database", "disk",
+	"constraint failed", "unique constraint", "foreign key constraint",
+	"check constraint", "not null constraint", "primary key constraint",
+}
+
+func coreToolMessageLooksInternal(lower string) bool {
+	for _, marker := range coreToolStorageMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // coreMCPArgumentKeys audits which argument fields were used, never their

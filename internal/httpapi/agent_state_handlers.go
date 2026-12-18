@@ -711,6 +711,12 @@ func writeAgentControlError(writer http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrKnowledgeFeedbackState):
 		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "knowledge_feedback_conflict", "message": "该 revision 已标记为过时或错误，请提交修订候选，或由 Owner 确认当前内容仍然有效"})
 	default:
-		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "agent_operation_failed", "message": err.Error()})
+		message := err.Error()
+		// Keep the plain validation text the endpoint always returned, not the
+		// "code: message" form of the wrapper.
+		if coded, ok := app.AsCodedError(err); ok && coded.Code == app.ErrCodeMemoryUpdateInvalid {
+			message = coded.Message
+		}
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "agent_operation_failed", "message": message})
 	}
 }

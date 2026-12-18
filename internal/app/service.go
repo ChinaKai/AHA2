@@ -3040,13 +3040,13 @@ func cleanMemoryItems(field string, values []string, limit int) ([]string, error
 			continue
 		}
 		if len([]rune(value)) > domain.TaskMemoryItemMaxRunes {
-			return nil, fmt.Errorf("%s entries hold at most %d characters each", field, domain.TaskMemoryItemMaxRunes)
+			return nil, memoryUpdateInvalidf("%s entries hold at most %d characters each", field, domain.TaskMemoryItemMaxRunes)
 		}
 		seen[value] = true
 		result = append(result, value)
 	}
 	if len(result) > limit {
-		return nil, fmt.Errorf("%s holds at most %d entries; keep only what still matters", field, limit)
+		return nil, memoryUpdateInvalidf("%s holds at most %d entries; keep only what still matters", field, limit)
 	}
 	return result, nil
 }
@@ -3056,7 +3056,7 @@ func applyMemoryUpdate(memory *domain.TaskMemory, turn domain.Turn, now time.Tim
 	if update.Status != nil {
 		status := strings.TrimSpace(*update.Status)
 		if len([]rune(status)) > domain.TaskMemoryStatusMaxRunes {
-			return nil, fmt.Errorf("status holds at most %d characters; describe where the work stands, not its history", domain.TaskMemoryStatusMaxRunes)
+			return nil, memoryUpdateInvalidf("status holds at most %d characters; describe where the work stands, not its history", domain.TaskMemoryStatusMaxRunes)
 		}
 		memory.Status = status
 		touchedNow = true
@@ -3106,14 +3106,14 @@ func applyMemoryUpdate(memory *domain.TaskMemory, turn domain.Turn, now time.Tim
 			memory.Constraints = append(memory.Constraints, domain.TaskMemoryNote{Text: text, TurnID: turn.ID, CreatedAt: now})
 		}
 		if len(memory.Constraints) > domain.TaskMemoryMaxConstraints {
-			return nil, fmt.Errorf("constraints hold at most %d entries; remove one that no longer applies first", domain.TaskMemoryMaxConstraints)
+			return nil, memoryUpdateInvalidf("constraints hold at most %d entries; remove one that no longer applies first", domain.TaskMemoryMaxConstraints)
 		}
 	}
 	var goalEvent *domain.TaskGoalChange
 	if update.CurrentGoal != nil {
 		goal := strings.TrimSpace(*update.CurrentGoal)
 		if goal == "" || len([]rune(goal)) > 2000 {
-			return nil, fmt.Errorf("current goal is invalid")
+			return nil, memoryUpdateInvalidf("current goal is invalid")
 		}
 		changeType := strings.TrimSpace(update.GoalChangeType)
 		if changeType == "" {
@@ -3121,7 +3121,7 @@ func applyMemoryUpdate(memory *domain.TaskMemory, turn domain.Turn, now time.Tim
 		}
 		reason := strings.TrimSpace(update.GoalReason)
 		if reason == "" {
-			return nil, fmt.Errorf("goal_reason is required with current_goal: say why the goal changed")
+			return nil, memoryUpdateInvalidf("goal_reason is required with current_goal: say why the goal changed")
 		}
 		goalEvent = &domain.TaskGoalChange{
 			TaskID: memory.TaskID, RoundID: turn.RoundID, TurnID: turn.ID,

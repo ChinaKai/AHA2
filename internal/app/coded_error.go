@@ -37,6 +37,15 @@ func codedErrorf(code string, status int, format string, args ...any) *CodedErro
 	return newCodedError(code, fmt.Sprintf(format, args...), status)
 }
 
+// ErrCodeMemoryUpdateInvalid marks a state-card update the caller can fix by
+// changing its own arguments (too long, too many entries, missing reason).
+// MCP and HTTP surfaces show its message as-is.
+const ErrCodeMemoryUpdateInvalid = "memory_update_invalid"
+
+func memoryUpdateInvalidf(format string, args ...any) *CodedError {
+	return codedErrorf(ErrCodeMemoryUpdateInvalid, http.StatusBadRequest, format, args...)
+}
+
 // AsCodedError reports whether err (or anything it wraps) carries a stable
 // code. HTTP and MCP surfaces use it to preserve the original classification.
 func AsCodedError(err error) (*CodedError, bool) {
