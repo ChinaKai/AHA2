@@ -25,7 +25,7 @@ func TestPetWorkStateTrimsDuplicateWatchedRowsBeforeHistory(t *testing.T) {
 			fixture := newPetTaskFixture(t)
 			pet := fixture.createPetDraft(t, "宠物")
 			now := fixture.createdAt
-			goal := strings.Repeat("目标", 10)
+			goal := strings.Repeat("目标", 4)
 			newTask := func(id, title string, status domain.TaskStatus) {
 				t.Helper()
 				if err := fixture.database.CreateTask(fixture.ctx, domain.Task{
@@ -49,7 +49,7 @@ func TestPetWorkStateTrimsDuplicateWatchedRowsBeforeHistory(t *testing.T) {
 				if err := fixture.database.AppendPetEvent(fixture.ctx, domain.PetEvent{
 					ID: domain.NewID("pet_event"), At: now.Add(time.Duration(i) * time.Second),
 					Actor: "pet", Kind: "idea_submitted", Detail: fmt.Sprintf("idea-%02d", i),
-					Status: strings.Repeat("想法", 20),
+					Status: strings.Repeat("想法", 8),
 				}); err != nil {
 					t.Fatal(err)
 				}

@@ -270,12 +270,20 @@ func waitForTaskTurnsTerminal(t *testing.T, service *Service, taskID string) {
 		for _, turn := range turns {
 			done = done && turn.Status.Terminal()
 		}
+		// A Turn turns terminal before the Round it belongs to is settled
+		// (the Round closes asynchronously), and a new message into the Task
+		// is refused while any Round is still running or waiting. Wait for
+		// the Round too, so the Task is really idle.
 		if done {
-			return
+			if _, err := service.store.ActiveRound(context.Background(), taskID); errors.Is(err, sql.ErrNoRows) {
+				return
+			} else if err != nil {
+				t.Fatal(err)
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("turns of %s did not finish", taskID)
+	t.Fatalf("turns or rounds of %s did not finish", taskID)
 }
 
 // Review task-1183: the rule "agy never runs in a group's business read-only
