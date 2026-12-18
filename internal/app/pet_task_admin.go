@@ -588,12 +588,9 @@ func (s *Service) petTaskTurns(ctx context.Context, taskID string, limit int, tu
 		if limit <= 0 || limit > 50 {
 			limit = 20
 		}
-		turns, err = s.store.ListTurns(ctx, task.ID)
+		turns, err = s.store.ListRecentTurns(ctx, task.ID, limit)
 		if err != nil {
 			return nil, err
-		}
-		if len(turns) > limit {
-			turns = turns[len(turns)-limit:]
 		}
 	}
 	items := make([]PetTurnBrief, 0, len(turns))

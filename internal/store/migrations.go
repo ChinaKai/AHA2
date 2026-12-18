@@ -4536,6 +4536,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateChannelGroupAccess(ctx); err != nil {
 		return fmt.Errorf("apply schema v206 channel group access: %w", err)
 	}
+	if err := s.migrateTurnHistoryIndexes(ctx); err != nil {
+		return fmt.Errorf("apply schema v207 turn history indexes: %w", err)
+	}
 	return nil
 }
 

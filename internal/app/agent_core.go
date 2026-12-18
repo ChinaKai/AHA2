@@ -148,7 +148,8 @@ func (s *Service) AgentCoreTaskGet(ctx context.Context, claims agentapi.Claims, 
 	if err != nil || item.ProjectID != call.Project.ID || (call.Task.ID == petTaskID && item.ID != call.Task.ID) {
 		return AgentCoreTaskView{}, ErrAgentCallForbidden
 	}
-	turns, err := s.store.ListTurns(ctx, item.ID)
+	// The view lists every Turn but only their leading fields.
+	turns, err := s.store.ListTurnOutlines(ctx, item.ID)
 	if err != nil {
 		return AgentCoreTaskView{}, err
 	}

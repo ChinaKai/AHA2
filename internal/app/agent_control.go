@@ -934,7 +934,8 @@ func (s *Service) AgentProjectTask(ctx context.Context, claims agentapi.Claims, 
 	if err != nil || item.ProjectID != call.Project.ID || (call.Task.ID == petTaskID && item.ID != call.Task.ID) {
 		return domain.Task{}, nil, ErrAgentCallForbidden
 	}
-	turns, err := s.store.ListTurns(ctx, item.ID)
+	// Instruction and PromptSnapshot are not serialized; leave them in SQLite.
+	turns, err := s.store.ListTurnsWithoutPrompts(ctx, item.ID)
 	return item, turns, err
 }
 

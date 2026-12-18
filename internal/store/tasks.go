@@ -1119,21 +1119,11 @@ func (s *Store) LatestInboxRequestTurn(ctx context.Context, taskID, sourceKind, 
 	return status, turn, err == nil, err
 }
 
+// ListTurns reads every column of every Turn of a Task, prompt snapshots
+// included. A long-lived Task makes that tens of megabytes; prefer the
+// bounded reads in turn_history.go unless the caller needs it all.
 func (s *Store) ListTurns(ctx context.Context, taskID string) ([]domain.Turn, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE task_id=? ORDER BY sequence`, taskID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var result []domain.Turn
-	for rows.Next() {
-		item, err := scanTurn(rows)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, item)
-	}
-	return result, rows.Err()
+	return s.listTurnsWith(ctx, `SELECT `+turnColumns+` FROM turns WHERE task_id=? ORDER BY sequence`, taskID)
 }
 
 // The task list totals tokens per Turn, and those totals only read the

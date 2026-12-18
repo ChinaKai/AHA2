@@ -1695,12 +1695,16 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 	if workDir == "" {
 		workDir = workspace.RootPath
 	}
-	allTurns, err := s.store.ListTurns(ctx, task.ID)
+	// Only the Agent's latest earlier Turn decides process recovery. Reading
+	// the whole history here cost a long-lived Task tens of seconds.
+	priorTurn, err := s.store.PreviousAgentTurn(ctx, task.ID, turn.AgentID, turn.Sequence)
+	if errors.Is(err, sql.ErrNoRows) {
+		priorTurn, err = domain.Turn{}, nil
+	}
 	if err != nil {
 		s.failTurn(ctx, &turn, task, fmt.Errorf("load prior Turns for process recovery: %w", err))
 		return
 	}
-	priorTurn := previousTurnForAgent(turn, allTurns)
 	if priorTurn.ID != "" && !priorTurn.Status.EndedCleanly() {
 		probeErr := workspacepkg.StopPreviousTurnProcesses(ctx, workspacepkg.RunnerFor(workspace), task.ID, turn.AgentID, workDir)
 		switch {
@@ -1920,7 +1924,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			reusableSession, reusableSessionErr = domain.BackendSession{}, sql.ErrNoRows
 		}
 	}
-	recoveryRecentContext, includeRecoveryHandoff, includeTurnDiagnostics := recoveryContextNeeds(turn, allTurns, reusableSessionErr == nil, handoff.Summary)
+	recoveryRecentContext, includeRecoveryHandoff, includeTurnDiagnostics := recoveryContextNeeds(turn, []domain.Turn{priorTurn}, reusableSessionErr == nil, handoff.Summary)
 	// Main still needs recent dialogue when resuming a session. For an
 	// attachment-only follow-up, the inbox also carries the adjacent result.
 	includeRecentContext := includeRecentContextForTurn(turn.AgentID, recoveryRecentContext)
@@ -1930,9 +1934,14 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			promptConversation = recentConversation.Items
 		}
 	}
+	promptTurns, err := s.store.TurnHistoryForPrompt(ctx, turn, conversationRoundKeys(promptConversation))
+	if err != nil {
+		s.failTurn(ctx, &turn, task, fmt.Errorf("load Turn history for the prompt: %w", err))
+		return
+	}
 	var recentContextClaims []prompt.RecentContextClaim
 	if includeRecentContext {
-		claims, claimErr := s.recentContextClaims(ctx, turn, allTurns)
+		claims, claimErr := s.recentContextClaims(ctx, turn, promptTurns)
 		if claimErr != nil {
 			s.failTurn(ctx, &turn, task, fmt.Errorf("resolve recent-context claims: %w", claimErr))
 			return
@@ -2017,7 +2026,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		Project: project, Workspace: workspace, Task: task, Agent: agent, Snapshot: snapshot,
 		GlobalKnowledge: globalKB, ProjectKnowledge: projectKB, StaleKnowledge: staleKB, KnowledgeGuide: knowledgeGuide, Skills: skills,
 		ProductLine: productLine, KnowledgeEnabled: kbEnabled,
-		Conversation: promptConversation, Turns: allTurns, Hardware: hardwareGroups, RecentContextClaims: recentContextClaims,
+		Conversation: promptConversation, Turns: promptTurns, Hardware: hardwareGroups, RecentContextClaims: recentContextClaims,
 		MailAccounts: mailAccounts, MailTemplates: mailTemplates, MailDefaultTemplates: mailDefaultTemplates,
 		Attachments: attachments, UserMessage: userMessage,
 		RecoveryConversation: conversation.Items,
@@ -3399,6 +3408,26 @@ func (s *Service) stopLeftoverBackendWriter(ctx context.Context, task domain.Tas
 		CreatedAt: s.now().UTC(),
 	})
 	return nil
+}
+
+// conversationRoundKeys lists the round keys recent context groups the chat
+// items by: the round ID, or the turn ID of an item without a round. The
+// prompt looks up incomplete rounds only under these keys.
+func conversationRoundKeys(items []domain.ConversationItem) []string {
+	keys := make([]string, 0, len(items))
+	for _, item := range items {
+		if item.Category != "chat" {
+			continue
+		}
+		key := item.RoundID
+		if key == "" {
+			key = item.TurnID
+		}
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 func recoveryContextNeeds(current domain.Turn, turns []domain.Turn, hasReusableSession bool, handoff string) (bool, bool, bool) {

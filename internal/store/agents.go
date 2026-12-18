@@ -1420,24 +1420,20 @@ func (s *Store) MarkInboxBatchProcessed(ctx context.Context, batchID string, pro
 // written with an empty conversation_items.turn_id, so the batch plus the
 // message content and creation time is the stable link for rows written by
 // both the current and the previous store versions.
+//
+// The plan must start from the few inbox rows of the given batches and look
+// each one up in idx_conversation_user_claims (task, round, created_at). Left
+// to itself, SQLite without table statistics drives the join from
+// idx_conversation_category because that index already yields item.sequence
+// order, and then reads every chat item of the Task: seconds on a long-lived
+// Task. CROSS JOIN fixes the inbox as the outer loop; the ORDER BY then sorts
+// the handful of matches.
 func (s *Store) ClaimedUserConversationItemIDs(ctx context.Context, taskID string, batchIDs []string) (map[string][]string, error) {
 	result := map[string][]string{}
 	if taskID == "" || len(batchIDs) == 0 {
 		return result, nil
 	}
-	query := `
-		SELECT inbox.batch_id,item.id
-		FROM agent_inbox inbox
-		JOIN conversation_items item
-		  ON item.task_id=inbox.task_id
-		 AND item.round_id=inbox.round_id
-		 AND item.category='chat'
-		 AND item.kind='user_message'
-		 AND item.summary=inbox.content
-		 AND item.created_at=inbox.created_at
-		WHERE inbox.task_id=? AND inbox.batch_id<>'' AND inbox.message_id<>''
-		  AND inbox.batch_id IN (` + placeholders(len(batchIDs)) + `)
-		ORDER BY item.sequence`
+	query := claimedUserConversationItemsQuery(len(batchIDs))
 	args := make([]any, 0, len(batchIDs)+1)
 	args = append(args, taskID)
 	for _, batchID := range batchIDs {
@@ -1467,6 +1463,23 @@ func (s *Store) ClaimedUserConversationItemIDs(ctx context.Context, taskID strin
 		return nil, err
 	}
 	return result, nil
+}
+
+// claimedUserConversationItemsQuery takes the Task ID followed by the batch IDs.
+func claimedUserConversationItemsQuery(batches int) string {
+	return `
+		SELECT inbox.batch_id,item.id
+		FROM agent_inbox inbox
+		CROSS JOIN conversation_items item
+		  ON item.task_id=inbox.task_id
+		 AND item.round_id=inbox.round_id
+		 AND item.category='chat'
+		 AND item.kind='user_message'
+		 AND item.summary=inbox.content
+		 AND item.created_at=inbox.created_at
+		WHERE inbox.task_id=? AND inbox.batch_id<>'' AND inbox.message_id<>''
+		  AND inbox.batch_id IN (` + placeholders(batches) + `)
+		ORDER BY item.sequence`
 }
 
 func (s *Store) CancelPendingInboxForRound(ctx context.Context, roundID string, cancelledAt time.Time) error {

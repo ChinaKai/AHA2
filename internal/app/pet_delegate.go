@@ -1163,13 +1163,18 @@ func (s *Service) petTaskDetail(ctx context.Context, taskID, turnID string, page
 			return PetTaskDetail{}, err
 		}
 	} else {
-		turns, turnsErr := s.store.ListTurns(ctx, task.ID)
+		// Only the Turn count and the latest Turn are shown.
+		count, turnsErr := s.store.TaskTurnCount(ctx, task.ID)
+		var latest domain.Turn
+		if turnsErr == nil && count > 0 {
+			latest, turnsErr = s.store.LatestTurn(ctx, task.ID)
+		}
 		if turnsErr != nil && page != nil {
 			return PetTaskDetail{}, turnsErr
 		}
-		if len(turns) > 0 {
-			detail.RecentTurns = len(turns)
-			turn = turns[len(turns)-1]
+		if turnsErr == nil && count > 0 {
+			detail.RecentTurns = count
+			turn = latest
 		}
 	}
 	if turn.ID != "" {
