@@ -98,9 +98,12 @@ and paths; none returns `knowledge_not_found`.
 `owner` for a follow the Owner chose in the workbench, `pet` for one the pet
 created (create, start, message, takeover, review or `watch`), `none` when
 the pet created the Task but nothing follows it. `watched_tasks` lists every
-current follow, newest first, including finished Tasks a follow still points
-at, with `id`, `code`, `title`, `project`, `status`, `created_by_pet`,
-`watch_source`, `followup` and `watched_at`. Without `view_tasks`, rows for
+current follow of a Task that is not completed or cancelled, newest first,
+with `id`, `code`, `title`, `project`, `status`, `created_by_pet`,
+`watch_source`, `followup` and `watched_at`, on both the default and the
+`include_turn_results` path. A follow can outlive its Task; those are only
+counted in `watched_finished_tasks` (task-1203: 303 of 304 rows, 85 KB, were
+completed Tasks), and the workbench watch list still shows them. Without `view_tasks`, rows for
 Tasks the pet did not create keep only identity and source. Ignored Tasks
 stay in `ignored_tasks`. When the default 16 KB briefing overflows, the
 first thing trimmed is the `watched_tasks` rows of still-open Tasks, before
@@ -108,9 +111,10 @@ any history or notification: they repeat `open_tasks`, so they shrink to
 `id`, `created_by_pet` and `watch_source` (`watched_tasks_truncated: true`)
 and, if that is not enough, are left out with
 `watched_open_tasks_omitted: true`; those Tasks remain in `open_tasks` with
-their `watch_source`. After history and notification trims, finished
-follows shrink to `id`, `code`, `status`, `created_by_pet`, `watch_source`
-and `followup`, also under `watched_tasks_truncated`, and are never dropped.
+their `watch_source`. After history and notification trims, the follows
+`open_tasks` does not list shrink to `id`, `code`, `status`,
+`created_by_pet`, `watch_source` and `followup`, also under
+`watched_tasks_truncated`, and are never dropped.
 `open_task_details_truncated` only reports trimmed `open_tasks` rows.
 `history_limit` above 8 returns the full list. The pet's own `watch` is stored with reason
 `pet_watch`, and a later pet action never replaces an Owner follow's

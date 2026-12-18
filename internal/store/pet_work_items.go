@@ -536,7 +536,12 @@ type PetWorkDueInput struct {
 // it changed is unconfirmed again (see ChangedSeq).
 //
 // A confirmed version is due again only at its next check, and not while an
-// approval is pending or the Task was messaged within the hour.
+// approval is pending. The message cooldown only delays the item's own
+// fallback (policy) check and a reclaim's look: a recheck the pet asked for
+// (aha_task_lifecycle recheck) is due at the time it chose, even within the
+// hour after it messaged the Task. The pet set that time knowing about the
+// cooldown, often because of it, and the wake still carries the cooldown
+// mark so it does not nudge again.
 //
 // A backoff holds the version back until its retry time, except for the one
 // look a reclaim owes: a reclaim numbered after the failure that set the
@@ -564,7 +569,7 @@ func PetWorkDueReason(stored PetWorkItem, in PetWorkDueInput, now time.Time) str
 			return PetWorkReasonChanged
 		}
 	}
-	if in.Hold || in.Cooling {
+	if in.Hold || in.Cooling && stored.NextCheckSource != PetWorkNextCheckAgent {
 		return ""
 	}
 	next := time.Time{}

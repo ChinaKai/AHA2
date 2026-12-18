@@ -88,7 +88,8 @@ type petPendingChannel struct {
 // petWorkCandidate is one item the inspection sees now, with when it may wake.
 // An approval hold (Observation.Hold) waits for the result event unless the
 // item changes from the version it was held at; the message cooldown
-// (cooldownUntil) only stops timed rechecks. Neither swallows a change.
+// (cooldownUntil) only stops the fallback rechecks, not a recheck the pet
+// asked for. Neither swallows a change.
 type petWorkCandidate struct {
 	store.PetWorkObservation
 	recheck       time.Duration

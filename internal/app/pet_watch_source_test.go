@@ -58,7 +58,8 @@ func TestPetWorkStateReportsWatchSourceAndWatchedTasks(t *testing.T) {
 	}
 	f.petCreated(petCreatedOnly)
 	// A follow can outlive the open state, e.g. the pet completed the Task
-	// itself and got no final notification that would remove it.
+	// itself and got no final notification that would remove it. It is
+	// counted, not listed (task-1203).
 	if err := f.database.UpsertPetTaskWatch(f.ctx, finished.ID, domain.PetWatchOwnerReason, f.now); err != nil {
 		t.Fatal(err)
 	}
@@ -98,8 +99,8 @@ func TestPetWorkStateReportsWatchSourceAndWatchedTasks(t *testing.T) {
 	for _, task := range state.WatchedTasks {
 		watched[task.ID] = task
 	}
-	if len(watched) != 3 {
-		t.Fatalf("watched_tasks=%+v", state.WatchedTasks)
+	if len(watched) != 2 || state.WatchedFinishedTasks != 1 {
+		t.Fatalf("watched_tasks=%+v finished=%d", state.WatchedTasks, state.WatchedFinishedTasks)
 	}
 	if got := watched[ownerFollowed.ID]; got.WatchSource != domain.PetWatchSourceOwner || got.Title != ownerFollowed.Title ||
 		got.Project != f.project.Name || got.Status != string(domain.TaskWaitingUser) || got.CreatedByPet {
@@ -108,8 +109,8 @@ func TestPetWorkStateReportsWatchSourceAndWatchedTasks(t *testing.T) {
 	if got := watched[petFollowed.ID]; got.WatchSource != domain.PetWatchSourcePet || got.Status != string(domain.TaskActive) {
 		t.Fatalf("pet follow row=%+v", got)
 	}
-	if got := watched[finished.ID]; got.WatchSource != domain.PetWatchSourceOwner || got.Status != string(domain.TaskCompleted) {
-		t.Fatalf("finished follow row=%+v", got)
+	if got, ok := watched[finished.ID]; ok {
+		t.Fatalf("finished follow is in watched_tasks: %+v", got)
 	}
 	if _, ok := watched[petCreatedOnly.ID]; ok {
 		t.Fatal("unwatched pet-created Task is in watched_tasks")

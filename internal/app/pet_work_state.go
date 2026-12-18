@@ -218,20 +218,24 @@ type PetWorkState struct {
 	// item, whether its current version is handled and when it is due again.
 	WorkItems []PetWorkItemView `json:"work_items,omitempty"`
 	OpenTasks []PetOpenTask     `json:"open_tasks"`
-	// WatchedTasks lists every current follow with its source, including
-	// finished Tasks still followed; ignored Tasks are in IgnoredTasks.
-	WatchedTasks  []PetWatchedTask `json:"watched_tasks"`
-	IgnoredTasks  []PetIgnoredTask `json:"ignored_tasks"`
-	Inspection    PetInspection    `json:"inspection"`
-	Core          PetCoreDigest    `json:"core"`
-	OpenLoops     string           `json:"open_loops,omitempty"`
-	OpenLoopsPath string           `json:"open_loops_path,omitempty"`
-	OpenLoopsNote string           `json:"open_loops_note,omitempty"`
-	Agenda        string           `json:"agenda,omitempty"`
-	AgendaPath    string           `json:"agenda_path,omitempty"`
-	AgendaNote    string           `json:"agenda_note,omitempty"`
-	LabPath       string           `json:"lab_path,omitempty"`
-	Note          string           `json:"note,omitempty"`
+	// WatchedTasks lists the current follows of Tasks that are not finished
+	// (completed or cancelled), with their source; ignored Tasks are in
+	// IgnoredTasks. WatchedFinishedTasks counts the follows left out because
+	// their Task finished: a follow can outlive its Task, and hundreds of
+	// those rows used to fill the briefing (task-1203).
+	WatchedTasks         []PetWatchedTask `json:"watched_tasks"`
+	WatchedFinishedTasks int              `json:"watched_finished_tasks,omitempty"`
+	IgnoredTasks         []PetIgnoredTask `json:"ignored_tasks"`
+	Inspection           PetInspection    `json:"inspection"`
+	Core                 PetCoreDigest    `json:"core"`
+	OpenLoops            string           `json:"open_loops,omitempty"`
+	OpenLoopsPath        string           `json:"open_loops_path,omitempty"`
+	OpenLoopsNote        string           `json:"open_loops_note,omitempty"`
+	Agenda               string           `json:"agenda,omitempty"`
+	AgendaPath           string           `json:"agenda_path,omitempty"`
+	AgendaNote           string           `json:"agenda_note,omitempty"`
+	LabPath              string           `json:"lab_path,omitempty"`
+	Note                 string           `json:"note,omitempty"`
 	// HistoryTruncated reports that the default 16 KB budget dropped older
 	// approvals/work rows. Callers can set history_limit=50 or
 	// include_turn_results=true to expand explicitly.
@@ -244,9 +248,9 @@ type PetWorkState struct {
 	OpenTaskDetailsTruncated bool `json:"open_task_details_truncated,omitempty"`
 	// WatchedTasksTruncated reports that the default budget shortened
 	// watched_tasks rows: a row for a Task still in open_tasks keeps id,
-	// created_by_pet and watch_source; a finished follow keeps id, code,
-	// status, created_by_pet, watch_source and followup. It is independent of
-	// OpenTaskDetailsTruncated.
+	// created_by_pet and watch_source; a row open_tasks does not list keeps
+	// id, code, status, created_by_pet, watch_source and followup. It is
+	// independent of OpenTaskDetailsTruncated.
 	WatchedTasksTruncated bool `json:"watched_tasks_truncated,omitempty"`
 	// WatchedOpenTasksOmitted reports that the default budget dropped
 	// watched_tasks rows already in open_tasks; their watch_source is there.
@@ -423,7 +427,7 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 	if len(stuckTasks) > 0 {
 		state.StuckTasksNote = petTaskAdvanceRules(english, assistant)
 	}
-	state.WatchedTasks = s.petWatchedTasks(ctx, tasks, watches, ids, handbacks, assistant.PetAllowViewTasks)
+	state.WatchedTasks, state.WatchedFinishedTasks = s.petWatchedTasks(ctx, tasks, watches, ids, handbacks, assistant.PetAllowViewTasks)
 	for _, task := range tasks {
 		if watch := watches[task.ID]; petWorkStateWatchIgnored(watch) && petTaskInFollowLists(task) {
 			state.IgnoredTasks = append(state.IgnoredTasks, PetIgnoredTask{
@@ -543,7 +547,7 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 //
 // Order: watched_tasks rows that repeat an open_tasks row go first, because
 // they carry nothing open_tasks does not; then older history, notification
-// prose, finished follows, followed-Task prose and stalled-Task prose.
+// prose, the other follows, followed-Task prose and stalled-Task prose.
 func (state *PetWorkState) fitDefaultBudget(limit int) {
 	data, err := json.Marshal(state)
 	if err != nil || len(data) <= limit {
@@ -601,7 +605,7 @@ func (state *PetWorkState) fitDefaultBudget(limit int) {
 		state.HistoryTruncated = false
 	}
 	if len(data) > limit {
-		state.fitFinishedWatchedTasks(limit)
+		state.fitUnlistedWatchedTasks(limit)
 		state.fitFollowedTaskDetails(limit)
 		state.fitStuckTaskDetails(limit)
 	}
@@ -651,10 +655,10 @@ func (state *PetWorkState) fitWatchedOpenDuplicates(limit int) {
 	state.WatchedTasksTruncated = truncated
 }
 
-// fitFinishedWatchedTasks reduces the remaining watched_tasks rows (finished
-// follows, which open_tasks does not list) to identity, status, source and
+// fitUnlistedWatchedTasks reduces the remaining watched_tasks rows (open
+// follows that open_tasks does not list) to identity, status, source and
 // followup. Rows are never dropped: nothing else lists those follows.
-func (state *PetWorkState) fitFinishedWatchedTasks(limit int) {
+func (state *PetWorkState) fitUnlistedWatchedTasks(limit int) {
 	if data, err := json.Marshal(state); err != nil || len(data) <= limit || len(state.WatchedTasks) == 0 {
 		return
 	}
@@ -768,11 +772,14 @@ func trimNotificationDetails(state *PetWorkState) bool {
 	return changed
 }
 
-// petWatchedTasks lists current follows, newest follow first. Unlike
-// open_tasks it keeps finished Tasks a follow still points at (a completion
-// the pet closed itself does not wake it, so the follow can outlive the Task
-// being open). Details of Tasks the pet did not create need view_tasks.
-func (s *Service) petWatchedTasks(ctx context.Context, tasks []domain.Task, watches map[string]domain.PetTaskWatch, createdIDs []string, handbacks map[string]domain.PetTaskHandback, canViewTasks bool) []PetWatchedTask {
+// petWatchedTasks lists current follows of unfinished Tasks, newest follow
+// first, and counts the follows it leaves out because their Task completed
+// or was cancelled. Such a follow can outlive the Task (a completion the pet
+// closed itself does not wake it, so nothing removes the follow); listing
+// them made the briefing grow with every finished Task, past 300 rows and
+// 85 KB (task-1203). The Web watch list still shows them. Details of Tasks
+// the pet did not create need view_tasks.
+func (s *Service) petWatchedTasks(ctx context.Context, tasks []domain.Task, watches map[string]domain.PetTaskWatch, createdIDs []string, handbacks map[string]domain.PetTaskHandback, canViewTasks bool) ([]PetWatchedTask, int) {
 	created := make(map[string]bool, len(createdIDs))
 	for _, id := range createdIDs {
 		created[id] = true
@@ -782,10 +789,15 @@ func (s *Service) petWatchedTasks(ctx context.Context, tasks []domain.Task, watc
 		at   time.Time
 	}
 	var rows []watchedRow
+	finished := 0
 	var projectNames map[string]string
 	for _, task := range tasks {
 		watch, ok := watches[task.ID]
 		if !ok || task.ID == petTaskID || watch.Source() == domain.PetWatchSourceNone {
+			continue
+		}
+		if !petTaskInFollowLists(task) {
+			finished++
 			continue
 		}
 		item := PetWatchedTask{
@@ -817,7 +829,7 @@ func (s *Service) petWatchedTasks(ctx context.Context, tasks []domain.Task, watc
 	for _, row := range rows {
 		result = append(result, row.item)
 	}
-	return result
+	return result, finished
 }
 
 func petWorkStateWatchIgnored(watch domain.PetTaskWatch) bool {
