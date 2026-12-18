@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -167,10 +168,17 @@ func (s *Store) CompleteFeishuGroupRefresh(ctx context.Context, instanceID, id, 
 			return err
 		}
 		for _, group := range groups {
+			// A refresh that could not resolve the name (API quota, lookup
+			// failure) reports it empty or as AHA's placeholder. That must not
+			// replace a name already cached; a real name always replaces a
+			// placeholder.
+			name := strings.TrimSpace(group.DisplayName)
+			unresolved := name == "" || domain.IsChannelFallbackDisplayName(name, instanceID, group.ChatID)
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO channel_feishu_groups(instance_id,chat_id,display_name,provider_listed)
 				VALUES(?,?,?,1) ON CONFLICT(instance_id,chat_id) DO UPDATE
-				SET display_name=excluded.display_name,provider_listed=1`, instanceID, group.ChatID, group.DisplayName); err != nil {
+				SET display_name=CASE WHEN ? AND TRIM(channel_feishu_groups.display_name)<>'' THEN channel_feishu_groups.display_name ELSE excluded.display_name END,
+				    provider_listed=1`, instanceID, group.ChatID, name, unresolved); err != nil {
 				return err
 			}
 		}

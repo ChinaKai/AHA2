@@ -805,20 +805,10 @@ func stableID(prefix string, values ...string) string {
 }
 
 func safeChannelDisplayName(value, fallbackPrefix, instanceID, externalID string) string {
-	value = strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, strings.TrimSpace(value))
-	if len([]rune(value)) > 60 {
-		value = string([]rune(value)[:60])
-	}
-	if value != "" {
+	if value = domain.SanitizeChannelDisplayName(value); value != "" {
 		return value
 	}
-	digest := sha256.Sum256([]byte(instanceID + "\x00" + externalID))
-	return fallbackPrefix + " " + hex.EncodeToString(digest[:3])
+	return domain.ChannelFallbackDisplayName(fallbackPrefix, instanceID, externalID)
 }
 
 func (s *Service) UpdateInstance(ctx context.Context, ownerID, id, name string, config map[string]any, expectedRevision int, runtimeWorkspaceID ...string) (domain.ChannelInstance, error) {
@@ -1876,9 +1866,9 @@ func (s *Service) applyChannelMemberSync(ctx context.Context, command domain.Cha
 		displayName := strings.TrimSpace(fmt.Sprint(member["display_name"]))
 		if displayName == "<nil>" {
 			displayName = ""
-		} else if displayName != "" {
-			displayName = safeChannelDisplayName(displayName, fallback, command.InstanceID, externalID)
 		}
+		// A blank or placeholder name never replaces a resolved one.
+		displayName = domain.ResolvedChannelDisplayName(displayName, command.InstanceID, externalID)
 		identity, linkErr := s.store.UpsertObservedChannelParticipant(ctx, domain.ChannelIdentityLink{
 			ID: domain.NewID("channel_identity"), InstanceID: command.InstanceID, ExternalUserID: externalID,
 			Role: "participant", DisplayName: displayName,
@@ -2090,11 +2080,9 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 				s.logFeishuGroupRejection(ctx, envelope, err)
 				return domain.ChannelInboxReceipt{}, false, err
 			}
-			fallback := "群成员"
-			if envelope.SenderIsBot {
-				fallback = "群机器人"
-			}
-			envelope.SenderDisplayName = safeChannelDisplayName(envelope.SenderDisplayName, fallback, instance.ID, envelope.ExternalSenderID)
+			// Keep the receipt honest: an unresolved name stays empty so the
+			// processing step cannot mistake a placeholder for a real name.
+			envelope.SenderDisplayName = domain.ResolvedChannelDisplayName(envelope.SenderDisplayName, instance.ID, envelope.ExternalSenderID)
 		}
 	}
 	raw, err := json.Marshal(envelope)
@@ -2245,9 +2233,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 	role := "participant"
 	var identity domain.ChannelIdentityLink
 	if envelope.ChatType == "p2p" {
-		if strings.TrimSpace(envelope.SenderDisplayName) != "" {
-			envelope.SenderDisplayName = safeChannelDisplayName(envelope.SenderDisplayName, "Owner", instance.ID, envelope.ExternalSenderID)
-		}
+		envelope.SenderDisplayName = domain.ResolvedChannelDisplayName(envelope.SenderDisplayName, instance.ID, envelope.ExternalSenderID)
 		endpointKind = domain.ChannelEndpointAssistantDM
 		role = "owner"
 		identity, err = s.store.ChannelOwnerIdentity(ctx, instance.ID)
@@ -2266,16 +2252,18 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		if !feishuGroup && !envelope.MentionedBot {
 			return fmt.Errorf("group mention is required")
 		}
-		envelope.ChatDisplayName = safeChannelDisplayName(envelope.ChatDisplayName, "群聊", instance.ID, envelope.ExternalChatID)
-		senderDisplayName := strings.TrimSpace(envelope.SenderDisplayName)
-		if senderDisplayName != "" {
-			senderDisplayName = safeChannelDisplayName(senderDisplayName, "群成员", instance.ID, envelope.ExternalSenderID)
+		// Empty means "not resolved": the stored names win, and a placeholder is
+		// only written for something that has never had a real name.
+		envelope.ChatDisplayName = domain.ResolvedChannelDisplayName(envelope.ChatDisplayName, instance.ID, envelope.ExternalChatID)
+		senderDisplayName := domain.ResolvedChannelDisplayName(envelope.SenderDisplayName, instance.ID, envelope.ExternalSenderID)
+		senderFallback := domain.ChannelFallbackMember
+		if envelope.SenderIsBot {
+			senderFallback = domain.ChannelFallbackBot
 		}
-		envelope.SenderDisplayName = safeChannelDisplayName(envelope.SenderDisplayName, "群成员", instance.ID, envelope.ExternalSenderID)
 		identity, err = s.store.UpsertObservedChannelParticipant(ctx, domain.ChannelIdentityLink{
 			ID: domain.NewID("channel_identity"), InstanceID: instance.ID, ExternalUserID: envelope.ExternalSenderID,
 			Role: "participant", DisplayName: senderDisplayName, Status: "active", LinkedAt: s.now().UTC(),
-		}, envelope.SenderDisplayName)
+		}, domain.ChannelFallbackDisplayName(senderFallback, instance.ID, envelope.ExternalSenderID))
 		if err != nil {
 			return err
 		}
@@ -2342,7 +2330,13 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		}
 	}
 	if needsDefaultHost && routeMode != "task_route" {
-		host, err := s.createChannelHostTask(ctx, instance, endpoint, envelope)
+		hostEnvelope := envelope
+		if endpointKind == domain.ChannelEndpointGroupDigitalHuman && hostEnvelope.ChatDisplayName == "" {
+			// Reuse the name this group already has rather than a placeholder.
+			hostEnvelope.ChatDisplayName = domain.ResolvedChannelDisplayName(conversation.DisplayName, instance.ID, envelope.ExternalChatID)
+		}
+		hostEnvelope = withChannelPlaceholderChatName(instance, endpointKind, hostEnvelope)
+		host, err := s.createChannelHostTask(ctx, instance, endpoint, hostEnvelope)
 		if err != nil {
 			return err
 		}
@@ -2401,9 +2395,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		if mention.ExternalUserID == stringField(instance.Config, "runtime_bot_open_id") {
 			mentionDisplayName = domain.ChannelBotDisplayName(instance.Config, instance.Name)
 		}
-		if mentionDisplayName != "" {
-			mentionDisplayName = safeChannelDisplayName(mentionDisplayName, fallback, instance.ID, mention.ExternalUserID)
-		}
+		mentionDisplayName = domain.ResolvedChannelDisplayName(mentionDisplayName, instance.ID, mention.ExternalUserID)
 		linked, linkErr := s.store.UpsertObservedChannelParticipant(ctx, domain.ChannelIdentityLink{
 			ID: domain.NewID("channel_identity"), InstanceID: instance.ID, ExternalUserID: mention.ExternalUserID,
 			Role: "participant", DisplayName: mentionDisplayName, Status: "active", LinkedAt: s.now().UTC(),
@@ -4042,6 +4034,9 @@ func (s *Service) ensureConversation(ctx context.Context, instance domain.Channe
 	if !errors.Is(err, sql.ErrNoRows) {
 		return domain.ChannelConversation{}, err
 	}
+	// Only a conversation that has never been seen may start with a placeholder
+	// name; later events upgrade it but never downgrade a resolved one.
+	envelope = withChannelPlaceholderChatName(instance, endpoint.Kind, envelope)
 	task, err := s.createChannelHostTask(ctx, instance, endpoint, envelope)
 	if err != nil {
 		return domain.ChannelConversation{}, err
@@ -4145,17 +4140,35 @@ func (s *Service) discardUnusedChannelTask(ctx context.Context, task domain.Task
 	}
 }
 
+// withChannelPlaceholderChatName fills the deterministic placeholder for a
+// group that has no resolved name. Use it only when creating something new.
+func withChannelPlaceholderChatName(instance domain.ChannelInstance, endpointKind string, envelope domain.ChannelInboundEnvelope) domain.ChannelInboundEnvelope {
+	if endpointKind == domain.ChannelEndpointGroupDigitalHuman && strings.TrimSpace(envelope.ChatDisplayName) == "" {
+		envelope.ChatDisplayName = domain.ChannelFallbackDisplayName(domain.ChannelFallbackChat, instance.ID, envelope.ExternalChatID)
+	}
+	return envelope
+}
+
 func (s *Service) updateChannelConversationIdentity(ctx context.Context, conversation domain.ChannelConversation, instance domain.ChannelInstance, endpointKind string, envelope domain.ChannelInboundEnvelope) (domain.ChannelConversation, error) {
+	group := endpointKind == domain.ChannelEndpointGroupDigitalHuman
+	displayName := domain.ResolvedChannelDisplayName(envelope.SenderDisplayName, instance.ID, envelope.ExternalSenderID)
+	if group {
+		displayName = domain.ResolvedChannelDisplayName(envelope.ChatDisplayName, instance.ID, envelope.ExternalChatID)
+		envelope.ChatDisplayName = displayName
+	} else {
+		envelope.SenderDisplayName = displayName
+	}
+	// A group without a resolved name keeps whatever title and name it has.
+	nameResolved := !group || displayName != ""
 	desiredTitle := s.channelConversationTitle(ctx, instance, endpointKind, envelope)
-	nameResolved := endpointKind == domain.ChannelEndpointAssistantDM || envelope.ChatDisplayName != ""
 	if task, taskErr := s.store.Task(ctx, conversation.HostTaskID); taskErr == nil && nameResolved && desiredTitle != "" && task.Title != desiredTitle {
 		_ = s.store.UpdateTaskTitle(ctx, task.ID, desiredTitle, timeStringUTC(s.now().UTC()))
 	}
-	displayName := envelope.SenderDisplayName
-	if endpointKind == domain.ChannelEndpointGroupDigitalHuman {
-		displayName = envelope.ChatDisplayName
+	if displayName == "" && group && strings.TrimSpace(conversation.DisplayName) == "" {
+		// Nothing was ever recorded: a placeholder is allowed, a real name is not lost.
+		displayName = domain.ChannelFallbackDisplayName(domain.ChannelFallbackChat, instance.ID, envelope.ExternalChatID)
 	}
-	if strings.TrimSpace(displayName) != "" && conversation.DisplayName != displayName {
+	if displayName != "" && conversation.DisplayName != displayName {
 		_ = s.store.UpdateChannelConversationDisplayName(ctx, conversation.ID, displayName, s.now().UTC())
 		conversation.DisplayName = displayName
 	}

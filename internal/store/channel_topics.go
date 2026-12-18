@@ -181,6 +181,29 @@ func (s *Store) ReceiveChannelGroupMessage(ctx context.Context, receipt domain.C
 	return stored, false, tx.Commit()
 }
 
+// listeningSenderName names a listened message's sender. The plugin reports
+// the name empty when its lookup failed, so prefer the name already learned
+// for this member and only then fall back to the deterministic placeholder.
+func listeningSenderName(ctx context.Context, tx *sql.Tx, instanceID string, envelope domain.ChannelInboundEnvelope) (string, error) {
+	if name := domain.ResolvedChannelDisplayName(envelope.SenderDisplayName, instanceID, envelope.ExternalSenderID); name != "" {
+		return name, nil
+	}
+	var known string
+	err := tx.QueryRowContext(ctx, `SELECT display_name FROM channel_identity_links WHERE instance_id=? AND external_user_id=?`,
+		instanceID, envelope.ExternalSenderID).Scan(&known)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if known = strings.TrimSpace(known); known != "" {
+		return known, nil
+	}
+	prefix := domain.ChannelFallbackMember
+	if envelope.SenderIsBot {
+		prefix = domain.ChannelFallbackBot
+	}
+	return domain.ChannelFallbackDisplayName(prefix, instanceID, envelope.ExternalSenderID), nil
+}
+
 func storeListeningMessage(ctx context.Context, tx *sql.Tx, receipt domain.ChannelInboxReceipt, route domain.ChannelTaskRoute, envelope domain.ChannelInboundEnvelope) (domain.ChannelInboxReceipt, bool, error) {
 	receipt.State, receipt.Outcome, receipt.NormalizedPayload = "listening", "listening_only", nil
 	content := envelope.Content
@@ -191,11 +214,15 @@ func storeListeningMessage(ctx context.Context, tx *sql.Tx, receipt domain.Chann
 	if messageID == "" {
 		messageID = envelope.ExternalEventID
 	}
+	senderName, err := listeningSenderName(ctx, tx, route.InstanceID, envelope)
+	if err != nil {
+		return domain.ChannelInboxReceipt{}, false, err
+	}
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO channel_group_listening(id,conversation_id,route_id,target_task_id,message_id,thread_id,sender_name,sender_type,content,occurred_at,received_ms)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(conversation_id,message_id) DO NOTHING`,
 		receipt.ID, route.ConversationID, nullableString(route.ID), route.TargetTaskID, messageID, envelope.ThreadID,
-		envelope.SenderDisplayName, envelope.SenderType, limitChannelText(content, channelListeningBytes),
+		senderName, envelope.SenderType, limitChannelText(content, channelListeningBytes),
 		timeString(receipt.OccurredAt), receipt.ReceivedAt.UnixMilli())
 	if err != nil {
 		return domain.ChannelInboxReceipt{}, false, err

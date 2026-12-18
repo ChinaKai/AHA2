@@ -78,7 +78,9 @@ func (s *Service) completeFeishuGroupRefresh(ctx context.Context, command domain
 		if !validFeishuGroupID(group.ChatID) {
 			return fmt.Errorf("invalid_envelope")
 		}
-		group.DisplayName = safeChannelDisplayName(group.DisplayName, "群聊", command.InstanceID, group.ChatID)
+		// An unresolved name still gets the deterministic placeholder, but the
+		// store keeps any real name it already has over it.
+		group.DisplayName = safeChannelDisplayName(group.DisplayName, domain.ChannelFallbackChat, command.InstanceID, group.ChatID)
 	}
 	return s.store.CompleteFeishuGroupRefresh(ctx, command.InstanceID, command.ID, leaseID, groups, s.now().UTC())
 }

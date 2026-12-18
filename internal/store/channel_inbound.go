@@ -219,12 +219,18 @@ func (s *Store) UpsertChannelParticipant(ctx context.Context, item domain.Channe
 }
 
 // UpsertObservedChannelParticipant keeps a previously resolved display name
-// when a later provider event omits it. The fallback is only used for a new
-// identity that has never had a real name.
+// when a later provider event omits it or only carries one of AHA's own
+// placeholder names. The fallback is only used for a new identity that has
+// never had a real name; any later real name still replaces a stored
+// placeholder.
 func (s *Store) UpsertObservedChannelParticipant(ctx context.Context, item domain.ChannelIdentityLink, fallbackDisplayName string) (domain.ChannelIdentityLink, error) {
-	preserveDisplayName := strings.TrimSpace(item.DisplayName) == ""
+	name := strings.TrimSpace(item.DisplayName)
+	preserveDisplayName := name == "" || domain.IsChannelFallbackDisplayName(name, item.InstanceID, item.ExternalUserID)
 	if preserveDisplayName {
 		item.DisplayName = strings.TrimSpace(fallbackDisplayName)
+		if item.DisplayName == "" {
+			item.DisplayName = name
+		}
 	}
 	return s.upsertChannelParticipant(ctx, item, preserveDisplayName)
 }
@@ -286,6 +292,14 @@ func (s *Store) PreferredChannelGroupConversation(ctx context.Context, endpointI
 }
 
 func (s *Store) PromoteChannelConversationScope(ctx context.Context, id string, scopeVersion int, scopeKey, displayName string, at time.Time) error {
+	// A placeholder name must not replace the name the group already has.
+	if name := strings.TrimSpace(displayName); name != "" {
+		var instanceID, chatID string
+		if err := s.db.QueryRowContext(ctx, `SELECT instance_id,external_chat_id FROM channel_conversations WHERE id=?`, id).Scan(&instanceID, &chatID); err == nil &&
+			domain.IsChannelFallbackDisplayName(name, instanceID, chatID) {
+			displayName = ""
+		}
+	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE channel_conversations
 		SET scope_key_version=?,scope_key=?,
