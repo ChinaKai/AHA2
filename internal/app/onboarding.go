@@ -1414,11 +1414,14 @@ func (s *Service) checkOnboardingTask(ctx context.Context, task domain.Task) (st
 // onboardingFirstTurn is the Task's earliest Turn, the one the setup guide
 // started.
 func (s *Service) onboardingFirstTurn(ctx context.Context, taskID string) (domain.Turn, bool, error) {
-	turns, err := s.store.ListTurns(ctx, taskID)
-	if err != nil || len(turns) == 0 {
+	first, err := s.store.FirstTurn(ctx, taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Turn{}, false, nil
+	}
+	if err != nil {
 		return domain.Turn{}, false, err
 	}
-	return turns[0], true, nil
+	return first, true, nil
 }
 
 func (s *Service) verifyOnboardingTask(ctx context.Context, task domain.Task) error {

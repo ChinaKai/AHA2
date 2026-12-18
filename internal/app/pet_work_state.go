@@ -463,9 +463,7 @@ func (s *Service) PetWorkStateWithOptions(ctx context.Context, opts PetWorkState
 				} else {
 					item.Title = task.Title
 					item.CurrentStatus = string(task.Status)
-					turns, _ := s.store.ListTurns(ctx, task.ID)
-					if len(turns) > 0 {
-						last := turns[len(turns)-1]
+					if last, lastErr := s.store.LatestTurn(ctx, task.ID); lastErr == nil {
 						item.LastTurnStatus = string(last.Status)
 						item.LastTurnError = truncateAssistantText(last.Error, 1200)
 						if opts.IncludeTurnResults && last.Result != "" {

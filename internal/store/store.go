@@ -32,12 +32,27 @@ import (
 //     connection committed fails with SQLITE_BUSY_SNAPSHOT without consulting
 //     busy_timeout. database/sql read-only transactions still use deferred
 //     BEGIN (the driver skips _txlock for ReadOnly).
+//   - cache_size gives each connection a 16 MiB page cache instead of
+//     SQLite's 2 MiB default (see sqliteCacheSizeKiB).
 //
 // All pools that open the same database file use the same options so the file
 // is never reopened with inconsistent connection pragmas. journal_mode=WAL is
 // persisted in the database file by the initial schema; it is not a per
 // connection setting.
-const sqliteConnectionOptions = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
+const sqliteConnectionOptions = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-" + sqliteCacheSizeKiB + ")&_txlock=immediate"
+
+// sqliteCacheSizeKiB is the page cache limit of one connection (a negative
+// cache_size counts KiB). The default 2 MiB holds about 500 pages of 4 KiB, so
+// an index walk over a few thousand pages is read from the file again on
+// every request; 16 MiB keeps it. The cache fills on demand up to this limit.
+//
+// One served database has six connections: the writer (1), the web read pool
+// (webPoolConnections, 4) and the sync read pool (syncPoolConnections, 1). The
+// page caches together stay under 6 x 16 MiB = 96 MiB, small next to a 14 GiB
+// host. Two limits remain: a commit by another connection empties a WAL
+// reader's cache, and overflow pages (long text such as prompt snapshots) are
+// read directly from the file without passing through this cache.
+const sqliteCacheSizeKiB = "16384"
 
 // Web reads use WAL snapshots on a pool reserved for readers. In-process
 // writes queue separately on one connection before entering SQLite.
