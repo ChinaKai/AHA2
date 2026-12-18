@@ -510,10 +510,10 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .supported-backends-summary { min-height: 44px; border-bottom: 0; list-style: none; cursor: pointer; }
 .supported-backends-summary::-webkit-details-marker { display: none; }
 .supported-backends-details[open] > .supported-backends-summary { border-bottom: 1px solid var(--line); }
-.supported-backends-summary-main { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
-.supported-backends-summary-main > strong { color: var(--color-text); }
+.supported-backends-summary > .supported-backends-summary-main { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; min-width: 0; font-size: var(--font-size-14); color: var(--color-text); text-align: start; }
+.supported-backends-summary-main > strong { font-size: var(--font-size-14); color: var(--color-text); }
 .supported-backends-summary-main > span { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.supported-backends-toggle { flex: 0 0 auto; display: inline-flex; align-items: center; color: var(--muted); font-size: 12px; transition: transform var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
+.supported-backends-summary > .supported-backends-toggle { flex: 0 0 auto; display: inline-flex; align-items: center; color: var(--muted); font-size: 12px; transition: transform var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
 .supported-backends-toggle::before { content: "▸"; }
 .supported-backends-details[open] .supported-backends-toggle { transform: rotate(90deg); color: var(--color-accent-ink); }
 .supported-backends-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; padding: 12px; }

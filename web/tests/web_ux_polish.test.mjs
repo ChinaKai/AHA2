@@ -23,12 +23,16 @@ test("models page collapses static backend cards by default and widens model sea
   assert.match(html, /data-backend-id="dsh"/);
 
   const css = await readFile(resolve(root, "src", "styles.css"), "utf8");
+  assert.match(css, /\.supported-backends-summary > \.supported-backends-summary-main\s*\{[^}]*font-size:\s*var\(--font-size-14\)/);
+  assert.match(css, /\.supported-backends-summary-main > strong\s*\{[^}]*font-size:\s*var\(--font-size-14\)/);
   assert.match(css, /\.backend-card-head\s*\{[^}]*flex-wrap:\s*nowrap/);
   assert.match(css, /\.backend-doc-link\s*\{[^}]*white-space:\s*nowrap/);
   assert.match(css, /\.model-search\s*\{[^}]*width:\s*min\(320px,\s*100%\)/);
 
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
   assert.match(main, /id="model-search"[^>]*placeholder="\$\{escapeHTML\(t\("models\.searchPlaceholder"\)\)\}"/);
+  assert.match(main, /t\("tasks\.filter\.triggerTitle",\s*\{label\}\)/);
+  assert.doesNotMatch(main, /`按\$\{label\}筛选`/);
 });
 
 test("task list formats compact token counts with unit promotion", () => {
@@ -187,12 +191,21 @@ test("hardware resources distinguish active open task bindings from total histor
 test("new UX i18n keys exist in both zh-CN and en-US", () => {
   const keys = [
     "models.searchPlaceholder",
+    "tasks.filter.project",
+    "tasks.filter.project.all",
+    "tasks.filter.status",
     "tasks.filter.status.open",
     "tasks.filter.status.done",
     "tasks.filter.status.error",
     "tasks.filter.status.all",
+    "tasks.filter.device",
+    "tasks.filter.device.all",
     "tasks.filter.selectedCount",
     "tasks.filter.joinSeparator",
+    "tasks.filter.triggerTitle",
+    "tasks.filter.triggerSelectedTitle",
+    "tasks.filter.menuTitle",
+    "tasks.filter.allButton",
     "tasks.tokensTooltip",
     "tasks.lastActive",
     "tasks.lastActiveWithCreated",
@@ -211,7 +224,7 @@ test("new UX i18n keys exist in both zh-CN and en-US", () => {
   for (const locale of ["zh-CN", "en-US"]) {
     i18n.applyLocale(locale);
     for (const key of keys) {
-      const value = i18n.t(key, {count: 2, active: 1, total: 3, exact: "1,000", updated: "2026-12-18", created: "2026-12-01"});
+      const value = i18n.t(key, {count: 2, active: 1, total: 3, exact: "1,000", updated: "2026-12-18", created: "2026-12-01", label: "Status", values: "Open, Error"});
       assert.notEqual(value, key, `missing ${locale} translation for ${key}`);
       assert.ok(value.length > 0, `empty ${locale} translation for ${key}`);
     }

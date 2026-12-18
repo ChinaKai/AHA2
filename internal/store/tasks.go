@@ -418,23 +418,37 @@ func TaskDeviceFilterKey(readOnly bool, ownerDeviceID string) string {
 // taskFacetMirrorCountsQuery pins the partial index from schema v119. Left to
 // itself the planner picks idx_sync_remote_task_objects_task, whose leading
 // column cannot filter object_type, so it walks every mirror row (~133k on the
-// production database) instead of the ~50 Task rows.
+// production database) instead of the ~50 Task rows. Only lightweight scalar
+// fields are projected so Go compares parsed timestamps rather than relying on
+// SQLite text MAX over variable-precision RFC3339Nano strings.
 const taskFacetMirrorCountsQuery = `
-	SELECT owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status'),COUNT(*),
-	       MAX(COALESCE(NULLIF(json_extract(payload_json,'$.updated_at'),''),updated_at))
+	SELECT owner_device_id,
+	       json_extract(payload_json,'$.project_id'),
+	       json_extract(payload_json,'$.status'),
+	       json_extract(payload_json,'$.updated_at'),
+	       updated_at
 	FROM sync_remote_task_objects INDEXED BY idx_sync_remote_task_objects_task_updated
-	WHERE object_type='task'
-	GROUP BY owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status')`
+	WHERE object_type='task'`
 
-// taskFacetMirrorCountsFallbackQuery is the same count without the index hint.
-// It is slower when the planner chooses the unfiltered task index, but it still
-// returns the right rows if the v119 partial index is missing.
+// taskFacetMirrorCountsFallbackQuery is the same projection without the index
+// hint. It is slower when the planner chooses the unfiltered task index, but it
+// still returns the right rows if the v119 partial index is missing.
 const taskFacetMirrorCountsFallbackQuery = `
-	SELECT owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status'),COUNT(*),
-	       MAX(COALESCE(NULLIF(json_extract(payload_json,'$.updated_at'),''),updated_at))
+	SELECT owner_device_id,
+	       json_extract(payload_json,'$.project_id'),
+	       json_extract(payload_json,'$.status'),
+	       json_extract(payload_json,'$.updated_at'),
+	       updated_at
 	FROM sync_remote_task_objects
-	WHERE object_type='task'
-	GROUP BY owner_device_id,json_extract(payload_json,'$.project_id'),json_extract(payload_json,'$.status')`
+	WHERE object_type='task'`
+
+func validActivityTime(raw string) time.Time {
+	parsed := parseTime(raw)
+	if parsed.IsZero() || parsed.UTC().Year() <= 1 {
+		return time.Time{}
+	}
+	return parsed.UTC()
+}
 
 // isMissingIndexError reports whether SQLite rejected a query because an
 // INDEXED BY hint names an index that does not exist.
@@ -467,48 +481,51 @@ func (s *Store) TaskFacetCounts(ctx context.Context) (TaskFacetCounts, error) {
 		LastTaskActiveAt: map[string]time.Time{},
 		Device:           map[string]int{},
 	}
-	add := func(project, status, device string, total int, lastActiveRaw string) {
-		counts.Status[status] += total
-		counts.Project[project] += total
-		counts.Device[device] += total
+	add := func(project, status, device string, lastActive time.Time) {
+		counts.Status[status]++
+		counts.Project[project]++
+		counts.Device[device]++
 		if status == string(domain.TaskActive) {
-			counts.ActiveProject[project] += total
+			counts.ActiveProject[project]++
 		}
-		if lastActive := parseTime(lastActiveRaw); !lastActive.IsZero() && lastActive.After(counts.LastTaskActiveAt[project]) {
+		if !lastActive.IsZero() && (counts.LastTaskActiveAt[project].IsZero() || lastActive.After(counts.LastTaskActiveAt[project])) {
 			counts.LastTaskActiveAt[project] = lastActive
 		}
 	}
-	local, err := s.db.QueryContext(ctx, `SELECT project_id,status,COUNT(*),MAX(updated_at) FROM tasks GROUP BY project_id,status`)
+	local, err := s.db.QueryContext(ctx, `SELECT project_id,status,updated_at FROM tasks`)
 	if err != nil {
 		return counts, err
 	}
 	defer local.Close()
 	for local.Next() {
 		var projectID, status string
-		var total int
-		var lastActive sql.NullString
-		if err := local.Scan(&projectID, &status, &total, &lastActive); err != nil {
+		var updatedAt sql.NullString
+		if err := local.Scan(&projectID, &status, &updatedAt); err != nil {
 			return counts, err
 		}
-		add(projectID, status, TaskDeviceLocalKey, total, lastActive.String)
+		add(projectID, status, TaskDeviceLocalKey, validActivityTime(updatedAt.String))
 	}
 	if err := local.Err(); err != nil {
 		return counts, err
 	}
 	// Mirrors carry their Task as a synced payload, so the status and project
-	// come from the JSON rather than from columns.
+	// come from the JSON rather than from columns. When payload.updated_at is
+	// missing or a zero timestamp, fall back to the mirror row's updated_at.
 	mirrors, err := s.queryWithIndexFallback(ctx, taskFacetMirrorCountsQuery, taskFacetMirrorCountsFallbackQuery)
 	if err != nil {
 		return counts, err
 	}
 	defer mirrors.Close()
 	for mirrors.Next() {
-		var owner, projectID, status, lastActive sql.NullString
-		var total int
-		if err := mirrors.Scan(&owner, &projectID, &status, &total, &lastActive); err != nil {
+		var owner, projectID, status, payloadUpdatedAt, rowUpdatedAt sql.NullString
+		if err := mirrors.Scan(&owner, &projectID, &status, &payloadUpdatedAt, &rowUpdatedAt); err != nil {
 			return counts, err
 		}
-		add(projectID.String, status.String, TaskDeviceFilterKey(true, owner.String), total, lastActive.String)
+		lastActive := validActivityTime(payloadUpdatedAt.String)
+		if lastActive.IsZero() {
+			lastActive = validActivityTime(rowUpdatedAt.String)
+		}
+		add(projectID.String, status.String, TaskDeviceFilterKey(true, owner.String), lastActive)
 	}
 	return counts, mirrors.Err()
 }

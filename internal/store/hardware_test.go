@@ -319,13 +319,25 @@ func TestHardwareResourcesCountActiveVsHistoricalBindings(t *testing.T) {
 
 	base := createStoreTestTask(t, database)
 	now := time.Now().UTC()
-	resource := domain.HardwareResource{
+	resourceMixed := domain.HardwareResource{
 		ID: "hw-uart-1", Description: "Shared UART", Mode: domain.HardwareModeSerial,
 		Serial: domain.HardwareSerialConfig{Device: "/dev/ttyUSB0", Baudrate: 115200},
 		Access: domain.HardwareAccessReadWrite, CreatedAt: now, UpdatedAt: now,
 	}
-	if err := database.UpsertHardwareResource(ctx, resource); err != nil {
-		t.Fatal(err)
+	resourceHistoryOnly := domain.HardwareResource{
+		ID: "hw-net-2", Description: "Historical SSH", Mode: domain.HardwareModeNetwork,
+		Network: domain.HardwareNetworkConfig{Host: "192.0.2.20", Port: 22, Protocol: domain.HardwareProtocolSSH, SSHAuth: domain.HardwareSSHAuthAuto},
+		Access:  domain.HardwareAccessReadOnly, CreatedAt: now, UpdatedAt: now,
+	}
+	resourceUnbound := domain.HardwareResource{
+		ID: "hw-idle-3", Description: "Unbound Board", Mode: domain.HardwareModeSerial,
+		Serial: domain.HardwareSerialConfig{Device: "/dev/ttyUSB1", Baudrate: 115200},
+		Access: domain.HardwareAccessReadWrite, CreatedAt: now, UpdatedAt: now,
+	}
+	for _, res := range []domain.HardwareResource{resourceMixed, resourceHistoryOnly, resourceUnbound} {
+		if err := database.UpsertHardwareResource(ctx, res); err != nil {
+			t.Fatal(err)
+		}
 	}
 	statuses := []domain.TaskStatus{
 		domain.TaskActive,
@@ -345,28 +357,45 @@ func TestHardwareResourcesCountActiveVsHistoricalBindings(t *testing.T) {
 		if err := database.CreateTask(ctx, task); err != nil {
 			t.Fatal(err)
 		}
-		if err := database.ReplaceTaskHardwareBindings(ctx, task.ID, []domain.TaskHardwareBinding{{
-			TaskID: task.ID, ID: "uart", ResourceID: resource.ID, Position: 0, CreatedAt: now, UpdatedAt: now,
-		}}); err != nil {
+		bindings := []domain.TaskHardwareBinding{{
+			TaskID: task.ID, ID: "uart", ResourceID: resourceMixed.ID, Position: 0, CreatedAt: now, UpdatedAt: now,
+		}}
+		if status == domain.TaskCompleted || status == domain.TaskFailed {
+			bindings = append(bindings, domain.TaskHardwareBinding{
+				TaskID: task.ID, ID: "ssh", ResourceID: resourceHistoryOnly.ID, Position: 1, CreatedAt: now, UpdatedAt: now,
+			})
+		}
+		if err := database.ReplaceTaskHardwareBindings(ctx, task.ID, bindings); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	resources, err := database.HardwareResources(ctx)
-	if err != nil || len(resources) != 1 {
+	if err != nil || len(resources) != 3 {
 		t.Fatalf("HardwareResources() = %#v, err = %v", resources, err)
 	}
-	if resources[0].BindingCount != 6 || resources[0].ActiveTaskCount != 3 {
-		t.Fatalf("list counts = binding:%d active:%d, want binding:6 active:3",
-			resources[0].BindingCount, resources[0].ActiveTaskCount)
+	want := map[string][2]int{
+		resourceMixed.ID:       {6, 3},
+		resourceHistoryOnly.ID: {2, 0},
+		resourceUnbound.ID:     {0, 0},
 	}
-	single, err := database.HardwareResource(ctx, resource.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if single.BindingCount != 6 || single.ActiveTaskCount != 3 {
-		t.Fatalf("single counts = binding:%d active:%d, want binding:6 active:3",
-			single.BindingCount, single.ActiveTaskCount)
+	for _, item := range resources {
+		expected, ok := want[item.ID]
+		if !ok {
+			t.Fatalf("unexpected resource in list: %#v", item)
+		}
+		if item.BindingCount != expected[0] || item.ActiveTaskCount != expected[1] {
+			t.Fatalf("list resource %s counts = binding:%d active:%d, want binding:%d active:%d",
+				item.ID, item.BindingCount, item.ActiveTaskCount, expected[0], expected[1])
+		}
+		single, err := database.HardwareResource(ctx, item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if single.BindingCount != expected[0] || single.ActiveTaskCount != expected[1] {
+			t.Fatalf("single resource %s counts = binding:%d active:%d, want binding:%d active:%d",
+				item.ID, single.BindingCount, single.ActiveTaskCount, expected[0], expected[1])
+		}
 	}
 }
 

@@ -5329,15 +5329,17 @@ function taskFilterPopover(
     selectedCountText: count => t("tasks.filter.selectedCount", {count}),
     separator: t("tasks.filter.joinSeparator"),
   });
-  const triggerTitle = selectedLabels.length ? `${label}: ${selectedLabels.join(t("tasks.filter.joinSeparator"))}` : `按${label}筛选`;
+  const triggerTitle = selectedLabels.length
+    ? t("tasks.filter.triggerSelectedTitle", {label, values: selectedLabels.join(t("tasks.filter.joinSeparator"))})
+    : t("tasks.filter.triggerTitle", {label});
   const rows = options.map(option => `<label class="task-filter-option" title="${escapeHTML(option.label)}">
     <input type="checkbox" data-task-filter-option="${kind}" value="${escapeHTML(option.value)}" ${selected.has(option.value) ? "checked" : ""}>
     <span><strong>${escapeHTML(option.label)}</strong>${option.count === undefined ? "" : `<small>${option.count}</small>`}</span>
   </label>`).join("");
   return `<details class="task-filter-popover" data-task-filter="${kind}" ${state.taskOpenFilter === kind ? "open" : ""}>
-    <summary class="task-filter-trigger" title="${escapeHTML(triggerTitle)}">${icon("filter")}<span><small>${label}</small><strong>${escapeHTML(summary)}</strong></span></summary>
+    <summary class="task-filter-trigger" title="${escapeHTML(triggerTitle)}">${icon("filter")}<span><small>${escapeHTML(label)}</small><strong>${escapeHTML(summary)}</strong></span></summary>
     <div class="task-filter-menu">
-      <header><strong>${label}筛选</strong><button type="button" data-task-filter-clear="${kind}" ${selected.size ? "" : "disabled"}>全部</button></header>
+      <header><strong>${escapeHTML(t("tasks.filter.menuTitle", {label}))}</strong><button type="button" data-task-filter-clear="${kind}" ${selected.size ? "" : "disabled"}>${escapeHTML(t("tasks.filter.allButton"))}</button></header>
       <div>${rows || `<div class="empty">暂无可选项</div>`}</div>
     </div>
   </details>`;
@@ -5557,9 +5559,9 @@ function tasksPageHTML(): string {
     <div data-onboarding-host></div>
     <div class="task-search-bar"><input id="task-list-search" type="search" autocomplete="off" data-allow-rerender="true" placeholder="${t("tasks.search")}" aria-label="${t("tasks.search")}" value="${escapeHTML(taskSearchQuery)}"><span class="task-search-status" aria-live="polite">${escapeHTML(searchStatus)}</span></div>
     <div class="task-filters">
-      ${taskFilterPopover("project", "项目", "全部项目", projectOptions)}
-      ${taskFilterPopover("status", "状态", t("tasks.filter.status.all"), statusOptions)}
-      ${taskFilterPopover("device", "设备", "全部设备", deviceOptions)}
+      ${taskFilterPopover("project", t("tasks.filter.project"), t("tasks.filter.project.all"), projectOptions)}
+      ${taskFilterPopover("status", t("tasks.filter.status"), t("tasks.filter.status.all"), statusOptions)}
+      ${taskFilterPopover("device", t("tasks.filter.device"), t("tasks.filter.device.all"), deviceOptions)}
       <span class="task-count" title="${escapeHTML(countTitle)}">匹配 ${filtered.length} / 已加载 ${loaded}${counts ? ` / 全部 ${totalTasks}` : ""}</span>
     </div>
     ${hiddenText ? `<div class="task-filter-hint" data-task-hidden-status>${icon("filter")}<span>${escapeHTML(hiddenText)}</span><button type="button" data-task-show-all>显示全部</button></div>` : ""}

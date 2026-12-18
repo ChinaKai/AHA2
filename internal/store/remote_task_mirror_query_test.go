@@ -250,6 +250,72 @@ func TestTaskFacetCountsStillCountsMirrorsAndLocalTasks(t *testing.T) {
 	}
 }
 
+func TestTaskFacetCountsComparesSubsecondTimestampsAndFallsBackOnZeroMirrorPayload(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// Local path: .9Z (900ms) sorts after .95Z (950ms) lexicographically because
+	// 'Z' > '5', so text MAX would pick the earlier timestamp.
+	t900 := time.Date(2026, 12, 18, 10, 0, 0, 900_000_000, time.UTC)
+	t950 := time.Date(2026, 12, 18, 10, 0, 0, 950_000_000, time.UTC)
+	local := createStoreTestTask(t, database)
+	if _, err := database.db.ExecContext(ctx, `UPDATE tasks SET status=?, updated_at=? WHERE id=?`,
+		string(domain.TaskActive), timeString(t900), local.ID); err != nil {
+		t.Fatal(err)
+	}
+	newerLocal := local
+	newerLocal.ID = domain.NewID("task")
+	newerLocal.Code = ""
+	newerLocal.Status = domain.TaskActive
+	newerLocal.CreatedAt = t950.Add(-time.Minute)
+	newerLocal.UpdatedAt = t950
+	if err := database.CreateTask(ctx, newerLocal); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mirror path: same subsecond precision edge case (.9Z vs .95Z).
+	m900 := time.Date(2026, 12, 18, 11, 0, 0, 900_000_000, time.UTC)
+	m950 := time.Date(2026, 12, 18, 11, 0, 0, 950_000_000, time.UTC)
+	seedMirrorTask(t, database, "dev-a", "mirror-sub-1", "project-mirror-subsec", "earlier", string(domain.TaskWaitingUser), m900)
+	seedMirrorTask(t, database, "dev-a", "mirror-sub-2", "project-mirror-subsec", "later", string(domain.TaskWaitingUser), m950)
+
+	// Mirror path with zero updated_at in payload_json must fall back to the
+	// mirror row's updated_at instead of omitting last_task_active_at.
+	rowFallback := time.Date(2026, 12, 18, 12, 34, 56, 780_000_000, time.UTC)
+	zeroPayload, err := json.Marshal(domain.Task{
+		ID: "mirror-zero", ProjectID: "project-mirror-zero", Title: "zero payload ts",
+		Status: domain.TaskWaitingUser, CreatedAt: rowFallback.Add(-time.Hour), UpdatedAt: time.Time{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpsertRemoteTaskObject(ctx, RemoteTaskObject{
+		OwnerDeviceID: "dev-z", ObjectType: "task", ObjectID: "mirror-zero", TaskID: "mirror-zero",
+		ProjectID: "project-mirror-zero", Payload: zeroPayload, CreatedAt: rowFallback.Add(-time.Hour), UpdatedAt: rowFallback,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	counts, err := database.TaskFacetCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := counts.LastTaskActiveAt[local.ProjectID]; !got.Equal(t950) {
+		t.Fatalf("local LastTaskActiveAt = %s, want %s", got.Format(time.RFC3339Nano), t950.Format(time.RFC3339Nano))
+	}
+	if got := counts.LastTaskActiveAt["project-mirror-subsec"]; !got.Equal(m950) {
+		t.Fatalf("mirror LastTaskActiveAt = %s, want %s", got.Format(time.RFC3339Nano), m950.Format(time.RFC3339Nano))
+	}
+	if got := counts.LastTaskActiveAt["project-mirror-zero"]; !got.Equal(rowFallback) {
+		t.Fatalf("zero-payload mirror LastTaskActiveAt = %s, want %s", got.Format(time.RFC3339Nano), rowFallback.Format(time.RFC3339Nano))
+	}
+}
+
 // The INDEXED BY hint is an optimization, not a correctness requirement: if the
 // v119 partial index disappears the counts must still come from the equivalent
 // unhinted query, while other SQL errors still surface.
