@@ -40,7 +40,32 @@ type observed struct {
 	surface      string
 	width        int
 	height       int
+	controlError string
 	inputActions []string
+}
+
+func desktopPointerRecoverable(window Window, controlError string) bool {
+	return window.Kind == "desktop" &&
+		(controlError == "desktop_foreground_unavailable" || controlError == "desktop_foreground_outside_monitor")
+}
+
+func filterDesktopPointerActions(actions []string) []string {
+	out := make([]string, 0, len(actions))
+	for _, kind := range actions {
+		switch kind {
+		case "click", "double_click", "move", "drag", "scroll", "focus":
+			out = append(out, kind)
+		}
+	}
+	return out
+}
+
+func desktopFocusChangingAction(kind string) bool {
+	switch kind {
+	case "click", "double_click", "drag", "focus":
+		return true
+	}
+	return false
 }
 
 type sharedSession struct {
@@ -471,11 +496,15 @@ func (m *Manager) begin(ctx context.Context, taskID, sessionID, actor string, re
 		}
 		supported := action.ElementID == SurfaceElementID && slices.Contains(snapshot.inputActions, action.Kind)
 		if supported {
-			if err := validateForegroundInput(action.Action, snapshot.width, snapshot.height); err != nil {
+			if err := validateAndNormalizeForegroundInput(&action.Action, snapshot.width, snapshot.height); err != nil {
 				return nil, Window{}, "", 0, err
 			}
 		}
 		if !supported {
+			if action.ElementID == SurfaceElementID && desktopPointerRecoverable(entry.Window, snapshot.controlError) &&
+				(action.Kind == "text" || action.Kind == "key") {
+				return nil, Window{}, "", 0, failure("foreground_outside_monitor")
+			}
 			return nil, Window{}, "", 0, failure("unsupported_action")
 		}
 		if action.ActionID != "" {
@@ -487,7 +516,7 @@ func (m *Manager) begin(ctx context.Context, taskID, sessionID, actor string, re
 			}
 		}
 		*capture = Observation{Window: entry.Window, Width: snapshot.width, Height: snapshot.height,
-			Surface: snapshot.surface, InputActions: slices.Clone(snapshot.inputActions)}
+			Surface: snapshot.surface, ControlError: snapshot.controlError, InputActions: slices.Clone(snapshot.inputActions)}
 	}
 	// A running capture must not block input: the Owner watching a live preview
 	// should never be locked out of acting on it.
@@ -634,7 +663,11 @@ func (m *Manager) observe(ctx context.Context, taskID, sessionID, actor string, 
 		observation.Elements = []Element{}
 	}
 	if observation.ControlError != "" {
-		observation.InputActions = nil
+		if desktopPointerRecoverable(window, observation.ControlError) {
+			observation.InputActions = filterDesktopPointerActions(observation.InputActions)
+		} else {
+			observation.InputActions = nil
+		}
 		observation.Elements = slices.Clone(observation.Elements)
 		for i := range observation.Elements {
 			observation.Elements[i].Actions = nil
@@ -658,7 +691,7 @@ func (m *Manager) observe(ctx context.Context, taskID, sessionID, actor string, 
 	}
 	entry.observed[key] = append(entry.observed[key], observed{id: observation.ID, stream: streamID, at: m.now(), elements: elements,
 		surface: observation.Surface, width: observation.Width, height: observation.Height,
-		inputActions: slices.Clone(observation.InputActions)})
+		controlError: observation.ControlError, inputActions: slices.Clone(observation.InputActions)})
 	// Every session is foreground, and a foreground frame carries the surface
 	// that authorizes input, so keep a deeper window of recent frames.
 	const retainedFrames = 64
@@ -730,7 +763,233 @@ func (m *Manager) Act(ctx context.Context, taskID, actor string, request ActionR
 	return m.statusLocked(taskID), nil
 }
 
+// ActBatch executes 1..MaxBatchActions sequential foreground steps authorized by
+// one fresh observation. Every step re-runs full session, revision, claim,
+// observation-TTL, element, input_actions, coordinate and key validation, and
+// stops fail-fast on the first error.
+func (m *Manager) ActBatch(ctx context.Context, taskID, actor string, request BatchActionRequest) (BatchActionResult, error) {
+	result := BatchActionResult{FailedStep: -1}
+	var err error
+	actor, err = ViewActor(actor, request.ViewID)
+	if err != nil {
+		result.FailedStep = 0
+		return result, err
+	}
+	if len(request.Steps) == 0 || len(request.Steps) > MaxBatchActions {
+		result.FailedStep = 0
+		return result, failure("invalid_action")
+	}
+	if request.ActionID != "" && !ValidViewID(request.ActionID) {
+		result.FailedStep = 0
+		return result, failure("invalid_action")
+	}
+	if request.Revision == 0 || request.ObservationID == "" {
+		result.FailedStep = 0
+		return result, failure("invalid_action")
+	}
+	totalWait := 0
+	for i, step := range request.Steps {
+		if step.WaitMS < 0 || step.WaitMS > MaxStepWaitMS {
+			result.FailedStep = i
+			return result, failure("invalid_action")
+		}
+		totalWait += step.WaitMS
+	}
+	if totalWait > MaxBatchWaitMS {
+		result.FailedStep = 0
+		return result, failure("invalid_action")
+	}
+	var baseSnapshot observed
+	var expectedEpoch uint64
+	focusRecovered := false
+	for i, step := range request.Steps {
+		if step.ElementID == "" {
+			step.ElementID = SurfaceElementID
+		}
+		if len(step.ElementID) > 2048 || !utf8.ValidString(step.Value) ||
+			utf8.RuneCountInString(step.Value) > 8192 || strings.ContainsRune(step.Value, '\x00') {
+			result.FailedStep = i
+			return result, failure("invalid_action")
+		}
+		switch step.Kind {
+		case "click", "double_click", "move", "drag", "scroll", "text", "key", "focus":
+		default:
+			result.FailedStep = i
+			return result, failure("unsupported_action")
+		}
+		var capture Observation
+		opCtx, window, opID, revision, beginErr := m.beginBatchStep(ctx, taskID, request, actor, i, &step.Action, &baseSnapshot, &expectedEpoch, focusRecovered, &capture)
+		if beginErr != nil {
+			result.FailedStep = i
+			return result, beginErr
+		}
+		var nativeErr error
+		if opCtx.Err() != nil {
+			nativeErr = opCtx.Err()
+		} else {
+			nativeErr = m.provider.(ForegroundProvider).ActForeground(opCtx, window, step.Action, capture)
+		}
+		if nativeErr == nil {
+			nativeErr = opCtx.Err()
+		}
+		m.mu.Lock()
+		entry, finishErr := m.finish(taskID, request.SessionID, opID, revision)
+		if finishErr != nil {
+			m.mu.Unlock()
+			result.FailedStep = i
+			return result, finishErr
+		}
+		if nativeErr != nil {
+			revokeOperation(entry)
+			if entry.Controller != "shared" {
+				entry.Controller = "owner"
+			}
+			entry.Revision++
+			m.mu.Unlock()
+			result.FailedStep = i
+			return result, nativeErr
+		}
+		result.Status = m.statusLocked(taskID)
+		m.mu.Unlock()
+		result.CompletedSteps = i + 1
+		if window.Kind == "desktop" && desktopFocusChangingAction(step.Kind) {
+			focusRecovered = true
+		}
+		if step.WaitMS > 0 {
+			waited, waitErr := waitWithContext(ctx, step.WaitMS)
+			result.WaitedMS += waited
+			if waitErr != nil && i+1 < len(request.Steps) {
+				result.FailedStep = i + 1
+				return result, waitErr
+			}
+		}
+	}
+	return result, nil
+}
+
+func (m *Manager) beginBatchStep(ctx context.Context, taskID string, request BatchActionRequest, actor string, stepIndex int,
+	action *Action, baseSnapshot *observed, expectedEpoch *uint64, focusRecovered bool, capture *Observation) (context.Context, Window, string, uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, err := m.sessionLocked(taskID, request.SessionID, request.Revision)
+	if err != nil {
+		return nil, Window{}, "", 0, err
+	}
+	if entry.Switching {
+		return nil, Window{}, "", 0, failure("switching")
+	}
+	isAgent := strings.HasPrefix(actor, "agent:") && len(actor) > len("agent:")
+	if !ownerActor(actor) && !isAgent {
+		return nil, Window{}, "", 0, failure("invalid_actor")
+	}
+	if isAgent && entry.Controller != "agent" && entry.Controller != "shared" {
+		return nil, Window{}, "", 0, failure("owner_control")
+	}
+	if ownerActor(actor) && entry.Controller != "owner" && entry.Controller != "shared" {
+		return nil, Window{}, "", 0, failure("agent_control")
+	}
+	if isAgent && entry.claimTurn != strings.TrimPrefix(actor, "agent:") {
+		return nil, Window{}, "", 0, failure("claim_required")
+	}
+	if stepIndex == 0 {
+		m.pruneFrames(entry)
+		snapshot, ok := findSnapshot(entry.observed[actor], request.ObservationID)
+		if !ok {
+			return nil, Window{}, "", 0, failure("stale_observation")
+		}
+		if request.ActionID != "" {
+			if _, exists := entry.replayed[actor+":"+request.ActionID]; exists {
+				return nil, Window{}, "", 0, failure("action_replayed")
+			}
+			if len(entry.replayed) >= 4096 {
+				return nil, Window{}, "", 0, failure("action_limit")
+			}
+		}
+		*baseSnapshot = snapshot
+	} else {
+		if !m.now().Before(baseSnapshot.at.Add(observationTTL)) || entry.actionEpoch != *expectedEpoch {
+			return nil, Window{}, "", 0, failure("stale_observation")
+		}
+	}
+	snapshot := *baseSnapshot
+	if action.ElementID != SurfaceElementID && !slices.ContainsFunc(snapshot.elements, func(e Element) bool { return e.ID == action.ElementID }) {
+		return nil, Window{}, "", 0, failure("element_not_found")
+	}
+	supported := action.ElementID == SurfaceElementID && slices.Contains(snapshot.inputActions, action.Kind)
+	keyboardAfterDesktopFocus := false
+	if !supported && action.ElementID == SurfaceElementID && desktopPointerRecoverable(entry.Window, snapshot.controlError) &&
+		(action.Kind == "text" || action.Kind == "key") {
+		if focusRecovered {
+			supported = true
+			keyboardAfterDesktopFocus = true
+		} else {
+			return nil, Window{}, "", 0, failure("foreground_outside_monitor")
+		}
+	}
+	if !supported {
+		return nil, Window{}, "", 0, failure("unsupported_action")
+	}
+	if err := validateAndNormalizeForegroundInput(action, snapshot.width, snapshot.height); err != nil {
+		return nil, Window{}, "", 0, err
+	}
+	if entry.operationID != "" {
+		return nil, Window{}, "", 0, failure("busy")
+	}
+	inputActions := slices.Clone(snapshot.inputActions)
+	controlError := snapshot.controlError
+	if keyboardAfterDesktopFocus {
+		if !slices.Contains(inputActions, action.Kind) {
+			inputActions = append(inputActions, action.Kind)
+		}
+		controlError = ""
+	}
+	*capture = Observation{Window: entry.Window, Width: snapshot.width, Height: snapshot.height,
+		Surface: snapshot.surface, ControlError: controlError, InputActions: inputActions}
+	opID := token()
+	deadline := m.now().Add(operationTTL)
+	if entry.expires.Before(deadline) {
+		deadline = entry.expires
+	}
+	opCtx, cancel := context.WithDeadline(ctx, deadline)
+	entry.cancel, entry.operationID = cancel, opID
+	m.running[entry.Window.ID] = opID
+	m.runningForeground = opID
+	entry.actionEpoch++
+	*expectedEpoch = entry.actionEpoch
+	if stepIndex == 0 {
+		if entry.Controller == "shared" {
+			for view := range entry.observed {
+				if view != actor {
+					delete(entry.observed, view)
+				}
+			}
+		}
+		if request.ActionID == "" {
+			entry.observed[actor] = slices.DeleteFunc(entry.observed[actor], func(o observed) bool { return o.id == request.ObservationID })
+		} else {
+			entry.replayed[actor+":"+request.ActionID] = entry.expires
+		}
+	}
+	return opCtx, entry.Window, opID, entry.Revision, nil
+}
+
+func waitWithContext(ctx context.Context, waitMS int) (int, error) {
+	started := time.Now()
+	timer := time.NewTimer(time.Duration(waitMS) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return waitMS, nil
+	case <-ctx.Done():
+		return int(time.Since(started) / time.Millisecond), ctx.Err()
+	}
+}
+
 func validateForegroundInput(action Action, width, height int) error {
+	return validateAndNormalizeForegroundInput(&action, width, height)
+}
+
+func validateAndNormalizeForegroundInput(action *Action, width, height int) error {
 	for _, value := range []float64{action.X, action.Y, action.EndX, action.EndY, action.DeltaX, action.DeltaY} {
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return failure("invalid_action")
@@ -769,28 +1028,11 @@ func validateForegroundInput(action Action, width, height int) error {
 			return failure("invalid_action")
 		}
 	case "key":
-		if len(action.Keys) == 0 || len(action.Keys) > 4 {
+		normalized, _, ok := normalizeForegroundKeys(action.Keys)
+		if !ok {
 			return failure("invalid_key")
 		}
-		seen := map[string]bool{}
-		ordinary := 0
-		for _, key := range action.Keys {
-			if seen[key] || !foregroundKeyAllowed(key) {
-				return failure("invalid_key")
-			}
-			seen[key] = true
-			if key != "CTRL" && key != "ALT" && key != "SHIFT" && key != "WIN" {
-				ordinary++
-			}
-		}
-		if ordinary > 1 {
-			return failure("invalid_key")
-		}
-		if seen["CTRL"] && seen["ALT"] && seen["DELETE"] ||
-			seen["WIN"] && seen["CTRL"] && (seen["F4"] || seen["D"] || seen["LEFT"] || seen["RIGHT"]) ||
-			seen["WIN"] && (seen["L"] || seen["U"]) {
-			return failure("invalid_key")
-		}
+		action.Keys = normalized
 	case "text":
 		if action.Value == "" || len(action.Value) > 4096 {
 			return failure("invalid_action")
@@ -808,16 +1050,8 @@ func validateForegroundInput(action Action, width, height int) error {
 }
 
 func foregroundKeyAllowed(key string) bool {
-	if len(key) == 1 && (key[0] >= 'A' && key[0] <= 'Z' || key[0] >= '0' && key[0] <= '9') {
-		return true
-	}
-	switch key {
-	case "CTRL", "ALT", "SHIFT", "WIN", "ENTER", "TAB", "ESC", "ESCAPE", "BACKSPACE", "DELETE", "INSERT",
-		"HOME", "END", "PAGEUP", "PAGEDOWN", "LEFT", "RIGHT", "UP", "DOWN", "SPACE",
-		"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12":
-		return true
-	}
-	return false
+	_, ok := NormalizeForegroundKey(key)
+	return ok
 }
 
 func ErrorCode(err error) string {

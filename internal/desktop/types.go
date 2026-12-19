@@ -158,3 +158,33 @@ type ActionRequest struct {
 	ActionID      string `json:"action_id,omitempty"`
 	Action
 }
+
+const (
+	// MaxBatchActions bounds a single sequential foreground batch.
+	MaxBatchActions = 8
+	// MaxBatchWaitMS bounds cumulative wait_ms across a batch.
+	MaxBatchWaitMS = 10000
+	// MaxStepWaitMS bounds a single step's wait_ms.
+	MaxStepWaitMS = 5000
+)
+
+type BatchActionStep struct {
+	Action
+	WaitMS int `json:"wait_ms,omitempty"`
+}
+
+type BatchActionRequest struct {
+	SessionID     string            `json:"session_id"`
+	Revision      uint64            `json:"revision"`
+	ObservationID string            `json:"observation_id"`
+	ViewID        string            `json:"view_id,omitempty"`
+	ActionID      string            `json:"action_id,omitempty"`
+	Steps         []BatchActionStep `json:"actions"`
+}
+
+type BatchActionResult struct {
+	Status         Status
+	CompletedSteps int
+	FailedStep     int
+	WaitedMS       int
+}

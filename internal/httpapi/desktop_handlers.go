@@ -403,3 +403,37 @@ func (s *Server) desktopAct(w http.ResponseWriter, r *http.Request) {
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": status})
 }
+
+func (s *Server) runDesktopMCPBatch(r *http.Request, payload desktop.BatchActionRequest) (desktop.BatchActionResult, error) {
+	if r.Context().Err() != nil {
+		return desktop.BatchActionResult{FailedStep: 0}, errors.New("operation cancelled")
+	}
+	recorder := &mcpOperationResponse{header: make(http.Header)}
+	taskID, actor, ok := s.desktopTarget(recorder, r)
+	if !ok {
+		return desktop.BatchActionResult{FailedStep: 0}, &agentOperationError{Status: recorder.status, Code: safeAgentOperationCode(recorder.body.Bytes())}
+	}
+	if !s.ensureSharedDesktopClaim(recorder, r, taskID, payload.SessionID, payload.Revision) {
+		return desktop.BatchActionResult{FailedStep: 0}, &agentOperationError{Status: recorder.status, Code: safeAgentOperationCode(recorder.body.Bytes())}
+	}
+	result, err := s.desktop.ActBatch(r.Context(), taskID, actor, payload)
+	if err != nil {
+		code := desktop.ErrorCode(err)
+		s.audit(r, "task.desktop.action_failed", "task", taskID, map[string]any{
+			"session_id": payload.SessionID, "error": code,
+			"completed_steps": result.CompletedSteps, "failed_step": result.FailedStep,
+		})
+		if !desktopMCPKnownCode(code) {
+			code = "operation_failed"
+		}
+		return result, &agentOperationError{Status: http.StatusConflict, Code: code}
+	}
+	mode := ""
+	if result.Status.Session != nil {
+		mode = result.Status.Session.Mode
+	}
+	s.audit(r, "task.desktop.action", "task", taskID, map[string]any{
+		"session_id": payload.SessionID, "kind": "batch", "steps": result.CompletedSteps, "mode": mode,
+	})
+	return result, nil
+}
