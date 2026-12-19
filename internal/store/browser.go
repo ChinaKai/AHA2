@@ -84,7 +84,15 @@ func (s *Store) UpdateBrowserProfileState(ctx context.Context, id, state string,
 }
 
 func (s *Store) DeleteBrowserProfile(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM browser_profiles WHERE id=?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM browser_task_auto_open WHERE profile_id=?`, id); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM browser_profiles WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -92,7 +100,7 @@ func (s *Store) DeleteBrowserProfile(ctx context.Context, id string) error {
 	if affected != 1 {
 		return sql.ErrNoRows
 	}
-	return nil
+	return tx.Commit()
 }
 
 const browserSessionColumns = `id,profile_id,host_id,host_session_id,state,error,started_at,last_used_at,closed_at,created_at,updated_at`
@@ -884,5 +892,60 @@ func (s *Store) DeleteMissingBrowserTab(ctx context.Context, tab domain.BrowserT
         AND current.revoked_at='' AND (current.expires_at='' OR current.expires_at>?)
         AND (current.id=previous.id OR (current.shared_window=0 AND previous.shared_window=0))
     )`, tab.ID, tab.GrantID, grantID, timeString(now))
+	return err
+}
+
+func (s *Store) BrowserTaskAutoOpen(ctx context.Context, taskID string) (domain.BrowserTaskAutoOpen, error) {
+	var item domain.BrowserTaskAutoOpen
+	var enabled int
+	var profileID sql.NullString
+	var updatedAt string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT task_id,enabled,profile_id,updated_at
+		FROM browser_task_auto_open WHERE task_id=?`, strings.TrimSpace(taskID)).
+		Scan(&item.TaskID, &enabled, &profileID, &updatedAt)
+	if err != nil {
+		return domain.BrowserTaskAutoOpen{}, err
+	}
+	item.Enabled = enabled != 0
+	if profileID.Valid {
+		item.ProfileID = profileID.String
+	}
+	item.UpdatedAt = parseTime(updatedAt)
+	return item, nil
+}
+
+func (s *Store) UpsertBrowserTaskAutoOpen(ctx context.Context, item domain.BrowserTaskAutoOpen) (domain.BrowserTaskAutoOpen, error) {
+	item.TaskID = strings.TrimSpace(item.TaskID)
+	item.ProfileID = strings.TrimSpace(item.ProfileID)
+	if item.TaskID == "" {
+		return domain.BrowserTaskAutoOpen{}, fmt.Errorf("browser auto-open task id is required")
+	}
+	if item.Enabled && item.ProfileID == "" {
+		return domain.BrowserTaskAutoOpen{}, fmt.Errorf("browser auto-open profile id is required when enabled")
+	}
+	if item.UpdatedAt.IsZero() {
+		item.UpdatedAt = time.Now().UTC()
+	}
+	var profileArg any
+	if item.ProfileID != "" {
+		profileArg = item.ProfileID
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO browser_task_auto_open(task_id,enabled,profile_id,updated_at)
+		VALUES(?,?,?,?)
+		ON CONFLICT(task_id) DO UPDATE SET
+			enabled=excluded.enabled,
+			profile_id=excluded.profile_id,
+			updated_at=excluded.updated_at`,
+		item.TaskID, boolInt(item.Enabled), profileArg, timeString(item.UpdatedAt),
+	); err != nil {
+		return domain.BrowserTaskAutoOpen{}, err
+	}
+	return item, nil
+}
+
+func (s *Store) DeleteBrowserTaskAutoOpen(ctx context.Context, taskID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM browser_task_auto_open WHERE task_id=?`, strings.TrimSpace(taskID))
 	return err
 }

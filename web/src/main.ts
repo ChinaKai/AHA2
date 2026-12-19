@@ -3982,6 +3982,9 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
   detail.agents ||= [];
   state.selectedTask = detail;
   syncTaskHardwareIndicator(detail);
+  if (!detail.task.read_only && detail.task.status !== "draft") {
+    void probeTaskSharedControl(detail, version);
+  }
   // The band reads state.tasks, so a status/title change seen through the
   // per-Task stream has to reach that copy too. Without this the band keeps
   // showing a finished Task until the list page is visited again.

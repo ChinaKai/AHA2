@@ -59,7 +59,8 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		ALTER TABLE channel_delivery_attempts DROP COLUMN certainty;
 		DROP INDEX idx_conversation_user_claims;
 		DROP INDEX idx_turns_diagnostics;
-		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207);`); err != nil {
+		DROP TABLE browser_task_auto_open;
+		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208);`); err != nil {
 		t.Fatal(err)
 	}
 	var version int

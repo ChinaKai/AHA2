@@ -4539,6 +4539,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateTurnHistoryIndexes(ctx); err != nil {
 		return fmt.Errorf("apply schema v207 turn history indexes: %w", err)
 	}
+	if err := s.migrateBrowserTaskAutoOpen(ctx); err != nil {
+		return fmt.Errorf("apply schema v208 browser task auto open: %w", err)
+	}
 	return nil
 }
 

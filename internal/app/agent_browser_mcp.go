@@ -15,3 +15,9 @@ func (s *Service) AgentBrowserMCPAllowed(ctx context.Context, call AgentCallCont
 func (s *Service) AgentBrowserMCPWriteAllowed(ctx context.Context, call AgentCallContext) bool {
 	return s.AgentBrowserMCPAllowed(ctx, call) && s.hardwareMCPSnapshotWritable(ctx, call.Task, call.Turn.RuntimeConfigSnapshotID, call.Turn.AgentID)
 }
+
+// AgentBrowserMCPChannelBound reports whether this Turn is channel-hosted and
+// therefore forbidden from triggering on-demand shared-browser auto-open.
+func (s *Service) AgentBrowserMCPChannelBound(ctx context.Context, call AgentCallContext) bool {
+	return s.agentMCPChannelBound(ctx, call.Task, call.Turn.InboxBatchID)
+}

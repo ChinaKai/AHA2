@@ -269,9 +269,10 @@ func (s *Service) collabMCPDetail() domain.MCPServer {
 func (s *Service) browserMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	descriptions := map[string]string{
-		"browser_status":    "读取当前 Task 浏览器租约状态、授权 ID、能力列表与标签页数量；不含 Profile 路径、Cookie 或凭据。",
+		"browser_status":    "读取当前 Task 浏览器租约状态、授权 ID、能力列表、标签页数量与按需开启标志；不含 Profile 路径、Cookie 或凭据。",
 		"browser_tabs_list": "列出当前授权下的标签页 ID、标题、站点与去掉 query/fragment 的网址；不含页面内容。",
 		"browser_snapshot":  "读取当前标签页的可读文本与最多 200 个元素（ref/role/name/bounds）；不含输入值、HTML、Cookie 或可执行动作。",
+		"browser_open":      "按 owner 为当前 Task 绑定的 Profile 按需打开或幂等复用共享浏览器（支持分窗时自动分窗），可选传入 url 打开标签页；不接受 profile_id。",
 	}
 	tools := make([]domain.MCPTool, 0, len(BrowserMCPToolNames()))
 	for _, name := range BrowserMCPToolNames() {
@@ -283,7 +284,7 @@ func (s *Service) browserMCPDetail() domain.MCPServer {
 	}
 	return domain.MCPServer{
 		ID: browserMCPName, Name: "共享浏览器（内置）",
-		Description: "Task 持有现有浏览器授权时自动注入；提供状态、页面、帧、下载、书签和 Cookie 元数据，Main 在当前权限允许时可管理标签、导航、动作、上传和释放授权。凭据和授权目标仍由 owner 管理。",
+		Description: "Task 持有活跃浏览器授权，或开启按需共享浏览器开关并绑定有效 Profile 时自动注入；提供状态、按需打开、页面、帧、下载、书签和 Cookie 元数据，Main 在当前权限允许时可打开、管理标签、导航、动作、上传和释放授权。凭据和绑定目标仍由 owner 管理。",
 		Transport:   "builtin", Enabled: true, Builtin: true, AutoInject: true, Health: "ok",
 		Tools: tools, CreatedAt: now, UpdatedAt: now,
 	}

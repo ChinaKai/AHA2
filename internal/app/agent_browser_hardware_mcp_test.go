@@ -139,7 +139,7 @@ func TestBrowserAndHardwareMCPAreIndependentBuiltins(t *testing.T) {
 	// Read subsets must stay separate so adding write tools never advertises
 	// device I/O to read-only or non-Main callers.
 	wantHardware := []string{"hardware_list", "hardware_terminal_read", "hardware_connect", "hardware_disconnect", "hardware_send", "hardware_login", "hardware_adb_exec"}
-	wantBrowser := []string{"browser_status", "browser_tabs_list", "browser_snapshot", "browser_frame", "browser_downloads_list", "browser_download_get", "browser_bookmarks_list", "browser_cookie_metadata", "browser_tab_open", "browser_tab_bind_current", "browser_tab_activate", "browser_tab_close", "browser_navigate", "browser_action", "browser_upload", "browser_release"}
+	wantBrowser := []string{"browser_status", "browser_tabs_list", "browser_snapshot", "browser_frame", "browser_downloads_list", "browser_download_get", "browser_bookmarks_list", "browser_cookie_metadata", "browser_open", "browser_tab_open", "browser_tab_bind_current", "browser_tab_activate", "browser_tab_close", "browser_navigate", "browser_action", "browser_upload", "browser_release"}
 	if strings.Join(HardwareMCPToolNames(), ",") != strings.Join(wantHardware, ",") || strings.Join(BrowserMCPToolNames(), ",") != strings.Join(wantBrowser, ",") {
 		t.Fatalf("published tools changed: browser=%v hardware=%v", BrowserMCPToolNames(), HardwareMCPToolNames())
 	}
@@ -298,5 +298,107 @@ func TestBrowserHardwareMCPGatesRejectDirectCalls(t *testing.T) {
 	otherCall := AgentCallContext{Task: other, Project: call.Project}
 	if service.AgentBrowserMCPAllowed(ctx, otherCall) || service.AgentHardwareMCPAllowed(ctx, otherCall) {
 		t.Fatal("gate borrowed another Task's triggers")
+	}
+}
+
+func TestBrowserAutoOpenMCPInjectionAndVisibility(t *testing.T) {
+	ctx, database, service, task, _ := newStreamCompatFixture(t)
+	const apiURL = "http://127.0.0.1:8766"
+	now := time.Now().UTC()
+
+	// Without grant and without auto-open: aha2_browser is not injected.
+	servers, allowed := service.mcpRuntimeForTurn(ctx, task, "main", apiURL, "")
+	if hasMCPServer(servers, browserMCPName) || len(mcpDomainTools(allowed, browserMCPName)) != 0 {
+		t.Fatalf("expected no browser MCP before auto-open: servers=%#v", servers)
+	}
+
+	profile := domain.BrowserProfile{
+		ID: "profile-auto-open", Name: "Auto Edge", BrowserKind: domain.BrowserKindEdge,
+		HostID: "local", State: domain.BrowserProfileStateIdle, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := database.UpsertBrowserProfile(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.UpsertBrowserTaskAutoOpen(ctx, domain.BrowserTaskAutoOpen{
+		TaskID: task.ID, Enabled: true, ProfileID: profile.ID, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Writable Main receives aha2_browser with all write tools including browser_open.
+	servers, allowed = service.mcpRuntimeForTurn(ctx, task, "main", apiURL, "")
+	if !hasMCPServer(servers, browserMCPName) {
+		t.Fatalf("expected browser MCP when auto-open is enabled: servers=%#v", servers)
+	}
+	browserTools := mcpDomainTools(allowed, browserMCPName)
+	if len(browserTools) != len(BrowserMCPToolNames()) {
+		t.Fatalf("writable main browser tools=%d want=%d (%v)", len(browserTools), len(BrowserMCPToolNames()), browserTools)
+	}
+	if !strings.Contains(strings.Join(browserTools, ","), "mcp__aha2_browser__browser_open") {
+		t.Fatalf("writable main missing browser_open: %v", browserTools)
+	}
+
+	// Non-Main collaborator sees read-only browser tools only (no browser_open).
+	if _, err := database.UpsertTaskAgent(ctx, domain.TaskAgent{
+		TaskID: task.ID, AgentID: "sub-001", Role: "sub", Status: "idle", Title: "Reviewer",
+		RuntimeConfigSnapshotID: task.RuntimeConfigSnapshotID, InheritMain: true,
+		CreatedAt:               now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	servers, allowed = service.mcpRuntimeForTurn(ctx, task, "sub-001", apiURL, "")
+	if !hasMCPServer(servers, browserMCPName) {
+		t.Fatalf("expected read-only browser MCP for collaborator: servers=%#v", servers)
+	}
+	subTools := mcpDomainTools(allowed, browserMCPName)
+	if len(subTools) != len(BrowserMCPToolNamesFor(false)) {
+		t.Fatalf("sub-agent browser tools=%v want read-only subset", subTools)
+	}
+	if strings.Contains(strings.Join(subTools, ","), "browser_open") {
+		t.Fatalf("sub-agent must not see browser_open: %v", subTools)
+	}
+
+	// Channel-hosted Turn is excluded from auto-open injection.
+	raw, err := sql.Open("sqlite", filepath.Join(database.DataDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	hostedPayload, err := json.Marshal(map[string]any{
+		"channel_context": map[string]any{
+			"schema":          "aha2.channel.v1",
+			"instance_id":     "inst-hosted",
+			"provider":        "test",
+			"endpoint":        domain.ChannelEndpointGroupDigitalHuman,
+			"conversation_id": "conv-hosted",
+			"route":           map[string]any{"mode": "conversation_host"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `
+		INSERT INTO agent_inbox(
+			id,task_id,round_id,target_agent_id,source_agent_id,source_kind,source_turn_id,message_id,
+			content,payload_json,status,batch_id,created_at,claimed_at,processed_at
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		domain.NewID("inbox"), task.ID, "round-hosted", "main", "channel", "channel_message",
+		"", "", "hello", string(hostedPayload), "claimed", "batch-hosted-auto-open",
+		now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), "",
+	); err != nil {
+		t.Fatal(err)
+	}
+	servers, allowed = service.mcpRuntimeForTurn(ctx, task, "main", apiURL, "batch-hosted-auto-open")
+	if hasMCPServer(servers, browserMCPName) || len(mcpDomainTools(allowed, browserMCPName)) != 0 {
+		t.Fatalf("channel-hosted turn must not receive auto-open browser MCP: servers=%#v", servers)
+	}
+
+	// Deleting the profile cleans up auto-open and stops injection.
+	if err := database.DeleteBrowserProfile(ctx, profile.ID); err != nil {
+		t.Fatal(err)
+	}
+	servers, allowed = service.mcpRuntimeForTurn(ctx, task, "main", apiURL, "")
+	if hasMCPServer(servers, browserMCPName) || len(mcpDomainTools(allowed, browserMCPName)) != 0 {
+		t.Fatalf("expected no browser MCP after bound profile deletion: servers=%#v", servers)
 	}
 }

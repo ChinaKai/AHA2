@@ -201,13 +201,24 @@ func (s *Server) callAgentBrowserMCPTool(writer http.ResponseWriter, request *ht
 			writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
 			return
 		}
+		if operation.Tool.Name == "browser_open" && s.app.AgentBrowserMCPChannelBound(request.Context(), call) {
+			auditResult = "denied"
+			writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
+			return
+		}
 		result, err := runAgentMCPOperation(request, operation, input.Arguments)
 		if err != nil {
 			auditResult = "error"
 			toolError(err)
 			return
 		}
-		respondJSON(browserMCPSafeResult(input.Name, result))
+		safe := browserMCPSafeResult(input.Name, result)
+		if operation.Tool.Name == "browser_open" {
+			if grantID, ok := safe["grant_id"].(string); ok && grantID != "" {
+				auditIDs["grant_id"] = grantID
+			}
+		}
+		respondJSON(safe)
 		return
 	}
 
@@ -318,7 +329,11 @@ func (s *Server) agentBrowserMCPStatus(ctx context.Context, call app.AgentCallCo
 		}
 		leases = append(leases, lease)
 	}
-	return map[string]any{"leases": leases, "total": len(leases)}, nil
+	return map[string]any{
+		"leases":            leases,
+		"total":             len(leases),
+		"auto_open_enabled": state.AutoOpen.Enabled,
+	}, nil
 }
 
 // agentBrowserMCPTab is the sanitized tab shape. The URL keeps only
@@ -485,26 +500,26 @@ func agentBrowserMCPTools() []mcpTool {
 		}
 	}
 	grantID := map[string]any{
-		"type": "string", "minLength": 1, "maxLength": 128, "description": "Grant ID from browser_status.",
+		"type": "string", "minLength": 1, "maxLength": 128, "description": "Grant ID.",
 	}
 	return []mcpTool{
 		{
 			Name:        "browser_status",
-			Description: "Read this Task's browser grants, capabilities and expiry. No profile data, cookies, CDP or credentials.",
+			Description: "Read Task browser grants, capabilities, expiry and auto_open_enabled.",
 			InputSchema: object(map[string]any{}),
 		},
 		{
 			Name:        "browser_tabs_list",
-			Description: "List tabs in one active grant. URLs omit userinfo, query and fragment. No page content or input values.",
+			Description: "List tabs in an active grant with sanitized URLs.",
 			InputSchema: object(map[string]any{"grant_id": grantID}, "grant_id"),
 		},
 		{
 			Name:        "browser_snapshot",
-			Description: "Read an authorized tab: 16,000 characters and 200 structured elements, with truncation flag. No input values, HTML, cookies or CDP.",
+			Description: "Read authorized tab text (16k chars) and up to 200 elements.",
 			InputSchema: object(map[string]any{
 				"grant_id": grantID,
 				"tab_id": map[string]any{
-					"type": "string", "minLength": 1, "maxLength": 128, "description": "Tab ID from browser_tabs_list.",
+					"type": "string", "minLength": 1, "maxLength": 128, "description": "Tab ID.",
 				},
 			}, "grant_id", "tab_id"),
 		},

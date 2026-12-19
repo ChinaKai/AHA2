@@ -262,6 +262,7 @@ web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(taskID)}/attachments	1
 web/src/api.ts	DELETE	/api/v1/tasks/${encodeURIComponent(taskID)}/attachments/${encodeURIComponent(attachmentID)}	1
 web/src/api.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(taskID)}/browser	1
 web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(taskID)}/browser-sessions	1
+web/src/api.ts	PUT	/api/v1/tasks/${encodeURIComponent(taskID)}/browser/auto-open	1
 web/src/api.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(taskID)}/mail	1
 web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(taskID)}/messages	1
 web/src/api.ts	POST	/api/v1/tasks/${encodeURIComponent(taskID)}/permission-requests/${encodeURIComponent(requestID)}/resolve	1

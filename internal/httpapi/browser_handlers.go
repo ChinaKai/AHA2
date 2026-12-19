@@ -32,6 +32,7 @@ func (s *Server) registerBrowserRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/browser-sessions/{id}/close", s.withAuth(http.HandlerFunc(s.closeBrowserSession)))
 
 	mux.Handle("GET /api/v1/tasks/{id}/browser", s.withAuth(http.HandlerFunc(s.taskBrowser)))
+	mux.Handle("PUT /api/v1/tasks/{id}/browser/auto-open", s.withAuth(http.HandlerFunc(s.updateTaskBrowserAutoOpen)))
 	mux.Handle("GET /api/v1/tasks/{id}/browser-sessions", s.withAuth(http.HandlerFunc(s.listTaskBrowserGrants)))
 	mux.Handle("POST /api/v1/tasks/{id}/browser-sessions", s.withAuth(http.HandlerFunc(s.createTaskBrowserGrant)))
 	mux.Handle("GET /api/v1/tasks/{id}/browser-grants", s.withAuth(http.HandlerFunc(s.listTaskBrowserGrants)))
@@ -306,6 +307,70 @@ func (s *Server) taskBrowser(writer http.ResponseWriter, request *http.Request) 
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "browser": state})
 }
 
+func (s *Server) publishTaskBrowserEvent(taskID, eventType string) {
+	if s == nil || s.app == nil || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	hub := s.app.Hub()
+	if hub == nil {
+		return
+	}
+	hub.Publish(taskID, domain.Event{
+		ID:            domain.NewID("event"),
+		AggregateType: "task",
+		AggregateID:   taskID,
+		Type:          eventType,
+		OccurredAt:    time.Now().UTC(),
+	})
+}
+
+func (s *Server) updateTaskBrowserAutoOpen(writer http.ResponseWriter, request *http.Request) {
+	service := s.browserServiceOrError(writer)
+	if service == nil {
+		return
+	}
+	taskID := request.PathValue("id")
+	if s.rejectRetiredChannelTaskWrite(writer, request, taskID) {
+		return
+	}
+	if s.rejectCompletedTaskWrite(writer, request, taskID) {
+		return
+	}
+	if _, err := s.store.Task(request.Context(), taskID); err != nil {
+		if _, mirrorErr := s.store.RemoteTaskMirror(request.Context(), taskID); mirrorErr == nil {
+			writeErrorDetail(writer, http.StatusForbidden, "task_read_only", "远端 Task 只读，不能修改共享浏览器配置")
+			return
+		}
+		writeErrorDetail(writer, http.StatusNotFound, "browser_task_not_found", "Task 不存在")
+		return
+	}
+	var payload struct {
+		Enabled   bool   `json:"enabled"`
+		ProfileID string `json:"profile_id"`
+	}
+	if err := decodeJSON(request, &payload); err != nil {
+		writeErrorDetail(writer, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	autoOpen, err := service.UpdateTaskAutoOpen(request.Context(), browserActor(request), taskID, payload.Enabled, payload.ProfileID)
+	if err != nil {
+		writeBrowserFailure(writer, err)
+		return
+	}
+	activeSession := false
+	if grants, grantErr := service.Grants(request.Context(), taskID); grantErr == nil {
+		for _, g := range grants {
+			if g.Status == domain.BrowserGrantStatusActive && g.Session != nil && g.Session.Active() {
+				activeSession = true
+				break
+			}
+		}
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{
+		"ok": true, "auto_open": autoOpen, "has_active_session": activeSession,
+	})
+}
+
 func (s *Server) listTaskBrowserGrants(writer http.ResponseWriter, request *http.Request) {
 	service := s.browserServiceOrError(writer)
 	if service == nil {
@@ -350,6 +415,7 @@ func (s *Server) createTaskBrowserGrant(writer http.ResponseWriter, request *htt
 		writeBrowserFailure(writer, err)
 		return
 	}
+	s.publishTaskBrowserEvent(grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusCreated, map[string]any{
 		"ok": true, "grant": grant, "session": grant.Session,
 	})
@@ -378,6 +444,7 @@ func (s *Server) revokeBrowserGrant(writer http.ResponseWriter, request *http.Re
 		writeBrowserFailure(writer, err)
 		return
 	}
+	s.publishTaskBrowserEvent(grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "grant": grant})
 }
 
@@ -740,6 +807,7 @@ func (s *Server) agentBrowserRelease(writer http.ResponseWriter, request *http.R
 		writeBrowserFailure(writer, err)
 		return
 	}
+	s.publishTaskBrowserEvent(grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "grant": released})
 }
 

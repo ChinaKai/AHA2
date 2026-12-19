@@ -1,6 +1,9 @@
 package httpapi
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 func (s *Server) browserMCPOperations() []agentMCPOperation {
 	op := func(name, description, method string, handler http.HandlerFunc, tab, write bool, fields map[string]any, required ...string) agentMCPOperation {
@@ -18,21 +21,31 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 		return agentMCPOperation{Tool: mcpTool{Name: name, Description: description, InputSchema: mcpObject(properties, append(keys, required...)...)}, Method: method, Handler: handler, PathFields: path, Write: write}
 	}
 	items := []agentMCPOperation{
-		op("browser_tab_open", "Open a tab within an existing grant.", http.MethodPost, s.agentBrowserOpenTab, false, true, map[string]any{"url": mcpString()}),
-		op("browser_tab_bind_current", "Bind the current tab to an existing grant.", http.MethodPost, s.agentBrowserBindCurrent, false, true, nil),
+		{
+			Tool: mcpTool{
+				Name:        "browser_open",
+				Description: "Open or reuse this Task's bound shared browser; optional url opens a tab.",
+				InputSchema: mcpObject(map[string]any{"url": mcpString()}),
+			},
+			Method:  http.MethodPost,
+			Handler: s.agentBrowserOpen,
+			Write:   true,
+		},
+		op("browser_tab_open", "Open a tab in a grant.", http.MethodPost, s.agentBrowserOpenTab, false, true, map[string]any{"url": mcpString()}),
+		op("browser_tab_bind_current", "Bind current tab to a grant.", http.MethodPost, s.agentBrowserBindCurrent, false, true, nil),
 		op("browser_tab_activate", "Activate a granted tab.", http.MethodPost, s.agentBrowserActivate, true, true, nil),
 		op("browser_tab_close", "Close a granted tab.", http.MethodDelete, s.agentBrowserCloseTab, true, true, nil),
-		op("browser_navigate", "Navigate a granted tab under its URL policy.", http.MethodPost, s.agentBrowserNavigate, true, true, map[string]any{"url": mcpString()}, "url"),
-		op("browser_action", "Act in a granted tab by snapshot ref or coordinates. Requires action capability.", http.MethodPost, s.agentBrowserAction, true, true, map[string]any{
+		op("browser_navigate", "Navigate a granted tab.", http.MethodPost, s.agentBrowserNavigate, true, true, map[string]any{"url": mcpString()}, "url"),
+		op("browser_action", "Act in a granted tab by ref or coordinates.", http.MethodPost, s.agentBrowserAction, true, true, map[string]any{
 			"kind": mcpEnum("click", "double_click", "type", "key", "scroll", "hover"), "ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "text": map[string]any{"type": "string", "maxLength": 65536}, "keys": map[string]any{"type": "array", "items": mcpString(), "maxItems": 16}, "delta_x": mcpInteger(-100000, 100000), "delta_y": mcpInteger(-100000, 100000)}, "kind"),
-		op("browser_upload", "Upload bounded bytes to a granted tab with files capability. Use Agent upload for larger files.", http.MethodPost, s.agentBrowserUpload, true, true, map[string]any{
+		op("browser_upload", "Upload bounded bytes to a granted tab.", http.MethodPost, s.agentBrowserUpload, true, true, map[string]any{
 			"ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "files": map[string]any{"type": "array", "minItems": 1, "maxItems": 5, "items": mcpObject(map[string]any{"name": mcpString(), "content_base64": map[string]any{"type": "string", "maxLength": 524288}}, "name", "content_base64")}}, "files"),
-		op("browser_frame", "Read one authorized frame as media type and base64. If the tab is in the background, activate it explicitly.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
+		op("browser_frame", "Read one authorized frame as base64.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
 		op("browser_downloads_list", "List this grant's downloads.", http.MethodGet, s.agentBrowserDownloads, false, false, nil),
-		op("browser_download_get", "Read a grant's bounded download. Use Agent byte transport for larger files.", http.MethodGet, s.agentBrowserDownload, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
-		op("browser_bookmarks_list", "List bookmarks allowed by this grant.", http.MethodGet, s.agentBrowserBookmarks, false, false, nil),
-		op("browser_cookie_metadata", "Read cookie metadata, not values. Values require owner secure input or download.", http.MethodGet, s.browserMCPCookieMetadata, false, false, map[string]any{"url": mcpString(), "domain": mcpString()}),
-		op("browser_release", "Revoke this Task's browser grant immediately.", http.MethodDelete, s.agentBrowserRelease, false, true, nil),
+		op("browser_download_get", "Read a grant's bounded download.", http.MethodGet, s.agentBrowserDownload, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
+		op("browser_bookmarks_list", "List grant bookmarks.", http.MethodGet, s.agentBrowserBookmarks, false, false, nil),
+		op("browser_cookie_metadata", "Read cookie metadata only (no values).", http.MethodGet, s.browserMCPCookieMetadata, false, false, map[string]any{"url": mcpString(), "domain": mcpString()}),
+		op("browser_release", "Revoke this Task's browser grant.", http.MethodDelete, s.agentBrowserRelease, false, true, nil),
 	}
 	for index := range items {
 		if items[index].Tool.Name == "browser_frame" || items[index].Tool.Name == "browser_download_get" {
@@ -46,6 +59,74 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 		}
 	}
 	return items
+}
+
+func (s *Server) agentBrowserOpen(writer http.ResponseWriter, request *http.Request) {
+	service := s.browserServiceOrError(writer)
+	if service == nil {
+		return
+	}
+	claims, ok := agentClaimsFromContext(request.Context())
+	if !ok || claims.TaskID == "" {
+		writeError(writer, http.StatusUnauthorized, "agent_capability_invalid")
+		return
+	}
+	call, err := s.app.AgentDomainCallContext(request.Context(), claims, "browser", true)
+	if err != nil {
+		writeAgentControlError(writer, err)
+		return
+	}
+	if !s.app.AgentBrowserMCPWriteAllowed(request.Context(), call) || s.app.AgentBrowserMCPChannelBound(request.Context(), call) {
+		writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
+		return
+	}
+	var payload struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSON(request, &payload); err != nil {
+		writeErrorDetail(writer, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	grant, reused, err := service.AutoOpenGrant(request.Context(), browserActor(request), call.Task.ID)
+	if err != nil {
+		writeBrowserFailure(writer, err)
+		return
+	}
+	if !reused {
+		s.publishTaskBrowserEvent(call.Task.ID, "browser_grant_changed")
+	}
+	result := map[string]any{
+		"ok":            true,
+		"grant_id":      grant.ID,
+		"reused":        reused,
+		"shared_window": grant.SharedWindow,
+		"capabilities":  grant.Capabilities,
+	}
+	if targetURL := strings.TrimSpace(payload.URL); targetURL != "" {
+		tab, openErr := service.OpenTab(request.Context(), browserActor(request), grant.ID, targetURL)
+		if openErr != nil {
+			writeBrowserFailure(writer, openErr)
+			return
+		}
+		safeURL, site := sanitizeBrowserMCPURL(tab.URL)
+		result["tab"] = agentBrowserMCPTab{
+			ID: tab.ID, Title: tab.Title, Site: site, URL: safeURL,
+			Active: tab.Active, Focused: tab.Focused,
+		}
+		if refreshed, tabErr := service.Tabs(request.Context(), grant.ID); tabErr == nil {
+			grant.Tabs = refreshed
+		}
+	}
+	tabs := make([]agentBrowserMCPTab, 0, len(grant.Tabs))
+	for _, tab := range grant.Tabs {
+		safeURL, site := sanitizeBrowserMCPURL(tab.URL)
+		tabs = append(tabs, agentBrowserMCPTab{
+			ID: tab.ID, Title: tab.Title, Site: site, URL: safeURL,
+			Active: tab.Active, Focused: tab.Focused,
+		})
+	}
+	result["tabs"] = tabs
+	writeJSON(writer, http.StatusOK, result)
 }
 
 func (s *Server) browserMCPCookieMetadata(writer http.ResponseWriter, request *http.Request) {
@@ -70,6 +151,19 @@ func (s *Server) browserMCPCookieMetadata(writer http.ResponseWriter, request *h
 func browserMCPSafeResult(name string, result map[string]any) map[string]any {
 	view := map[string]any{"ok": result["ok"]}
 	switch name {
+	case "browser_open":
+		view["grant_id"] = result["grant_id"]
+		view["reused"] = result["reused"]
+		view["shared_window"] = result["shared_window"]
+		if caps, ok := result["capabilities"]; ok {
+			view["capabilities"] = caps
+		}
+		if tabs, ok := result["tabs"]; ok {
+			view["tabs"] = tabs
+		}
+		if tab, ok := result["tab"]; ok {
+			view["tab"] = tab
+		}
 	case "browser_tab_open", "browser_tab_bind_current", "browser_tab_activate", "browser_navigate":
 		if tab, ok := result["tab"].(map[string]any); ok {
 			url, _ := tab["url"].(string)

@@ -18,6 +18,7 @@ export interface BrowserTaskPanelOptions {
   // Compact "共享目标" popover surface: profile picker and one primary action.
   selector?: HTMLElement | null;
   taskID: string;
+  readOnly?: boolean;
   notify: Notice;
   onChange: () => void;
   onOpenTargets?: () => void;
@@ -55,6 +56,9 @@ interface PanelState {
   bookmarkBarHiddenFolders: string[];
   inUseProfileID: string;
   supportsWindows: boolean;
+  autoOpenEnabled: boolean;
+  autoOpenProfileID: string;
+  autoOpenSaving: boolean;
   urlDraft: string;
   error: string;
   frameError: string;
@@ -355,15 +359,15 @@ function statusText(state: PanelState, session: BrowserSession | null): string {
   if (state.grant) {
     const reachable = session?.host_reachable === false ? " · 宿主不可达" : "";
     const error = session?.error ? `：${session.error}` : "";
-    if (state.grant.shared_window) return `${windowText("分窗共享中 · 仅控制本任务窗口，共用登录状态", "Sharing · This task controls its window and shares sign-in state")}${reachable}${error}`;
+    if (state.grant.shared_window) return `${windowText("分窗共享中 · 仅控制本任务窗口，共用此 Profile 的登录状态与 Cookie", "Sharing · This task controls its window and shares this profile’s sign-in state and cookies")}${reachable}${error}`;
     return `浏览器共享已开启 · 会话 ${stateLabel(session?.state || "ready")}${reachable}${error}${displayLabel(state.host, state.profileID) ? " · " + displayLabel(state.host, state.profileID) : ""}`;
   }
   if (state.inUseProfileID && state.inUseProfileID === state.profileID) {
     return "该浏览器正由其他 Task 使用；请在对应 Task 关闭共享后再开启。";
   }
   if (!state.supportsWindows) return "选择 Profile 后打开共享开关；开启后当前 Task 可操作这个浏览器的全部页面。";
-  if (selected?.shared_windows) return windowText("已有其他任务分窗使用此 Profile；开启后将为本任务打开独立窗口，共用登录状态。", "Other tasks are using separate windows in this profile; sharing opens an isolated window for this task with shared sign-in state.");
-  return windowText("开启后将为本任务打开独立窗口，仅控制本任务窗口的标签页并共用此 Profile 的登录状态。", "Sharing opens an isolated window for this task’s tabs while sharing this profile’s sign-in state.");
+  if (selected?.shared_windows) return windowText("已有其他任务分窗使用此 Profile；开启后将为本任务打开独立窗口，共用此 Profile 的登录状态与 Cookie。", "Other tasks are using separate windows in this profile; sharing opens an isolated window for this task sharing this profile’s sign-in state and cookies.");
+  return windowText("开启后将为本任务打开独立窗口，仅控制本任务窗口的标签页并共用此 Profile 的登录状态与 Cookie。", "Sharing opens an isolated window for this task’s tabs while sharing this profile’s sign-in state and cookies.");
 }
 
 function statusTone(state: PanelState, session: BrowserSession | null): "ok" | "warning" | "error" | "muted" {
@@ -577,11 +581,12 @@ function bookmarkMenuHTML(state: PanelState): string {
 }
 
 export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): BrowserTaskPanelHandle {
-  const {container, selector = null, taskID, notify, onChange, onOpenTargets, onGranted, onStateChange} = options;
+  const {container, selector = null, taskID, readOnly = false, notify, onChange, onOpenTargets, onGranted, onStateChange} = options;
   const state: PanelState = {
     profiles: [], host: null, grant: null, tabs: [], bookmarks: [], profileID: "", selectedTabID: "",
     loading: true, binding: false, bookmarksLoading: false, bookmarksLoaded: false, bookmarksError: "",
-    bookmarksMenu: "", bookmarksMenuFolder: "", bookmarkBarHiddenFolders: [], inUseProfileID: "", supportsWindows: false, urlDraft: "", error: "",
+    bookmarksMenu: "", bookmarksMenuFolder: "", bookmarkBarHiddenFolders: [], inUseProfileID: "", supportsWindows: false,
+    autoOpenEnabled: false, autoOpenProfileID: "", autoOpenSaving: false, urlDraft: "", error: "",
     frameError: "", frameLive: false, startPageGrantID: "", tabsError: "",
     controlMode: false, controlNotice: "", frameViewportWidth: 0, frameViewportHeight: 0,
   };
@@ -1019,6 +1024,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (!state.grant) return "尚未开启浏览器共享";
     if (session?.error) return `浏览器共享中 · ${session.error}`;
     if (session?.host_reachable === false) return "浏览器共享中 · 宿主不可达";
+    if (state.grant.shared_window) return windowText("浏览器共享中 · 分窗共用此 Profile 的登录状态与 Cookie", "Browser sharing · Window shares this profile’s sign-in state and cookies");
     return "浏览器共享中";
   };
 
@@ -1364,7 +1370,79 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     });
   };
 
+  const resolvedAutoOpenProfileID = (): string => {
+    if (state.profiles.length === 1) return state.profiles[0].id;
+    if (state.autoOpenProfileID && state.profiles.some(p => p.id === state.autoOpenProfileID)) return state.autoOpenProfileID;
+    if (state.profileID && state.profiles.some(p => p.id === state.profileID)) return state.profileID;
+    return state.profiles[0]?.id || "";
+  };
+
+  const saveAutoOpen = async (enabled: boolean, profileID: string): Promise<void> => {
+    if (readOnly || state.autoOpenSaving) return;
+    if (enabled && !profileID) {
+      notify("error", windowText("请先选择浏览器 Profile", "Select a browser profile first"));
+      paint();
+      return;
+    }
+    const prevEnabled = state.autoOpenEnabled;
+    const prevProfileID = state.autoOpenProfileID;
+    state.autoOpenSaving = true;
+    state.autoOpenEnabled = enabled;
+    if (profileID) state.autoOpenProfileID = profileID;
+    paint();
+    try {
+      const result = await api.updateTaskBrowserAutoOpen(taskID, {enabled, profile_id: profileID});
+      if (disposed) return;
+      state.autoOpenEnabled = Boolean(result.auto_open?.enabled);
+      if (result.auto_open?.profile_id) state.autoOpenProfileID = result.auto_open.profile_id;
+      notify("notice", state.autoOpenEnabled
+        ? windowText("已允许 Agent 按需打开共享浏览器", "Agent on-demand browser enabled")
+        : result.has_active_session
+          ? windowText("已关闭按需打开，当前会话保持运行", "On-demand disabled; active session stays open")
+          : windowText("已关闭按需打开共享浏览器", "Agent on-demand browser disabled"));
+    } catch (error) {
+      if (disposed) return;
+      state.autoOpenEnabled = prevEnabled;
+      state.autoOpenProfileID = prevProfileID;
+      notify("error", errorDetails(error).message);
+    } finally {
+      state.autoOpenSaving = false;
+      if (!disposed) paint();
+    }
+  };
+
+  const autoOpenBarHTML = (): string => {
+    const profileID = resolvedAutoOpenProfileID();
+    const disabled = readOnly || state.autoOpenSaving || (!state.autoOpenEnabled && !state.profiles.length);
+    const label = windowText("允许 Agent 按需打开", "Allow Agent to open on demand");
+    const picker = state.profiles.length === 1
+      ? `<span id="desktop-browser-auto-open-profile-name" class="desktop-browser-auto-open-single">${escapeHTML(state.profiles[0].name)}</span>`
+      : state.profiles.length > 1
+        ? `<select id="desktop-browser-auto-open-profile" aria-label="${escapeHTML(windowText("按需打开使用的 Profile", "Profile for on-demand browser"))}" ${readOnly || state.autoOpenSaving ? "disabled" : ""}>${state.profiles.map(p => `<option value="${escapeHTML(p.id)}" ${p.id === profileID ? "selected" : ""}>${escapeHTML(p.name)}</option>`).join("")}</select>`
+        : `<span class="desktop-browser-auto-open-single">${escapeHTML(windowText("暂无可用 Profile", "No profile available"))}</span>`;
+    return `<div class="desktop-browser-auto-open" role="group" aria-label="${escapeHTML(label)}">
+      <label class="desktop-browser-auto-open-toggle"><input type="checkbox" id="desktop-browser-auto-open-toggle" ${state.autoOpenEnabled ? "checked" : ""} ${disabled ? "disabled" : ""}><span>${escapeHTML(label)}</span></label>
+      ${picker}
+    </div>`;
+  };
+
   const bindControl = (): void => {
+    const autoOpenToggle = container.querySelector<HTMLInputElement>("#desktop-browser-auto-open-toggle");
+    autoOpenToggle?.addEventListener("change", () => {
+      if (readOnly || state.autoOpenSaving) return;
+      void saveAutoOpen(Boolean(autoOpenToggle.checked), resolvedAutoOpenProfileID());
+    });
+    const autoOpenProfile = container.querySelector<HTMLSelectElement>("#desktop-browser-auto-open-profile");
+    autoOpenProfile?.addEventListener("change", () => {
+      if (readOnly || state.autoOpenSaving) return;
+      const nextProfileID = autoOpenProfile.value;
+      state.autoOpenProfileID = nextProfileID;
+      if (state.autoOpenEnabled) {
+        void saveAutoOpen(true, nextProfileID);
+      } else {
+        paint();
+      }
+    });
     container.querySelector("#desktop-browser-retry")?.addEventListener("click", () => {
       if (!state.loading) void reload();
     });
@@ -1527,7 +1605,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         : hostDown
           ? `<button type="button" id="desktop-browser-retry" class="desktop-browser-cta">重新检测浏览器宿主</button>`
           : `<button type="button" id="desktop-browser-open-targets" class="desktop-browser-cta">选择共享目标</button>`;
-      return `<div class="desktop-browser-empty-state" role="note">
+      return `${autoOpenBarHTML()}<div class="desktop-browser-empty-state" role="note">
         ${icon("browser")}
         <strong>${title}</strong>
         <p>${hint}</p>
@@ -1555,6 +1633,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const busy = state.binding;
     const menuOpen = Boolean(state.bookmarksMenu);
     return `<div class="desktop-browser-shell">
+      ${autoOpenBarHTML()}
       <div class="desktop-browser-tabstrip" role="group" aria-label="浏览器标签页">
         <ul id="desktop-browser-tabs" class="desktop-browser-tabs" aria-label="浏览器页面">${tabs}</ul>
         <button type="button" id="desktop-browser-newtab" class="desktop-browser-newtab" title="新建标签页（AHA 开始页）" aria-label="新建标签页" ${busy ? "disabled" : ""}>${icon("plus")}</button>
@@ -1967,10 +2046,20 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const beforeSharing = state.profiles.map(p => [p.lease_task_id, p.shared_windows].join("/")).join(",");
     const beforeHost = state.host ? `${state.host.available}|${installedBrowsers(state.host).join(",")}|${displayLabel(state.host, state.profileID)}|${state.host.code || ""}` : "";
     const beforeControl = state.controlMode;
+    const beforeAutoOpen = `${state.autoOpenEnabled ? 1 : 0}|${state.autoOpenProfileID}`;
 
     state.supportsWindows = data.supports_windows === true;
     state.profiles = data.profiles || [];
     state.host = data.host || null;
+    if (data.auto_open && !state.autoOpenSaving) {
+      state.autoOpenEnabled = Boolean(data.auto_open.enabled);
+      const serverProfile = String(data.auto_open.profile_id || "");
+      if (serverProfile && state.profiles.some(item => item.id === serverProfile)) {
+        state.autoOpenProfileID = serverProfile;
+      } else if (!state.profiles.some(item => item.id === state.autoOpenProfileID)) {
+        state.autoOpenProfileID = "";
+      }
+    }
     const active = (data.grants || []).find(grant => grant.status === "active") || null;
     state.grant = active;
     // The server supplies only pages in this grant's scope.
@@ -1993,6 +2082,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     if (!state.profiles.some(item => item.id === state.profileID)) {
       state.profileID = active?.profile_id || state.profiles[0]?.id || "";
+    }
+    if (!state.profiles.some(item => item.id === state.autoOpenProfileID)) {
+      state.autoOpenProfileID = state.profileID || state.profiles[0]?.id || "";
     }
     if (!active) {
       const profile = state.profiles.find(item => item.id === state.profileID);
@@ -2042,7 +2134,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       changed: beforeGrant !== (active?.id || "") || beforeTabs !== afterTabs
         || selectionChanged || beforeProfile !== state.profileID || beforeHost !== afterHost
         || beforeSharing !== state.profiles.map(p => [p.lease_task_id, p.shared_windows].join("/")).join(",")
-        || beforeControl !== state.controlMode || beforeTabsError !== state.tabsError,
+        || beforeControl !== state.controlMode || beforeTabsError !== state.tabsError
+        || beforeAutoOpen !== `${state.autoOpenEnabled ? 1 : 0}|${state.autoOpenProfileID}`,
       grantChanged: beforeGrant !== (active?.id || ""),
       selectionChanged,
       tabsChanged: beforeTabs !== afterTabs,
@@ -2393,7 +2486,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       state.startPageGrantID = "";
       onStateChange?.({grants: [result.grant], session: result.session || null});
       await load();
-      notify("notice", result.grant.shared_window ? windowText("已为本任务打开独立窗口，共用此 Profile 的登录状态", "This task has its own window and shares this profile’s sign-in state.") : result.session
+      notify("notice", result.grant.shared_window ? windowText("已为本任务打开独立窗口，共用此 Profile 的登录状态与 Cookie", "This task has its own window and shares this profile’s sign-in state and cookies.") : result.session
         ? `已开启浏览器共享（会话 ${stateLabel(result.session.state)}）`
         : "已开启该 Profile 的浏览器共享");
       onGranted?.();

@@ -171,3 +171,13 @@ type BrowserTab struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
+
+// BrowserTaskAutoOpen persists a Task's owner-configured on-demand browser
+// binding. When Enabled is true, ProfileID must identify an existing
+// BrowserProfile; Agent Turns never pick or override ProfileID.
+type BrowserTaskAutoOpen struct {
+	TaskID    string    `json:"task_id,omitempty"`
+	Enabled   bool      `json:"enabled"`
+	ProfileID string    `json:"profile_id"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}

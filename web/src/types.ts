@@ -1217,9 +1217,17 @@ export interface BrowserHostView {
   code?: string;
 }
 
+export interface BrowserTaskAutoOpen {
+  enabled: boolean;
+  profile_id: string;
+  profile_name?: string;
+  updated_at?: string;
+}
+
 export interface TaskBrowserState {
   supports_windows?: boolean;
   task_id: string;
+  auto_open?: BrowserTaskAutoOpen;
   profiles: BrowserProfile[];
   grants: BrowserTaskGrant[];
   tabs: BrowserTab[];

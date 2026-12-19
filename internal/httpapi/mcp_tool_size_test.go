@@ -35,7 +35,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		"aha2_core":      {10, []string{"inbox_wait", "memory_update", "attachment_upload"}},
 		"aha2_knowledge": {7, []string{"knowledge_guide", "knowledge_submit"}},
 		"aha2_workspace": {6, []string{"workspace_process_list"}},
-		"aha2_browser":   {16, []string{"browser_status"}},
+		"aha2_browser":   {17, []string{"browser_status", "browser_open"}},
 		"aha2_desktop":   {5, []string{"desktop_status"}},
 		"aha2_hardware":  {7, []string{"hardware_adb_exec"}},
 		"aha2_mail":      {6, []string{"mail_send"}},

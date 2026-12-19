@@ -2056,3 +2056,38 @@ test("switching to browser mode closes desktop WebSocket stream and pauses /obse
     } finally { h.close(); }
   }
 });
+
+test("S1: returning to a task in browser mode restarts low-frequency desktop status polling so display dot updates", async () => {
+  let desktopLive = true;
+  const h = harness("s1-browser-rebind-schedule", ({url}) => {
+    if (url.endsWith("/browser")) return {browser: {grants: [], profiles: [], tabs: []}};
+    if (url.endsWith("/windows")) return {windows: [sharedWindow]};
+    if (url.includes("/observation?")) return {observation: foregroundObservation()};
+    return {status: {...foregroundStatus(desktopLive ? foregroundSession() : null), stream_supported: false}};
+  });
+  try {
+    h.bind();
+    await flush();
+    // Enter browser mode while desktop session is active.
+    h.panel.surfaces[1].fire("click");
+    await flush();
+    assert.equal(h.panel.surfaces[0].dot.hidden, false);
+
+    // Simulate switching away to another task and coming back to this task (still in browserMode with cached state.status).
+    desktop.stopDesktopPanel();
+    desktopLive = false;
+    const statusCallsBefore = h.calls.filter(call => call.url.endsWith("/desktop")).length;
+    const obsBefore = h.calls.filter(call => call.url.includes("/observation?")).length;
+    h.bind();
+    await flush();
+    // Low-frequency timer must have been scheduled by bindDesktopPanel (else schedule(binding)).
+    h.tick();
+    await flush();
+    const statusCallsAfter = h.calls.filter(call => call.url.endsWith("/desktop")).length;
+    assert.ok(statusCallsAfter > statusCallsBefore, "re-entering task in browser mode must schedule desktop status poll");
+    assert.equal(h.calls.filter(call => call.url.includes("/observation?")).length, obsBefore,
+      "low-frequency check in browser mode must not fetch /observation");
+    assert.equal(h.panel.surfaces[0].dot.hidden, true,
+      "desktop green dot must clear once low-frequency poll sees ended desktop session");
+  } finally { h.close(); }
+});

@@ -612,3 +612,211 @@ test("browser task panel hides the window checkbox, defaults to shared_window wh
     }
   }
 });
+
+test("auto-open switch handles single-profile auto-select, multi-profile switching, read-only disable, and S2 cookie copy", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const panelSource = await readFile(moduleURL, "utf8");
+  const apiURL = new URL(panelSource.match(/from "(\.\/api\.js[^"]*)"/)[1], moduleURL);
+  const {api} = await import(apiURL);
+  const originals = Object.fromEntries(["window", "document", "HTMLElement", "Element", "URL", "requestAnimationFrame"]
+    .map(key => [key, globalThis[key]]));
+  const origTaskBrowser = api.taskBrowser;
+  const origUpdateAutoOpen = api.updateTaskBrowserAutoOpen;
+  const origFrame = api.browserTabFrame;
+  const origBookmarks = api.taskBrowserBookmarks;
+
+  const timers = new Map();
+  let timerID = 0;
+  class FakeNode {
+    constructor(id = "") {
+      this.id = id;
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.value = "";
+      this.textContent = "";
+      this.isConnected = true;
+      this.children = new Map();
+    }
+    set innerHTML(html) {
+      this._html = html;
+      this.children.clear();
+      for (const id of [
+        "desktop-browser-auto-open-toggle", "desktop-browser-auto-open-profile",
+        "desktop-browser-auto-open-profile-name", "desktop-browser-status",
+        "desktop-browser-control-status", "desktop-browser-frame-status",
+      ]) {
+        if (html.includes(`id="${id}"`)) {
+          const child = new FakeNode(id);
+          const tagMatch = html.match(new RegExp(`<[^>]*id="${id}"[^>]*>`));
+          if (tagMatch) {
+            child.disabled = /\bdisabled\b/.test(tagMatch[0]);
+            child.checked = /\bchecked\b/.test(tagMatch[0]);
+          }
+          if (id === "desktop-browser-auto-open-profile") {
+            const selectedMatch = html.match(/<option value="([^"]+)"\s+selected>/);
+            if (selectedMatch) child.value = selectedMatch[1];
+          }
+          this.children.set(`#${id}`, child);
+        }
+      }
+    }
+    get innerHTML() { return this._html || ""; }
+    addEventListener(name, fn) {
+      if (!this.listeners.has(name)) this.listeners.set(name, new Set());
+      this.listeners.get(name).add(fn);
+    }
+    removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
+    fire(name, event = {}) {
+      for (const fn of [...(this.listeners.get(name) || [])]) fn({preventDefault() {}, stopPropagation() {}, target: this, ...event});
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    closest(sel) { return sel === "#desktop-tool" ? this : null; }
+    querySelector(sel) { return this.children.get(sel) || null; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return {left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300}; }
+  }
+
+  const doc = new FakeNode("doc");
+  doc.visibilityState = "visible";
+  doc.activeElement = null;
+  globalThis.document = doc;
+  globalThis.HTMLElement = FakeNode;
+  globalThis.Element = FakeNode;
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.URL = Object.assign(URL, {createObjectURL: () => "blob:ok", revokeObjectURL: () => {}});
+  globalThis.window = {
+    setTimeout(fn) { const id = ++timerID; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({matches: false}),
+  };
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+
+  let profiles = [{id: "p1", name: "工作 Edge", browser_kind: "edge", state: "idle"}];
+  let autoOpen = {enabled: false, profile_id: ""};
+  let grants = [];
+  const updates = [];
+  api.taskBrowser = async () => ({
+    browser: {
+      supports_windows: true,
+      auto_open: autoOpen,
+      profiles,
+      host: {available: true, browsers: ["edge"], edge_available: true},
+      grants,
+      tabs: grants.length ? [{id: "tab-1", url: "https://example.com", title: "Example", origin: "agent", active: true}] : [],
+    },
+  });
+  api.updateTaskBrowserAutoOpen = async (taskID, payload) => {
+    updates.push({taskID, payload});
+    autoOpen = {enabled: payload.enabled, profile_id: payload.profile_id || autoOpen.profile_id};
+    return {auto_open: autoOpen, has_active_session: grants.length > 0};
+  };
+  api.taskBrowserBookmarks = async () => ({bookmarks: []});
+  api.browserTabFrame = async () => ({
+    blob: new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], {type: "image/jpeg"}),
+    viewportWidth: 1280, viewportHeight: 800,
+  });
+
+  try {
+    // 1. Single profile: toggling on automatically selects the only profile and saves in one step.
+    const c1 = new FakeNode("desktop-browser-control");
+    const s1 = new FakeNode("desktop-browser-target");
+    const h1 = panel.mountBrowserTaskPanel({
+      container: c1, selector: s1, taskID: "task-single", notify: () => {}, onChange: () => {},
+    });
+    try {
+      await flush();
+      assert.equal(c1.querySelector("#desktop-browser-auto-open-profile"), null, "single profile needs no dropdown");
+      assert.match(c1.innerHTML, /工作 Edge/);
+      // S2: shared-window explanation mentions login state and cookies.
+      assert.match(s1.innerHTML, /登录状态与 Cookie/);
+      const toggle = c1.querySelector("#desktop-browser-auto-open-toggle");
+      assert.equal(toggle.disabled, false);
+      toggle.checked = true;
+      toggle.fire("change");
+      await flush();
+      assert.deepEqual(updates[0], {taskID: "task-single", payload: {enabled: true, profile_id: "p1"}});
+    } finally { h1.dispose(); }
+
+    // 2. Multiple profiles: preselects first profile, saves on toggle and on profile switch.
+    profiles = [
+      {id: "p1", name: "工作 Edge", browser_kind: "edge", state: "idle"},
+      {id: "p2", name: "测试 Chrome", browser_kind: "chrome", state: "idle"},
+    ];
+    autoOpen = {enabled: false, profile_id: ""};
+    const c2 = new FakeNode("desktop-browser-control");
+    const s2 = new FakeNode("desktop-browser-target");
+    const h2 = panel.mountBrowserTaskPanel({
+      container: c2, selector: s2, taskID: "task-multi", notify: () => {}, onChange: () => {},
+    });
+    try {
+      await flush();
+      const select = c2.querySelector("#desktop-browser-auto-open-profile");
+      assert.equal(select.value, "p1");
+      const toggle = c2.querySelector("#desktop-browser-auto-open-toggle");
+      toggle.checked = true;
+      toggle.fire("change");
+      await flush();
+      assert.deepEqual(updates[1], {taskID: "task-multi", payload: {enabled: true, profile_id: "p1"}});
+      const selectAfter = c2.querySelector("#desktop-browser-auto-open-profile");
+      selectAfter.value = "p2";
+      selectAfter.fire("change");
+      await flush();
+      assert.deepEqual(updates[2], {taskID: "task-multi", payload: {enabled: true, profile_id: "p2"}});
+    } finally { h2.dispose(); }
+
+    // 3. Read-only task disables toggle and profile picker and ignores change events.
+    const updatesBeforeRO = updates.length;
+    const c3 = new FakeNode("desktop-browser-control");
+    const s3 = new FakeNode("desktop-browser-target");
+    const h3 = panel.mountBrowserTaskPanel({
+      container: c3, selector: s3, taskID: "task-ro", readOnly: true, notify: () => {}, onChange: () => {},
+    });
+    try {
+      await flush();
+      const toggle = c3.querySelector("#desktop-browser-auto-open-toggle");
+      const select = c3.querySelector("#desktop-browser-auto-open-profile");
+      assert.equal(toggle.disabled, true);
+      assert.equal(select.disabled, true);
+      toggle.checked = false;
+      toggle.fire("change");
+      await flush();
+      assert.equal(updates.length, updatesBeforeRO);
+    } finally { h3.dispose(); }
+
+    // 4. S2: active shared_window grant mentions shared sign-in state and cookies in both status surfaces.
+    grants = [{
+      id: "g1", task_id: "task-sw", profile_id: "p1", shared_window: true,
+      status: "active", capabilities: ["open_tab", "navigate", "snapshot", "interact", "files", "cookies"],
+      session: {state: "ready"},
+    }];
+    const c4 = new FakeNode("desktop-browser-control");
+    const s4 = new FakeNode("desktop-browser-target");
+    const h4 = panel.mountBrowserTaskPanel({
+      container: c4, selector: s4, taskID: "task-sw", notify: () => {}, onChange: () => {},
+    });
+    try {
+      await flush();
+      assert.match(s4.innerHTML, /登录状态与 Cookie/);
+      assert.match(c4.innerHTML, /浏览器共享中.*登录状态与 Cookie/);
+    } finally { h4.dispose(); }
+  } finally {
+    api.taskBrowser = origTaskBrowser;
+    api.updateTaskBrowserAutoOpen = origUpdateAutoOpen;
+    api.browserTabFrame = origFrame;
+    api.taskBrowserBookmarks = origBookmarks;
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});

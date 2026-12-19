@@ -218,7 +218,7 @@ func BrowserMCPToolNames() []string {
 }
 
 var browserMCPExtraReadNames = []string{"browser_frame", "browser_downloads_list", "browser_download_get", "browser_bookmarks_list", "browser_cookie_metadata"}
-var browserMCPWriteNames = []string{"browser_tab_open", "browser_tab_bind_current", "browser_tab_activate", "browser_tab_close", "browser_navigate", "browser_action", "browser_upload", "browser_release"}
+var browserMCPWriteNames = []string{"browser_open", "browser_tab_open", "browser_tab_bind_current", "browser_tab_activate", "browser_tab_close", "browser_navigate", "browser_action", "browser_upload", "browser_release"}
 
 func BrowserMCPToolNamesFor(write bool) []string {
 	names := append(append([]string{}, browserMCPToolNames...), browserMCPExtraReadNames...)
@@ -332,30 +332,38 @@ func (s *Service) workspaceMCPInjected(ctx context.Context, task domain.Task, in
 }
 
 // browserMCPInjected reports whether the shared-browser domain belongs to this
-// Turn. Its trigger is the presence of an active browser grant for the Task:
-// without a lease the tools could only report "no grant", so the domain is not
-// advertised at all. Pet access requires its live view permission. Channel
-// input and routes do not revoke owner resource grants. A grant whose session
-// is already closed does not count, mirroring the Agent-facing HTTP view.
+// Turn. It triggers when either:
+//  1. the Task holds an active browser grant whose session is not closed
+//     (channel input does not revoke an active owner grant); or
+//  2. the Task enabled on-demand auto-open with an existing Profile and the
+//     Turn is not channel-hosted.
+// Pet access always requires its live view permission.
 func (s *Service) browserMCPInjected(ctx context.Context, task domain.Task, inboxBatchID string) bool {
 	if !s.petDomainReadable(ctx, task) {
 		return false
 	}
 	grants, err := s.store.BrowserTaskGrants(ctx, task.ID)
-	if err != nil {
+	if err == nil {
+		now := s.now().UTC()
+		for _, grant := range grants {
+			if grant.Status(now) != domain.BrowserGrantStatusActive {
+				continue
+			}
+			session, sessionErr := s.store.BrowserSession(ctx, grant.SessionID)
+			if sessionErr == nil && session.State != domain.BrowserSessionStateClosed {
+				return true
+			}
+		}
+	}
+	if s.agentMCPChannelBound(ctx, task, inboxBatchID) {
 		return false
 	}
-	now := s.now().UTC()
-	for _, grant := range grants {
-		if grant.Status(now) != domain.BrowserGrantStatusActive {
-			continue
-		}
-		session, sessionErr := s.store.BrowserSession(ctx, grant.SessionID)
-		if sessionErr == nil && session.State != domain.BrowserSessionStateClosed {
-			return true
-		}
+	cfg, cfgErr := s.store.BrowserTaskAutoOpen(ctx, task.ID)
+	if cfgErr != nil || !cfg.Enabled || strings.TrimSpace(cfg.ProfileID) == "" {
+		return false
 	}
-	return false
+	_, profErr := s.store.BrowserProfile(ctx, cfg.ProfileID)
+	return profErr == nil
 }
 
 // hardwareMCPInjected reports whether the Task hardware domain belongs to this

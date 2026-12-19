@@ -118,6 +118,7 @@ import type {
   BrowserProfile,
   BrowserSession,
   BrowserTab,
+  BrowserTaskAutoOpen,
   BrowserTaskGrant,
   BrowserHostView,
   TaskBrowserState,
@@ -1144,6 +1145,15 @@ class APIClient {
 
   taskBrowser(taskID: string, signal?: AbortSignal): Promise<{browser: TaskBrowserState}> {
     return this.request(`/api/v1/tasks/${encodeURIComponent(taskID)}/browser`, signal ? {signal} : {});
+  }
+
+  updateTaskBrowserAutoOpen(
+    taskID: string,
+    payload: {enabled: boolean; profile_id?: string},
+  ): Promise<{auto_open: BrowserTaskAutoOpen; has_active_session?: boolean}> {
+    return this.request(`/api/v1/tasks/${encodeURIComponent(taskID)}/browser/auto-open`, {
+      method: "PUT", body: JSON.stringify(payload),
+    });
   }
 
   // Read-only preview frame. The endpoint returns image/jpeg and is never

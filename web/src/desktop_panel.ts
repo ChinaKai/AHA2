@@ -2185,6 +2185,7 @@ function mountBrowserTaskPanel(binding: Binding): void {
       container,
       selector,
       taskID: binding.state.taskID,
+      readOnly: binding.state.remote,
       notify: binding.notify,
       onChange: () => updateDOM(binding),
       // The targets popover is a picker: once a profile is controlled, close it
@@ -2605,6 +2606,7 @@ export function bindDesktopPanel(
   if (state.browserMode) mountBrowserTaskPanel(binding);
   updateDOM(binding);
   if (!state.browserMode || !state.status) void poll(binding, !state.browserMode);
+  else schedule(binding);
   if (!state.browserMode && (!initialProbe || initialProbe.browser === undefined)) {
     probeBrowserSharedControl(binding);
   }

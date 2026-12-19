@@ -163,9 +163,17 @@ type GrantView struct {
 	Tabs    []domain.BrowserTab    `json:"tabs,omitempty"`
 }
 
+type AutoOpenView struct {
+	Enabled     bool      `json:"enabled"`
+	ProfileID   string    `json:"profile_id"`
+	ProfileName string    `json:"profile_name,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+}
+
 type TaskBrowserView struct {
 	SupportsWindows bool                   `json:"supports_windows,omitempty"`
 	TaskID          string                 `json:"task_id"`
+	AutoOpen        AutoOpenView           `json:"auto_open"`
 	Profiles        []ProfileView          `json:"profiles"`
 	Grants          []GrantView            `json:"grants"`
 	Tabs            []domain.BrowserTab    `json:"tabs"`
@@ -1165,8 +1173,12 @@ func (s *Service) TaskBrowserState(ctx context.Context, taskID string) (TaskBrow
 		return TaskBrowserView{}, err
 	}
 	_, supportsWindows := s.host.(windowHost)
+	autoOpen, err := s.taskAutoOpenView(ctx, taskID, profiles)
+	if err != nil {
+		return TaskBrowserView{}, err
+	}
 	view := TaskBrowserView{SupportsWindows: supportsWindows,
-		TaskID: taskID, Profiles: profiles, Grants: grants, Tabs: []domain.BrowserTab{},
+		TaskID: taskID, AutoOpen: autoOpen, Profiles: profiles, Grants: grants, Tabs: []domain.BrowserTab{},
 		HostAvailable: s.host != nil, Host: s.hostView(ctx),
 	}
 	for _, grant := range grants {
@@ -1549,10 +1561,226 @@ func (s *Service) AgentBrowserState(ctx context.Context, taskID string) (TaskBro
 		}
 	}
 	view.Host.SessionModes = nil // Other profile IDs are private to the Owner.
+	view.AutoOpen = AutoOpenView{Enabled: view.AutoOpen.Enabled}
 	view.Grants = grants
 	view.Profiles = profiles
 	view.Tabs = tabs
 	return view, nil
+}
+
+func (s *Service) taskAutoOpenView(ctx context.Context, taskID string, profiles []ProfileView) (AutoOpenView, error) {
+	cfg, err := s.store.BrowserTaskAutoOpen(ctx, taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AutoOpenView{Enabled: false}, nil
+	}
+	if err != nil {
+		return AutoOpenView{}, err
+	}
+	view := AutoOpenView{
+		Enabled:   cfg.Enabled,
+		ProfileID: cfg.ProfileID,
+		UpdatedAt: cfg.UpdatedAt,
+	}
+	if cfg.ProfileID == "" {
+		view.Enabled = false
+		return view, nil
+	}
+	for _, profile := range profiles {
+		if profile.ID == cfg.ProfileID {
+			view.ProfileName = profile.Name
+			return view, nil
+		}
+	}
+	profile, err := s.store.BrowserProfile(ctx, cfg.ProfileID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AutoOpenView{Enabled: false}, nil
+	}
+	if err != nil {
+		return AutoOpenView{}, err
+	}
+	view.ProfileName = profile.Name
+	return view, nil
+}
+
+func (s *Service) UpdateTaskAutoOpen(ctx context.Context, actor, taskID string, enabled bool, profileID string) (AutoOpenView, error) {
+	taskID = strings.TrimSpace(taskID)
+	profileID = strings.TrimSpace(profileID)
+	if taskID == "" {
+		return AutoOpenView{}, badRequest("browser_auto_open_invalid", "缺少 Task")
+	}
+	task, err := s.store.Task(ctx, taskID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return AutoOpenView{}, notFound("browser_task_not_found", "Task 不存在")
+		}
+		return AutoOpenView{}, err
+	}
+	if task.ReadOnly {
+		return AutoOpenView{}, forbidden("task_read_only", "只读任务不能修改共享浏览器配置")
+	}
+	if strings.TrimSpace(task.WorkspaceID) != "" {
+		if ws, wsErr := s.store.Workspace(ctx, task.WorkspaceID); wsErr == nil && ws.ReadOnly {
+			return AutoOpenView{}, forbidden("task_read_only", "只读任务不能修改共享浏览器配置")
+		}
+	}
+	var profileName string
+	if enabled {
+		if profileID == "" {
+			return AutoOpenView{}, badRequest("browser_auto_open_invalid", "开启按需共享浏览器需要指定 Profile")
+		}
+		profile, err := s.store.BrowserProfile(ctx, profileID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return AutoOpenView{}, notFound("browser_profile_not_found", "浏览器 Profile 不存在")
+		}
+		if err != nil {
+			return AutoOpenView{}, err
+		}
+		profileName = profile.Name
+	} else {
+		if profileID != "" {
+			profile, err := s.store.BrowserProfile(ctx, profileID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return AutoOpenView{}, notFound("browser_profile_not_found", "浏览器 Profile 不存在")
+			}
+			if err != nil {
+				return AutoOpenView{}, err
+			}
+			profileName = profile.Name
+		} else if existing, err := s.store.BrowserTaskAutoOpen(ctx, taskID); err == nil && existing.ProfileID != "" {
+			if profile, profErr := s.store.BrowserProfile(ctx, existing.ProfileID); profErr == nil {
+				profileID = profile.ID
+				profileName = profile.Name
+			}
+		}
+	}
+	saved, err := s.store.UpsertBrowserTaskAutoOpen(ctx, domain.BrowserTaskAutoOpen{
+		TaskID:    taskID,
+		Enabled:   enabled,
+		ProfileID: profileID,
+		UpdatedAt: s.now(),
+	})
+	if err != nil {
+		return AutoOpenView{}, err
+	}
+	s.audit(ctx, actor, "browser_auto_open.update", "task", taskID, map[string]any{
+		"enabled": saved.Enabled, "profile_id": saved.ProfileID,
+	})
+	return AutoOpenView{
+		Enabled:     saved.Enabled,
+		ProfileID:   saved.ProfileID,
+		ProfileName: profileName,
+		UpdatedAt:   saved.UpdatedAt,
+	}, nil
+}
+
+// AutoOpenGrant opens or idempotently reuses a grant for the Task's
+// owner-configured Profile. The ProfileID is always loaded from server state;
+// callers never supply one. When the host supports shared windows, shared_window
+// is forced on, falling back to exclusive mode only if the host reports
+// browser_window_unsupported.
+func (s *Service) AutoOpenGrant(ctx context.Context, actor, taskID string) (GrantView, bool, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return GrantView{}, false, badRequest("browser_grant_invalid", "缺少 Task")
+	}
+	task, err := s.store.Task(ctx, taskID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return GrantView{}, false, notFound("browser_task_not_found", "Task 不存在")
+		}
+		return GrantView{}, false, err
+	}
+	if task.ReadOnly {
+		return GrantView{}, false, forbidden("task_read_only", "只读任务不能打开共享浏览器")
+	}
+	if strings.TrimSpace(task.WorkspaceID) != "" {
+		if ws, wsErr := s.store.Workspace(ctx, task.WorkspaceID); wsErr == nil && ws.ReadOnly {
+			return GrantView{}, false, forbidden("task_read_only", "只读任务不能打开共享浏览器")
+		}
+	}
+	if task.Status.Terminal() {
+		return GrantView{}, false, conflict("browser_task_ended", "已结束的任务不能打开共享浏览器")
+	}
+	cfg, err := s.store.BrowserTaskAutoOpen(ctx, taskID)
+	if errors.Is(err, sql.ErrNoRows) || !cfg.Enabled {
+		return GrantView{}, false, forbidden("browser_auto_open_disabled", "当前任务未开启按需共享浏览器")
+	}
+	if err != nil {
+		return GrantView{}, false, err
+	}
+	profileID := strings.TrimSpace(cfg.ProfileID)
+	if profileID == "" {
+		return GrantView{}, false, conflict("browser_auto_open_profile_missing", "按需共享浏览器未绑定有效 Profile")
+	}
+	if _, err := s.store.BrowserProfile(ctx, profileID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return GrantView{}, false, conflict("browser_auto_open_profile_missing", "绑定的浏览器 Profile 已不存在")
+		}
+		return GrantView{}, false, err
+	}
+	if s.host == nil {
+		return GrantView{}, false, newError(http.StatusServiceUnavailable, "browser_host_unavailable", "浏览器宿主未启动")
+	}
+
+	// Idempotently reuse an existing active, non-closed grant on the bound profile.
+	grants, err := s.store.BrowserTaskGrants(ctx, taskID)
+	if err != nil {
+		return GrantView{}, false, err
+	}
+	now := s.now()
+	for _, existing := range grants {
+		if existing.ProfileID != profileID || !existing.Active(now) {
+			continue
+		}
+		sess, sessErr := s.store.BrowserSession(ctx, existing.SessionID)
+		if sessErr != nil || !sess.Active() {
+			continue
+		}
+		hostSession, hostErr := s.host.Session(ctx, profileID)
+		if hostErr != nil {
+			if Code(hostErr) == "browser_session_not_found" {
+				_, _ = s.RefreshSession(ctx, profileID)
+				continue
+			}
+			return GrantView{}, false, sanitizeHostError(hostErr)
+		}
+		if hostSession.State == domain.BrowserSessionStateClosed || (sess.HostSessionID != "" && hostSession.ID != sess.HostSessionID) {
+			_, _ = s.RefreshSession(ctx, profileID)
+			continue
+		}
+		if existing.SharedWindow && (!slices.Contains(hostSession.WindowGrants, existing.ID) || hostSession.WindowTasks[existing.ID] != existing.TaskID) {
+			_ = s.reconcileWindows(ctx, sess)
+			continue
+		}
+		view := s.grantView(ctx, existing)
+		if tabs, tabErr := s.syncSessionTabs(ctx, existing); tabErr == nil {
+			view.Tabs = tabs
+		}
+		s.audit(ctx, actor, "browser_grant.auto_open", "browser_task_grant", existing.ID, map[string]any{
+			"task_id": taskID, "profile_id": profileID, "session_id": existing.SessionID,
+			"shared_window": existing.SharedWindow, "reused": true, "source": "agent_auto_open",
+		})
+		return view, true, nil
+	}
+
+	caps := append([]string(nil), domain.BrowserCapabilities...)
+	_, supportsWindows := s.host.(windowHost)
+	grant, err := s.CreateGrantWithWindow(ctx, actor, taskID, profileID, caps, 0, supportsWindows)
+	if err != nil && supportsWindows && Code(err) == "browser_window_unsupported" {
+		grant, err = s.CreateGrantWithWindow(ctx, actor, taskID, profileID, caps, 0, false)
+	}
+	if err != nil {
+		return GrantView{}, false, err
+	}
+	if tabs, tabErr := s.syncSessionTabs(ctx, grant.BrowserTaskGrant); tabErr == nil {
+		grant.Tabs = tabs
+	}
+	s.audit(ctx, actor, "browser_grant.auto_open", "browser_task_grant", grant.ID, map[string]any{
+		"task_id": taskID, "profile_id": profileID, "session_id": grant.SessionID,
+		"shared_window": grant.SharedWindow, "capabilities": grant.Capabilities,
+		"reused": false, "source": "agent_auto_open",
+	})
+	return grant, false, nil
 }
 
 // isWebPageURL restricts tab rows to ordinary http(s) pages. Internal browser
