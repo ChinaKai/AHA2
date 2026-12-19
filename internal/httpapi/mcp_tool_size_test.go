@@ -7,9 +7,13 @@ import (
 )
 
 // agy 1.5.21 on Windows advertised a 1,723 B tool and omitted a 1,728 B
-// tool in the reported pet session. Leave about 7% headroom in that case.
-// The effective cutoff can shift with the registered tool set.
-const agyMCPToolBudgetBytes = 1600
+// tool in the reported pet session. In AHA2 0.5.696 (b0ce1082) on the local
+// machine, agy CLI silently dropped exactly the 3 built-in MCP tools above
+// 1,500 B (desktop_action 1,563 B, aha_takeover_remote_task 1,582 B,
+// browser_action 1,590 B) while loading all other 114 tools (largest:
+// aha_task_config at 1,495 B). Keep a hard 1,450 B cap with headroom below
+// the 1,495 B–1,563 B drop-off cliff.
+const agyMCPToolBudgetBytes = 1450
 
 func agyCachedMCPToolBytes(t *testing.T, tool mcpTool) int {
 	t.Helper()
@@ -23,6 +27,15 @@ func agyCachedMCPToolBytes(t *testing.T, tool mcpTool) int {
 	data, err := json.Marshal(cached)
 	if err != nil {
 		t.Fatalf("%s: serialize tool: %v", tool.Name, err)
+	}
+	return len(data)
+}
+
+func mcpToolListBytes(t *testing.T, tool mcpTool) int {
+	t.Helper()
+	data, err := json.Marshal(tool)
+	if err != nil {
+		t.Fatalf("%s: serialize tools/list tool: %v", tool.Name, err)
 	}
 	return len(data)
 }
@@ -65,11 +78,18 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 				names[tool.Name] = true
 
 				size := agyCachedMCPToolBytes(t, tool)
-				if tool.Name == "aha_knowledge_write" || tool.Name == "knowledge_submit" {
-					t.Logf("%s: %d B (limit %d B)", tool.Name, size, agyMCPToolBudgetBytes)
+				listSize := mcpToolListBytes(t, tool)
+				if tool.Name == "aha_knowledge_write" || tool.Name == "knowledge_submit" ||
+					tool.Name == "desktop_action" || tool.Name == "browser_action" ||
+					tool.Name == "aha_takeover_remote_task" || tool.Name == "aha_task_config" ||
+					tool.Name == "channel_outreach" {
+					t.Logf("%s: %d B agy / %d B tools/list (limit %d B)", tool.Name, size, listSize, agyMCPToolBudgetBytes)
 				}
 				if size > agyMCPToolBudgetBytes {
-					t.Errorf("%s: %d UTF-8 bytes, budget %d", tool.Name, size, agyMCPToolBudgetBytes)
+					t.Errorf("%s: %d UTF-8 bytes (agy cache), budget %d", tool.Name, size, agyMCPToolBudgetBytes)
+				}
+				if listSize > agyMCPToolBudgetBytes {
+					t.Errorf("%s: %d UTF-8 bytes (tools/list), budget %d", tool.Name, listSize, agyMCPToolBudgetBytes)
 				}
 			}
 			for _, name := range want.required {
@@ -96,7 +116,11 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 // (browser acceleration: +0 tools, +941 B in full_resources) and task-1233
 // (hardware_file_push + hardware wait/connect/batch/filter: +1 tool) measures:
 // five_servers 84 tools / 51,513 B / 75,453 B, full_resources 110 tools /
-// 62,446 B / 93,796 B (every tool <= 1,600 B, well under 139 / 100,672 B).
+// 62,446 B / 93,796 B. task-1237 tightened the per-tool cap to 1,450 B and
+// trimmed desktop_action, browser_action, aha_takeover_remote_task,
+// aha_task_config and channel_outreach: five_servers measures 84 tools /
+// 50,794 B / 74,734 B and full_resources measures 110 tools / 61,198 B /
+// 92,548 B (every tool <= 1,450 B in both agy cache and tools/list formats).
 func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 	const estimatedSummaryBytes = 285
 	catalog := builtinMCPTools()
@@ -105,8 +129,8 @@ func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 		maximal                    bool
 		tools, schema, withSummary int
 	}{
-		{"five_servers", false, 87, 52_100, 76_000},
-		{"full_resources", true, 110, 62_600, 94_000},
+		{"five_servers", false, 87, 51_300, 75_300},
+		{"full_resources", true, 110, 61_400, 92_800},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			count, schema := 0, 0

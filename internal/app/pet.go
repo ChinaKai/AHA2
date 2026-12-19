@@ -1934,7 +1934,7 @@ func ahaPetTools() []gateway.ChatTool {
 				"task_id": map[string]any{"type": "string"},
 			}, "required": []string{"task_id"},
 		}},
-		{Name: "aha_takeover_remote_task", Description: "Take over a read-only Task locally in its Project. Confirm all hardware groups.", Parameters: map[string]any{
+		{Name: "aha_takeover_remote_task", Description: "Take over a read-only Task locally; confirm all hardware groups.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":            map[string]any{"type": "string"},
 				"workspace_id":       map[string]any{"type": "string"},
@@ -1951,24 +1951,14 @@ func ahaPetTools() []gateway.ChatTool {
 				"proxy_enabled":      map[string]any{"type": "boolean"},
 				"fast_mode":          map[string]any{"type": "boolean"},
 				"collaboration_mode": map[string]any{"type": "string", "enum": []string{"single", "auto"}},
-				"max_agents":         map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
+				"max_agents":         map[string]any{"type": "integer"},
 				"groups": map[string]any{"type": "array", "items": map[string]any{
 					"type": "object", "properties": map[string]any{
-						"id":          map[string]any{"type": "string"},
-						"description": map[string]any{"type": "string"},
-						"mode":        map[string]any{"type": "string", "enum": []string{"off", "serial", "network", "both"}},
-						"serial": map[string]any{"type": "object", "properties": map[string]any{
-							"device":   map[string]any{"type": "string"},
-							"baudrate": map[string]any{"type": "integer"},
-						}},
-						"network": map[string]any{"type": "object", "properties": map[string]any{
-							"host":           map[string]any{"type": "string"},
-							"port":           map[string]any{"type": "integer"},
-							"protocol":       map[string]any{"type": "string", "enum": []string{"telnet", "raw", "ssh", "adb"}},
-							"ssh_auth":       map[string]any{"type": "string", "enum": []string{"auto", "password", "key"}},
-							"adb_connection": map[string]any{"type": "string", "enum": []string{"wireless", "tcp", "usb"}},
-							"adb_serial":     map[string]any{"type": "string"},
-						}},
+						"id":                      map[string]any{"type": "string"},
+						"description":             map[string]any{"type": "string"},
+						"mode":                    map[string]any{"type": "string", "enum": []string{"off", "serial", "network", "both"}},
+						"serial":                  map[string]any{"type": "object", "description": "device, baudrate"},
+						"network":                 map[string]any{"type": "object", "description": "host, port, protocol(telnet|raw|ssh|adb), ssh_auth(auto|password|key), adb_connection(wireless|tcp|usb), adb_serial"},
 						"username":                map[string]any{"type": "string"},
 						"password":                map[string]any{"type": "string"},
 						"reuse_remote_credential": map[string]any{"type": "boolean"},
@@ -2355,14 +2345,14 @@ func ahaPetTools() []gateway.ChatTool {
 				"title":              map[string]any{"type": "string"},
 				"current_goal":       map[string]any{"type": "string"},
 				"collaboration_mode": map[string]any{"type": "string", "enum": []string{"single", "auto"}},
-				"max_agents":         map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
-				"skill_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace enabled project/global Skill IDs. Empty clears. Invalid IDs abort."},
+				"max_agents":         map[string]any{"type": "integer"},
+				"skill_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace Skill IDs; empty clears."},
 			}, "required": []string{"task_id"},
 		}},
 		{Name: "aha_update_task_agent", Description: "Change future runtime settings on a manageable Task. Omit agent_id for Main. For an idle sub, set only model fields or inherit_main.", Parameters: map[string]any{
 			"type": "object", "properties": map[string]any{
 				"task_id":  map[string]any{"type": "string"},
-				"agent_id": map[string]any{"type": "string", "description": "Default: main."},
+				"agent_id": map[string]any{"type": "string", "description": "Default main."},
 				"model_source": map[string]any{
 					"type": "string", "enum": []string{"provider", "official", "claude_native", "agy_native", "env", "codex_official"},
 				},

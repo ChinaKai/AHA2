@@ -92,12 +92,44 @@ func browserMCPCompactString() map[string]any { return map[string]any{"type": "s
 func browserMCPCompactInt() map[string]any    { return map[string]any{"type": "integer"} }
 func browserMCPCompactBool() map[string]any   { return map[string]any{"type": "boolean"} }
 
+func browserMCPCompactWaitForSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"text":         browserMCPCompactString(),
+			"url_contains": browserMCPCompactString(),
+			"timeout_ms":   browserMCPCompactInt(),
+		},
+	}
+}
+
 func browserMCPWaitForSchema() map[string]any {
 	return mcpObject(map[string]any{
 		"text":         browserMCPCompactString(),
 		"url_contains": browserMCPCompactString(),
 		"timeout_ms":   browserMCPCompactInt(),
 	})
+}
+
+func browserMCPActionValidationSchema() map[string]any {
+	return mcpObject(map[string]any{
+		"grant_id":          browserMCPCompactString(),
+		"tab_id":            browserMCPCompactString(),
+		"kind":              mcpEnum("click", "double_click", "type", "key", "scroll", "hover"),
+		"ref":               browserMCPCompactString(),
+		"x":                 browserMCPCompactInt(),
+		"y":                 browserMCPCompactInt(),
+		"text":              browserMCPCompactString(),
+		"keys":              map[string]any{"type": "array", "items": browserMCPCompactString()},
+		"delta_x":           browserMCPCompactInt(),
+		"delta_y":           browserMCPCompactInt(),
+		"wait_ms":           browserMCPCompactInt(),
+		"actions":           map[string]any{"type": "array", "minItems": 1, "maxItems": browserMCPMaxBatchSteps, "items": browserMCPActionStepSchema()},
+		"wait_for":          browserMCPWaitForSchema(),
+		"wait_for_download": browserMCPCompactInt(),
+		"snapshot_after":    browserMCPCompactBool(),
+		"frame_after":       browserMCPCompactBool(),
+	}, "grant_id", "tab_id")
 }
 
 func browserMCPActionStepSchema() map[string]any {
@@ -749,7 +781,7 @@ func (s *Server) callAgentBrowserMCPAction(
 	rawArgs json.RawMessage,
 	auditIDs map[string]any,
 ) (result map[string]any, imageBlock map[string]any, batchFailure map[string]any, invalidMsg *string, err error) {
-	rawMap, valErr := decodeAndValidateBrowserMCPArgs(rawArgs, operation.Tool.InputSchema, "wait_for_download")
+	rawMap, valErr := decodeAndValidateBrowserMCPArgs(rawArgs, browserMCPActionValidationSchema(), "wait_for_download")
 	if valErr != nil {
 		msg := "invalid arguments for browser_action"
 		return nil, nil, nil, &msg, nil

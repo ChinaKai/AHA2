@@ -219,10 +219,10 @@ func channelContactsMCPTool() mcpTool {
 func channelOutreachMCPTool() mcpTool {
 	return mcpTool{
 		Name: "channel_outreach",
-		Description: "Use only when the Owner explicitly asks in this Web Turn to post a message or files to one of this Task's group channels. " +
-			"When the Task has several groups, set conversation_id to the group the Owner named; never guess. " +
-			"Use thread_anchor_receipt_id only when the Owner explicitly asks in this Web Turn to reply in an existing topic. Omit it to post a new group message. " +
-			"For channel-origin Turns, use receipt-bound channel_reply. The same request_id in this Turn returns the first delivery. Use a new request_id if the anchor changes.",
+		Description: "Only when Owner explicitly asks in this Web Turn to post to a bound group channel. " +
+			"With multiple groups, set conversation_id (never guess). " +
+			"Set thread_anchor_receipt_id only to reply in an existing topic; omit for a new post. " +
+			"Use channel_reply for channel Turns. Reuse request_id on retry; change it if anchor changes.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -234,7 +234,7 @@ func channelOutreachMCPTool() mcpTool {
 				},
 				"thread_anchor_receipt_id": map[string]any{
 					"type":        "string",
-					"description": "Processed inbound receipt ID with a non-empty thread_id for the requested topic in the target group. A root_id alone cannot identify a topic. Use a receipt you have. Never invent one.",
+					"description": "Processed inbound receipt ID with non-empty thread_id in target group (root_id alone is insufficient). Never invent one.",
 				},
 				"attachment_ids": map[string]any{
 					"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 8,

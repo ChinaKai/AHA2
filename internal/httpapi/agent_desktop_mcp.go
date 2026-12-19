@@ -38,6 +38,29 @@ func desktopActionStepSchema() map[string]any {
 	}, "kind")
 }
 
+func desktopActionValidationSchema() map[string]any {
+	number := map[string]any{"type": "number"}
+	return mcpObject(map[string]any{
+		"session_id":     mcpString(),
+		"revision":       mcpInteger(1, 9007199254740991),
+		"observation_id": mcpString(),
+		"element_id":     mcpString(),
+		"view_id":        mcpString(),
+		"action_id":      mcpString(),
+		"kind":           mcpEnum("click", "double_click", "move", "drag", "scroll", "text", "key", "focus"),
+		"value":          map[string]any{"type": "string", "maxLength": 4096},
+		"x":              number, "y": number, "end_x": number, "end_y": number, "delta_x": number, "delta_y": number,
+		"button":        mcpEnum("left", "right", "middle"),
+		"keys":          map[string]any{"type": "array", "items": mcpString(), "maxItems": 16},
+		"actions":       map[string]any{"type": "array", "minItems": 1, "maxItems": desktop.MaxBatchActions, "items": map[string]any{"type": "object"}},
+		"wait_ms":       mcpInteger(0, desktopMCPMaxWaitMS),
+		"observe_after": map[string]any{"type": "boolean"},
+		"max_width":     mcpInteger(320, 1920),
+		"max_height":    mcpInteger(180, 1080),
+		"quality":       mcpInteger(35, 85),
+	}, "session_id", "revision", "observation_id")
+}
+
 func (s *Server) desktopMCPOperations() []agentMCPOperation {
 	base := func(extra map[string]any, required ...string) map[string]any {
 		fields := map[string]any{"session_id": mcpString()}
@@ -46,25 +69,26 @@ func (s *Server) desktopMCPOperations() []agentMCPOperation {
 		}
 		return mcpObject(fields, append([]string{"session_id"}, required...)...)
 	}
+	str := map[string]any{"type": "string"}
+	integer := map[string]any{"type": "integer"}
 	number := map[string]any{"type": "number"}
 	kindEnum := mcpEnum("click", "double_click", "move", "drag", "scroll", "text", "key", "focus")
 	buttonEnum := mcpEnum("left", "right", "middle")
-	keysArray := map[string]any{"type": "array", "items": mcpString(), "maxItems": 16}
-	valueString := map[string]any{"type": "string", "maxLength": 4096}
 	return []agentMCPOperation{
 		{Tool: mcpTool{Name: "desktop_status", Description: "Read this Task's desktop share status.", InputSchema: mcpObject(map[string]any{})}, Handler: s.desktopStatus, Method: http.MethodGet},
 		{Tool: mcpTool{Name: "desktop_observe", Description: "Observe shared target (image + JSON, default 1280x720 q70, TTL 30s). Use logical x = image_x / scale_x, y = image_y / scale_y.", InputSchema: base(map[string]any{"view_id": mcpString(), "max_width": mcpInteger(320, 1920), "max_height": mcpInteger(180, 1080), "quality": mcpInteger(35, 85)})}, Handler: s.desktopObserve, Method: http.MethodGet, QueryFields: []string{"session_id", "view_id", "max_width", "max_height", "quality"}},
 		{Tool: mcpTool{Name: "desktop_control", Description: "Register this Turn as agent controller of the existing share.", InputSchema: base(map[string]any{"revision": mcpInteger(1, 9007199254740991), "controller": mcpEnum("agent")}, "revision", "controller")}, Handler: s.desktopControl, Method: http.MethodPost, Write: true},
-		{Tool: mcpTool{Name: "desktop_action", Description: "Act on surface via kind or actions (1-8 steps, wait_ms<=10000). Omit element_id; x,y logical pixels; keys aliases (Enter, Tab, Escape, Ctrl+Shift+N). action_id: 30s reuse. Set observe_after:true in visual loops.", InputSchema: base(map[string]any{
-			"revision": mcpInteger(1, 9007199254740991), "observation_id": mcpString(), "element_id": mcpString(), "view_id": mcpString(), "action_id": mcpString(),
-			"kind": kindEnum, "value": valueString, "x": number, "y": number, "end_x": number, "end_y": number, "delta_x": number, "delta_y": number, "button": buttonEnum, "keys": keysArray,
-			"actions":       map[string]any{"type": "array", "minItems": 1, "maxItems": desktop.MaxBatchActions, "items": map[string]any{"type": "object"}},
-			"wait_ms":       mcpInteger(0, desktopMCPMaxWaitMS),
+		{Tool: mcpTool{Name: "desktop_action", Description: "Act on surface via kind or actions (1-8 steps, wait_ms<=10000). Omit element_id; x,y logical pixels; keys aliases (Enter, Tab, Escape, Ctrl+Shift+N). action_id: 30s reuse. Set observe_after:true in visual loops.", InputSchema: mcpObject(map[string]any{
+			"session_id": str, "revision": integer, "observation_id": str, "element_id": str, "view_id": str, "action_id": str,
+			"kind": kindEnum, "value": str, "x": number, "y": number, "end_x": number, "end_y": number, "delta_x": number, "delta_y": number, "button": buttonEnum,
+			"keys":          map[string]any{"type": "array", "items": str},
+			"actions":       map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			"wait_ms":       integer,
 			"observe_after": map[string]any{"type": "boolean"},
-			"max_width":     mcpInteger(320, 1920),
-			"max_height":    mcpInteger(180, 1080),
-			"quality":       mcpInteger(35, 85),
-		}, "revision", "observation_id")}, Handler: s.desktopAct, Method: http.MethodPost, Write: true, ResultFields: []string{"ok", "status"}},
+			"max_width":     integer,
+			"max_height":    integer,
+			"quality":       integer,
+		}, "session_id", "revision", "observation_id")}, Handler: s.desktopAct, Method: http.MethodPost, Write: true, ResultFields: []string{"ok", "status"}},
 		{Tool: mcpTool{Name: "desktop_stop", Description: "Stop only this Task's desktop share.", InputSchema: base(nil)}, Handler: s.agentDesktopStop, Method: http.MethodPost, Write: true},
 	}
 }
@@ -383,7 +407,7 @@ func prepareDesktopActionMCP(op agentMCPOperation, raw json.RawMessage) (prepare
 	if hasActions {
 		delete(arguments, "actions")
 	}
-	if validateMCPOperation(arguments, op.Tool.InputSchema) != nil {
+	if validateMCPOperation(arguments, desktopActionValidationSchema()) != nil {
 		return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "desktop_action needs session_id, revision, observation_id, and either kind or actions (1-8 steps); element_id must be omitted or non-empty; wait_ms 0-5000 (batch total <= 10000); optional observe_after with max_width 320-1920, max_height 180-1080, quality 35-85; unknown fields are refused"}
 	}
 	if hasActions {
