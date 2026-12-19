@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -76,9 +77,12 @@ type Config struct {
 	ExecuteADB          func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	ExecuteADBUSB       func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	ExecuteADBTCP       func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
-	ListADBUSBDevices   func(context.Context) (hardware.ADBUSBDeviceList, error)
-	Version             string
-	WebVersion          string
+	// StreamADB runs one device command and streams stdout to a writer
+	// (hardware_file_materialize). Nil uses hardware.StreamADB.
+	StreamADB         func(context.Context, string, string, []string, io.Writer, time.Duration) (hardware.ADBExecResult, error)
+	ListADBUSBDevices func(context.Context) (hardware.ADBUSBDeviceList, error)
+	Version           string
+	WebVersion        string
 	// ListenAddress is what this process was launched with, reported so the UI can
 	// tell a saved-but-not-yet-applied address from an active one.
 	ListenAddress string
@@ -147,6 +151,7 @@ type Server struct {
 	executeADB               func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	executeADBUSB            func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	executeADBTCP            func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
+	streamADB                func(context.Context, string, string, []string, io.Writer, time.Duration) (hardware.ADBExecResult, error)
 	listADBUSBDevices        func(context.Context) (hardware.ADBUSBDeviceList, error)
 	adbForwards              *adbForwardRegistry
 	adbForwardMu             sync.Mutex // serializes forward add/remove from authorization through the registry update
@@ -215,6 +220,10 @@ func New(config Config) *Server {
 	executeADBTCP := config.ExecuteADBTCP
 	if executeADBTCP == nil {
 		executeADBTCP = hardware.ExecuteADBTCP
+	}
+	streamADB := config.StreamADB
+	if streamADB == nil {
+		streamADB = hardware.StreamADB
 	}
 	listADBUSBDevices := config.ListADBUSBDevices
 	if listADBUSBDevices == nil {
@@ -292,6 +301,7 @@ func New(config Config) *Server {
 		executeADB:               executeADB,
 		executeADBUSB:            executeADBUSB,
 		executeADBTCP:            executeADBTCP,
+		streamADB:                streamADB,
 		listADBUSBDevices:        listADBUSBDevices,
 		adbForwards:              newADBForwardRegistry(),
 		version:                  config.Version,
@@ -654,9 +664,11 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("GET /api/v1/agent/hardware/{hardware}/terminal", s.withAgentCapability(http.HandlerFunc(s.agentHardwareTerminal)))
 	mux.Handle("POST /api/v1/agent/hardware/{hardware}/connect", s.withAgentCapability(http.HandlerFunc(s.agentConnectHardware)))
 	mux.Handle("POST /api/v1/agent/hardware/{hardware}/disconnect", s.withAgentCapability(http.HandlerFunc(s.agentDisconnectHardware)))
-	mux.Handle("POST /api/v1/agent/hardware/{hardware}/send", s.withAgentCapability(http.HandlerFunc(s.agentSendHardware)))
+	mux.Handle(agentHardwareSendRoute, s.withAgentCapability(http.HandlerFunc(s.agentSendHardware)))
 	mux.Handle("POST /api/v1/agent/hardware/{hardware}/login", s.withAgentCapability(http.HandlerFunc(s.agentLoginHardware)))
 	mux.Handle(agentADBExecRoute, s.withAgentCapability(http.HandlerFunc(s.agentADBExec)))
+	mux.Handle(agentHardwareExecRoute, s.withAgentCapability(http.HandlerFunc(s.agentExecHardware)))
+	mux.Handle(agentHardwareMaterializeRoute, s.withAgentCapability(http.HandlerFunc(s.agentMaterializeHardwareFile)))
 	mux.Handle("GET /api/v1/agent/processes", s.withAgentCapability(http.HandlerFunc(s.agentProcesses)))
 	mux.Handle("POST /api/v1/agent/processes", s.withAgentCapability(http.HandlerFunc(s.startAgentProcess)))
 	mux.Handle("GET /api/v1/agent/processes/{name}", s.withAgentCapability(http.HandlerFunc(s.agentProcessStatus)))

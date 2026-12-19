@@ -248,3 +248,39 @@ func TestScratchStreamSSHUnknownSizeAndCleanup(t *testing.T) {
 		t.Fatalf("SSH disk copy mismatch: n=%d err=%v", n, err)
 	}
 }
+
+// tricklingReader yields one byte every 20 ms and never ends, like a device
+// that keeps producing; the stream checks its deadline between reads.
+type tricklingReader struct{}
+
+func (tricklingReader) Read(p []byte) (int, error) {
+	time.Sleep(20 * time.Millisecond)
+	p[0] = 'x'
+	return 1, nil
+}
+
+func TestScratchStreamRequestTimeoutBoundsTheTransfer(t *testing.T) {
+	workDir, directory := scratchAttachmentFixture(t)
+	item := domain.Workspace{Transport: "native"}
+	started := time.Now()
+	_, err := MaterializeScratchStream(t.Context(), item, workDir, "task-1", "main", tricklingReader{}, ScratchStreamRequest{
+		Subdirs:      []string{"hardware-files", "device_1"},
+		Filename:     "slow.bin",
+		ExpectedSize: -1,
+		Limit:        DefaultScratchAttachmentBytes,
+		Timeout:      200 * time.Millisecond,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 5*time.Second {
+		t.Fatalf("err=%v after %s, want the request deadline", err, time.Since(started))
+	}
+	if entries, err := os.ReadDir(directory); err != nil || len(entries) != 0 {
+		t.Fatalf("timed-out transfer left %v err=%v", entries, err)
+	}
+	// Zero keeps the default deadline: a normal transfer still succeeds.
+	result, err := MaterializeScratchStream(t.Context(), item, workDir, "task-1", "main", strings.NewReader("ok"), ScratchStreamRequest{
+		Subdirs: []string{"hardware-files", "device_2"}, Filename: "ok.txt", ExpectedSize: -1, Limit: 16,
+	})
+	if err != nil || result.Size != 2 {
+		t.Fatalf("default deadline result=%+v err=%v", result, err)
+	}
+}

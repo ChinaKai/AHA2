@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 const adbExecutableEnvironment = "AHA2_ADB_PATH"
@@ -545,4 +547,111 @@ func (terminal *adbTerminal) Close() error {
 		_ = terminal.output.Close()
 	})
 	return result
+}
+
+// ADB connection forms accepted by StreamADB.
+const (
+	ADBStreamUSB      = "usb"
+	ADBStreamTCP      = "tcp"
+	ADBStreamWireless = "wireless"
+)
+
+// ErrADBStreamTimeout means the streamed command hit its deadline.
+var ErrADBStreamTimeout = errors.New("ADB command timed out")
+
+// StreamADB runs one device command pinned to the bound target and copies
+// its stdout to the writer as it arrives, so large outputs (screenshots,
+// pulled files) never sit in a host buffer or temporary file. A writer error
+// stops the command. stderr is kept (bounded) for diagnostics.
+func StreamADB(ctx context.Context, connection, target string, arguments []string, stdout io.Writer, timeout time.Duration) (ADBExecResult, error) {
+	if len(arguments) == 0 {
+		return ADBExecResult{}, fmt.Errorf("ADB command arguments are required")
+	}
+	executable, err := resolveADBExecutable()
+	if err != nil {
+		return ADBExecResult{}, err
+	}
+	return streamADBWithExecutable(ctx, executable, connection, target, arguments, stdout, timeout)
+}
+
+func streamADBWithExecutable(ctx context.Context, executable, connection, target string, arguments []string, stdout io.Writer, timeout time.Duration) (ADBExecResult, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	if timeout > maxADBStreamTimeout {
+		timeout = maxADBStreamTimeout
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	startedAt := time.Now()
+	resolved := target
+	var err error
+	switch connection {
+	case ADBStreamUSB:
+		if !domain.ValidADBUSBSerial(target) {
+			return ADBExecResult{}, fmt.Errorf("USB 设备序列号无效")
+		}
+		err = ensureADBUSBDevice(commandCtx, executable, target)
+	case ADBStreamTCP:
+		resolved, err = connectADBDirect(commandCtx, executable, target)
+	default:
+		resolved, err = connectADB(commandCtx, executable, target)
+	}
+	if err != nil {
+		if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
+			return ADBExecResult{}, ErrADBStreamTimeout
+		}
+		return ADBExecResult{}, err
+	}
+	runCtx, stop := context.WithCancel(commandCtx)
+	defer stop()
+	output := &stopOnErrorWriter{writer: stdout, stop: stop}
+	stderr := &limitedADBWriter{limit: 64 << 10}
+	command := exec.CommandContext(runCtx, executable, append([]string{"-s", resolved}, arguments...)...)
+	command.Stdout = output
+	command.Stderr = stderr
+	configureADBCommand(command)
+	runErr := command.Run()
+	result := ADBExecResult{Endpoint: resolved, Stderr: stderr.Bytes(), Duration: time.Since(startedAt)}
+	if output.err != nil {
+		return result, output.err
+	}
+	if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
+		return result, ErrADBStreamTimeout
+	}
+	if runErr != nil {
+		var exitError *exec.ExitError
+		if errors.As(runErr, &exitError) {
+			result.ExitCode = exitError.ExitCode()
+			return result, nil
+		}
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		return result, fmt.Errorf("execute ADB command: %w", runErr)
+	}
+	return result, nil
+}
+
+const maxADBStreamTimeout = 10 * time.Minute
+
+type stopOnErrorWriter struct {
+	writer io.Writer
+	stop   context.CancelFunc
+	err    error
+}
+
+func (writer *stopOnErrorWriter) Write(data []byte) (int, error) {
+	if writer.err != nil {
+		return 0, writer.err
+	}
+	count, err := writer.writer.Write(data)
+	if err == nil && count < len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		writer.err = err
+		writer.stop()
+	}
+	return count, err
 }

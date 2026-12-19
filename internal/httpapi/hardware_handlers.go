@@ -705,7 +705,10 @@ func (s *Server) connectHardware(writer http.ResponseWriter, request *http.Reque
 	s.audit(request, "task.hardware.connect", "task", task.ID, map[string]any{
 		"hardware_id": group.ID, "transport": transport,
 	})
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "status": status})
+	writeJSON(writer, http.StatusOK, map[string]any{
+		"ok": true, "status": status, "login_status": status.LoginStatus,
+		"next_after": s.hardwareLatestSequence(request.Context(), group, transport),
+	})
 }
 
 func (s *Server) hardwareSSHHostKey(writer http.ResponseWriter, request *http.Request) {
@@ -792,15 +795,30 @@ func (s *Server) sendHardware(writer http.ResponseWriter, request *http.Request)
 	var payload struct {
 		Data     string `json:"data"`
 		Encoding string `json:"encoding"`
+		// WaitMS and Expect turn a send into send-and-wait: the received
+		// text of the window comes back with the response.
+		WaitMS      int    `json:"wait_ms"`
+		Expect      string `json:"expect"`
+		ExpectRegex bool   `json:"expect_regex"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	if payload.WaitMS < 0 || payload.WaitMS > int(hardwareSendMaxWait/time.Millisecond) {
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_wait_invalid", "message": "wait_ms 必须在 0 到 15000 之间"})
+		return
+	}
+	match, problem := hardwareExpectMatcher(payload.Expect, payload.ExpectRegex)
+	if problem != "" {
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_wait_invalid", "message": problem})
 		return
 	}
 	source := "web"
 	if claims, ok := agentClaimsFromContext(request.Context()); ok {
 		source = "agent:" + claims.AgentID
 	}
+	before := s.hardwareLatestSequence(request.Context(), group, transport)
 	if err := s.hardware.Send(task.ID, group.ID, transport, payload.Data, payload.Encoding, source); err != nil {
 		status := http.StatusConflict
 		if errors.Is(err, hardware.ErrReadOnly) {
@@ -811,7 +829,29 @@ func (s *Server) sendHardware(writer http.ResponseWriter, request *http.Request)
 		})
 		return
 	}
-	writeJSON(writer, http.StatusAccepted, map[string]any{"ok": true})
+	if payload.WaitMS == 0 && match == nil {
+		// before_after is the cursor before this input; next_after includes
+		// the recorded input itself. Read output with after=before_after.
+		writeJSON(writer, http.StatusAccepted, map[string]any{
+			"ok": true, "before_after": before,
+			"next_after": max(before, s.hardwareLatestSequence(request.Context(), group, transport)),
+		})
+		return
+	}
+	wait := time.Duration(payload.WaitMS) * time.Millisecond
+	if wait == 0 {
+		wait = hardwareSendExpectWait
+	}
+	result := s.hardwareWaitOutput(request.Context(), group, transport, before, wait, match)
+	output, cut := boundedOutput(result.text)
+	response := map[string]any{
+		"ok": true, "before_after": before, "next_after": result.nextAfter,
+		"output": output, "output_truncated": cut || result.truncated, "timed_out": result.timedOut,
+	}
+	if match != nil {
+		response["matched"] = result.matched
+	}
+	writeJSON(writer, http.StatusOK, response)
 }
 
 func (s *Server) hardwareTarget(

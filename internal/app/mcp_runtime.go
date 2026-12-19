@@ -250,7 +250,7 @@ func BrowserMCPToolIsRead(name string) bool {
 // hardwareMCPToolNames is the Task hardware read subset. Device I/O is
 // advertised separately to authorized writable Main Turns.
 var hardwareMCPToolNames = []string{
-	"hardware_list", "hardware_terminal_read",
+	"hardware_list", "hardware_terminal_read", "hardware_file_materialize",
 }
 
 // HardwareMCPToolNames is the exact allowlist for a hardware MCP client. It is
@@ -259,7 +259,7 @@ func HardwareMCPToolNames() []string {
 	return HardwareMCPToolNamesFor(true)
 }
 
-var hardwareMCPWriteToolNames = []string{"hardware_connect", "hardware_disconnect", "hardware_send", "hardware_login", "hardware_adb_exec"}
+var hardwareMCPWriteToolNames = []string{"hardware_connect", "hardware_disconnect", "hardware_send", "hardware_login", "hardware_adb_exec", "hardware_exec"}
 
 func HardwareMCPToolNamesFor(write bool) []string {
 	names := append([]string{}, hardwareMCPToolNames...)

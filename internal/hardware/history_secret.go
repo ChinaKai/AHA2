@@ -32,6 +32,12 @@ func TextHistory(page domain.HardwareIOPage) domain.HardwareIOPage {
 // could finish an earlier credential is masked (possibleContinuation). Paging
 // with any cursor or limit therefore cannot reassemble a credential. Event
 // identity/cursors stay unchanged, including an event emptied by prefix hold.
+//
+// Receive records marked sourcePromptReleased were sanitized at ingest with
+// the authenticated-prompt exemption. They are kept as stored: replaying them
+// through a context-free filter would mask the released prompt again. Any
+// credential prefix held before such a record is masked onto the previous
+// record of the same stream, and the filter restarts after it.
 func RedactHistory(page domain.HardwareIOPage, secret string) domain.HardwareIOPage {
 	if secret == "" {
 		return page
@@ -40,6 +46,9 @@ func RedactHistory(page domain.HardwareIOPage, secret string) domain.HardwareIOP
 	heads := map[string][]byte{}
 	totals := map[string]int{}
 	for _, item := range page.Items {
+		if promptReleasedRecord(item) {
+			continue
+		}
 		key := item.Transport + "\x00" + item.Direction
 		totals[key] += len(item.Data)
 		if room := len(secret) - len(heads[key]); room > 0 {
@@ -47,14 +56,27 @@ func RedactHistory(page domain.HardwareIOPage, secret string) domain.HardwareIOP
 		}
 	}
 	filters := map[string]*secretStream{}
+	restarted := map[string]bool{}
 	last := map[string]int{}
 	for index := range page.Items {
 		item := &page.Items[index]
 		key := item.Transport + "\x00" + item.Direction
+		if promptReleasedRecord(*item) {
+			if filter := filters[key]; filter != nil {
+				if tail := filter.Finish(); len(tail) > 0 {
+					page.Items[last[key]].Data += string(tail)
+				}
+				delete(filters, key)
+			}
+			restarted[key] = true
+			continue
+		}
 		filter := filters[key]
 		if filter == nil {
 			filter = newSecretStream(secret)
-			filter.forced = possibleContinuation(filter.secret, heads[key], totals[key])
+			if !restarted[key] {
+				filter.forced = possibleContinuation(filter.secret, heads[key], totals[key])
+			}
 			filters[key] = filter
 		}
 		item.Data = string(filter.Feed([]byte(item.Data)))
@@ -66,4 +88,8 @@ func RedactHistory(page domain.HardwareIOPage, secret string) domain.HardwareIOP
 		}
 	}
 	return page
+}
+
+func promptReleasedRecord(item domain.HardwareIOEvent) bool {
+	return item.Direction == "rx" && item.Source == sourcePromptReleased
 }

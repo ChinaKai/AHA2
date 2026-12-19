@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -25,6 +26,7 @@ import (
 const (
 	maxScratchSubdirBytes   = 128
 	maxScratchFilenameBytes = 180
+	maxScratchStreamTimeout = 10 * time.Minute
 )
 
 type ScratchStreamRequest struct {
@@ -32,6 +34,9 @@ type ScratchStreamRequest struct {
 	Filename     string
 	ExpectedSize int64 // >= 0 enforces exact byte count; -1 allows unknown length up to Limit
 	Limit        int64
+	// Timeout bounds the whole transfer; 0 keeps scratchAttachmentTimeout.
+	// Values above maxScratchStreamTimeout are capped.
+	Timeout time.Duration
 }
 
 type ScratchStreamResult struct {
@@ -201,7 +206,11 @@ func MaterializeScratchStream(ctx context.Context, item domain.Workspace, workDi
 		source = bytes.NewReader(nil)
 	}
 	baseSegments := []string{ahaContextDirectoryName, taskID, scratchDirectoryName, agentID}
-	ctx, cancel := context.WithTimeout(ctx, scratchAttachmentTimeout)
+	timeout := scratchAttachmentTimeout
+	if req.Timeout > 0 {
+		timeout = min(req.Timeout, maxScratchStreamTimeout)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	copyContent := func(destination io.Writer) (ScratchStreamResult, error) {
 		return copyScratchStream(ctx, destination, source, req.Filename, req.ExpectedSize, req.Limit)
@@ -220,7 +229,7 @@ func MaterializeScratchStream(ctx context.Context, item domain.Workspace, workDi
 			return ScratchStreamResult{}, ErrScratchAttachmentDestination
 		}
 		return writeRemoteScratchStream(copyContent, directory, workDir, baseSegments, req.Subdirs, req.Filename, req.ExpectedSize, req.Limit, func(input io.Reader, args []string) error {
-			result, err := runner.runScriptWithStdin(ctx, `exec python3 -I -c "$@"`, append([]string{"aha-scratch-stream"}, args...), input, scratchAttachmentTimeout, 1024)
+			result, err := runner.runScriptWithStdin(ctx, `exec python3 -I -c "$@"`, append([]string{"aha-scratch-stream"}, args...), input, timeout, 1024)
 			if err != nil {
 				return err
 			}

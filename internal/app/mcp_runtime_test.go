@@ -178,7 +178,7 @@ func TestTaskRouteAddsNarrowChannelMCP(t *testing.T) {
 			// knowledge domain MCP must not be injected even though the Task's
 			// own switch is on.
 			turnServers, turnAllowed := fixture.service.mcpRuntimeForTurn(ctx, task, "main", "http://127.0.0.1:8766/", "")
-			for name, want := range map[string]int{hardwareMCPName: 2, browserMCPName: 9, desktopMCPName: 2} {
+			for name, want := range map[string]int{hardwareMCPName: 3, browserMCPName: 9, desktopMCPName: 2} {
 				if !hasMCPServer(turnServers, name) || len(mcpDomainTools(turnAllowed, name)) != want {
 					t.Fatalf("active route changed read-only %s tools", name)
 				}

@@ -134,6 +134,10 @@ type Manager struct {
 	// openADBTCP opens a shell on a classic network ADB host:port without
 	// pairing or mDNS port discovery.
 	openADBTCP func(context.Context, string) (io.ReadWriteCloser, error)
+	// dialSSHCommand opens a short-lived authenticated SSH client for one
+	// non-interactive command when no terminal is connected. Nil uses the
+	// real dialer.
+	dialSSHCommand func(context.Context, string, string, string, string) (sshCommandRunner, io.Closer, error)
 
 	mu          sync.Mutex
 	sessions    map[string]*terminalSession
@@ -252,6 +256,12 @@ func (manager *Manager) Connect(ctx context.Context, request ConnectRequest) (do
 	}
 	session.loginOptions = normalizeLoginOptions(LoginOptions{})
 	session.outputRedactor = newSecretStream(session.password)
+	if session.password != "" && session.username == session.password {
+		// The only exemption from receive-side masking: a shell prompt such as
+		// "root@host:" when the username equals the password. It applies to
+		// authenticated sessions with no login attempt armed; see secretStream.
+		session.outputRedactor.promptAllowed = session.promptReleaseAllowed
+	}
 	if protocol == domain.HardwareProtocolSSH || protocol == domain.HardwareProtocolADB {
 		session.loginStatus = "authenticated"
 	} else if session.username != "" || session.password != "" {
@@ -533,8 +543,16 @@ func (session *terminalSession) statusForLocked(taskID, hardwareID string, readO
 	}
 }
 
+// promptReleaseAllowed is consulted by the receive redactor when a credential
+// match completes at a prompt boundary. Login windows never qualify.
+func (session *terminalSession) promptReleaseAllowed() bool {
+	session.mu.RLock()
+	defer session.mu.RUnlock()
+	return !session.closing && !session.loginArmed && session.loginStatus == "authenticated"
+}
+
 func (session *terminalSession) readLoop() {
-	defer func() { session.recordOutput(session.outputRedactor.Finish()) }()
+	defer func() { session.recordOutput(session.outputRedactor.Finish(), "runtime") }()
 	buffer := make([]byte, 4096)
 	for {
 		count, err := session.conn.Read(buffer)
@@ -548,7 +566,12 @@ func (session *terminalSession) readLoop() {
 				}
 			}
 			session.maybeAutoLogin(payload)
-			session.recordOutput(session.outputRedactor.Feed(payload))
+			output := session.outputRedactor.Feed(payload)
+			source := "runtime"
+			if session.outputRedactor.takeExempted() {
+				source = sourcePromptReleased
+			}
+			session.recordOutput(output, source)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || session.isClosing() {
@@ -560,13 +583,19 @@ func (session *terminalSession) readLoop() {
 	}
 }
 
-func (session *terminalSession) recordOutput(raw []byte) {
+// sourcePromptReleased marks receive records whose shell prompt user part was
+// released by the ingest redactor (username equals password). History replay
+// keeps those records as stored instead of masking them again; readers see
+// the public source "runtime".
+const sourcePromptReleased = "runtime-prompt"
+
+func (session *terminalSession) recordOutput(raw []byte, source string) {
 	// Bound each retained record after credential masking. Even hex output of
 	// a whole record fits in a terminal-read page.
 	const maxRecordBytes = 4096
 	for len(raw) > 0 {
 		size := min(len(raw), maxRecordBytes)
-		session.record("rx", "", "runtime", raw[:size], nil)
+		session.record("rx", "", source, raw[:size], nil)
 		raw = raw[size:]
 	}
 }
@@ -686,7 +715,9 @@ func (session *terminalSession) writeRawLocked(payload []byte) error {
 
 func (session *terminalSession) record(direction, data, source string, raw []byte, only *attachment) {
 	data = redactSecretText(data, session.password)
-	if len(raw) > 0 && session.password != "" {
+	// Receive output already passed the stream redactor. Only records that it
+	// marked as a released prompt skip this second whole-record pass.
+	if len(raw) > 0 && session.password != "" && source != sourcePromptReleased {
 		raw = bytes.ReplaceAll(raw, []byte(session.password), []byte(secretMaskFor(session.password)))
 	}
 	if direction == "rx" {

@@ -96,7 +96,7 @@ func TestADBMCPLargeOutputIsBoundedAfterExactlyOneExecution(t *testing.T) {
 		t.Fatalf("large result: status=%d isError=%v size=%d executions=%d", result.Status, result.IsError, len(result.Text), f.executions.Load())
 	}
 	var payload map[string]any
-	if json.Unmarshal([]byte(result.Text), &payload) != nil || payload["stdout_truncated"] != true || payload["stderr_truncated"] != false || payload["stderr_base64"] != "dGFpbA==" || payload["exit_code"] != float64(7) {
+	if json.Unmarshal([]byte(result.Text), &payload) != nil || payload["stdout_truncated"] != true || payload["stderr_truncated"] != false || payload["stderr"] != "tail" || payload["stderr_encoding"] != "text" || payload["stdout_encoding"] != "text" || payload["exit_code"] != float64(7) {
 		t.Fatal("truncation or command status was lost")
 	}
 }

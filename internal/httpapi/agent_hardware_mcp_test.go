@@ -195,7 +195,7 @@ func TestAgentHardwareMCPToolsListSchemas(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("tools/list status=%d", status)
 	}
-	want := []string{"hardware_adb_exec", "hardware_connect", "hardware_disconnect", "hardware_list", "hardware_login", "hardware_send", "hardware_terminal_read"}
+	want := []string{"hardware_adb_exec", "hardware_connect", "hardware_disconnect", "hardware_exec", "hardware_file_materialize", "hardware_list", "hardware_login", "hardware_send", "hardware_terminal_read"}
 	sort.Strings(names)
 	if len(names) != len(want) {
 		t.Fatalf("tools=%v", names)
@@ -301,7 +301,7 @@ func TestAgentHardwareMCPTerminalReadPagingAndCaps(t *testing.T) {
 	}
 
 	// Default limit reads the most recent page without truncation.
-	all := f.call(t, f.token, "hardware_terminal_read", map[string]any{"hardware_id": "board"})
+	all := f.call(t, f.token, "hardware_terminal_read", map[string]any{"hardware_id": "board", "coalesce": false})
 	if all.IsError {
 		t.Fatalf("default read=%#v", all)
 	}
@@ -328,7 +328,7 @@ func TestAgentHardwareMCPTerminalReadPagingAndCaps(t *testing.T) {
 
 	// after + limit returns the following window and flags that more remains.
 	window := f.call(t, f.token, "hardware_terminal_read", map[string]any{
-		"hardware_id": "board", "after": f.serial[1], "limit": 2,
+		"hardware_id": "board", "coalesce": false, "after": f.serial[1], "limit": 2,
 	})
 	if window.IsError {
 		t.Fatalf("window read=%#v", window)
@@ -379,7 +379,7 @@ func TestAgentHardwareMCPTerminalReadPagingAndCaps(t *testing.T) {
 
 	// transport must match the configured mode.
 	badTransport := f.call(t, f.token, "hardware_terminal_read", map[string]any{
-		"hardware_id": "board", "transport": domain.HardwareTransportNetwork,
+		"hardware_id": "board", "coalesce": false, "transport": domain.HardwareTransportNetwork,
 	})
 	if !badTransport.IsError || !strings.HasPrefix(badTransport.Text, "hardware_transport_invalid:") {
 		t.Fatalf("transport mismatch=%#v", badTransport)
@@ -622,7 +622,7 @@ func TestAgentHardwareMCPTerminalCursorNeverRewinds(t *testing.T) {
 
 	// Catch-up: the window ends exactly at the newest retained event.
 	caughtUp := decodeHardwareMCPTerminal(t, f.call(t, f.token, "hardware_terminal_read", map[string]any{
-		"hardware_id": "board", "after": f.serial[2], "limit": 2,
+		"hardware_id": "board", "coalesce": false, "after": f.serial[2], "limit": 2,
 	}))
 	if len(caughtUp.Items) != 2 || caughtUp.Items[1].Sequence != tail ||
 		caughtUp.Truncated || caughtUp.NextAfter != tail {
@@ -631,7 +631,7 @@ func TestAgentHardwareMCPTerminalCursorNeverRewinds(t *testing.T) {
 
 	// Empty page at the tail: nothing returned, the cursor does not move.
 	emptyCall := f.call(t, f.token, "hardware_terminal_read", map[string]any{
-		"hardware_id": "board", "after": tail,
+		"hardware_id": "board", "coalesce": false, "after": tail,
 	})
 	empty := decodeHardwareMCPTerminal(t, emptyCall)
 	if len(empty.Items) != 0 || empty.Truncated || empty.NextAfter != tail {
@@ -641,7 +641,7 @@ func TestAgentHardwareMCPTerminalCursorNeverRewinds(t *testing.T) {
 	// A cursor beyond the retained maximum is still a floor, not a reset.
 	beyond := tail + 1000
 	emptyBeyond := decodeHardwareMCPTerminal(t, f.call(t, f.token, "hardware_terminal_read", map[string]any{
-		"hardware_id": "board", "after": beyond,
+		"hardware_id": "board", "coalesce": false, "after": beyond,
 	}))
 	if len(emptyBeyond.Items) != 0 || emptyBeyond.Truncated || emptyBeyond.NextAfter != beyond {
 		t.Fatalf("empty beyond page=%#v", emptyBeyond)
@@ -657,7 +657,7 @@ func TestAgentHardwareMCPTerminalCursorNeverRewinds(t *testing.T) {
 		t.Fatal(err)
 	}
 	continuation := decodeHardwareMCPTerminal(t, f.call(t, f.token, "hardware_terminal_read", map[string]any{
-		"hardware_id": "board", "after": tail,
+		"hardware_id": "board", "coalesce": false, "after": tail,
 	}))
 	if len(continuation.Items) != 1 || continuation.Items[0].Sequence != fresh ||
 		continuation.Items[0].Data != "after-cursor event" ||
@@ -667,7 +667,7 @@ func TestAgentHardwareMCPTerminalCursorNeverRewinds(t *testing.T) {
 
 	// An empty page after the new event still holds the tail cursor.
 	settled := decodeHardwareMCPTerminal(t, f.call(t, f.token, "hardware_terminal_read", map[string]any{
-		"hardware_id": "board", "after": fresh,
+		"hardware_id": "board", "coalesce": false, "after": fresh,
 	}))
 	if len(settled.Items) != 0 || settled.Truncated || settled.NextAfter != fresh {
 		t.Fatalf("settled=%#v", settled)

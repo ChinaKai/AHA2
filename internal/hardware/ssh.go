@@ -165,6 +165,20 @@ func openSSHTerminalWithPaths(
 	endpoint, username, password, authMode string,
 	knownHostsPaths, privateKeyPaths []string,
 ) (io.ReadWriteCloser, error) {
+	client, err := dialSSHClient(ctx, endpoint, username, password, authMode, knownHostsPaths, privateKeyPaths)
+	if err != nil {
+		return nil, err
+	}
+	return startSSHShell(client)
+}
+
+// dialSSHClient authenticates one SSH client with the stored credential and
+// the same known_hosts verification as interactive terminals.
+func dialSSHClient(
+	ctx context.Context,
+	endpoint, username, password, authMode string,
+	knownHostsPaths, privateKeyPaths []string,
+) (*ssh.Client, error) {
 	callback, err := sshHostKeyCallback(knownHostsPaths...)
 	if err != nil {
 		return nil, err
@@ -194,7 +208,10 @@ func openSSHTerminalWithPaths(
 		connection.Close()
 		return nil, err
 	}
-	client := ssh.NewClient(clientConnection, channels, requests)
+	return ssh.NewClient(clientConnection, channels, requests), nil
+}
+
+func startSSHShell(client *ssh.Client) (io.ReadWriteCloser, error) {
 	session, err := client.NewSession()
 	if err != nil {
 		client.Close()

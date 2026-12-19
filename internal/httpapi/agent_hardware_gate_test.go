@@ -106,7 +106,7 @@ func TestAgentHardwareSharedAuthorizationRejectsWritesBeforeEffects(t *testing.T
 					if scenario == "read_only_snapshot" || scenario == "non_main" {
 						assertControlCapabilities(t, f.server.URL, f.token, "hardware", true, false)
 						status, names, _ := coreMCPToolsList(t, f.server.URL+"/api/v1/agent/hardware/mcp", f.token)
-						if status != 200 || len(names) != 2 {
+						if status != 200 || len(names) != 3 || !coreMCPNameIncluded(names, "hardware_file_materialize") {
 							t.Fatalf("read-only tools=%d %v", status, names)
 						}
 					}

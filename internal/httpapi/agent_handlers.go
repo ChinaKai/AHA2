@@ -91,7 +91,10 @@ func (s *Server) agentLoginHardware(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	s.audit(request, "task.hardware.login", "task", task.ID, map[string]any{"hardware_id": group.ID, "transport": transport})
-	writeJSON(writer, http.StatusAccepted, map[string]any{"ok": true, "status": status})
+	writeJSON(writer, http.StatusAccepted, map[string]any{
+		"ok": true, "status": status, "login_status": status.LoginStatus,
+		"next_after": s.hardwareLatestSequence(request.Context(), group, transport),
+	})
 }
 
 var blockedADBHostCommands = map[string]bool{
@@ -252,9 +255,28 @@ func (s *Server) agentADBExec(writer http.ResponseWriter, request *http.Request)
 		Args           []string `json:"args"`
 		StdinBase64    string   `json:"stdin_base64"`
 		TimeoutSeconds int      `json:"timeout_seconds"`
+		// Encoding selects how stdout/stderr return: auto (text when the
+		// bytes are UTF-8 text, base64 otherwise), text or base64. The MCP
+		// tool defaults to auto; plain HTTP keeps base64 for compatibility.
+		Encoding string `json:"encoding"`
 	}
 	if err := decodeJSON(request, &payload); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	viaMCP := false
+	if operation, _ := request.Context().Value(agentOperationContextKey{}).(string); operation == "hardware_adb_exec" {
+		viaMCP = true
+	}
+	outputEncoding := payload.Encoding
+	if outputEncoding == "" {
+		outputEncoding = "base64"
+		if viaMCP {
+			outputEncoding = "auto"
+		}
+	}
+	if outputEncoding != "auto" && outputEncoding != "text" && outputEncoding != "base64" {
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "adb_encoding_invalid", "message": "encoding 必须是 auto、text 或 base64"})
 		return
 	}
 	if len(payload.Args) == 0 || len(payload.Args) > 64 {
@@ -402,7 +424,7 @@ func (s *Server) agentADBExec(writer http.ResponseWriter, request *http.Request)
 	})
 	stdout, stderr := result.Stdout, result.Stderr
 	stdoutTruncated, stderrTruncated := false, false
-	if operation, _ := request.Context().Value(agentOperationContextKey{}).(string); operation == "hardware_adb_exec" {
+	if viaMCP {
 		// The command has already run. Preserve exit/status and an explicit
 		// bounded result instead of turning a successful side effect into a
 		// response-size failure that could provoke an unsafe command retry.
@@ -423,14 +445,15 @@ func (s *Server) agentADBExec(writer http.ResponseWriter, request *http.Request)
 			stderrTruncated = true
 		}
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"ok": true, "endpoint": result.Endpoint, "exit_code": result.ExitCode,
-		"stdout_base64":    base64.StdEncoding.EncodeToString(stdout),
-		"stderr_base64":    base64.StdEncoding.EncodeToString(stderr),
-		"stdout_truncated": stdoutTruncated, "stderr_truncated": stderrTruncated,
 		"stdout_bytes": len(result.Stdout), "stderr_bytes": len(result.Stderr),
 		"duration_ms": result.Duration.Milliseconds(),
-	})
+	}
+	stdoutTruncated = addADBOutput(response, "stdout", stdout, outputEncoding, stdoutTruncated, viaMCP)
+	stderrTruncated = addADBOutput(response, "stderr", stderr, outputEncoding, stderrTruncated, viaMCP)
+	response["stdout_truncated"], response["stderr_truncated"] = stdoutTruncated, stderrTruncated
+	writeJSON(writer, http.StatusOK, response)
 }
 
 func (s *Server) bindAgentTask(writer http.ResponseWriter, request *http.Request) bool {

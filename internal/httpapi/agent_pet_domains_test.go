@@ -143,7 +143,7 @@ func TestPetHardwareMCPExecUsesBoundResourceAndLivePermissions(t *testing.T) {
 	}
 	args := map[string]any{"hardware_id": "device", "args": []string{"shell", "id"}}
 	result := coreMCPCallTool(t, url, token, "hardware_adb_exec", args)
-	if result.Status != http.StatusOK || result.IsError || !strings.Contains(result.Text, "Zml4dHVyZS1yZXN1bHQ=") || strings.Contains(result.Text, "192.0.2.24") || executions.Load() != 1 {
+	if result.Status != http.StatusOK || result.IsError || !strings.Contains(result.Text, `"stdout":"fixture-result"`) || strings.Contains(result.Text, "192.0.2.24") || executions.Load() != 1 {
 		t.Fatalf("exec result=%#v count=%d", result, executions.Load())
 	}
 	for _, invalid := range []map[string]any{

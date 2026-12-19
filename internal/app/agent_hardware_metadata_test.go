@@ -17,7 +17,7 @@ func TestHardwarePolicyReadOnlyTaskMetadataKeepsReadsAndDeniesWrites(t *testing.
 		t.Fatal("read-only Task metadata did not preserve read/write separation")
 	}
 	_, allowed := service.mcpRuntimeForTurn(ctx, call.Task, " main ", "http://127.0.0.1:8766", "")
-	if len(mcpDomainTools(allowed, hardwareMCPName)) != 2 {
+	if len(mcpDomainTools(allowed, hardwareMCPName)) != 3 {
 		t.Fatal("read-only Task metadata received device I/O tools")
 	}
 }

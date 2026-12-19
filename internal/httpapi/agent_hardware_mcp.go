@@ -259,16 +259,10 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 		respondJSON(result)
 
 	case "hardware_terminal_read":
-		var args struct {
-			HardwareID string `json:"hardware_id"`
-			Transport  string `json:"transport"`
-			Encoding   string `json:"encoding"`
-			After      int64  `json:"after"`
-			Limit      int    `json:"limit"`
-		}
+		var args hardwareTerminalReadArguments
 		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil {
 			auditResult = "invalid"
-			invalidToolError("hardware_terminal_read accepts hardware_id, transport, after, limit and encoding")
+			invalidToolError("hardware_terminal_read accepts hardware_id, transport, after, limit, encoding, direction, coalesce, strip_ansi, grep, grep_regex and tail_lines")
 			return
 		}
 		hardwareID := strings.TrimSpace(args.HardwareID)
@@ -306,13 +300,44 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 			invalidToolError("limit must be between 1 and 1000")
 			return
 		}
-		result, canonicalID, err := s.agentHardwareMCPTerminalRead(request.Context(), call, payload.ID, hardwareID, transport, encoding, args.After, limit)
+		options, problem := args.terminalReadOptions(encoding)
+		if problem != "" {
+			auditResult = "invalid"
+			invalidToolError(problem)
+			return
+		}
+		result, canonicalID, err := s.agentHardwareMCPTerminalRead(request.Context(), call, payload.ID, hardwareID, transport, encoding, args.After, limit, options)
 		if err != nil {
 			auditResult = "error"
 			fail(err)
 			return
 		}
 		auditIDs["hardware_id"] = canonicalID
+		respondJSON(result)
+
+	case "hardware_file_materialize":
+		var args hardwareMaterializeInput
+		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil {
+			auditResult = "invalid"
+			invalidToolError("hardware_file_materialize accepts hardware_id, transport, source, remote_path, args, filename and timeout_seconds")
+			return
+		}
+		hardwareID := strings.TrimSpace(args.HardwareID)
+		if !agentHardwareMCPIDPattern.MatchString(hardwareID) {
+			auditResult = "invalid"
+			invalidToolError("hardware_id must be a bound hardware ID")
+			return
+		}
+		auditIDs["hardware_id"] = hardwareID
+		auditIDs["source"] = args.Source
+		result, err := s.agentHardwareMaterialize(request.Context(), call, func() bool {
+			return s.app.AgentHardwareMCPWriteAllowed(request.Context(), call)
+		}, hardwareID, args)
+		if err != nil {
+			auditResult = "error"
+			fail(err)
+			return
+		}
 		respondJSON(result)
 
 	default:
@@ -324,17 +349,33 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 	}
 }
 
-// agentHardwareMCPTransport is the per-transport health view. It never carries
-// an endpoint, login status or host diagnostic.
+// agentHardwareMCPTransport is the per-transport health view. It names the
+// protocol and the login state so the caller can pick the right tool, but it
+// never carries an endpoint, host, port, device path, ADB serial, username,
+// credential reference or host diagnostic.
 type agentHardwareMCPTransport struct {
 	Transport string `json:"transport"`
-	Status    string `json:"status"`
-	Connected bool   `json:"connected"`
+	// Protocol is serial, ssh, telnet, adb or raw.
+	Protocol string `json:"protocol"`
+	// ADBConnection is usb, tcp or wireless for ADB only.
+	ADBConnection string `json:"adb_connection,omitempty"`
+	Status        string `json:"status"`
+	Connected     bool   `json:"connected"`
+	// LoginConfigured reports whether stored credentials can log in (or, for
+	// SSH, authenticate). ADB has no login and reports false.
+	LoginConfigured bool `json:"login_configured"`
+	// LoginState is the live login status while connected (authenticated,
+	// waiting, username_sent, credentials_sent, login_required, failed,
+	// timeout, cancelled, not_configured, read_only) or "disconnected".
+	LoginState    string `json:"login_state"`
+	Authenticated bool   `json:"authenticated"`
+	// ExecTool is the tool that runs one command on this transport.
+	ExecTool string `json:"exec_tool"`
 }
 
 // agentHardwareMCPItem is the non-sensitive resource shape. Serial device,
-// network host/port/protocol/ssh auth, username, credential ref and password
-// state are deliberately absent.
+// network host/port, ssh auth, username, credential ref and password state
+// are deliberately absent.
 type agentHardwareMCPItem struct {
 	HardwareID  string                      `json:"hardware_id"`
 	ResourceID  string                      `json:"resource_id,omitempty"`
@@ -366,9 +407,7 @@ func (s *Server) agentHardwareMCPList(ctx context.Context, call app.AgentCallCon
 			if s.hardware != nil {
 				status = s.hardware.Status(call.Task.ID, group.ID, transport, readOnly)
 			}
-			transports = append(transports, agentHardwareMCPTransport{
-				Transport: transport, Status: status.Status, Connected: status.Connected,
-			})
+			transports = append(transports, hardwareMCPTransportView(group, transport, status))
 		}
 		items = append(items, agentHardwareMCPItem{
 			HardwareID: group.ID, ResourceID: group.ResourceID, Description: group.Description, Notes: group.Notes,
@@ -378,23 +417,71 @@ func (s *Server) agentHardwareMCPList(ctx context.Context, call app.AgentCallCon
 	return map[string]any{"hardware": items, "total": len(items)}, nil
 }
 
+// hardwareMCPTransportView derives the public transport fields. Only
+// booleans and fixed vocabulary leave this function.
+func hardwareMCPTransportView(group domain.HardwareGroup, transport string, status domain.HardwareTerminalStatus) agentHardwareMCPTransport {
+	protocol := hardwareProtocol(group, transport)
+	view := agentHardwareMCPTransport{
+		Transport: transport, Protocol: protocol, Status: status.Status, Connected: status.Connected,
+		ExecTool: "hardware_exec",
+	}
+	switch protocol {
+	case domain.HardwareProtocolADB:
+		view.ADBConnection = group.Network.NormalizedADB().ADBConnection
+		view.ExecTool = "hardware_adb_exec"
+	case domain.HardwareProtocolSSH:
+		view.LoginConfigured = group.Username != "" &&
+			(group.PasswordConfigured || normalizeHardwareSSHAuth(group.Network.SSHAuth) != domain.HardwareSSHAuthPassword)
+	default:
+		view.LoginConfigured = group.Username != "" || group.PasswordConfigured
+	}
+	view.LoginState = "disconnected"
+	if status.Connected {
+		view.LoginState = status.LoginStatus
+		if view.LoginState == "" {
+			view.LoginState = "not_configured"
+		}
+		view.Authenticated = view.LoginState == "authenticated"
+	}
+	return view
+}
+
+func normalizeHardwareSSHAuth(value string) string {
+	switch strings.TrimSpace(value) {
+	case domain.HardwareSSHAuthPassword, domain.HardwareSSHAuthKey:
+		return strings.TrimSpace(value)
+	default:
+		return domain.HardwareSSHAuthAuto
+	}
+}
+
 // agentHardwareMCPEvent is the terminal row shape. TaskID and HardwareID are
 // already known from the enclosing result, so they are not repeated per row.
 type agentHardwareMCPEvent struct {
-	Sequence  int64     `json:"sequence"`
-	Direction string    `json:"direction"`
-	Data      string    `json:"data"`
-	Encoding  string    `json:"encoding"`
-	Source    string    `json:"source,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	Sequence int64 `json:"sequence"`
+	// FirstSequence is set on a coalesced row: it covers first_sequence
+	// through sequence. The cursor always uses sequence.
+	FirstSequence int64     `json:"first_sequence,omitempty"`
+	Direction     string    `json:"direction"`
+	Data          string    `json:"data"`
+	Encoding      string    `json:"encoding"`
+	Source        string    `json:"source,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 type agentHardwareMCPTerminal struct {
 	HardwareID string                  `json:"hardware_id"`
 	Transport  string                  `json:"transport"`
 	Items      []agentHardwareMCPEvent `json:"items"`
-	Truncated  bool                    `json:"truncated"`
-	NextAfter  int64                   `json:"next_after"`
+	// Lines replaces items when grep or tail_lines is used.
+	Lines          []string `json:"lines,omitempty"`
+	TotalItems     *int     `json:"total_items,omitempty"`
+	MatchedLines   *int     `json:"matched_lines,omitempty"`
+	LinesTruncated bool     `json:"lines_truncated,omitempty"`
+	Truncated      bool     `json:"truncated"`
+	NextAfter      int64    `json:"next_after"`
+	// lineStarts holds the starting row sequence of each line for the fit.
+	lineStarts []int64
 }
 
 // agentHardwareMCPTerminalRead mirrors the HTTP terminal handler: the same
@@ -402,7 +489,7 @@ type agentHardwareMCPTerminal struct {
 // another Task's hardware and a cross-Project hardware ID all return the same
 // hardware_group_not_found, so the tool cannot probe existence. The second
 // return value is the canonical bound group ID for the audit row.
-func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.AgentCallContext, requestID json.RawMessage, hardwareID, transport, encoding string, after int64, limit int) (agentHardwareMCPTerminal, string, error) {
+func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.AgentCallContext, requestID json.RawMessage, hardwareID, transport, encoding string, after int64, limit int, options hardwareTerminalReadOptions) (agentHardwareMCPTerminal, string, error) {
 	group, err := s.store.HardwareGroup(ctx, call.Task.ID, hardwareID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return agentHardwareMCPTerminal{}, "", &hardwareMCPError{
@@ -430,8 +517,27 @@ func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.Agen
 			code: "hardware_io_failed", message: "terminal output could not be read",
 		}
 	}
-	view := agentHardwareMCPTerminalView(group.ID, transport, encoding, after, page)
-	view, err = fitHardwareMCPTerminalResponse(requestID, view, after)
+	var view agentHardwareMCPTerminal
+	switch {
+	case encoding != "text":
+		scanned := after
+		for _, item := range page.Items {
+			scanned = max(scanned, item.Sequence)
+		}
+		if options.Direction != "" && options.Direction != "all" {
+			page = filterHardwareIODirection(page, options.Direction)
+		}
+		view = agentHardwareMCPTerminalView(group.ID, transport, encoding, after, page)
+		// Rows of the other direction were scanned too; never rescan them.
+		view.NextAfter = max(view.NextAfter, scanned)
+		view, err = fitHardwareMCPTerminalResponse(requestID, view, after)
+	case options.lineMode():
+		view = agentHardwareMCPTerminalTextView(group.ID, transport, after, page, options)
+		view, err = fitHardwareMCPTerminalLines(requestID, view, after, options.TailLines > 0)
+	default:
+		view = agentHardwareMCPTerminalTextView(group.ID, transport, after, page, options)
+		view, err = fitHardwareMCPTerminalResponse(requestID, view, after)
+	}
 	if err != nil {
 		return agentHardwareMCPTerminal{}, "", err
 	}
@@ -465,7 +571,7 @@ func agentHardwareMCPTerminalView(hardwareID, transport, encoding string, after 
 		}
 		result.Items = append(result.Items, agentHardwareMCPEvent{
 			Sequence: item.Sequence, Direction: item.Direction, Data: item.Data,
-			Encoding: item.Encoding, Source: item.Source, CreatedAt: item.CreatedAt,
+			Encoding: item.Encoding, Source: hardware.PublicIOSource(item.Source), CreatedAt: item.CreatedAt,
 		})
 		if item.Sequence > result.NextAfter {
 			result.NextAfter = item.Sequence
@@ -473,6 +579,18 @@ func agentHardwareMCPTerminalView(hardwareID, transport, encoding string, after 
 	}
 	result.Truncated = page.HasMore
 	return result
+}
+
+// filterHardwareIODirection keeps exact rows of one direction unchanged.
+func filterHardwareIODirection(page domain.HardwareIOPage, direction string) domain.HardwareIOPage {
+	items := make([]domain.HardwareIOEvent, 0, len(page.Items))
+	for _, item := range page.Items {
+		if item.Direction == direction {
+			items = append(items, item)
+		}
+	}
+	page.Items = items
+	return page
 }
 
 // fitHardwareMCPTerminalResponse enforces the 64 KiB cap on the complete
@@ -629,12 +747,12 @@ func agentHardwareMCPTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "hardware_list",
-			Description: "List bound hardware, access and transport health. No credentials, device paths or network settings.",
+			Description: "List bound hardware, access, transport protocol, login state, exec_tool and health. No credentials, device paths or network settings.",
 			InputSchema: object(map[string]any{}),
 		},
 		{
 			Name:        "hardware_terminal_read",
-			Description: "Read-only bound terminal history (64 KiB cap). Use base64 or hex for exact received bytes. Continue with next_after.",
+			Description: "Read terminal history (64 KiB cap); continue with next_after. text merges rows, strips ANSI; grep/tail_lines return lines. base64/hex: exact rows.",
 			InputSchema: object(map[string]any{
 				"hardware_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 64,
@@ -650,7 +768,27 @@ func agentHardwareMCPTools() []mcpTool {
 				"limit": map[string]any{
 					"type": "integer", "minimum": 1, "maximum": agentHardwareMCPMaxLimit, "default": agentHardwareMCPDefaultLimit,
 				},
+				"direction":  map[string]any{"type": "string", "enum": []string{"all", "rx", "tx"}},
+				"coalesce":   map[string]any{"type": "boolean"},
+				"strip_ansi": map[string]any{"type": "boolean"},
+				"grep":       map[string]any{"type": "string", "maxLength": hardwareMCPMaxGrepBytes},
+				"grep_regex": map[string]any{"type": "boolean"},
+				"tail_lines": map[string]any{"type": "integer", "minimum": 1, "maximum": hardwareMCPMaxTailLines},
 			}, "hardware_id"),
+		},
+		{
+			Name:        "hardware_file_materialize",
+			Description: "Save a device file (adb_pull, ssh_pull) or ADB stdout (adb_exec, writable only) to your scratch. Returns path, size, sha256, media_type.",
+			InputSchema: object(map[string]any{
+				"hardware_id": map[string]any{
+					"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+				},
+				"source":          map[string]any{"type": "string", "enum": []string{"adb_pull", "adb_exec", "ssh_pull"}},
+				"remote_path":     map[string]any{"type": "string", "maxLength": hardwareMaterializeMaxPathBytes},
+				"args":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 64},
+				"filename":        map[string]any{"type": "string", "maxLength": 128},
+				"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": hardwareMaterializeMaxTimeout},
+			}, "hardware_id", "source"),
 		},
 	}
 }

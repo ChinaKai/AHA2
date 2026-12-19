@@ -299,13 +299,15 @@ func (s *Service) browserMCPDetail() domain.MCPServer {
 func (s *Service) hardwareMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	descriptions := map[string]string{
-		"hardware_connect":       "连接当前 Task 已绑定的设备；保留资源权限与 host key 检查，不接收或返回凭据。",
-		"hardware_disconnect":    "断开已绑定设备连接。",
-		"hardware_send":          "向已绑定、可读写的连接发送数据。",
-		"hardware_login":         "用服务端已保存的凭据登录设备。不接收密码。可用 force 重登。",
-		"hardware_adb_exec":      "执行设备范围的 ADB 命令；不允许 host 管理或配对。",
-		"hardware_list":          "列出当前 Task 绑定的硬件资源 ID、名称、说明（如有）、模式、权限、连接方式与健康状态；不含密码、凭据引用、串口设备或网络配置。",
-		"hardware_terminal_read": "只读已绑定设备的终端记录，单次响应上限 64 KiB。用 base64 或 hex 读取原始接收字节。",
+		"hardware_connect":          "连接当前 Task 已绑定的设备；保留资源权限与 host key 检查，不接收或返回凭据。",
+		"hardware_disconnect":       "断开已绑定设备连接。",
+		"hardware_send":             "向已绑定、可读写的连接发送数据；返回 before_after/next_after，带 wait_ms 或 expect 时直接返回窗口内新输出。",
+		"hardware_login":            "用服务端已保存的凭据登录设备。不接收密码。可用 force 重登。",
+		"hardware_adb_exec":         "执行设备范围的 ADB 命令；不允许 host 管理或配对。encoding 默认 auto，文本输出直接返回 stdout。",
+		"hardware_exec":             "在已连接的串口/Telnet/SSH 设备上执行一条 shell 命令并直接返回输出和退出码；超时明确返回 timed_out。",
+		"hardware_file_materialize": "把 ADB 拉取/ADB 命令输出/SSH 拉取的设备文件流式落到自己的 scratch，只返回路径、字节数、SHA-256 和媒体类型。",
+		"hardware_list":             "列出当前 Task 绑定的硬件资源 ID、名称、说明（如有）、模式、权限、连接方式、协议、登录状态与健康状态；不含密码、凭据引用、串口设备或网络配置。",
+		"hardware_terminal_read":    "只读已绑定设备的终端记录，单次响应上限 64 KiB。text 默认合并分片并去 ANSI，可按方向/grep/tail_lines 过滤；用 base64 或 hex 读取原始接收字节。",
 	}
 	tools := make([]domain.MCPTool, 0, len(HardwareMCPToolNames()))
 	for _, name := range HardwareMCPToolNames() {
@@ -313,7 +315,7 @@ func (s *Service) hardwareMCPDetail() domain.MCPServer {
 	}
 	return domain.MCPServer{
 		ID: hardwareMCPName, Name: "Task 硬件（内置）",
-		Description: "Task 绑定硬件资源后自动注入；提供元数据与有界终端读取，Main 在当前权限允许时可连接、断开、发送、登录和执行 ADB；凭据与信任仍由 owner 管理。",
+		Description: "Task 绑定硬件资源后自动注入；提供元数据、有界终端读取和设备文件落盘 scratch，Main 在当前权限允许时可连接、断开、发送、登录、执行命令和执行 ADB；凭据与信任仍由 owner 管理。",
 		Transport:   "builtin", Enabled: true, Builtin: true, AutoInject: true, Health: "ok",
 		Tools: tools, CreatedAt: now, UpdatedAt: now,
 	}

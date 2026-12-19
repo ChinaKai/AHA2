@@ -36,7 +36,7 @@ func TestPetDomainRuntimeUsesCurrentBindingsPermissionsAndMode(t *testing.T) {
 		t.Fatal("single pet received collaboration tools")
 	}
 	coreTools := mcpDomainTools(allowed, coreMCPName)
-	if len(mcpDomainTools(allowed, hardwareMCPName)) != 7 || len(coreTools) != 9 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
+	if len(mcpDomainTools(allowed, hardwareMCPName)) != 9 || len(coreTools) != 9 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
 		t.Fatalf("unexpected tools: %v", allowed)
 	}
 	if !slices.Contains(coreTools, "mcp__aha2_core__attachment_upload") || slices.Contains(coreTools, "mcp__aha2_core__task_message") {
@@ -44,7 +44,7 @@ func TestPetDomainRuntimeUsesCurrentBindingsPermissionsAndMode(t *testing.T) {
 	}
 	set(true, false)
 	_, allowed = f.service.mcpRuntimeForTurn(f.ctx, task, "main", "http://127.0.0.1:8766", "")
-	if len(mcpDomainTools(allowed, hardwareMCPName)) != 2 {
+	if len(mcpDomainTools(allowed, hardwareMCPName)) != 3 {
 		t.Fatalf("revoked hardware write still injected: %v", allowed)
 	}
 	set(false, false)

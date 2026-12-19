@@ -350,10 +350,48 @@ POST /api/v1/agent/hardware/{hardware}/connect?transport=serial|network
 POST /api/v1/agent/hardware/{hardware}/disconnect?transport=serial|network
 POST /api/v1/agent/hardware/{hardware}/send?transport=serial|network
 POST /api/v1/agent/hardware/{hardware}/login?transport=serial|network
+POST /api/v1/agent/hardware/{hardware}/adb/exec
+POST /api/v1/agent/hardware/{hardware}/exec?transport=serial|network
+POST /api/v1/agent/hardware/{hardware}/materialize?transport=network
 ```
 
 发送体与 Web API 相同：`{"data":"...","encoding":"text|hex"}`。Agent API 复用
 Hardware Manager 的只读、Task 终态、传输类型和 64 KiB 限制，且不提供配置写接口。
+
+硬件列表按传输返回 `protocol`、`adb_connection`（仅 ADB）、`connected`、
+`login_configured`、`login_state`、`authenticated` 和 `exec_tool`，不返回主机、
+端口、串口设备路径、ADB 序列号、用户名或任何凭据。
+
+connect 与 login 返回 `next_after`（当前最新一行的游标）；send 返回 `before_after`
+与 `next_after`。send 可带 `wait_ms`（0–15000）与 `expect`（子串，`expect_regex:true`
+时为 RE2），等待后返回新输出 `output`、`matched`、`timed_out`。
+
+exec 接受 `{"command":"...","timeout_seconds":30}`（1–120 秒，只限读写硬件）。SSH 走
+独立 exec 通道返回 `exit_code`、`stdout`、`stderr`；Telnet、串口和 raw 终端在已登录
+shell 上用回显标记包住命令，收到结束标记才返回 `exit_code`。超时返回
+`timed_out:true` 与已收到的部分输出，不会伪报成功。ADB 设备改用 adb/exec。
+
+adb/exec 新增 `encoding`：`base64`（HTTP 默认，兼容旧脚本）、`auto`（UTF-8 文本
+放 `stdout`/`stderr`，二进制仍为 base64）、`text`（强制 UTF-8，非法字节替换并标记
+`stdout_invalid_utf8`）；`stdout_encoding`/`stderr_encoding` 说明实际形式。MCP 工具
+默认 `auto`。
+
+materialize 把设备文件或 ADB 输出流式写入调用方 Agent 在 Task Workspace 的
+`scratch/<agent>/hardware-files/<hardware>_<随机>/`（native、WSL、SSH 均支持，与浏览器
+下载共用同一套 scratch 流式落盘），只返回 `path`、`filename`、`size`、`sha256`、
+`media_type`，不内联内容。`source` 为 `adb_pull`（`remote_path`）、`ssh_pull`
+（`remote_path`，用已保存的 SSH 凭据走独立 exec 通道，路径单引号转义）或 `adb_exec`
+（`args`，权限与 adb/exec 相同）；可选 `filename`（纯文件名）和 `timeout_seconds`
+（1–600，默认 120）。两种 pull 先确认是可读普通文件并检查大小，只读硬件也可用。默认
+上限 64 MiB；每次调用用新目录，不会覆盖已有文件，超限或失败不留文件。
+
+MCP `hardware_terminal_read` 的 text 模式默认合并相邻同方向同来源的行（`coalesce`）
+并去掉 ANSI 控制序列（`strip_ansi`），合并行带 `first_sequence`；还可用 `direction`
+（all/rx/tx）、`grep`（子串或 `grep_regex:true` 的 RE2，≤256 字节）和 `tail_lines`
+（≤2000）按行查看，返回 `total_items`、`matched_lines`。即使过滤后为空，`next_after`
+也会推进到本次扫描过的最新一行。base64/hex 保持逐行原始字节。会话密码与用户名相同时，
+只有已认证、非登录窗口内设备回显的 `user@host` 提示符放行用户名，登录窗口、发送方向、
+错误信息和单独出现的密码仍然打码。
 
 显式 login API 使用服务端保存的凭据，支持用户名/密码/成功/失败提示集合、
 `cr|lf|crlf`、连接后唤醒、3–300 秒超时和最多 3 次密码重试。Terminal status 返回

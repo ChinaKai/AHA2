@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -191,4 +192,62 @@ func (s *Service) agentAttachmentWorkspace(ctx context.Context, task domain.Task
 		workDir = boundWorkspace.RootPath
 	}
 	return boundWorkspace, workDir, nil
+}
+
+// AgentHardwareFileMaterialization is a hardware_file_materialize result.
+type AgentHardwareFileMaterialization struct {
+	workspace.ScratchAttachment
+	Filename  string `json:"filename"`
+	MediaType string `json:"media_type"`
+}
+
+// errHardwareStreamAbandoned stops a producer whose destination gave up.
+var errHardwareStreamAbandoned = errors.New("scratch destination stopped reading")
+
+// MaterializeAgentHardwareFile streams produced device content of unknown size
+// into scratch/<agent-id>/hardware-files/<hardware-id>_<random>/<filename> of
+// the Task Workspace (native, WSL or SSH) through the shared scratch stream
+// used by browser downloads. A fresh directory per call means an earlier file
+// is never replaced. A producer failure is reported when it is what ended the
+// stream, and the producer has always finished before this returns. The
+// content is never returned.
+func (s *Service) MaterializeAgentHardwareFile(ctx context.Context, call AgentCallContext, hardwareID, filename string, limit int64, timeout time.Duration, produce func(context.Context, io.Writer) error) (AgentHardwareFileMaterialization, error) {
+	segment, ok := workspace.SanitizeScratchSegment(domain.NewID(hardwareID))
+	if !ok || workspace.SanitizeScratchFilename(filename, "") != filename {
+		return AgentHardwareFileMaterialization{}, workspace.ErrScratchAttachmentDestination
+	}
+	if limit <= 0 || limit > workspace.MaxScratchAttachmentBytes {
+		return AgentHardwareFileMaterialization{}, workspace.ErrScratchAttachmentTooLarge
+	}
+	boundWorkspace, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
+	if err != nil {
+		return AgentHardwareFileMaterialization{}, workspace.ErrScratchAttachmentDestination
+	}
+	produceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reader, writer := io.Pipe()
+	var produceErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		produceErr = produce(produceCtx, writer)
+		_ = writer.CloseWithError(produceErr)
+	}()
+	result, err := workspace.MaterializeScratchStream(ctx, boundWorkspace, workDir, call.Task.ID, call.Turn.AgentID, reader, workspace.ScratchStreamRequest{
+		Subdirs:      []string{"hardware-files", segment},
+		Filename:     filename,
+		ExpectedSize: -1,
+		Limit:        limit,
+		Timeout:      timeout,
+	})
+	_ = reader.CloseWithError(errHardwareStreamAbandoned)
+	cancel()
+	<-done
+	// The producer's error is the cause only when it is what the destination
+	// read; a producer stopped because the destination gave up (limit,
+	// timeout, unsafe path) keeps the destination's error.
+	if produceErr != nil && (err == nil || errors.Is(err, produceErr)) {
+		err = produceErr
+	}
+	return AgentHardwareFileMaterialization{ScratchAttachment: result.ScratchAttachment, Filename: filename, MediaType: result.MediaType}, err
 }

@@ -16,10 +16,13 @@ const slowRequestThreshold = time.Second
 // longer than slowRequestThreshold. Each value is the exact ServeMux pattern,
 // including the HTTP method.
 const (
-	waitAgentInboxRoute         = "POST /api/v1/agent/turn/inbox/wait"
-	waitAgentCollaborationRoute = "POST /api/v1/agent/collaboration/batches/{batch}/wait"
-	agentADBExecRoute           = "POST /api/v1/agent/hardware/{hardware}/adb/exec"
-	hardwareADBPairRoute        = "POST /api/v1/hardware-resources/{id}/adb/pair"
+	waitAgentInboxRoute           = "POST /api/v1/agent/turn/inbox/wait"
+	waitAgentCollaborationRoute   = "POST /api/v1/agent/collaboration/batches/{batch}/wait"
+	agentADBExecRoute             = "POST /api/v1/agent/hardware/{hardware}/adb/exec"
+	agentHardwareSendRoute        = "POST /api/v1/agent/hardware/{hardware}/send"
+	agentHardwareExecRoute        = "POST /api/v1/agent/hardware/{hardware}/exec"
+	agentHardwareMaterializeRoute = "POST /api/v1/agent/hardware/{hardware}/materialize"
+	hardwareADBPairRoute          = "POST /api/v1/hardware-resources/{id}/adb/pair"
 )
 
 // longPollingRoutes are excluded from slow-request warnings: their duration is
@@ -33,10 +36,13 @@ const (
 // check. When a new long-polling or device-waiting endpoint is added, add its
 // registered pattern here.
 var longPollingRoutes = map[string]struct{}{
-	waitAgentInboxRoute:         {},
-	waitAgentCollaborationRoute: {},
-	agentADBExecRoute:           {},
-	hardwareADBPairRoute:        {},
+	waitAgentInboxRoute:           {},
+	waitAgentCollaborationRoute:   {},
+	agentADBExecRoute:             {},
+	agentHardwareSendRoute:        {},
+	agentHardwareExecRoute:        {},
+	agentHardwareMaterializeRoute: {},
+	hardwareADBPairRoute:          {},
 }
 
 // slowRequestLog reports requests that take longer than slowRequestThreshold.
