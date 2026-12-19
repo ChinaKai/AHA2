@@ -316,6 +316,7 @@ export function renderHardwarePanel(detail: TaskDetail): string {
     </details>
     <section class="hardware-console">
       <header class="hardware-console-toolbar">
+        ${renderHardwareGroupSwitcher(detail)}
         <span class="hardware-transport-label">${serialSelected ? "串口" : "网络"}</span>
         <span id="hardware-status" class="hardware-status ${statusClass(stream.status)}">${statusText(stream.status)}</span>
         <span id="hardware-endpoint">${escapeHTML(stream.status?.endpoint || (serialSelected ? group?.serial.device : group ? networkEndpointText(group.network) : "") || "-")}</span>

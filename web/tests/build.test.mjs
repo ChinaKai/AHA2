@@ -1383,17 +1383,19 @@ test("built web contains responsive application", async () => {
   assert.match(taskComposer, /id="composer-agent"/);
   assert.match(taskComposer, /加载中/);
   assert.match(taskTools, /data-task-tool/);
-  assert.match(taskTools, /id="close-task-tool"/);
+  assert.doesNotMatch(taskTools, /id="close-task-tool"/);
+  assert.doesNotMatch(taskTools, /id="toggle-task-tool-mode"/);
+  assert.doesNotMatch(taskTools, /task-tool-panel-head/);
   assert.match(taskTools, /task-tool-panel/);
-  assert.match(taskTools, /id="toggle-task-tool-mode"/);
   assert.match(taskTools, /id="pin-task-tool"/);
+  assert.match(taskTools, /task-tool-inline-pin/);
   assert.match(taskTools, /aria-pressed="\$\{pinned\}"/);
   assert.match(taskTools, /id="task-tool-resizer"/);
   assert.match(script, /localStorage\.setItem\(taskToolLayoutKey/);
   assert.match(script, /pinnedTool:\s*state\.taskToolPinned/);
   assert.match(script, /state\.taskTool = state\.taskToolPinned/);
   assert.match(script, /state\.taskToolPinned === state\.taskTool/);
-  assert.match(script, /state\.taskToolMode === "split" \? "fullscreen" : "split"/);
+  assert.doesNotMatch(script, /toggle-task-tool-mode|task-tool-fullscreen/);
   assert.match(script, /resizer\.addEventListener\("dblclick"/);
   assert.match(css, /\.task-grid\.task-tool-open\.task-tool-split \{[^}]*grid-template-columns:/);
   assert.match(css, /\.task-grid \{[^}]*grid-template-rows:\s*minmax\(0,1fr\)/);
@@ -1412,7 +1414,7 @@ test("built web contains responsive application", async () => {
   assert.doesNotMatch(hardwarePanel, /hardware-save-top/);
   assert.match(hardwarePanel, /hardware-config-collapse/);
   assert.match(hardwarePanel, /configCollapsed/);
-  assert.match(taskTools, /renderHardwareGroupSwitcher/);
+  assert.match(hardwarePanel, /renderHardwareGroupSwitcher/);
   assert.match(hardwarePanel, /hardware-title-group-trigger/);
   assert.match(hardwarePanel, /hardware-title-group-menu/);
   assert.match(hardwarePanel, /syncTitleGroupSwitcher/);
@@ -1884,9 +1886,9 @@ test("composer agent selector stays populated while task detail loads", async ()
   assert.match(loaded, /main · 空闲/);
 });
 
-test("hardware tool title renders the active hardware group switcher", async () => {
+test("hardware tool renders the active hardware group switcher in its console toolbar and inline pin in active tab", async () => {
   const root = resolve(import.meta.dirname, "..");
-  const {normalizePinnedTaskTool, renderTaskToolPanel} = await import(pathToFileURL(resolve(root, "build", "task_tools.js")));
+  const {normalizePinnedTaskTool, renderTaskToolButtons, renderTaskToolPanel} = await import(pathToFileURL(resolve(root, "build", "task_tools.js")));
   const group = (id, description, position) => ({
     task_id: "task-hardware-title",
     id,
@@ -1907,11 +1909,13 @@ test("hardware tool title renders the active hardware group switcher", async () 
     memory: {},
   };
   const html = renderTaskToolPanel("hardware", detail, "main", "", "split", "", true);
-  assert.match(html, /<h3>硬件调试<\/h3><div class="hardware-title-group-switcher">/);
+  assert.doesNotMatch(html, /task-tool-panel-head|id="close-task-tool"|id="toggle-task-tool-mode"/);
+  assert.match(html, /class="hardware-console-toolbar">\s*<div class="hardware-title-group-switcher">/);
   assert.match(html, /id="hardware-title-group-trigger"[^>]*><span>主控板<\/span>/);
   assert.match(html, /data-hardware-title-group="board-a" class="active">主控板<\/button>/);
   assert.match(html, /data-hardware-title-group="board-b" class="">继电器板<\/button>/);
-  assert.match(html, /id="pin-task-tool"[^>]*class="icon-button task-tool-pin active"[^>]*aria-pressed="true"/);
+  const buttons = renderTaskToolButtons("hardware", {pinned: true});
+  assert.match(buttons, /id="pin-task-tool"[^>]*data-task-tool-pin="hardware"[^>]*class="icon-button task-tool-pin task-tool-inline-pin active"[^>]*aria-pressed="true"/);
   assert.match(html, /class="hardware-tool config-collapsed"/);
   assert.doesNotMatch(html, /<details class="hardware-config" open>/);
   assert.equal(normalizePinnedTaskTool("hardware"), "hardware");

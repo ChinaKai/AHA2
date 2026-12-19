@@ -25,7 +25,7 @@ import * as desktop from "${desktopImport}";
 import {renderTaskToolPanel, normalizeTaskToolWidth, TASK_TOOL_DEFAULT_WIDTH} from "/task_tools.js";
 import {t} from "/i18n.js";
 window.desktop = desktop;
-const state = {taskTool: "browser", taskToolMode: "fullscreen", taskToolWidth: 42};
+const state = {taskTool: "browser", taskToolWidth: 42};
 function persistTaskToolLayout() {}
 ${layoutHooks}
 function render() {
@@ -36,18 +36,18 @@ function render() {
   }
   if (desktop.desktopPanelInteracting()) { desktop.refreshDesktopPanel(window.detail, () => {}); return; }
   const old = document.querySelector("#desktop-tool");
-  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;display:block;height:100vh">' + renderTaskToolPanel("browser", window.detail, "main", "", state.taskToolMode, "", false, "", desktop.renderDesktopPanel) + '</div>';
+  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-split" style="position:relative;display:block;height:100vh">' + renderTaskToolPanel("browser", window.detail, "main", "", "split", "", false, "", desktop.renderDesktopPanel) + '</div>';
   if (old && old.dataset.taskId === window.detail.task.id) document.querySelector("#desktop-tool").replaceWith(old);
   bindTaskToolLayout();
-  document.querySelector("#close-task-tool").onclick = () => { state.taskTool = ""; render(); };
   desktop.bindDesktopPanel(window.detail, () => {});
 }
 window.renderAgain = render;
+window.closePanel = () => { state.taskTool = ""; render(); };
 window.mount = (id = "targets-task") => {
   desktop.stopDesktopPanel();
   document.querySelector("#fixture").replaceChildren();
   window.detail = {task: {id}};
-  state.taskTool = "browser"; state.taskToolMode = "fullscreen";
+  state.taskTool = "browser";
   render();
 };
 window.mount();
@@ -171,17 +171,10 @@ try {
     });
     assert.deepEqual(geometry, {ordered: true, compact: true, qualityFits: true, inputFits: true, textUsable: true});
   };
-  // Keep the real outer main controls while desktop bindings cycle independently.
-  await page.evaluate(() => {
-    window.originalClose = document.querySelector("#close-task-tool");
-    window.originalLayout = document.querySelector("#toggle-task-tool-mode");
-  });
   for (const lifecycle of ["same-dom", "refresh", "read-only", "same-dom-read-only", "same-dom-again", "mount", "mount-again"]) {
     await page.evaluate(kind => {
       if (kind.startsWith("mount")) {
         mount();
-        window.originalClose = document.querySelector("#close-task-tool");
-        window.originalLayout = document.querySelector("#toggle-task-tool-mode");
       } else if (kind === "read-only") {
         detail.task.read_only = true;
         desktop.refreshDesktopPanel(detail, () => {});
@@ -217,8 +210,7 @@ try {
     assert.equal(requests.filter(item => item.path.endsWith("/actions") && item.payload.kind === "focus").length, beforeFocus + 1);
     assert.equal(await page.locator("[data-desktop-controller]").count(), 0);
     await page.keyboard.press("Escape");
-    assert.equal(await page.evaluate(() => document.querySelector("#close-task-tool") === originalClose), true);
-    assert.equal(await page.evaluate(() => document.querySelector("#toggle-task-tool-mode") === originalLayout), true);
+    assert.equal(await page.locator(".task-tool-panel-head").count(), 0);
   }
   await page.evaluate(() => desktop.stopDesktopPanel());
   const beforeStoppedConfirm = confirmations.length;
@@ -297,33 +289,21 @@ try {
     await page.setViewportSize(viewport);
     await page.waitForTimeout(100);
     assert.equal(await page.locator("h3").filter({hasText: "共享控制"}).count(), 1);
-    assert.equal(await page.locator(".desktop-task-header").count(), 1);
+    assert.equal(await page.locator(".desktop-task-header").count(), 0);
     const geometry = await page.evaluate(() => {
       const root = document.querySelector("#desktop-tool").getBoundingClientRect();
       const viewport = document.querySelector("#desktop-viewport").getBoundingClientRect();
-      const header = document.querySelector(".desktop-task-header").getBoundingClientRect();
       const img = document.querySelector("#desktop-image").getBoundingClientRect();
-      const title = document.querySelector(".desktop-task-header h3").getBoundingClientRect();
       const controls = document.querySelector(".desktop-header-controls").getBoundingClientRect();
-      const pages = document.querySelector(".desktop-task-header .task-tool-panel-actions").getBoundingClientRect();
-      const buttons = [...document.querySelectorAll(".desktop-task-header button")].map(button => button.getBoundingClientRect());
-      return {headerHeight: header.height, spareHeight: root.height - viewport.height,
+      return {spareHeight: root.height - viewport.height,
         fits: img.left >= viewport.left - 1 && img.right <= viewport.right + 1 && img.top >= viewport.top - 1 && img.bottom <= viewport.bottom + 1,
         overflow: document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight,
-        controlRowBelowHeader: controls.top >= header.bottom - 1 && controls.right <= header.right + 1,
-        pageGroupRight: pages.right <= header.right && header.right - pages.right <= 10,
-        titleAndLayoutSeparated: title.right <= pages.left,
-        noOverlap: buttons.every((box, i) => box.left >= header.left && box.right <= header.right && box.top >= header.top && box.bottom <= header.bottom
-          && (i === 0 || box.left >= buttons[i - 1].right))};
+        controlRowAtTop: Math.abs(controls.top - root.top) <= 1 && controls.right <= root.right + 1};
     });
-    assert.ok(geometry.headerHeight <= 54);
-    assert.ok(geometry.spareHeight <= 200, JSON.stringify({viewport, geometry}));
+    assert.ok(geometry.spareHeight <= 150, JSON.stringify({viewport, geometry}));
     assert.equal(geometry.fits, true);
     assert.equal(geometry.overflow, false, JSON.stringify({viewport, geometry, sizes: await page.evaluate(() => [innerWidth, innerHeight, document.documentElement.scrollWidth, document.documentElement.scrollHeight])}));
-    assert.equal(geometry.controlRowBelowHeader, true);
-    assert.equal(geometry.pageGroupRight, true);
-    assert.equal(geometry.titleAndLayoutSeparated, true);
-    assert.equal(geometry.noOverlap, true);
+    assert.equal(geometry.controlRowAtTop, true);
     await assertControlRows();
     for (const selector of ["#desktop-stop", "#desktop-focus"]) {
       assert.equal(await page.locator(`.desktop-header-controls ${selector}`).isVisible(), true);
@@ -349,7 +329,6 @@ try {
     await page.click('[data-desktop-video="quality"]');
     assert.match(await page.locator("#desktop-picture-controls").getAttribute("title"), /清晰/);
     assert.equal(await page.locator('[data-desktop-video="quality"]').getAttribute("aria-pressed"), "true");
-    await page.click(".desktop-task-header h3");
     assert.equal(await page.locator("#desktop-picture-popover").count(), 0);
     await page.waitForTimeout(350);
     await page.locator("#desktop-text-input").fill("preserved draft");
@@ -364,18 +343,6 @@ try {
   for (const width of [300, 320, 360, 420]) {
     await page.locator(".desktop-task-panel").evaluate((panel, width) => { panel.style.width = `${width}px`; }, width);
     await page.waitForTimeout(100);
-    const fits = await page.evaluate(() => {
-      const header = document.querySelector(".desktop-task-header").getBoundingClientRect();
-      const title = document.querySelector(".desktop-task-header h3").getBoundingClientRect();
-      const controls = document.querySelector(".desktop-header-controls").getBoundingClientRect();
-      const pages = document.querySelector(".desktop-task-header .task-tool-panel-actions").getBoundingClientRect();
-      return controls.top >= header.bottom - 1 && title.right <= pages.left && pages.right <= header.right
-        && [...document.querySelectorAll(".desktop-task-header button")].every(button => {
-          const box = button.getBoundingClientRect();
-          return box.left >= header.left && box.right <= header.right;
-        });
-    });
-    assert.equal(fits, true, `controls fit a ${width}px desktop split panel`);
     await assertControlRows();
     await page.click("#desktop-more-keys");
     assert.equal(await page.locator('[data-desktop-key="run"]').isVisible(), true);
@@ -421,8 +388,9 @@ try {
   await page.waitForFunction(() => document.querySelector("#desktop-title").textContent === "New desktop");
   assert.equal(requests.filter(item => item.path.endsWith("/switch")).at(-1).payload.target.kind, "new-desktop");
   await page.click("#desktop-fullscreen");
-  await page.waitForFunction(() => document.fullscreenElement?.id === "desktop-tool");
-  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
+  await page.click("#desktop-fullscreen");
+  await page.waitForFunction(() => !document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
   await open("targets");
   switchDelay = true;
   await page.selectOption("#desktop-window", choice("window", "opaque-window-one"));
@@ -436,26 +404,22 @@ try {
   await page.waitForTimeout(150);
   assert.equal(session, null);
   assert.equal(requests.filter(item => item.path.endsWith("/actions")).length, actionsBeforeSwitch);
-  await page.waitForFunction(() => !document.fullscreenElement);
+  await page.waitForFunction(() => !document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
   assert.equal(await page.locator("#desktop-fullscreen").isVisible(), false);
   await page.keyboard.press("Escape");
   await page.locator("#desktop-viewport").click({position: {x: 8, y: 8}});
   await page.evaluate(() => { renderAgain(); renderAgain(); renderAgain(); });
-  await page.click("#toggle-task-tool-mode");
-  assert.equal(await page.locator(".task-tool-panel").evaluate(node => node.classList.contains("split")), true);
-  await page.click("#toggle-task-tool-mode");
-  assert.equal(await page.locator(".task-tool-panel").evaluate(node => node.classList.contains("fullscreen")), true);
   switchDelay = false;
   await open("targets");
   await page.selectOption("#desktop-window", choice("window", "opaque-window-one"));
   await page.click("#desktop-share");
   await page.click("#desktop-fullscreen");
-  await page.waitForFunction(() => Boolean(document.fullscreenElement));
-  await page.click("#close-task-tool");
-  await page.waitForFunction(() => !document.querySelector("#desktop-tool") && !document.fullscreenElement);
+  await page.waitForFunction(() => document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
+  await page.evaluate(() => closePanel());
+  await page.waitForFunction(() => !document.querySelector("#desktop-tool") && !document.body.classList.contains("shared-stage-fullscreen"));
   await page.evaluate(() => mount("next-task"));
-  assert.equal(await page.locator("#close-task-tool").count(), 1);
-  await page.click("#close-task-tool");
+  assert.equal(await page.locator(".task-tool-panel-head").count(), 0);
+  await page.evaluate(() => closePanel());
   assert.equal(await page.locator("#desktop-tool").count(), 0);
   assert.deepEqual(errors, []);
   await page.unrouteAll({behavior: "wait"});

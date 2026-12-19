@@ -1,16 +1,16 @@
 import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
-import {renderHardwareGroupSwitcher, renderHardwarePanel} from "./hardware_panel.js";
+import {renderHardwarePanel} from "./hardware_panel.js";
 import {renderTaskMemory} from "./task_agents.js";
 import type {HardwareGroup, TaskDetail, TaskMailOptions} from "./types.js";
 
 export type TaskTool = "channel" | "context" | "hardware" | "mail" | "browser" | "memory";
-export type TaskToolMode = "split" | "fullscreen";
+export type TaskToolMode = "split";
 
 export const TASK_TOOL_DEFAULT_WIDTH = 42;
 
-export function normalizeTaskToolMode(value: unknown): TaskToolMode {
-  return value === "fullscreen" ? "fullscreen" : "split";
+export function normalizeTaskToolMode(_value: unknown): TaskToolMode {
+  return "split";
 }
 
 export function normalizeTaskToolWidth(value: unknown): number {
@@ -68,6 +68,7 @@ export function isTaskMailActive(options?: Pick<TaskMailOptions, "accounts"> | n
 
 export function syncTaskToolConnectedButton(button: Element, connected: boolean): void {
   button.classList.toggle("connected", connected);
+  button.closest?.(".task-tool-pill")?.classList.toggle("connected", connected);
   const dots = button.querySelectorAll(".task-tool-status-dot");
   if (connected) {
     if (!dots.length) {
@@ -112,6 +113,7 @@ export function renderTaskToolButtons(
     hardwareActive?: boolean;
     mailActive?: boolean;
     browserActive?: boolean;
+    pinned?: boolean;
   } = {},
 ): string {
   const visible = tools.filter(tool => tool.id !== "channel" || options.includeChannel !== false);
@@ -130,7 +132,14 @@ export function renderTaskToolButtons(
     const badge = pending > 0 ? `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>` : "";
     const shortLabel = taskToolShortLabel(tool.id);
     const dot = connected ? `<span class="task-tool-status-dot" aria-hidden="true"></span>` : "";
-    return `<button type="button" data-task-tool="${tool.id}" class="icon-button task-tool-button ${active === tool.id ? "active" : ""} ${connected ? "connected" : ""} ${pending > 0 ? "has-pending" : ""}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}"><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
+    const isActive = active === tool.id;
+    const classes = `icon-button task-tool-button${isActive ? " active" : ""}${connected ? " connected" : ""}${pending > 0 ? " has-pending" : ""}`;
+    const mainButton = `<button type="button" data-task-tool="${tool.id}" class="${classes}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}" aria-expanded="${isActive}" aria-pressed="${isActive}"><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
+    if (!isActive) return mainButton;
+    const pinned = Boolean(options.pinned);
+    const pinLabel = tr(pinned ? "取消固定" : "固定面板");
+    const pillClasses = `task-tool-pill active${connected ? " connected" : ""}${pending > 0 ? " has-pending" : ""}`;
+    return `<span class="${pillClasses}" data-task-tool-pill="${tool.id}">${mainButton}<button type="button" id="pin-task-tool" data-task-tool-pin="${tool.id}" class="icon-button task-tool-pin task-tool-inline-pin${pinned ? " active" : ""}" title="${escapeHTML(pinLabel)}" aria-label="${escapeHTML(pinLabel)}" aria-pressed="${pinned}">${icon("pin")}</button></span>`;
   };
 
   const parts: string[] = [];
@@ -156,12 +165,17 @@ export function renderTaskToolContent(
   contextHTML: string,
   channelHTML = "",
   mailHTML = "",
+  agentID = "",
 ): string {
   // A saved or linked "permissions" entry resolves to the channel page; the
   // approval section is part of channelHTML now, so there is never a blank page.
   if ((tool as string) === "permissions") tool = "channel";
   if (tool === "channel") return channelHTML;
-  if (tool === "context") return contextHTML;
+  if (tool === "context") {
+    const scope = escapeHTML(taskToolScope(tool, agentID));
+    const scopeBar = scope ? `<div class="task-tool-context-scope"><small class="task-tool-panel-scope" title="${scope}">${scope}</small></div>` : "";
+    return `${scopeBar}${contextHTML}`;
+  }
   if (tool === "memory") return `<div class="task-memory-tool">${renderTaskMemory(detail.memory, detail.turns || [])}</div>`;
   if (tool === "hardware") return renderHardwarePanel(detail);
   if (tool === "mail") return mailHTML;
@@ -169,7 +183,7 @@ export function renderTaskToolContent(
 }
 
 export function taskToolScope(tool: TaskTool | "", agentID: string): string {
-  return tool === "context" ? t("task.tool.agentScope", {agent: agentID}) : "";
+  return tool === "context" && agentID ? t("task.tool.agentScope", {agent: agentID}) : "";
 }
 
 export function renderTaskToolPanel(
@@ -177,31 +191,19 @@ export function renderTaskToolPanel(
   detail: TaskDetail,
   agentID: string,
   contextHTML: string,
-  mode: TaskToolMode,
+  _mode: TaskToolMode = "split",
   channelHTML = "",
-  pinned = false,
+  _pinned = false,
   mailHTML = "",
   desktopContent: string | ((detail: TaskDetail, header?: string) => string) = "",
 ): string {
-  const switchLabel = t(mode === "split" ? "task.tool.expand" : "task.tool.split");
-  const hardwareSwitcher = tool === "hardware" ? renderHardwareGroupSwitcher(detail) : "";
-  const scope = escapeHTML(taskToolScope(tool, agentID));
-  const scopeLabel = scope ? `<small class="task-tool-panel-scope" title="${scope}">${scope}</small>` : "";
-  const pinLabel = tr(pinned ? "取消固定" : "固定面板");
-  const close = tr("关闭");
-  const actions = `<div class="task-tool-panel-actions">
-    <button type="button" id="pin-task-tool" class="icon-button task-tool-pin ${pinned ? "active" : ""}" title="${pinLabel}" aria-label="${pinLabel}" aria-pressed="${pinned}">${icon("pin")}</button>
-    <button type="button" id="toggle-task-tool-mode" class="task-tool-mode-toggle" title="${switchLabel}" aria-label="${switchLabel}">${icon("panel")}<span>${switchLabel}</span></button>
-    <button type="button" id="close-task-tool" class="icon-button" title="${close}" aria-label="${close}">${icon("close")}</button>
-  </div>`;
   const desktop = tool === "browser" && typeof desktopContent === "function" && !detail.task.read_only;
-  const header = `<header class="task-tool-panel-head${desktop ? " desktop-task-header" : ""}"><div class="task-tool-panel-title"><div class="task-tool-panel-title-row"><h3>${escapeHTML(taskToolTitle(tool))}</h3>${scopeLabel}${hardwareSwitcher}</div></div>${actions}</header>`;
   const resizer = `<div id="task-tool-resizer" class="task-tool-resizer" role="separator" aria-label="调整工具面板宽度" aria-orientation="vertical" aria-valuemin="30" aria-valuemax="70" tabindex="0" title="拖动调整宽度，双击恢复默认"></div>`;
-  const panel = `<aside class="task-tool-panel ${tool ? "open" : ""} ${mode}${desktop ? " desktop-task-panel" : ""}" data-task-panel="${tool}">${resizer}`;
-  if (desktop && typeof desktopContent === "function") return `${panel}${desktopContent(detail, header)}</aside>`;
+  const panel = `<aside class="task-tool-panel ${tool ? "open" : ""} split${desktop ? " desktop-task-panel" : ""}" data-task-panel="${tool}">${resizer}`;
+  if (desktop && typeof desktopContent === "function") return `${panel}${desktopContent(detail)}</aside>`;
   const body = tool === "browser" ? (typeof desktopContent === "function" ? desktopContent(detail) : desktopContent)
-    : renderTaskToolContent(tool, detail, contextHTML, channelHTML, mailHTML);
-  return `${panel}${header}
+    : renderTaskToolContent(tool, detail, contextHTML, channelHTML, mailHTML, agentID);
+  return `${panel}
     <div id="task-tool-panel-body">${body}</div>
   </aside>`;
 }

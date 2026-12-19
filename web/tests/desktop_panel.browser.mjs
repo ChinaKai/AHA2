@@ -26,7 +26,7 @@ window.desktop = desktop;
 window.mount = (id = "test-task", remote = false) => {
   desktop.stopDesktopPanel();
   window.detail = {task: {id, read_only: remote}};
-  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;height:100vh;display:block">' + renderTaskToolPanel("browser", window.detail, "main", "", "fullscreen", "", false, "", desktop.renderDesktopPanel) + '</div>';
+  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-split" style="position:relative;height:100vh;display:block">' + renderTaskToolPanel("browser", window.detail, "main", "", "split", "", false, "", desktop.renderDesktopPanel) + '</div>';
   desktop.bindDesktopPanel(window.detail, () => {});
 };
 window.mount();

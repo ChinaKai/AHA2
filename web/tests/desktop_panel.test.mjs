@@ -62,7 +62,17 @@ class Node {
     this.listeners = new Map();
     this.attributes = new Map();
     this.style = {};
-    this.classList = {toggle() {}};
+    this.classes = new Set();
+    this.classList = {
+      add: (...names) => names.forEach(name => this.classes.add(name)),
+      remove: (...names) => names.forEach(name => this.classes.delete(name)),
+      contains: name => this.classes.has(name),
+      toggle: (name, force) => {
+        const next = force === undefined ? !this.classes.has(name) : Boolean(force);
+        if (next) this.classes.add(name); else this.classes.delete(name);
+        return next;
+      },
+    };
     this.isConnected = true;
     this.hidden = false;
     this.disabled = false;
@@ -77,7 +87,7 @@ class Node {
   }
   removeEventListener(name, callback) { this.listeners.get(name)?.delete(callback); }
   fire(name, values = {}) {
-    for (const listener of [...(this.listeners.get(name) || [])]) listener({target: this, currentTarget: this, preventDefault() {}, ...values});
+    for (const listener of [...(this.listeners.get(name) || [])]) listener({target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...values});
   }
   setAttribute(name, value) { this.attributes.set(name, value); }
   getAttribute(name) { return this.attributes.get(name) ?? null; }
@@ -103,6 +113,7 @@ function harness(id, responder) {
   const document = new Node();
   document.hidden = false;
   document.activeElement = null;
+  document.body = new Node();
   const makeRoot = taskID => {
     const panel = new Node({taskId: taskID});
     const nodes = new Map();
@@ -1390,17 +1401,16 @@ const sharedTargets = {
   desktop_switch_supported: true,
 };
 
-test("real task tool renderer contains one header and two persistent control rows", async () => {
+test("real task tool renderer removes redundant shell header and keeps two persistent control rows", async () => {
   const {renderTaskToolPanel} = await import(pathToFileURL(resolve(root, "build/task_tools.js")));
   const html = renderTaskToolPanel("browser", detail("real-header"), "main", "", "split", "", false, "", desktop.renderDesktopPanel);
-  assert.equal((html.match(/class="task-tool-panel-head desktop-task-header"/g) || []).length, 1);
-  assert.equal((html.match(/<h3>共享控制<\/h3>/g) || []).length, 1);
+  assert.doesNotMatch(html, /task-tool-panel-head|desktop-task-header|id="close-task-tool"|id="toggle-task-tool-mode"/);
   assert.equal((html.match(/id="task-tool-panel-body"/g) || []).length, 1);
-  assert.equal((html.match(/id="close-task-tool"/g) || []).length, 1);
   assert.doesNotMatch(html, /class="desktop-session"|class="desktop-tools"|class="desktop-video-toolbar"/);
   assert.equal((html.match(/class="desktop-picture-bar"/g) || []).length, 1);
   assert.equal((html.match(/class="desktop-input-bar"/g) || []).length, 1);
   assert.ok(html.indexOf('id="desktop-picture-controls"') < html.indexOf('id="task-tool-panel-body"'));
+  assert.ok(html.indexOf('id="desktop-fullscreen"') > html.indexOf('class="desktop-observation"'));
   assert.ok(html.indexOf('id="desktop-input"') > html.indexOf('id="desktop-viewport"'));
   assert.ok(html.indexOf('id="desktop-operations-popover"') < html.indexOf('id="desktop-input"'));
   assert.match(html, /desktop-popover" role="dialog"/);
@@ -1594,21 +1604,19 @@ test("generic key input rejects cross-desktop chords but allows Run", async () =
   } finally { h.close(); }
 });
 
-test("shared controls are labeled and distinct from panel layout actions", async () => {
+test("shared controls are labeled and stage fullscreen lives on the live observation overlay", async () => {
   const {renderTaskToolPanel} = await import(pathToFileURL(resolve(root, "build/task_tools.js")));
   const html = renderTaskToolPanel("browser", detail("left-controls"), "main", "", "split", "", false, "", desktop.renderDesktopPanel);
-  const header = html.slice(html.indexOf("<header"), html.indexOf("</header>"));
   for (const marker of ['id="desktop-stop"', 'id="desktop-focus"']) {
-    assert.ok(html.includes(marker) && !header.includes(marker));
+    assert.ok(html.includes(marker));
     assert.equal(html.split(marker).length - 1, 1);
   }
   assert.doesNotMatch(html, /data-desktop-controller/);
-  assert.doesNotMatch(source, /"\/control"|data-desktop-controller/);
+  assert.doesNotMatch(source, /"\/control"|data-desktop-controller|requestFullscreen/);
+  assert.doesNotMatch(html, /id="toggle-task-tool-mode"|task-tool-panel-head/);
   assert.match(html, /desktop-header-controls" role="group" aria-label="共享控制操作"/);
-  assert.match(header, /id="toggle-task-tool-mode"[^>]*aria-label="面板全屏"/);
   assert.match(html, /id="desktop-focus" title="恢复焦点"[^>]*>.*<span>恢复焦点<\/span>/);
-  assert.match(html, /id="desktop-fullscreen"[^>]*aria-label="画面全屏"/);
-  assert.doesNotMatch(header, /画质与缩放/);
+  assert.match(html, /class="desktop-stage-overlay"[^>]*>[\s\S]*id="desktop-fullscreen"[^>]*aria-label="画面全屏"/);
   assert.doesNotMatch(html, /desktop-picture-popover/);
   assert.match(html, /id="desktop-picture-controls" class="desktop-picture-bar" role="group" aria-label="画质与缩放"/);
 });
@@ -2089,5 +2097,77 @@ test("S1: returning to a task in browser mode restarts low-frequency desktop sta
       "low-frequency check in browser mode must not fetch /observation");
     assert.equal(h.panel.surfaces[0].dot.hidden, true,
       "desktop green dot must clear once low-frequency poll sees ended desktop session");
+  } finally { h.close(); }
+});
+
+test("desktop stage viewport fullscreen toggles cleanly, keeps Escape & coordinate mapping, and exits on stop/task switch", async () => {
+  let currentSession = foregroundSession();
+  const h = harness("stage-viewport-fullscreen", ({url}) => {
+    if (url.endsWith("/windows")) return {windows: [sharedWindow]};
+    if (url.includes("/observation?")) return {observation: foregroundObservation({width: 1000, height: 500, input_actions: ["click", "key", "text"]})};
+    if (url.endsWith("/stop")) { currentSession = null; return {status: foregroundStatus(null)}; }
+    if (url.endsWith("/actions")) return {status: foregroundStatus(currentSession), observation: foregroundObservation({width: 1000, height: 500, input_actions: ["click", "key", "text"]})};
+    return {status: foregroundStatus(currentSession)};
+  });
+  try {
+    h.bind();
+    await flush();
+    const observation = h.panel.querySelector(".desktop-observation");
+    const button = h.panel.querySelector("#desktop-fullscreen");
+    const statusLabel = h.panel.querySelector("#desktop-fullscreen-status");
+    const image = h.panel.querySelector("#desktop-image");
+    const viewport = h.panel.querySelector("#desktop-viewport");
+    viewport.clientWidth = 500;
+    viewport.clientHeight = 250;
+
+    assert.equal(button.hidden, false);
+    assert.equal(button.getAttribute("aria-pressed"), "false");
+    assert.equal(observation.classList.contains("is-stage-fullscreen"), false);
+
+    // Enter viewport fullscreen without browser Fullscreen API.
+    button.fire("click");
+    assert.equal(observation.classList.contains("is-stage-fullscreen"), true);
+    assert.equal(h.panel.classList.contains("stage-fullscreen-host"), true);
+    assert.equal(h.document.body.classList.contains("shared-stage-fullscreen"), true);
+    assert.equal(button.getAttribute("aria-pressed"), "true");
+    assert.equal(button.getAttribute("aria-label"), "退出全屏");
+    assert.equal(statusLabel.hidden, false);
+    assert.equal(desktop.desktopPanelInteracting(), true);
+
+    // Escape forwards to the remote desktop instead of exiting viewport fullscreen.
+    image.focus();
+    image.fire("keydown", {key: "Escape"});
+    await flush();
+    assert.equal(observation.classList.contains("is-stage-fullscreen"), true);
+    assert.deepEqual(actionPayload(h.calls.find(call => call.url.endsWith("/actions"))).keys, ["ESC"]);
+
+    // Resize container to fullscreen dimensions and verify pointer coordinate mapping.
+    viewport.clientWidth = 1600;
+    viewport.clientHeight = 800;
+    image.getBoundingClientRect = () => ({left: 100, top: 50, width: 1000, height: 500});
+    image.fire("pointerdown", {pointerId: 1, pointerType: "mouse", button: 0, clientX: 600, clientY: 300});
+    image.fire("pointerup", {pointerId: 1, pointerType: "mouse", button: 0, clientX: 600, clientY: 300});
+    h.tick();
+    await flush();
+    const clickCall = h.calls.filter(call => call.url.endsWith("/actions")).at(-1);
+    assert.equal(actionPayload(clickCall).kind, "click");
+    assert.equal(actionPayload(clickCall).x, 500);
+    assert.equal(actionPayload(clickCall).y, 250);
+
+    // Stopping sharing automatically exits stage fullscreen and clears host classes.
+    h.panel.querySelector("#desktop-stop").fire("click");
+    await flush();
+    assert.equal(observation.classList.contains("is-stage-fullscreen"), false);
+    assert.equal(h.document.body.classList.contains("shared-stage-fullscreen"), false);
+    assert.equal(button.hidden, true);
+
+    // Re-enter fullscreen on an active shared task, then switch tasks -> must auto-exit cleanly.
+    currentSession = foregroundSession({id: "session-2"});
+    h.changeTask("stage-viewport-fullscreen-2");
+    await flush();
+    h.panel.querySelector("#desktop-fullscreen").fire("click");
+    assert.equal(h.panel.querySelector(".desktop-observation").classList.contains("is-stage-fullscreen"), true);
+    h.changeTask("other-task");
+    assert.equal(h.document.body.classList.contains("shared-stage-fullscreen"), false);
   } finally { h.close(); }
 });

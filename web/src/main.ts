@@ -35,8 +35,8 @@ import {renderComposerAgentOptions, renderComposerTools, renderConversationFilte
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
-import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldRefreshSharedControlOnFallback, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
-import type {SharedControlProbe, TaskTool, TaskToolMode} from "./task_tools.js";
+import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldRefreshSharedControlOnFallback, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
+import type {SharedControlProbe, TaskTool} from "./task_tools.js";
 import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
 import {
@@ -244,7 +244,6 @@ interface State extends ModelHealthState {
   dialogProjectID: string;
   taskTool: TaskTool | "";
   taskToolPinned: TaskTool | "";
-  taskToolMode: TaskToolMode;
   taskToolWidth: number;
   taskDetailLoading: boolean;
   taskProjectFilters: Set<string>;
@@ -648,12 +647,14 @@ function loadSidebarSettings(): {width: number; memoItems: SidebarMemoItem[]; me
   }
 }
 
-function loadTaskToolLayout(): {mode: TaskToolMode; width: number; pinnedTool: TaskTool | ""} {
+function loadTaskToolLayout(): {width: number; pinnedTool: TaskTool | ""} {
   try {
     const saved = JSON.parse(localStorage.getItem(taskToolLayoutKey) || "{}") as {mode?: unknown; width?: unknown; pinnedTool?: unknown};
-    return {mode: normalizeTaskToolMode(saved.mode), width: normalizeTaskToolWidth(saved.width), pinnedTool: normalizePinnedTaskTool(saved.pinnedTool)};
+    // Legacy layouts may contain `mode: "fullscreen"`; drawer-level panel
+    // fullscreen has been removed, so ignore `saved.mode` without failing.
+    return {width: normalizeTaskToolWidth(saved.width), pinnedTool: normalizePinnedTaskTool(saved.pinnedTool)};
   } catch {
-    return {mode: "split", width: TASK_TOOL_DEFAULT_WIDTH, pinnedTool: ""};
+    return {width: TASK_TOOL_DEFAULT_WIDTH, pinnedTool: ""};
   }
 }
 
@@ -816,7 +817,6 @@ const state: State = {
   dialogProjectID: "",
   taskTool: "",
   taskToolPinned: savedTaskToolLayout.pinnedTool,
-  taskToolMode: savedTaskToolLayout.mode,
   taskToolWidth: savedTaskToolLayout.width,
   taskDetailLoading: false,
   taskProjectFilters: new Set(),
@@ -3131,7 +3131,7 @@ function authErrorMessage(error: unknown, fallback: string): string {
 
 function persistTaskToolLayout(): void {
   try {
-    localStorage.setItem(taskToolLayoutKey, JSON.stringify({mode: state.taskToolMode, width: state.taskToolWidth, pinnedTool: state.taskToolPinned}));
+    localStorage.setItem(taskToolLayoutKey, JSON.stringify({width: state.taskToolWidth, pinnedTool: state.taskToolPinned}));
   } catch {
     // Layout persistence is best-effort in restricted WebViews.
   }
@@ -3395,22 +3395,11 @@ function applyTaskToolLayout(): void {
   const grid = document.querySelector<HTMLElement>(".task-grid");
   const panel = document.querySelector<HTMLElement>(".task-tool-panel");
   if (!grid || !panel) return;
-  const split = state.taskToolMode === "split";
-  grid.classList.toggle("task-tool-split", split);
-  grid.classList.toggle("task-tool-fullscreen", !split);
+  grid.classList.add("task-tool-split");
   grid.style.setProperty("--task-tool-width", `${state.taskToolWidth}%`);
-  panel.classList.toggle("split", split);
-  panel.classList.toggle("fullscreen", !split);
+  panel.classList.add("split");
   const resizer = panel.querySelector<HTMLElement>("#task-tool-resizer");
   resizer?.setAttribute("aria-valuenow", String(state.taskToolWidth));
-  const toggle = panel.querySelector<HTMLButtonElement>("#toggle-task-tool-mode");
-  if (toggle) {
-    const label = t(split ? "task.tool.expand" : "task.tool.split");
-    toggle.title = label;
-    toggle.setAttribute("aria-label", label);
-    const text = toggle.querySelector("span");
-    if (text) text.textContent = label;
-  }
 }
 
 function resizeTaskTool(desiredWidth: number, grid: HTMLElement): void {
@@ -3427,13 +3416,7 @@ function resizeTaskTool(desiredWidth: number, grid: HTMLElement): void {
 
 function bindTaskToolLayout(): void {
   const grid = document.querySelector<HTMLElement>(".task-grid");
-  const toggle = document.querySelector<HTMLButtonElement>("#toggle-task-tool-mode");
   const resizer = document.querySelector<HTMLElement>("#task-tool-resizer");
-  if (toggle) toggle.onclick = () => {
-    state.taskToolMode = state.taskToolMode === "split" ? "fullscreen" : "split";
-    persistTaskToolLayout();
-    applyTaskToolLayout();
-  };
   if (!grid || !resizer) return;
   resizer.setAttribute("aria-valuenow", String(state.taskToolWidth));
   resizer.addEventListener("dblclick", () => {
@@ -3451,7 +3434,7 @@ function bindTaskToolLayout(): void {
     applyTaskToolLayout();
   });
   resizer.addEventListener("pointerdown", event => {
-    if (layoutViewportWidth() <= 760 || state.taskToolMode !== "split") return;
+    if (layoutViewportWidth() <= 760) return;
     event.preventDefault();
     resizer.setPointerCapture?.(event.pointerId);
     document.body.classList.add("task-tool-resizing");
@@ -6835,6 +6818,7 @@ function syncTaskPermissionIndicators(detail: TaskDetail): void {
   buttons.forEach(button => {
     const badge = button.querySelector<HTMLElement>(".task-tool-badge");
     button.classList.toggle("has-pending", pending > 0);
+    button.closest(".task-tool-pill")?.classList.toggle("has-pending", pending > 0);
     button.title = label;
     button.setAttribute("aria-label", aria);
     if (pending > 0) {
@@ -6858,6 +6842,7 @@ function syncTaskMailIndicator(): void {
     syncTaskToolConnectedButton(button, connected);
     const badge = button.querySelector<HTMLElement>(".task-tool-badge");
     button.classList.toggle("has-pending", pending > 0);
+    button.closest(".task-tool-pill")?.classList.toggle("has-pending", pending > 0);
     button.title = label;
     button.setAttribute("aria-label", label);
     if (pending > 0) {
@@ -6985,7 +6970,7 @@ function taskDetailView(detail: TaskDetail): string {
     <div id="task-frozen-slot">${completedTaskBannerHtml(detail)}</div>
     ${messageComposerOpenTag(detail, {runtimeError})}${messageComposerHtml(detail, {activeTurn: Boolean(activeTurn), runtimeError})}</${messageComposerElement(detail)}>
   </section>`;
-  const toolLayout = state.taskTool ? ` task-tool-open task-tool-${state.taskToolMode}` : "";
+  const toolLayout = state.taskTool ? " task-tool-open task-tool-split" : "";
   // The channel entry is also the approval history entry for channel-hosted
   // and read-only Tasks. Keep it in the toolbar even at zero pending; those
   // Tasks render only the approval section, never the route form.
@@ -6997,11 +6982,16 @@ function taskDetailView(detail: TaskDetail): string {
     reason: viewerConfigured ? "" : t("workspaceViewer.unavailable"),
     content: `<span class="task-tool-icon" aria-hidden="true">${icon("folder")}</span><span class="task-tool-label">${workspaceShort}</span>`,
   });
+  const toolPinned = Boolean(state.taskTool) && state.taskToolPinned === state.taskTool;
+  const toolBackdrop = state.taskTool
+    ? `<button type="button" class="task-tool-backdrop" data-task-tool-backdrop aria-label="${escapeHTML(tr("关闭面板"))}"></button>`
+    : "";
   return shell(`<section class="task-screen">
-    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: isTaskHardwareActive(detail.hardware), mailActive: isTaskMailActive(state.taskMailOptions), browserActive: state.taskSharedControlActive})}</div></header>
+    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: isTaskHardwareActive(detail.hardware), mailActive: isTaskMailActive(state.taskMailOptions), browserActive: state.taskSharedControlActive, pinned: toolPinned})}</div></header>
     <div class="task-grid${toolLayout}" style="--task-tool-width:${state.taskToolWidth}%">
       ${chat}
-      ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail), desktopTaskContent())}
+      ${toolBackdrop}
+      ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), "split", taskChannelPanelHTML(), toolPinned, taskMailPanelHTML(detail), desktopTaskContent())}
     </div>
     ${renderAgentConfigDialog(detail, state.selectedTaskAgent, state.models, state.codexAccounts, availableTaskSkills(detail.task.project_id, detail.task.skill_ids || []), state.mcpServers, state.agyAccounts, state.claudeAccounts)}${taskTakeoverDialog(detail)}<div id="task-screen-dialogs">${completed ? reopenTaskDialog(detail) : ""}</div>
   </section>`, {taskShell: true, taskBand: taskBandHTML()});
@@ -7352,7 +7342,7 @@ function updateTaskLiveRegions(): void {
       taskSharedControlProbed ? taskSharedControlProbe : undefined,
     );
   } else if (toolBody && state.taskTool) {
-    replaceRegionHTML(toolBody, renderTaskToolContent(state.taskTool, detail, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(detail)));
+    replaceRegionHTML(toolBody, renderTaskToolContent(state.taskTool, detail, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(detail), state.selectedTaskAgent));
     bindSessionActions();
     bindMemoryGoalToggle(toolBody);
     if (state.taskTool === "channel") bindTaskChannelPanel();
@@ -9020,25 +9010,24 @@ function bindMessageComposer(): void {
   bindSessionActions();
   bindTurnInterruptButton(document);
   bindMemoryGoalToggle(document);
-  const closeTaskTool = document.querySelector<HTMLButtonElement>("#close-task-tool");
-  if (closeTaskTool) closeTaskTool.onclick = () => {
+  const taskToolBackdrop = document.querySelector<HTMLButtonElement>("[data-task-tool-backdrop]");
+  if (taskToolBackdrop) taskToolBackdrop.onclick = () => {
+    if (!state.taskTool || state.taskToolPinned === state.taskTool) return;
     stopTaskToolPanels();
-    if (state.taskToolPinned === state.taskTool) {
-      state.taskToolPinned = "";
-      persistTaskToolLayout();
-    }
     state.taskTool = "";
     render();
   };
   const pinTaskTool = document.querySelector<HTMLButtonElement>("#pin-task-tool");
-  if (pinTaskTool) pinTaskTool.onclick = () => {
+  if (pinTaskTool) pinTaskTool.onclick = event => {
+    event.stopPropagation();
     if (!state.taskTool) return;
     state.taskToolPinned = state.taskToolPinned === state.taskTool ? "" : state.taskTool;
     persistTaskToolLayout();
     const pinned = state.taskToolPinned === state.taskTool;
+    const label = tr(pinned ? "取消固定" : "固定面板");
     pinTaskTool.classList.toggle("active", pinned);
-    pinTaskTool.title = pinned ? "取消固定" : "固定面板";
-    pinTaskTool.setAttribute("aria-label", pinTaskTool.title);
+    pinTaskTool.title = label;
+    pinTaskTool.setAttribute("aria-label", label);
     pinTaskTool.setAttribute("aria-pressed", String(pinned));
   };
 }
@@ -9134,7 +9123,7 @@ function bindSessionActions(): void {
       await refreshTaskRuntime(state.selectedTask!.task.id);
       const content = document.querySelector<HTMLElement>("#task-tool-panel-body");
       if (content) {
-        content.innerHTML = renderTaskToolContent(state.taskTool, state.selectedTask!, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(state.selectedTask!));
+        content.innerHTML = renderTaskToolContent(state.taskTool, state.selectedTask!, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(state.selectedTask!), state.selectedTaskAgent);
         bindSessionActions();
         if (state.taskTool === "channel") bindTaskChannelPanel();
         if (state.taskTool === "mail") bindTaskMailPanel(state.selectedTask!, state.taskMailOptions, taskMailActions());

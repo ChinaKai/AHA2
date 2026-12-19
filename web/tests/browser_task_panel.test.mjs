@@ -820,3 +820,238 @@ test("auto-open switch handles single-profile auto-select, multi-profile switchi
     }
   }
 });
+
+test("shared browser stage viewport fullscreen toggles cleanly, ignores overlay clicks in control mode, preserves Escape & coordinates, and exits on stop/pause/dispose", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const panelSource = await readFile(moduleURL, "utf8");
+  const {api} = await import(new URL(panelSource.match(/from "(\.\/api\.js[^"]*)"/)[1], moduleURL));
+  const originals = Object.fromEntries(["window", "document", "HTMLElement", "Element", "requestAnimationFrame"].map(key => [key, globalThis[key]]));
+  const origTaskBrowser = api.taskBrowser;
+  const origFrame = api.browserTabFrame;
+  const origBookmarks = api.taskBrowserBookmarks;
+  const origRelease = api.releaseTaskBrowserGrant;
+  const origAction = api.ownerBrowserAction;
+  const timers = new Map();
+  let timerID = 0;
+
+  class FakeNode {
+    constructor(id = "", classes = []) {
+      this.id = id;
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.classes = new Set(classes);
+      this.classList = {
+        add: (...names) => names.forEach(name => this.classes.add(name)),
+        remove: (...names) => names.forEach(name => this.classes.delete(name)),
+        contains: name => this.classes.has(name),
+        toggle: (name, force) => {
+          const next = force === undefined ? !this.classes.has(name) : Boolean(force);
+          if (next) this.classes.add(name); else this.classes.delete(name);
+          return next;
+        },
+      };
+      this.isConnected = true;
+      this.hidden = false;
+      this.disabled = false;
+      this.value = "";
+      this.textContent = "";
+      this.children = new Map();
+      this.parent = null;
+      this.naturalWidth = 1280;
+      this.naturalHeight = 800;
+      this._html = "";
+    }
+    get innerHTML() { return this._html; }
+    set innerHTML(html) {
+      this._html = html;
+      this.children.clear();
+      const stage = html.includes('id="desktop-browser-stage"') ? new FakeNode("desktop-browser-stage", ["desktop-browser-frame-stage"]) : null;
+      const overlay = html.includes('class="desktop-stage-overlay"') ? new FakeNode("", ["desktop-stage-overlay"]) : null;
+      const fsBtn = html.includes('id="desktop-browser-fullscreen"') ? new FakeNode("desktop-browser-fullscreen", ["desktop-stage-fullscreen-btn"]) : null;
+      const fsStatus = html.includes('id="desktop-browser-fullscreen-status"') ? new FakeNode("desktop-browser-fullscreen-status", ["desktop-stage-overlay-status"]) : null;
+      const frame = html.includes('id="desktop-browser-frame"') ? new FakeNode("desktop-browser-frame") : null;
+      const sink = html.includes('id="desktop-browser-input"') ? new FakeNode("desktop-browser-input") : null;
+      const controlToggle = html.includes('id="desktop-browser-control-toggle"') ? new FakeNode("desktop-browser-control-toggle") : null;
+      const preview = html.includes('class="desktop-browser-preview"') ? new FakeNode("", ["desktop-browser-preview"]) : null;
+      if (overlay && stage) overlay.parent = stage;
+      if (fsBtn && overlay) fsBtn.parent = overlay;
+      if (fsStatus && overlay) fsStatus.parent = overlay;
+      if (frame && stage) frame.parent = stage;
+      if (sink && stage) sink.parent = stage;
+      if (stage) this.children.set("#desktop-browser-stage", stage);
+      if (fsBtn) this.children.set("#desktop-browser-fullscreen", fsBtn);
+      if (fsStatus) this.children.set("#desktop-browser-fullscreen-status", fsStatus);
+      if (frame) this.children.set("#desktop-browser-frame", frame);
+      if (sink) this.children.set("#desktop-browser-input", sink);
+      if (controlToggle) this.children.set("#desktop-browser-control-toggle", controlToggle);
+      if (preview) this.children.set(".desktop-browser-preview", preview);
+    }
+    addEventListener(name, fn) {
+      if (!this.listeners.has(name)) this.listeners.set(name, new Set());
+      this.listeners.get(name).add(fn);
+    }
+    removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
+    fire(name, event = {}) {
+      let stopped = false;
+      const payload = {
+        preventDefault() {},
+        stopPropagation() { stopped = true; },
+        target: this,
+        currentTarget: this,
+        ...event,
+      };
+      for (const fn of [...(this.listeners.get(name) || [])]) fn(payload);
+      if (!stopped && this.parent) this.parent.fire(name, {...event, target: payload.target});
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    focus() { globalThis.document.activeElement = this; }
+    blur() { if (globalThis.document.activeElement === this) globalThis.document.activeElement = null; }
+    setPointerCapture() {}
+    releasePointerCapture() {}
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
+        if (sel.startsWith(".") && cur.classes.has(sel.slice(1))) return cur;
+        cur = cur.parent;
+      }
+      return null;
+    }
+    querySelector(sel) { return this.children.get(sel) || null; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return {left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800}; }
+  }
+
+  const doc = new FakeNode("doc");
+  doc.visibilityState = "visible";
+  doc.activeElement = null;
+  doc.body = new FakeNode("body");
+  globalThis.document = doc;
+  globalThis.HTMLElement = FakeNode;
+  globalThis.Element = FakeNode;
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.window = {
+    setTimeout(fn) { const id = ++timerID; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({matches: false}),
+  };
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+
+  let grants = [{
+    id: "grant-fs", task_id: "task-fs", profile_id: "p1", mode: "shared_window",
+    status: "active", capabilities: ["open_tab", "navigate", "snapshot", "interact"],
+    session: {state: "ready"},
+  }];
+  const actions = [];
+  api.taskBrowser = async () => ({
+    browser: {
+      supports_windows: true,
+      profiles: [{id: "p1", name: "Edge", browser_kind: "edge", state: "running"}],
+      host: {available: true, browsers: ["edge"], edge_available: true},
+      grants,
+      tabs: grants.length ? [{id: "tab-1", url: "https://example.com", title: "Example", origin: "agent", active: true}] : [],
+    },
+  });
+  api.taskBrowserBookmarks = async () => ({bookmarks: []});
+  api.browserTabFrame = async () => ({
+    blob: new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], {type: "image/jpeg"}),
+    viewportWidth: 1280, viewportHeight: 800,
+  });
+  api.ownerBrowserAction = async (_grantID, _tabID, action) => {
+    actions.push(action);
+    return {ok: true};
+  };
+  api.releaseTaskBrowserGrant = async () => {
+    grants = [];
+    return {ok: true};
+  };
+
+  const panelHost = new FakeNode("", ["task-tool-panel"]);
+  const desktopHost = new FakeNode("desktop-tool", ["desktop-tool"]);
+  desktopHost.parent = panelHost;
+  const container = new FakeNode("desktop-browser-control");
+  container.parent = desktopHost;
+  const selector = new FakeNode("desktop-browser-target");
+  selector.parent = desktopHost;
+
+  const handle = panel.mountBrowserTaskPanel({
+    container, selector, taskID: "task-fs", notify: () => {}, onChange: () => {},
+  });
+  try {
+    await flush();
+    const stage = container.querySelector("#desktop-browser-stage");
+    const fsBtn = container.querySelector("#desktop-browser-fullscreen");
+    const fsStatus = container.querySelector("#desktop-browser-fullscreen-status");
+    assert.ok(stage && fsBtn && fsStatus, "browser stage fullscreen overlay must render");
+    assert.equal(handle.fullscreen(), false);
+    assert.equal(fsBtn.getAttribute("aria-pressed"), "false");
+
+    // Toggle viewport fullscreen on.
+    fsBtn.fire("click");
+    assert.equal(handle.fullscreen(), true);
+    assert.equal(stage.classList.contains("is-stage-fullscreen"), true);
+    assert.equal(desktopHost.classList.contains("stage-fullscreen-host"), true);
+    assert.equal(panelHost.classList.contains("stage-fullscreen-host"), true);
+    assert.equal(doc.body.classList.contains("shared-stage-fullscreen"), true);
+    assert.equal(fsBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(fsBtn.getAttribute("aria-label"), "退出全屏");
+    assert.equal(fsStatus.hidden, false);
+
+    // Turn on control mode while fullscreen: fullscreen stays intact, Escape forwards to page, overlay click does not send remote click.
+    container.querySelector("#desktop-browser-control-toggle").fire("click");
+    await flush();
+    assert.equal(handle.fullscreen(), true);
+    assert.equal(container.querySelector("#desktop-browser-stage").classList.contains("is-stage-fullscreen"), true);
+
+    const sink = container.querySelector("#desktop-browser-input");
+    sink.fire("keydown", {key: "Escape"});
+    await flush();
+    assert.equal(handle.fullscreen(), true, "plain Escape must not exit browser viewport fullscreen");
+    assert.deepEqual(actions[0], {kind: "key", keys: ["Escape"]});
+
+    // Clicking the overlay fullscreen button in control mode must NOT send a remote pointer click.
+    const actionsBeforeOverlayClick = actions.length;
+    const liveFsBtn = container.querySelector("#desktop-browser-fullscreen");
+    liveFsBtn.fire("pointerdown", {pointerId: 1, pointerType: "mouse", button: 0, clientX: 1260, clientY: 20});
+    liveFsBtn.fire("click");
+    await flush();
+    assert.equal(handle.fullscreen(), false);
+    assert.equal(actions.length, actionsBeforeOverlayClick, "clicking fullscreen overlay must not forward pointer clicks");
+    assert.equal(doc.body.classList.contains("shared-stage-fullscreen"), false);
+
+    // Re-enter fullscreen and verify pause() (switching surface) exits fullscreen cleanly.
+    liveFsBtn.fire("click");
+    assert.equal(handle.fullscreen(), true);
+    handle.pause();
+    assert.equal(handle.fullscreen(), false);
+    assert.equal(doc.body.classList.contains("shared-stage-fullscreen"), false);
+
+    // Resume, re-enter fullscreen, and verify releasing browser sharing exits fullscreen cleanly.
+    handle.resume();
+    await flush();
+    container.querySelector("#desktop-browser-fullscreen").fire("click");
+    assert.equal(handle.fullscreen(), true);
+    handle.release();
+    await flush();
+    assert.equal(handle.fullscreen(), false);
+    assert.equal(doc.body.classList.contains("shared-stage-fullscreen"), false);
+  } finally {
+    handle.dispose();
+    api.taskBrowser = origTaskBrowser;
+    api.browserTabFrame = origFrame;
+    api.taskBrowserBookmarks = origBookmarks;
+    api.releaseTaskBrowserGrant = origRelease;
+    api.ownerBrowserAction = origAction;
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});

@@ -18,16 +18,18 @@ test("monitor labels keep meaningful models and render a friendly Windows displa
   assert.equal(desktopMonitorLabel({...monitor, name: ""}, 2), "显示器 3 (主) · 2240 × 1400");
 });
 
-test("only the context panel renders an escaped scope label alongside its heading", () => {
+test("only the context panel renders an escaped scope label at the top of its body without a redundant shell header", () => {
   for (const locale of ["zh-CN", "en-US"]) {
     applyLocale(locale);
     try {
-      const header = tool => renderTaskToolPanel(tool, {task: {}}, '<worker "x">', "", "split")
-        .match(/<header\b[^>]*>[\s\S]*?<\/header>/)[0];
-      for (const tool of ["hardware", "mail", "browser", "channel", "memory"]) {
-        assert.doesNotMatch(header(tool), /<small\b|当前任务|Current task/, `${locale} ${tool}`);
+      const panel = tool => renderTaskToolPanel(tool, {task: {}}, '<worker "x">', "", "split");
+      for (const tool of ["hardware", "mail", "browser", "channel", "memory", "context"]) {
+        assert.doesNotMatch(panel(tool), /task-tool-panel-head|id="close-task-tool"|id="toggle-task-tool-mode"/, `${locale} ${tool}`);
       }
-      assert.match(header("context"), /<h3>[^<]+<\/h3><small class="task-tool-panel-scope" title="Agent · &lt;worker &quot;x&quot;&gt;">Agent · &lt;worker &quot;x&quot;&gt;<\/small>/);
+      for (const tool of ["hardware", "mail", "browser", "channel", "memory"]) {
+        assert.doesNotMatch(panel(tool), /task-tool-panel-scope/, `${locale} ${tool}`);
+      }
+      assert.match(panel("context"), /<div class="task-tool-context-scope"><small class="task-tool-panel-scope" title="Agent · &lt;worker &quot;x&quot;&gt;">Agent · &lt;worker &quot;x&quot;&gt;<\/small><\/div>/);
     } finally {
       applyLocale("zh-CN");
     }

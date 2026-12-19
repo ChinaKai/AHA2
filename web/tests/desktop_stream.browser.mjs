@@ -31,7 +31,7 @@ window.desktop = desktop;
 window.mount = (id = "stream-task") => {
   desktop.stopDesktopPanel();
   window.detail = {task: {id}};
-  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-fullscreen" style="position:relative;height:100vh;display:block">' + renderTaskToolPanel("browser", detail, "main", "", "fullscreen", "", false, "", desktop.renderDesktopPanel) + '</div>';
+  document.querySelector("#fixture").innerHTML = '<div class="task-grid task-tool-open task-tool-split" style="position:relative;height:100vh;display:block">' + renderTaskToolPanel("browser", detail, "main", "", "split", "", false, "", desktop.renderDesktopPanel) + '</div>';
   desktop.bindDesktopPanel(detail, () => {});
 };
 window.blobCounts = {created: 0, revoked: 0};
@@ -297,11 +297,11 @@ try {
   await page.waitForFunction(() => +document.querySelector("#desktop-image").getAttribute("width") === 2560);
   assert.equal(await page.locator("#desktop-picture-controls").isVisible(), true);
   await page.click("#desktop-fullscreen");
-  await page.waitForFunction(() => document.fullscreenElement?.id === "desktop-tool");
+  await page.waitForFunction(() => document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
   await assertFit();
   await page.screenshot({path: resolve(output, "fit-fullscreen.png")});
   await page.click("#desktop-fullscreen");
-  await page.waitForFunction(() => !document.fullscreenElement);
+  await page.waitForFunction(() => !document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
   await page.locator("#desktop-zoom").evaluate(node => {
     node.value = "200"; node.dispatchEvent(new Event("input", {bubbles: true}));
   });
@@ -706,10 +706,12 @@ try {
     await waitUntil(() => httpQueries.length > count + 1, "fallback capture recovery");
   }
   await page.click("#desktop-fullscreen");
-  await page.waitForFunction(() => document.fullscreenElement?.id === "desktop-tool");
+  await page.waitForFunction(() => document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
+  await page.click("#desktop-fullscreen");
+  await page.waitForFunction(() => !document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
   await page.click("#desktop-stop");
   await page.waitForFunction(() => document.querySelector("#desktop-status").textContent.includes("已停止"));
-  await page.waitForFunction(() => !document.fullscreenElement);
+  await page.waitForFunction(() => !document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
   assert.equal(await page.locator("#desktop-fullscreen").isVisible(), false);
   const connectionsAfterStop = streams.length;
   await delay(800);

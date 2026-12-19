@@ -37,6 +37,7 @@ const paths: Record<string, string> = {
   pointer: '<path d="m5 3 13 8-6 1.5-3 6z"/>',
   contrast: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/>',
   expand: '<path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/><path d="m3 8 6-6M21 8l-6-6M3 16l6 6M21 16l-6 6"/>',
+  compress: '<path d="M4 14h6v6M20 10h-6V4M14 20v-6h6M10 4v6H4"/>',
   panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>',
   pin: '<path d="m14 4 6 6"/><path d="m17 7-5 5"/><path d="m9 3 12 12-4 1-4 4-1-5L5 8z"/><path d="m5 19 4-4"/>',
   proxy: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/>',

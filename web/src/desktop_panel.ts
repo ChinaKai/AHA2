@@ -120,6 +120,7 @@ interface BrowserPanelHandle {
   resume: () => void;
   release: () => boolean;
   granted: () => boolean;
+  fullscreen: () => boolean;
 }
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
@@ -139,6 +140,7 @@ interface Binding {
   pendingText: string | null;
   removeLayout: () => void;
   previewWidth: number; previewHeight: number;
+  stageFullscreen: boolean;
   removePopover: () => void;
   browserHandle: BrowserPanelHandle | null;
   browserProbe: AbortController | null;
@@ -347,7 +349,7 @@ function listen<K extends keyof (HTMLElementEventMap & DocumentEventMap)>(
   handler: (event: (HTMLElementEventMap & DocumentEventMap)[K]) => void,
   options?: boolean | AddEventListenerOptions,
 ): void {
-  if (!target) return;
+  if (!target || typeof target.addEventListener !== "function") return;
   const listener: EventListener = event => {
     if (current(binding) && !binding.state.remote) handler(event as (HTMLElementEventMap & DocumentEventMap)[K]);
   };
@@ -432,13 +434,12 @@ function renderDesktopHeaderControls(state: PanelState): string {
   </div>`;
 }
 
-export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
+export function renderDesktopPanel(detail: TaskDetail, _header = ""): string {
   const state = stateFor(detail);
   if (detail.task.read_only) {
-    return `<section id="desktop-tool" class="desktop-tool" data-task-id="${escapeHTML(state.taskID)}" data-read-only="true">${header}<p class="desktop-empty" role="status">此 Task 为只读，无法共享或控制本机窗口。</p></section>`;
+    return `<section id="desktop-tool" class="desktop-tool" data-task-id="${escapeHTML(state.taskID)}" data-read-only="true"><p class="desktop-empty" role="status">此 Task 为只读，无法共享或控制本机窗口。</p></section>`;
   }
   return `<section id="desktop-tool" class="desktop-tool" data-task-id="${escapeHTML(state.taskID)}" data-read-only="false">
-    ${header || `<header class="task-tool-panel-head desktop-task-header"><h3>共享控制</h3></header>`}
     ${renderDesktopHeaderControls(state)}
     <section id="desktop-picture-controls" class="desktop-picture-bar" role="group" aria-label="画质与缩放" ${state.status?.session && !expired(state.status.session) && !state.browserMode ? "" : "hidden"}>
       <div class="desktop-controller" role="group" aria-label="画面质量">
@@ -451,13 +452,16 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
         <button type="button" id="desktop-fit" class="icon-button" title="完整适配画面" aria-label="完整适配画面">${icon("monitor")}</button>
         <input type="range" id="desktop-zoom" min="100" max="${maxDesktopZoom * 100}" step="25" value="${state.zoom * 100}" aria-label="画面放大比例，Ctrl 加滚轮以鼠标位置缩放" title="100%-${maxDesktopZoom * 100}%；Ctrl 加滚轮以鼠标位置缩放">
         <output id="desktop-zoom-value">100%</output>
-        <button type="button" id="desktop-fullscreen" title="${t("desktop.pictureFullscreen")}" aria-label="${t("desktop.pictureFullscreen")}">${icon("expand")}<span>${t("desktop.pictureFullscreen")}</span></button>
       </div>
     </section>
     <div id="task-tool-panel-body" class="desktop-body">
       <p id="desktop-error" class="desktop-error desktop-alert" role="alert" hidden></p>
       <section id="desktop-browser-control" class="desktop-browser-main" hidden></section>
       <div class="desktop-observation">
+        <div class="desktop-stage-overlay" data-stage-overlay="desktop">
+          <span id="desktop-fullscreen-status" class="desktop-stage-overlay-status" role="status" hidden></span>
+          <button type="button" id="desktop-fullscreen" class="desktop-stage-fullscreen-btn" title="${t("desktop.pictureFullscreen")}" aria-label="${t("desktop.pictureFullscreen")}" aria-pressed="false" hidden>${icon("expand")}</button>
+        </div>
         <div id="desktop-viewport" class="desktop-viewport" title="移动端：单指双击为双击，双指轻点为右键，双指平行滑动为滚轮，双指捏合为缩放"><div id="desktop-preview" class="desktop-preview" hidden>
           <img id="desktop-image" alt="共享窗口画面" aria-label="共享画面控制区，移动端双指轻点为右键，双指平行滑动为滚轮，双指捏合为缩放" draggable="false" tabindex="-1">
           <div id="desktop-pointer" class="desktop-pointer" aria-hidden="true" hidden>${icon("pointer")}</div>
@@ -824,8 +828,8 @@ function updateDOM(binding: Binding): void {
   text("#desktop-status", state.browserMode
     ? (browserTarget?.dataset.status || "正在读取内置浏览器状态...")
     : statusText(state));
-  const headerTitle = root.querySelector<HTMLElement>(".desktop-task-header h3");
-  if (headerTitle) headerTitle.title = session ? `${session.window.title} · ${statusText(state)}` : statusText(state);
+  const controlsBar = root.querySelector<HTMLElement>(".desktop-header-controls");
+  if (controlsBar) controlsBar.title = session ? `${session.window.title} · ${statusText(state)}` : statusText(state);
   text("#desktop-error", state.error);
   root.querySelectorAll<HTMLButtonElement>("[data-desktop-video]").forEach(button => {
     const pressed = button.dataset.desktopVideo === state.videoMode;
@@ -834,7 +838,7 @@ function updateDOM(binding: Binding): void {
   });
   const pictureControls = root.querySelector<HTMLElement>("#desktop-picture-controls")!;
   pictureControls.hidden = !session || expired(session) || state.browserMode;
-  if (pictureControls.hidden && document.fullscreenElement === root) void document.exitFullscreen().catch(() => {});
+  if (pictureControls.hidden && binding.stageFullscreen) setDesktopStageFullscreen(binding, false);
   pictureControls.title = `画质与缩放：${{auto: "自动", quality: "清晰", bandwidth: "省流"}[state.videoMode]}`;
   text("#desktop-video-metrics", `${state.transport} · ${observation?.preview_width || observation?.width || 0} × ${observation?.preview_height || observation?.height || 0} · ${state.fps.toFixed(1)} FPS · 帧周期 ${Math.round(state.cycleMS)} ms`);
   root.querySelector<HTMLElement>("#desktop-error")!.hidden = !state.error;
@@ -983,15 +987,71 @@ function layoutPreview(binding: Binding): void {
   const output = root.querySelector<HTMLOutputElement>("#desktop-zoom-value");
   if (output) output.textContent = `${Math.round(state.zoom * 100)}%`;
   root.querySelector("#desktop-fit")?.setAttribute("aria-pressed", String(state.zoom === 1));
+  syncDesktopStageFullscreenUI(binding);
+}
+
+function desktopFullscreenStatusText(state: PanelState): string {
+  const title = state.status?.session?.window.title || "";
+  const status = statusText(state);
+  return title ? `${title} · ${status}` : status;
+}
+
+function syncDesktopStageFullscreenHost(binding: Binding): void {
+  const activeStage = binding.stageFullscreen || Boolean(binding.browserHandle?.fullscreen?.());
+  binding.root.classList.toggle("stage-fullscreen-host", activeStage);
+  binding.root.closest?.(".task-tool-panel")?.classList.toggle("stage-fullscreen-host", activeStage);
+  if (typeof document !== "undefined" && document.body?.classList) {
+    document.body.classList.toggle("shared-stage-fullscreen", activeStage);
+  }
+}
+
+function syncDesktopStageFullscreenUI(binding: Binding): void {
+  const {root, state} = binding;
+  const session = state.status?.session;
+  const canFullscreen = Boolean(session && !expired(session) && !state.browserMode && !state.remote);
+  if (!canFullscreen && binding.stageFullscreen) {
+    binding.stageFullscreen = false;
+  }
+  const observation = root.querySelector<HTMLElement>(".desktop-observation");
+  observation?.classList.toggle("is-stage-fullscreen", binding.stageFullscreen);
+  syncDesktopStageFullscreenHost(binding);
   const fullscreen = root.querySelector<HTMLButtonElement>("#desktop-fullscreen");
   if (fullscreen) {
-    const title = t(document.fullscreenElement === root ? "desktop.pictureExitFullscreen" : "desktop.pictureFullscreen");
-    fullscreen.disabled = typeof root.requestFullscreen !== "function";
-    fullscreen.setAttribute("title", fullscreen.disabled ? t("desktop.fullscreenUnavailable") : title);
+    fullscreen.hidden = !canFullscreen;
+    fullscreen.disabled = !canFullscreen;
+    const title = t(binding.stageFullscreen ? "desktop.pictureExitFullscreen" : "desktop.pictureFullscreen");
+    fullscreen.setAttribute("title", title);
     fullscreen.setAttribute("aria-label", title);
-    const label = fullscreen.querySelector("span");
-    if (label && label.textContent !== title) label.textContent = title;
-    fullscreen.setAttribute("aria-pressed", String(document.fullscreenElement === root));
+    fullscreen.setAttribute("aria-pressed", String(binding.stageFullscreen));
+    const nextIcon = icon(binding.stageFullscreen ? "compress" : "expand");
+    if (fullscreen.innerHTML !== nextIcon) fullscreen.innerHTML = nextIcon;
+  }
+  const statusNode = root.querySelector<HTMLElement>("#desktop-fullscreen-status");
+  if (statusNode) {
+    statusNode.hidden = !binding.stageFullscreen;
+    if (binding.stageFullscreen) statusNode.textContent = desktopFullscreenStatusText(state);
+  }
+}
+
+function setDesktopStageFullscreen(binding: Binding, next: boolean): void {
+  const session = binding.state.status?.session;
+  const allowed = next && Boolean(session && !expired(session) && !binding.state.browserMode && !binding.state.remote);
+  if (binding.stageFullscreen === allowed) {
+    syncDesktopStageFullscreenUI(binding);
+    return;
+  }
+  cancelGesture(binding);
+  binding.stageFullscreen = allowed;
+  if (allowed) setPopover(binding, "");
+  syncDesktopStageFullscreenUI(binding);
+  layoutPreview(binding);
+  constrainMouseControl(binding);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      if (!current(binding)) return;
+      layoutPreview(binding);
+      constrainMouseControl(binding);
+    });
   }
 }
 
@@ -1939,7 +1999,7 @@ function bindInput(binding: Binding): void {
     if (!command || !inputAllowed(state, command.kind)) return;
     event.preventDefault();
     if (event.repeat) return;
-    if (command.kind === "text" && canAssist(state)) {
+    if (command.kind === "text" && canAssist(state) && !binding.stageFullscreen) {
       // Move printable typing into a real editor so fast input and IME are not
       // discarded while a native action or screenshot request is pending.
       state.inputDraft += String(command.fields.value || "");
@@ -1968,7 +2028,7 @@ function bindInput(binding: Binding): void {
 }
 
 export function desktopPanelInteracting(): boolean {
-  return Boolean(active && current(active) && (active.state.popover || document.fullscreenElement === active.root || active.chooserActive || active.gesture || active.click
+  return Boolean(active && current(active) && (active.state.popover || active.stageFullscreen || Boolean(active.browserHandle?.fullscreen?.()) || active.chooserActive || active.gesture || active.click
     || active.touchGesture
     || (document.activeElement instanceof HTMLElement && active.root.contains(document.activeElement))));
 }
@@ -2121,6 +2181,7 @@ function setBrowserMode(binding: Binding, nextBrowserMode: boolean, manual = tru
   const changed = state.browserMode !== nextBrowserMode;
   state.browserMode = nextBrowserMode;
   if (nextBrowserMode) {
+    if (binding.stageFullscreen) setDesktopStageFullscreen(binding, false);
     window.clearTimeout(binding.timer);
     binding.timer = 0;
     binding.read?.abort();
@@ -2178,6 +2239,7 @@ function mountBrowserTaskPanel(binding: Binding): void {
     resume: () => { paused = false; },
     release: () => false,
     granted: () => false,
+    fullscreen: () => false,
   };
   void import("./browser_task_panel.js").then(module => {
     if (cancelled || !selector.isConnected || !container.isConnected) return;
@@ -2214,6 +2276,7 @@ function mountBrowserTaskPanel(binding: Binding): void {
       resume: handle.resume,
       release: handle.release,
       granted: handle.granted,
+      fullscreen: handle.fullscreen,
     };
     updateDOM(binding);
   }).catch(error => {
@@ -2262,7 +2325,7 @@ export function bindDesktopPanel(
     viewID: randomID(), socket: null, socketKey: "", socketGeneration: 0, socketReady: false, socketTimer: 0,
     retries: 0, retryAt: 0, retryKey: "", decoding: false, decoder: null, decodeTimer: 0, blobURLs: new Set(),
     imageURL: "", lastFrameAt: 0, lastStatusAt: 0, decodePending: 0, pendingText: null, removeLayout: () => {},
-    previewWidth: 0, previewHeight: 0, removePopover: () => {}, browserHandle: null, browserProbe: null,
+    previewWidth: 0, previewHeight: 0, stageFullscreen: false, removePopover: () => {}, browserHandle: null, browserProbe: null,
     onSharedControlChange, listeners: []};
   active = binding;
   root.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement>(
@@ -2288,11 +2351,14 @@ export function bindDesktopPanel(
   const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(layout);
   const viewport = root.querySelector<HTMLElement>("#desktop-viewport")!;
   observer?.observe(viewport);
-  listen(binding, document, "fullscreenchange", layout);
+  listen(binding, window, "resize", layout);
   root.querySelectorAll("details").forEach(node => listen(binding, node, "toggle", layout));
   binding.removeLayout = () => {
     observer?.disconnect();
-    if (document.fullscreenElement === root) void document.exitFullscreen().catch(() => {});
+    if (binding.stageFullscreen) {
+      binding.stageFullscreen = false;
+      syncDesktopStageFullscreenUI(binding);
+    }
   };
   listen(binding, root.querySelector("#desktop-fit"), "click", () => setZoom(binding, 1));
   listen(binding, root.querySelector("#desktop-zoom"), "input", event => setZoom(binding, Number((event.target as HTMLInputElement).value) / 100));
@@ -2506,15 +2572,12 @@ export function bindDesktopPanel(
   });
   wheelButton("#desktop-wheel-up", -120);
   wheelButton("#desktop-wheel-down", 120);
-  listen(binding, root.querySelector("#desktop-fullscreen"), "click", async () => {
-    cancelGesture(binding);
-    try {
-      if (document.fullscreenElement === root) await document.exitFullscreen();
-      else await root.requestFullscreen();
-    } catch {
-      if (current(binding)) notify("error", "浏览器未允许全屏");
-    }
-    layout();
+  listen(binding, root.querySelector("#desktop-fullscreen"), "pointerdown", event => {
+    event.stopPropagation();
+  });
+  listen(binding, root.querySelector("#desktop-fullscreen"), "click", event => {
+    event.stopPropagation();
+    setDesktopStageFullscreen(binding, !binding.stageFullscreen);
   });
   root.querySelectorAll<HTMLButtonElement>("[data-desktop-video]").forEach(button => listen(binding, button, "click", () => {
     const mode = button.dataset.desktopVideo;
@@ -2659,14 +2722,12 @@ export function refreshDesktopPanel(
     return false;
   }
   if (!root.parentElement) return false;
-  const header = root.querySelector<HTMLElement>(".desktop-task-header");
   stopDesktopPanel();
   stateFor(detail).remote = Boolean(detail.task.read_only);
   const container = document.createElement("div");
-  container.innerHTML = renderDesktopPanel(detail, header?.outerHTML || "");
+  container.innerHTML = renderDesktopPanel(detail);
   const next = container.firstElementChild!;
   root.replaceWith(next);
-  if (header) next.querySelector(".desktop-task-header")?.replaceWith(header);
   bindDesktopPanel(detail, notify, onSharedControlChange, initialProbe);
   return true;
 }

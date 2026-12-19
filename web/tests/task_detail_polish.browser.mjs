@@ -262,181 +262,122 @@ async function testConversation(page, viewport) {
 
 const panelTools = ["hardware", "mail", "channel", "browser", "context", "memory"];
 
-async function assertPanelHeader(panel, tool, label) {
-  const header = panel.locator(".task-tool-panel-head");
-  await header.waitFor();
-  const scope = header.locator("small");
+async function assertPanelShell(page, panel, tool, label) {
+  assert.equal(await panel.locator(".task-tool-panel-head").count(), 0, `${label} must not render redundant shell header`);
+  assert.equal(await panel.locator("#close-task-tool").count(), 0, `${label} must not render shell close button`);
+  assert.equal(await panel.locator("#toggle-task-tool-mode").count(), 0, `${label} must not render panel fullscreen button`);
+  const pin = page.locator(`#pin-task-tool[data-task-tool-pin="${tool}"]`);
+  await pin.waitFor();
+  assert.equal(await pin.getAttribute("aria-pressed"), "false", `${label} inline pin starts unpinned`);
   if (tool === "context") {
-    assert.equal(await scope.innerText(), "Agent · main", label);
+    assert.equal(await panel.locator(".task-tool-panel-scope").innerText(), "Agent · main", label);
   } else {
-    assert.equal(await scope.count(), 0, label);
-    assert.doesNotMatch(await header.innerText(), /当前任务|Current task/, label);
+    assert.equal(await panel.locator(".task-tool-panel-scope").count(), 0, label);
   }
-  const layout = await header.evaluate((head, tool) => {
-    const controls = ["#pin-task-tool", "#toggle-task-tool-mode", "#close-task-tool"];
-    const labels = ["h3", "#toggle-task-tool-mode span"];
-    if (tool === "hardware") {
-      controls.push(".hardware-title-group-trigger");
-      labels.push(".hardware-title-group-trigger span");
-    }
-    if (tool === "context") labels.push(".task-tool-panel-scope");
-    const box = node => node.getBoundingClientRect().toJSON();
-    const boxes = selectors => selectors.map(selector => ({selector, ...box(head.querySelector(selector))}));
-    return {
-      header: box(head),
-      controls: boxes(controls),
-      labels: boxes(labels),
-      text: labels.map(selector => {
-        const node = head.querySelector(selector);
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        const style = getComputedStyle(node);
-        return {selector, lines: range.getClientRects().length, width: range.getBoundingClientRect().width,
-          ellipsis: style.whiteSpace === "nowrap" && style.textOverflow === "ellipsis" && style.overflow === "hidden",
-          height: node.getBoundingClientRect().height, fontSize: parseFloat(style.fontSize)};
-      }),
-      viewport: innerWidth,
-      overlap: box(head.querySelector(".task-tool-panel-title-row")).right - box(head.querySelector(".task-tool-panel-actions")).left,
-    };
-  }, tool);
-  const middle = box => (box.top + box.bottom) / 2;
-  const aligned = (boxes, value, description) => {
-    const positions = boxes.map(value);
-    assert.ok(Math.max(...positions) - Math.min(...positions) <= 1, `${label} ${description}: ${positions.join(", ")}`);
-  };
-  assert.equal(layout.header.height, 52, label);
-  aligned([layout.header, ...layout.controls, ...layout.labels], middle, "vertical centers");
-  aligned(layout.controls, box => box.top, "control tops");
-  aligned(layout.controls, box => box.bottom, "control bottoms");
-  for (const box of layout.controls) assert.equal(box.height, 30, `${label} ${box.selector} height`);
-  for (const box of [...layout.controls, ...layout.labels]) {
-    assert.ok(box.width > 0 && box.left >= layout.header.left - 1 && box.right <= layout.header.right + 1,
-      `${label} ${box.selector} is clipped: ${JSON.stringify(box)}`);
+  if (tool === "hardware") {
+    assert.equal(await panel.locator(".hardware-title-group-trigger").count(), 1, `${label} hardware switcher lives inside body`);
   }
-  // The panel is a minmax(0, 1fr) column, so it never grows past the screen
-  // (task-1083: before, a long hardware group name pushed the close button
-  // 8px off a 360px phone). A long group name ends in an ellipsis instead.
-  assert.ok(layout.header.right <= layout.viewport + 1, `${label} header overflows the viewport: ${layout.header.right}`);
-  for (const [index, text] of layout.text.entries()) {
-    if (text.selector === ".hardware-title-group-trigger span" && text.ellipsis) {
-      assert.ok(text.height < text.fontSize * 2, `${label} ${text.selector} wraps`);
-      continue;
-    }
-    assert.equal(text.lines, 1, `${label} ${text.selector} lines`);
-    assert.ok(text.width <= layout.labels[index].width + 1, `${label} ${text.selector} text is clipped`);
-  }
-  assert.ok(layout.overlap <= 1, `${label} title overlaps actions by ${layout.overlap}px`);
 }
 
 async function testPanels(page, viewport) {
   const panel = page.locator(".task-tool-panel.open");
   const body = page.locator("#task-tool-panel-body");
-  const switchMode = page.locator("#toggle-task-tool-mode");
   for (const tool of panelTools) {
-    await page.locator(`[data-task-tool="${tool}"]`).click();
+    const tab = page.locator(`[data-task-tool="${tool}"]`);
+    await tab.click();
     await panel.waitFor();
-    for (const mode of ["split", "fullscreen"]) {
-      await assertPanelHeader(panel, tool, `${viewport.width}x${viewport.height} ${tool} ${mode}`);
-      await fitsWidth(panel);
-      await fitsInside(page.locator("#close-task-tool"), panel);
-      if (tool === "hardware") {
-        const hardware = page.locator("#hardware-tool");
-        const config = hardware.locator(".hardware-config");
-        const console = hardware.locator(".hardware-console");
-        const command = hardware.locator("#hardware-send-form textarea");
-        await command.waitFor();
-        await page.waitForFunction(() => !document.querySelector("#hardware-send-form textarea")?.disabled);
-        const startHeight = await command.evaluate(node => node.offsetHeight);
-        await command.fill("/");
-        assert.deepEqual(await command.evaluate(node => [node.offsetHeight, getComputedStyle(node).overflowY]), [startHeight, "hidden"]);
-        await command.fill("");
-        await fitsInside(command, body);
-        await fitsInside(hardware.locator('#hardware-send-form button[type="submit"]'), body);
-        await fitsInside(hardware.locator("#hardware-disconnect"), body);
-        await config.locator("summary").click();
-        await page.locator("#hardware-tool:not(.config-collapsed) .hardware-config[open]").waitFor();
-        await fitsWidth(config);
-        assert.equal(await config.getByText(board.description, {exact: true}).filter({visible: true}).count(), 1);
-        assert.equal(await config.getByRole("switch", {name: /T32P/}).getAttribute("aria-checked"), "true");
-        assert.equal(await config.getByRole("switch", {name: /T32P/}).innerText(), "已启用");
-        await fitsInside(config.locator("#hardware-manage-resources"), body);
-        if (viewport.width === 1440 && mode === "fullscreen") {
-          assert.equal(await console.isVisible(), true);
-          await config.locator("#hardware-config-collapse").click();
-        } else {
-          assert.equal(await console.isVisible(), false);
-          await config.locator("summary").click();
-        }
-      } else if (tool === "mail") {
-        const mail = panel.locator(".task-mail-panel");
-        const empty = mail.locator(".task-mail-empty");
-        await empty.waitFor();
-        assert.ok(await mail.evaluate(node => parseFloat(getComputedStyle(node).paddingLeft) > 0));
-        assert.match(await empty.innerText(), /没有可用的邮箱账号。/);
-        assert.match(await mail.innerText(), /每封邮件都需审批/);
-        assert.doesNotMatch(await mail.innerText(), /一期固定/);
-      } else if (tool === "channel") {
-        const form = panel.locator("#task-channel-route-form");
-        await form.waitFor();
-        const submit = form.locator('button[type="submit"]');
-        // The bound group is listed above the form and is not offered again.
-        assert.deepEqual(await form.locator("select option").evaluateAll(nodes => nodes.map(node => node.value)), ["other"]);
-        assert.equal(await submit.isEnabled(), true);
-        assert.equal(await panel.locator(".task-channel-route-item").count(), 1);
-        assert.equal(await panel.locator('[data-task-channel-unbind="route"]').innerText(), "解绑");
-        assert.equal(await panel.locator(".task-channel-members-section header #refresh-task-channel-members").count(), 1);
-        assert.equal(await form.evaluate(node => getComputedStyle(node).position), "static");
-        await body.evaluate(node => { node.scrollTop = node.querySelector(".task-channel-group-head").offsetTop; });
-        const top = await panel.locator(".task-channel-group-head").boundingBox();
-        const formBox = await form.boundingBox();
-        assert.ok(top.y >= formBox.y + formBox.height - 1);
-        await body.evaluate(node => { node.scrollTop = 0; });
-      } else if (tool === "browser") {
-        await panel.locator("#desktop-tool").waitFor();
-        assert.equal(await panel.locator("#desktop-picture-controls").isVisible(), false);
-        assert.match(await switchMode.getAttribute("aria-label"), /面板全屏|返回分栏/);
-        assert.equal(await panel.locator("#desktop-fullscreen").getAttribute("aria-label"), "画面全屏");
-        await panel.locator('[data-desktop-popover="targets"]').click();
-        await page.waitForFunction(() => document.querySelector('#desktop-monitor option')?.textContent.includes("显示器 1"));
-        assert.equal(await panel.locator("#desktop-monitor option").innerText(), "显示器 1 (主) · 2240 × 1400");
-        await page.keyboard.press("Escape");
-      } else if (tool === "context") {
-        const grid = panel.locator(".ctx-token-grid");
-        await grid.waitFor();
-        const id = grid.locator(".session-id");
-        assert.equal(await id.getAttribute("title"), sessionID);
-        assert.equal(await id.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
-        assert.match(await grid.innerText(), /累计缓存[\s\S]*会话文件不可用/);
-        assert.doesNotMatch(await grid.innerText(), /Session|Cache|history \+/);
-        await page.waitForFunction(() => {
-          const subtitles = [...document.querySelectorAll(".ctx-token-grid > div > span")];
-          return subtitles.length === 8 && subtitles.every(node => {
-            const style = getComputedStyle(node);
-            return style.whiteSpace === "normal" && node.scrollWidth <= node.clientWidth + 1;
-          });
+    await assertPanelShell(page, panel, tool, `${viewport.width}x${viewport.height} ${tool}`);
+    await fitsWidth(panel);
+    if (tool === "hardware") {
+      const hardware = page.locator("#hardware-tool");
+      const config = hardware.locator(".hardware-config");
+      const console = hardware.locator(".hardware-console");
+      const command = hardware.locator("#hardware-send-form textarea");
+      await command.waitFor();
+      await page.waitForFunction(() => !document.querySelector("#hardware-send-form textarea")?.disabled);
+      const startHeight = await command.evaluate(node => node.offsetHeight);
+      await command.fill("/");
+      assert.deepEqual(await command.evaluate(node => [node.offsetHeight, getComputedStyle(node).overflowY]), [startHeight, "hidden"]);
+      await command.fill("");
+      await fitsInside(command, body);
+      await fitsInside(hardware.locator('#hardware-send-form button[type="submit"]'), body);
+      await fitsInside(hardware.locator("#hardware-disconnect"), body);
+      await config.locator("summary").click();
+      await page.locator("#hardware-tool:not(.config-collapsed) .hardware-config[open]").waitFor();
+      await fitsWidth(config);
+      assert.equal(await config.getByText(board.description, {exact: true}).filter({visible: true}).count(), 1);
+      assert.equal(await config.getByRole("switch", {name: /T32P/}).getAttribute("aria-checked"), "true");
+      assert.equal(await config.getByRole("switch", {name: /T32P/}).innerText(), "已启用");
+      await fitsInside(config.locator("#hardware-manage-resources"), body);
+      assert.equal(await console.isVisible(), false);
+      await config.locator("summary").click();
+    } else if (tool === "mail") {
+      const mail = panel.locator(".task-mail-panel");
+      const empty = mail.locator(".task-mail-empty");
+      await empty.waitFor();
+      assert.ok(await mail.evaluate(node => parseFloat(getComputedStyle(node).paddingLeft) > 0));
+      assert.match(await empty.innerText(), /没有可用的邮箱账号。/);
+      assert.match(await mail.innerText(), /每封邮件都需审批/);
+      assert.doesNotMatch(await mail.innerText(), /一期固定/);
+    } else if (tool === "channel") {
+      const form = panel.locator("#task-channel-route-form");
+      await form.waitFor();
+      const submit = form.locator('button[type="submit"]');
+      // The bound group is listed above the form and is not offered again.
+      assert.deepEqual(await form.locator("select option").evaluateAll(nodes => nodes.map(node => node.value)), ["other"]);
+      assert.equal(await submit.isEnabled(), true);
+      assert.equal(await panel.locator(".task-channel-route-item").count(), 1);
+      assert.equal(await panel.locator('[data-task-channel-unbind="route"]').innerText(), "解绑");
+      assert.equal(await panel.locator(".task-channel-members-section header #refresh-task-channel-members").count(), 1);
+      assert.equal(await form.evaluate(node => getComputedStyle(node).position), "static");
+      await body.evaluate(node => { node.scrollTop = node.querySelector(".task-channel-group-head").offsetTop; });
+      const top = await panel.locator(".task-channel-group-head").boundingBox();
+      const formBox = await form.boundingBox();
+      assert.ok(top.y >= formBox.y + formBox.height - 1);
+      await body.evaluate(node => { node.scrollTop = 0; });
+    } else if (tool === "browser") {
+      await panel.locator("#desktop-tool").waitFor();
+      assert.equal(await panel.locator("#desktop-picture-controls").isVisible(), false);
+      assert.equal(await panel.locator("#desktop-fullscreen").getAttribute("aria-label"), "画面全屏");
+      await panel.locator('[data-desktop-popover="targets"]').click();
+      await page.waitForFunction(() => document.querySelector('#desktop-monitor option')?.textContent.includes("显示器 1"));
+      assert.equal(await panel.locator("#desktop-monitor option").innerText(), "显示器 1 (主) · 2240 × 1400");
+      await page.keyboard.press("Escape");
+    } else if (tool === "context") {
+      const grid = panel.locator(".ctx-token-grid");
+      await grid.waitFor();
+      const id = grid.locator(".session-id");
+      assert.equal(await id.getAttribute("title"), sessionID);
+      assert.equal(await id.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
+      assert.match(await grid.innerText(), /累计缓存[\s\S]*会话文件不可用/);
+      assert.doesNotMatch(await grid.innerText(), /Session|Cache|history \+/);
+      await page.waitForFunction(() => {
+        const subtitles = [...document.querySelectorAll(".ctx-token-grid > div > span")];
+        return subtitles.length === 8 && subtitles.every(node => {
+          const style = getComputedStyle(node);
+          return style.whiteSpace === "normal" && node.scrollWidth <= node.clientWidth + 1;
         });
-        await grid.getByRole("button", {name: "复制会话 ID"}).click();
-        assert.equal(await page.evaluate(() => navigator.clipboard.readText()), sessionID);
-        assert.equal(await panel.locator('[data-session-action="compact"]').innerText(), "压缩上下文");
-        assert.equal(await panel.locator('[data-session-action="reset"]').innerText(), "重置会话");
-      } else {
-        const history = panel.locator(".memory-goal-timeline");
-        await history.locator("summary").click();
-        assert.match(await history.innerText(), /确认回归范围/);
-        await page.waitForFunction(() => {
-          const memory = document.querySelector(".task-memory-tool");
-          return memory && parseFloat(getComputedStyle(memory).paddingBottom) >= 24;
-        });
-        await history.locator("summary").click();
-      }
-      await fitsWidth(body);
-      if (mode === "split" && viewport.width === 1440) {
-        const input = await page.locator("#message-form textarea").boundingBox();
-        assert.ok(input.width > 250, `composer width with ${tool} drawer: ${input.width}`);
-      }
-      await switchMode.click();
+      });
+      await grid.getByRole("button", {name: "复制会话 ID"}).click();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), sessionID);
+      assert.equal(await panel.locator('[data-session-action="compact"]').innerText(), "压缩上下文");
+      assert.equal(await panel.locator('[data-session-action="reset"]').innerText(), "重置会话");
+    } else {
+      const history = panel.locator(".memory-goal-timeline");
+      await history.locator("summary").click();
+      assert.match(await history.innerText(), /确认回归范围/);
+      await page.waitForFunction(() => {
+        const memory = document.querySelector(".task-memory-tool");
+        return memory && parseFloat(getComputedStyle(memory).paddingBottom) >= 24;
+      });
+      await history.locator("summary").click();
     }
-    await page.locator("#close-task-tool").click();
+    await fitsWidth(body);
+    if (viewport.width === 1440) {
+      const input = await page.locator("#message-form textarea").boundingBox();
+      assert.ok(input.width > 250, `composer width with ${tool} drawer: ${input.width}`);
+    }
+    await tab.click();
     await panel.waitFor({state: "detached"});
   }
 }
@@ -456,9 +397,10 @@ try {
   const {page, errors} = await openFixture(browser, {width: 360, height: 720}, "en-US");
   const panel = page.locator(".task-tool-panel.open");
   for (const tool of panelTools) {
-    await page.locator(`[data-task-tool="${tool}"]`).click();
-    await assertPanelHeader(panel, tool, `en-US 360x720 ${tool}`);
-    await page.locator("#close-task-tool").click();
+    const tab = page.locator(`[data-task-tool="${tool}"]`);
+    await tab.click();
+    await assertPanelShell(page, panel, tool, `en-US 360x720 ${tool}`);
+    await tab.click();
     await panel.waitFor({state: "detached"});
   }
   await page.locator('[data-task-tool="context"]').click();
@@ -466,7 +408,7 @@ try {
   await context.waitFor();
   assert.match(await context.innerText(), /Cached input[\s\S]*Session file unavailable/);
   assert.doesNotMatch(await context.innerText(), /[\p{Script=Han}]/u);
-  await page.locator("#close-task-tool").click();
+  await page.locator('[data-task-tool="context"]').click();
   await page.locator('[data-task-tool="mail"]').click();
   await page.getByText("Approval required for each email").waitFor();
   assert.deepEqual(errors, []);

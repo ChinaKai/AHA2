@@ -6,7 +6,7 @@ import {layoutPixels, layoutRect, layoutViewportHeight} from "./ui_helpers.js";
 // second browser window.
 import {browserNames, installedBrowsers, displayLabel} from "./browser_kinds.js";
 import {api} from "./api.js";
-import {currentLocale} from "./i18n.js";
+import {currentLocale, t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
 import type {BrowserBookmark, BrowserHostView, BrowserPageAction, BrowserProfile, BrowserSession, BrowserTab, BrowserTaskGrant, TaskBrowserState} from "./types.js";
 
@@ -33,6 +33,7 @@ export interface BrowserTaskPanelHandle {
   // Returns true when a live grant existed and a release has started.
   release: () => boolean;
   granted: () => boolean;
+  fullscreen: () => boolean;
 }
 
 interface PanelState {
@@ -72,6 +73,7 @@ interface PanelState {
   // and the mapper falls back to the image's own pixel size.
   frameViewportWidth: number;
   frameViewportHeight: number;
+  stageFullscreen: boolean;
 }
 
 // Where Escape/close should put focus back. The menu and bar are rebuilt on
@@ -589,6 +591,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     autoOpenEnabled: false, autoOpenProfileID: "", autoOpenSaving: false, urlDraft: "", error: "",
     frameError: "", frameLive: false, startPageGrantID: "", tabsError: "",
     controlMode: false, controlNotice: "", frameViewportWidth: 0, frameViewportHeight: 0,
+    stageFullscreen: false,
   };
 
   let disposed = false;
@@ -708,6 +711,67 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (preview) preview.dataset.control = state.controlMode ? "on" : "off";
     const keyboard = container.querySelector<HTMLButtonElement>("#desktop-browser-keyboard");
     if (keyboard) keyboard.hidden = !state.controlMode;
+    syncStageFullscreenDOM();
+  };
+
+  const fullscreenStatusText = (): string =>
+    state.controlMode ? tr("控制中 · Shift+Esc 退出控制") : tr("只读预览");
+
+  const syncStageFullscreenHost = (activeStage: boolean): void => {
+    container.closest?.(".desktop-tool")?.classList.toggle("stage-fullscreen-host", activeStage);
+    container.closest?.(".task-tool-panel")?.classList.toggle("stage-fullscreen-host", activeStage);
+    if (typeof document !== "undefined" && document.body?.classList) {
+      if (activeStage) {
+        document.body.classList.add("shared-stage-fullscreen");
+      } else if (!document.querySelector(".desktop-observation.is-stage-fullscreen")) {
+        document.body.classList.remove("shared-stage-fullscreen");
+      }
+    }
+  };
+
+  const syncStageFullscreenDOM = (): void => {
+    const canFullscreen = Boolean(state.grant && !(state.host && !state.host.available) && !disposed && !paused);
+    if (!canFullscreen && state.stageFullscreen) {
+      state.stageFullscreen = false;
+    }
+    const stage = container.querySelector<HTMLElement>("#desktop-browser-stage");
+    stage?.classList.toggle("is-stage-fullscreen", state.stageFullscreen);
+    syncStageFullscreenHost(state.stageFullscreen);
+    const button = container.querySelector<HTMLButtonElement>("#desktop-browser-fullscreen");
+    if (button) {
+      button.hidden = !canFullscreen;
+      button.disabled = !canFullscreen;
+      const label = t(state.stageFullscreen ? "desktop.pictureExitFullscreen" : "desktop.pictureFullscreen");
+      button.setAttribute("title", label);
+      button.setAttribute("aria-label", label);
+      button.setAttribute("aria-pressed", String(state.stageFullscreen));
+      const nextIcon = icon(state.stageFullscreen ? "compress" : "expand");
+      if (button.innerHTML !== nextIcon) button.innerHTML = nextIcon;
+    }
+    const statusNode = container.querySelector<HTMLElement>("#desktop-browser-fullscreen-status");
+    if (statusNode) {
+      statusNode.hidden = !state.stageFullscreen;
+      if (state.stageFullscreen) statusNode.textContent = fullscreenStatusText();
+    }
+  };
+
+  const setStageFullscreen = (next: boolean): void => {
+    const canFullscreen = Boolean(state.grant && !(state.host && !state.host.available) && !disposed && !paused);
+    const allowed = next && canFullscreen;
+    if (state.stageFullscreen === allowed) {
+      syncStageFullscreenDOM();
+      return;
+    }
+    state.stageFullscreen = allowed;
+    if (allowed) closeBookmarksMenu();
+    syncStageFullscreenDOM();
+    if (state.controlMode && controlFocusWanted) {
+      const sink = container.querySelector<HTMLTextAreaElement>("#desktop-browser-input");
+      if (sink) {
+        placeControlSink(sink);
+        sink.focus({preventScroll: true});
+      }
+    }
   };
 
   const controlNotice = (message: string, tone: "error" | "notice" = "error"): void => {
@@ -1150,7 +1214,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       return {x: width / (image.naturalWidth * scale), y: height / (image.naturalHeight * scale)};
     };
 
+    const isOverlayTarget = (target: EventTarget | null): boolean =>
+      target instanceof Element && Boolean(target.closest(".desktop-stage-overlay"));
+
     stage.addEventListener("pointerdown", event => {
+      if (isOverlayTarget(event.target)) return;
       if (!controlReady()) return;
       if (event.pointerType === "mouse" && event.button !== 0 && event.button !== 2) return;
       event.preventDefault();
@@ -1173,6 +1241,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     });
 
     stage.addEventListener("pointermove", event => {
+      if (isOverlayTarget(event.target)) return;
       if (!controlReady()) return;
       if (controlPointers.has(event.pointerId)) {
         controlPointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
@@ -1204,6 +1273,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }, {passive: false});
 
     stage.addEventListener("pointerup", event => {
+      if (isOverlayTarget(event.target)) return;
       controlPointers.delete(event.pointerId);
       const gesture = controlGesture;
       if (!gesture || gesture.pointerId !== event.pointerId) return;
@@ -1267,6 +1337,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       flushControlWheel();
     });
     stage.addEventListener("contextmenu", event => {
+      if (isOverlayTarget(event.target)) return;
       event.preventDefault();
       if (!controlReady()) return;
       if (!frameViewportReady()) {
@@ -1297,6 +1368,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     });
     stage.addEventListener("dragstart", event => event.preventDefault());
     stage.addEventListener("wheel", event => {
+      if (isOverlayTarget(event.target)) return;
       if (!controlReady()) return;
       // Ctrl/Cmd+wheel is the Owner zooming the panel, not page input.
       if (event.ctrlKey || event.metaKey) return;
@@ -1561,6 +1633,14 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
       focusControlInput(true);
     });
+    const fullscreenButton = container.querySelector<HTMLButtonElement>("#desktop-browser-fullscreen");
+    fullscreenButton?.addEventListener("pointerdown", event => {
+      event.stopPropagation();
+    });
+    fullscreenButton?.addEventListener("click", event => {
+      event.stopPropagation();
+      setStageFullscreen(!state.stageFullscreen);
+    });
     bindControlSurface();
   };
 
@@ -1654,6 +1734,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       </div>
       <figure class="desktop-browser-preview" data-control="${state.controlMode ? "on" : "off"}">
         <div id="desktop-browser-stage" class="desktop-browser-frame-stage">
+          <div class="desktop-stage-overlay" data-stage-overlay="browser">
+            <span id="desktop-browser-fullscreen-status" class="desktop-stage-overlay-status" role="status" hidden></span>
+            <button type="button" id="desktop-browser-fullscreen" class="desktop-stage-fullscreen-btn" title="${escapeHTML(t("desktop.pictureFullscreen"))}" aria-label="${escapeHTML(t("desktop.pictureFullscreen"))}" aria-pressed="false">${icon("expand")}</button>
+          </div>
           <img id="desktop-browser-frame" alt="${state.controlMode ? "内置浏览器画面，控制模式" : "内置浏览器只读画面"}" draggable="false" hidden>
           <div id="desktop-browser-frame-empty" class="desktop-browser-frame-empty" role="status">
             <span id="desktop-browser-frame-empty-text">${escapeHTML(frameStatusText())}</span>
@@ -1779,6 +1863,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     positionBookmarkMenu();
     paintFrameStatus();
+    syncStageFullscreenDOM();
     syncShell(session, selectedProfile?.name || "");
   };
 
@@ -2571,6 +2656,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     dispose: () => {
       disposed = true;
       paused = true;
+      state.stageFullscreen = false;
+      syncStageFullscreenDOM();
       bookmarkRequest++;
       state.controlMode = false;
       resetControlInput();
@@ -2591,6 +2678,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     pause: () => {
       if (disposed || paused) return;
       paused = true;
+      if (state.stageFullscreen) {
+        state.stageFullscreen = false;
+        syncStageFullscreenDOM();
+      }
       window.clearTimeout(syncTimer);
       syncTimer = 0;
       invalidateStateSync();
@@ -2637,5 +2728,6 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       return true;
     },
     granted: () => Boolean(state.grant),
+    fullscreen: () => Boolean(state.stageFullscreen && !disposed && !paused),
   };
 }
