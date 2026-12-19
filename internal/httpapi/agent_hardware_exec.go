@@ -657,7 +657,7 @@ func (s *Server) execHardwareSSHBatch(writer http.ResponseWriter, request *http.
 		"results":            results,
 		"duration_ms":        time.Since(startedAt).Milliseconds(),
 	}
-	fitHardwareExecBatchResponse(response)
+	fitHardwareExecBatchResponse(request.Context(), response)
 	writeJSON(writer, http.StatusOK, response)
 }
 
@@ -857,22 +857,39 @@ func (s *Server) execHardwareTerminalBatch(writer http.ResponseWriter, request *
 		"next_after":         nextAfter,
 		"duration_ms":        time.Since(startedAt).Milliseconds(),
 	}
-	fitHardwareExecBatchResponse(response)
+	fitHardwareExecBatchResponse(request.Context(), response)
 	writeJSON(writer, http.StatusOK, response)
 }
 
-var hardwareExecWorstCaseRequestID = json.RawMessage(`"` + strings.Repeat("0", agentHardwareMCPMaxRequestIDBytes-2) + `"`)
+type agentHardwareMCPRequestIDKey struct{}
+
+func withAgentHardwareMCPRequestID(ctx context.Context, id json.RawMessage) context.Context {
+	return context.WithValue(ctx, agentHardwareMCPRequestIDKey{}, id)
+}
+
+func agentHardwareMCPRequestID(ctx context.Context) json.RawMessage {
+	if id, ok := ctx.Value(agentHardwareMCPRequestIDKey{}).(json.RawMessage); ok && len(id) > 0 {
+		return id
+	}
+	return hardwareExecWorstCaseRequestID
+}
+
+// hardwareExecWorstCaseRequestID models the worst-case 256-byte JSON string ID
+// under Go's json.Marshal HTML escaping (254 '<' bytes expand 6x to \u003c).
+var hardwareExecWorstCaseRequestID = json.RawMessage(`"` + strings.Repeat("<", agentHardwareMCPMaxRequestIDBytes-2) + `"`)
 
 // fitHardwareExecBatchResponse enforces the 64 KiB complete MCP JSON-RPC
-// response cap on batch hardware_exec results, accounting for command echoes,
-// JSON metadata and double-escaping inside the MCP text block.
-func fitHardwareExecBatchResponse(response map[string]any) {
+// response cap on batch hardware_exec results, accounting for the actual
+// JSON-RPC request ID (or the worst-case HTML-escaped 256-byte ID), command
+// echoes, JSON metadata and double-escaping inside the MCP text block.
+func fitHardwareExecBatchResponse(ctx context.Context, response map[string]any) {
+	requestID := agentHardwareMCPRequestID(ctx)
 	fits := func() bool {
 		inner, err := json.Marshal(response)
 		if err != nil {
 			return false
 		}
-		return hardwareMCPResponseSize(hardwareExecWorstCaseRequestID, inner) <= agentHardwareMCPMaxResponseBytes
+		return hardwareMCPResponseSize(requestID, inner) <= agentHardwareMCPMaxResponseBytes
 	}
 	if fits() {
 		return

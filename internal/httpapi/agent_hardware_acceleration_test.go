@@ -1296,63 +1296,81 @@ func TestHardwareExecBatchResponseStaysWithin64KiBWithMaxCommands(t *testing.T) 
 			commands[i] = commands[i][:4090]
 		}
 	}
-	reqBody, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": 12345, "method": "tools/call",
-		"params": map[string]any{
-			"name":      "hardware_exec",
-			"arguments": map[string]any{"hardware_id": "router", "commands": commands},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := http.NewRequest(http.MethodPost, m.api.URL+"/api/v1/agent/hardware/mcp", bytes.NewReader(reqBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+m.token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	rawResp, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status=%d body=%s", resp.StatusCode, string(rawResp))
-	}
-	if len(rawResp) > agentHardwareMCPMaxResponseBytes {
-		t.Fatalf("batch MCP response=%d bytes exceeds 64 KiB cap (%d)", len(rawResp), agentHardwareMCPMaxResponseBytes)
-	}
-	var envelope struct {
-		Result struct {
-			IsError bool `json:"isError"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(rawResp, &envelope); err != nil || envelope.Result.IsError || len(envelope.Result.Content) != 1 {
-		t.Fatalf("unexpected envelope: err=%v body=%s", err, string(rawResp))
-	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(envelope.Result.Content[0].Text), &payload); err != nil {
-		t.Fatalf("invalid tool JSON: %v", err)
-	}
-	if payload["truncated"] != true || payload["completed_commands"] != float64(10) {
-		t.Fatalf("expected truncated=true and completed_commands=10, got %v", payload)
-	}
-	results := payload["results"].([]any)
-	if len(results) != 10 {
-		t.Fatalf("expected 10 results, got %d", len(results))
-	}
-	for i, raw := range results {
-		entry := raw.(map[string]any)
-		if entry["exit_code"] != float64(0) || entry["completed"] != true {
-			t.Fatalf("result[%d] missing status: %v", i, entry)
-		}
+	for _, tc := range []struct {
+		name string
+		id   json.RawMessage
+	}{
+		{"numeric_id", json.RawMessage(`12345`)},
+		{"worst_case_html_escaped_256b_id", json.RawMessage(`"` + strings.Repeat("<", agentHardwareMCPMaxRequestIDBytes-2) + `"`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.id) > agentHardwareMCPMaxRequestIDBytes {
+				t.Fatalf("test id length %d exceeds max %d", len(tc.id), agentHardwareMCPMaxRequestIDBytes)
+			}
+			var reqBuf bytes.Buffer
+			enc := json.NewEncoder(&reqBuf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(map[string]any{
+				"jsonrpc": "2.0", "id": tc.id, "method": "tools/call",
+				"params": map[string]any{
+					"name":      "hardware_exec",
+					"arguments": map[string]any{"hardware_id": "router", "commands": commands},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequest(http.MethodPost, m.api.URL+"/api/v1/agent/hardware/mcp", bytes.NewReader(reqBuf.Bytes()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+m.token)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := (&http.Client{}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			rawResp, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d body=%s", resp.StatusCode, string(rawResp))
+			}
+			if len(rawResp) > agentHardwareMCPMaxResponseBytes {
+				t.Fatalf("batch MCP response=%d bytes exceeds 64 KiB cap (%d)", len(rawResp), agentHardwareMCPMaxResponseBytes)
+			}
+			if tc.name == "worst_case_html_escaped_256b_id" && !strings.Contains(string(rawResp), `\u003c\u003c`) {
+				t.Fatalf("expected HTML-escaped request id in response")
+			}
+			var envelope struct {
+				Result struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(rawResp, &envelope); err != nil || envelope.Result.IsError || len(envelope.Result.Content) != 1 {
+				t.Fatalf("unexpected envelope: err=%v body=%s", err, string(rawResp))
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(envelope.Result.Content[0].Text), &payload); err != nil {
+				t.Fatalf("invalid tool JSON: %v", err)
+			}
+			if payload["truncated"] != true || payload["completed_commands"] != float64(10) {
+				t.Fatalf("expected truncated=true and completed_commands=10, got %v", payload)
+			}
+			results := payload["results"].([]any)
+			if len(results) != 10 {
+				t.Fatalf("expected 10 results, got %d", len(results))
+			}
+			for i, raw := range results {
+				entry := raw.(map[string]any)
+				if entry["exit_code"] != float64(0) || entry["completed"] != true {
+					t.Fatalf("result[%d] missing status: %v", i, entry)
+				}
+			}
+		})
 	}
 }

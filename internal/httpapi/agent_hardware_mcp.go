@@ -233,7 +233,8 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 			if operation.Tool.Name != input.Name {
 				continue
 			}
-			result, err := runAgentMCPOperation(request, operation, input.Arguments)
+			opRequest := request.WithContext(withAgentHardwareMCPRequestID(request.Context(), payload.ID))
+			result, err := runAgentMCPOperation(opRequest, operation, input.Arguments)
 			if err != nil {
 				auditResult = "error"
 				toolError(err)
