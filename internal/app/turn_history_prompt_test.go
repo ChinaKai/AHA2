@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -318,10 +317,8 @@ func startScopedProcess(t *testing.T, taskID, agentID, workDir string) int {
 }
 
 func processRunning(pid int) bool {
-	if err := syscall.Kill(pid, 0); err != nil {
-		return false
-	}
-	// A killed child stays a zombie until the runner reaps it.
+	// A missing /proc entry means the process has exited. A killed child
+	// can also stay a zombie until the runner reaps it.
 	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return false
