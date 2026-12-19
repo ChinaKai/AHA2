@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -20,12 +21,12 @@ import (
 )
 
 const (
-	hardwareWaitPollInterval    = 50 * time.Millisecond
-	hardwareWaitBufferBytes     = 256 << 10
-	hardwareWaitOutputBytes     = 24 << 10
-	hardwareSendMaxWait         = 15 * time.Second
-	hardwareSendExpectWait      = 5 * time.Second
-	hardwareExpectMaxBytes      = 256
+	hardwareWaitPollInterval     = 50 * time.Millisecond
+	hardwareWaitBufferBytes      = 256 << 10
+	hardwareWaitOutputBytes      = 24 << 10
+	hardwareSendMaxWait          = 15 * time.Second
+	hardwareSendExpectWait       = 5 * time.Second
+	hardwareExpectMaxBytes       = 256
 	hardwareExecMaxCommandBytes  = 4096
 	hardwareExecMaxBatchCommands = 10
 	hardwareExecDefaultTimeout   = 30
@@ -645,7 +646,7 @@ func (s *Server) execHardwareSSHBatch(writer http.ResponseWriter, request *http.
 		"command_count": len(commands), "completed_commands": completedCommands,
 		"stopped_early": stoppedEarly, "timed_out": anyTimedOut,
 	})
-	writeJSON(writer, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"ok":                 true,
 		"mode":               "ssh_exec",
 		"completed":          !anyTimedOut && !stoppedEarly && completedCommands == len(commands),
@@ -655,7 +656,9 @@ func (s *Server) execHardwareSSHBatch(writer http.ResponseWriter, request *http.
 		"completed_commands": completedCommands,
 		"results":            results,
 		"duration_ms":        time.Since(startedAt).Milliseconds(),
-	})
+	}
+	fitHardwareExecBatchResponse(response)
+	writeJSON(writer, http.StatusOK, response)
 }
 
 // redactedExecText turns captured bytes into valid UTF-8 text with every
@@ -841,7 +844,7 @@ func (s *Server) execHardwareTerminalBatch(writer http.ResponseWriter, request *
 		"command_count": len(commands), "completed_commands": completedCommands,
 		"stopped_early": stoppedEarly, "timed_out": anyTimedOut,
 	})
-	writeJSON(writer, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"ok":                 true,
 		"mode":               "terminal",
 		"completed":          !anyTimedOut && !stoppedEarly && completedCommands == len(commands),
@@ -853,7 +856,136 @@ func (s *Server) execHardwareTerminalBatch(writer http.ResponseWriter, request *
 		"before_after":       before,
 		"next_after":         nextAfter,
 		"duration_ms":        time.Since(startedAt).Milliseconds(),
-	})
+	}
+	fitHardwareExecBatchResponse(response)
+	writeJSON(writer, http.StatusOK, response)
+}
+
+var hardwareExecWorstCaseRequestID = json.RawMessage(`"` + strings.Repeat("0", agentHardwareMCPMaxRequestIDBytes-2) + `"`)
+
+// fitHardwareExecBatchResponse enforces the 64 KiB complete MCP JSON-RPC
+// response cap on batch hardware_exec results, accounting for command echoes,
+// JSON metadata and double-escaping inside the MCP text block.
+func fitHardwareExecBatchResponse(response map[string]any) {
+	fits := func() bool {
+		inner, err := json.Marshal(response)
+		if err != nil {
+			return false
+		}
+		return hardwareMCPResponseSize(hardwareExecWorstCaseRequestID, inner) <= agentHardwareMCPMaxResponseBytes
+	}
+	if fits() {
+		return
+	}
+	response["truncated"] = true
+	results, ok := response["results"].([]map[string]any)
+	if !ok || len(results) == 0 {
+		return
+	}
+
+	origCommands := make([]string, len(results))
+	origOutputs := make([]string, len(results))
+	origStderrs := make([]string, len(results))
+	origOutTrunc := make([]bool, len(results))
+	origErrTrunc := make([]bool, len(results))
+	maxOutputLen := 0
+	maxCmdLen := 0
+	for i, entry := range results {
+		origCommands[i], _ = entry["command"].(string)
+		origOutputs[i], _ = entry["output"].(string)
+		origStderrs[i], _ = entry["stderr"].(string)
+		origOutTrunc[i], _ = entry["output_truncated"].(bool)
+		origErrTrunc[i], _ = entry["stderr_truncated"].(bool)
+		if len(origOutputs[i]) > maxOutputLen {
+			maxOutputLen = len(origOutputs[i])
+		}
+		if len(origStderrs[i]) > maxOutputLen {
+			maxOutputLen = len(origStderrs[i])
+		}
+		if len(origCommands[i]) > maxCmdLen {
+			maxCmdLen = len(origCommands[i])
+		}
+	}
+
+	applyCommandLimit := func(limit int) {
+		for i, entry := range results {
+			if len(origCommands[i]) > limit {
+				trimmed := truncateUTF8(origCommands[i], limit)
+				if limit > 3 {
+					trimmed = truncateUTF8(origCommands[i], limit-3) + "…"
+				}
+				entry["command"] = trimmed
+				entry["command_truncated"] = true
+			} else {
+				entry["command"] = origCommands[i]
+				delete(entry, "command_truncated")
+			}
+		}
+	}
+
+	applyOutputLimit := func(limit int) {
+		for i, entry := range results {
+			if len(origOutputs[i]) > limit {
+				entry["output"] = truncateUTF8(origOutputs[i], limit)
+				entry["output_truncated"] = true
+			} else {
+				entry["output"] = origOutputs[i]
+				entry["output_truncated"] = origOutTrunc[i]
+			}
+			if origStderrs[i] != "" {
+				if len(origStderrs[i]) > limit {
+					entry["stderr"] = truncateUTF8(origStderrs[i], limit)
+					entry["stderr_truncated"] = true
+				} else {
+					entry["stderr"] = origStderrs[i]
+					entry["stderr_truncated"] = origErrTrunc[i]
+				}
+			}
+		}
+	}
+
+	// Stage 1: Trim oversized echoed commands first (<= 512 bytes each) so real
+	// command outputs keep as much budget as possible.
+	const preferredCmdCap = 512
+	if maxCmdLen > preferredCmdCap {
+		applyCommandLimit(preferredCmdCap)
+		if fits() {
+			return
+		}
+	}
+
+	// Stage 2: Binary-search the largest per-entry output/stderr cap that fits.
+	applyOutputLimit(0)
+	if fits() {
+		low, high, best := 0, maxOutputLen, 0
+		for low <= high {
+			mid := low + (high-low)/2
+			applyOutputLimit(mid)
+			if fits() {
+				best = mid
+				low = mid + 1
+			} else {
+				high = mid - 1
+			}
+		}
+		applyOutputLimit(best)
+		return
+	}
+
+	// Stage 3: Even empty outputs exceed the cap (e.g. heavy escaping in
+	// commands); binary-search the command cap down to 0 so the response fits.
+	low, high, best := 0, min(maxCmdLen, preferredCmdCap), 0
+	for low <= high {
+		mid := low + (high-low)/2
+		applyCommandLimit(mid)
+		if fits() {
+			best = mid
+			low = mid + 1
+		} else {
+			high = mid - 1
+		}
+	}
+	applyCommandLimit(best)
 }
 
 // parseHardwareExecOutput extracts the command output between the begin

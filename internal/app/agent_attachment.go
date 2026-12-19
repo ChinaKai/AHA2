@@ -122,17 +122,17 @@ func (s *Service) UploadAgentAttachment(ctx context.Context, claims agentapi.Cla
 }
 
 func (s *Service) StreamAgentBrowserUploadFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, consume func(context.Context, string, io.Reader) error) error {
-	return s.streamAgentWorkspaceFile(ctx, call, rawPath, limit, consume)
+	return s.streamAgentWorkspaceFile(ctx, call, rawPath, limit, 0, consume)
 }
 
 // StreamAgentHardwarePushFile streams one regular file from the Task workspace
 // or the calling Agent's scratch directory through the shared traversal- and
-// symlink-safe workspace streamer.
-func (s *Service) StreamAgentHardwarePushFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, consume func(context.Context, string, io.Reader) error) error {
-	return s.streamAgentWorkspaceFile(ctx, call, rawPath, limit, consume)
+// symlink-safe workspace streamer using the caller's timeout.
+func (s *Service) StreamAgentHardwarePushFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, timeout time.Duration, consume func(context.Context, string, io.Reader) error) error {
+	return s.streamAgentWorkspaceFile(ctx, call, rawPath, limit, timeout, consume)
 }
 
-func (s *Service) streamAgentWorkspaceFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, consume func(context.Context, string, io.Reader) error) error {
+func (s *Service) streamAgentWorkspaceFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, timeout time.Duration, consume func(context.Context, string, io.Reader) error) error {
 	bound, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
 	if err != nil {
 		return workspace.ErrAttachmentUploadSource
@@ -141,7 +141,7 @@ func (s *Service) streamAgentWorkspaceFile(ctx context.Context, call AgentCallCo
 	if err != nil {
 		return err
 	}
-	return workspace.StreamWorkspaceAttachment(ctx, bound, workDir, call.Task.ID, call.Turn.AgentID, relativePath, limit, consume)
+	return workspace.StreamWorkspaceAttachmentWithTimeout(ctx, bound, workDir, call.Task.ID, call.Turn.AgentID, relativePath, limit, timeout, consume)
 }
 
 func (s *Service) NormalizeAgentBrowserUploadPath(ctx context.Context, call AgentCallContext, rawPath string) (string, error) {

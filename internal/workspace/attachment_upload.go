@@ -27,13 +27,23 @@ var (
 )
 
 // StreamWorkspaceAttachment resolves a Task-relative path on the execution
-// host. The reader only reaches EOF after the producer confirms success.
+// host with the default two-minute stream timeout. The reader only reaches EOF
+// after the producer confirms success.
 func StreamWorkspaceAttachment(ctx context.Context, item domain.Workspace, workDir, taskID, agentID, relativePath string, limit int64, consume func(context.Context, string, io.Reader) error) error {
+	return StreamWorkspaceAttachmentWithTimeout(ctx, item, workDir, taskID, agentID, relativePath, limit, 2*time.Minute, consume)
+}
+
+// StreamWorkspaceAttachmentWithTimeout resolves a Task-relative path on the
+// execution host using timeout (defaulting to two minutes when <= 0).
+func StreamWorkspaceAttachmentWithTimeout(ctx context.Context, item domain.Workspace, workDir, taskID, agentID, relativePath string, limit int64, timeout time.Duration, consume func(context.Context, string, io.Reader) error) error {
 	parts, err := attachmentUploadPath(relativePath, taskID, agentID)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var produce func(io.Writer) error

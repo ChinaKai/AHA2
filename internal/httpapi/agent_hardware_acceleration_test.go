@@ -533,9 +533,148 @@ func TestHardwareExecBatchCommandsStopOnErrorAndOutputFiltering(t *testing.T) {
 	}
 }
 
-// servePushSSH handles SSH exec channels supporting `cat > 'P' && wc -c < 'P'`
-// for ssh_push testing, storing pushed bytes in device.files.
-func servePushSSH(t *testing.T, device *fakeDeviceFiles, password string, trustHost bool) (string, int) {
+// fakePushDevice models a POSIX remote device with regular files, directories,
+// atomic mv, rm -f, size check and injectable failure modes (write failure,
+// size truncation, or hang on write) for hardware_file_push tests.
+type fakePushDevice struct {
+	*fakeDeviceFiles
+	dirs         map[string]bool
+	failWrite    bool
+	truncateSize bool
+	hangWrite    bool
+	rmCalls      []string
+}
+
+func newFakePushDevice() *fakePushDevice {
+	return &fakePushDevice{
+		fakeDeviceFiles: &fakeDeviceFiles{files: map[string][]byte{}},
+		dirs:            map[string]bool{},
+	}
+}
+
+func (d *fakePushDevice) listTempFiles() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var temps []string
+	for p := range d.files {
+		if strings.Contains(p, ".aha2-push-") {
+			temps = append(temps, p)
+		}
+	}
+	return temps
+}
+
+// execShell handles the exact POSIX shell commands used by hardware_file_push:
+//   - `if [ -d P ]; then exit 21; fi`
+//   - `if [ -d P ]; then exit 21; fi; cat > TMP && wc -c < TMP`
+//   - `if [ -d P ]; then rm -f TMP; exit 21; fi; mv -f TMP P`
+//   - `rm -f TMP`
+//   - `test -f P && test -r P && wc -c < P`
+func (d *fakePushDevice) execShell(ctx context.Context, cmd string, stdin io.Reader, stdout io.Writer) (int, error) {
+	d.mu.Lock()
+	d.calls = append(d.calls, cmd)
+	d.mu.Unlock()
+
+	if rest, ok := strings.CutPrefix(cmd, "rm -f "); ok {
+		p, tail, parsed := unquoteShellPath(rest)
+		if !parsed || tail != "" {
+			return 2, nil
+		}
+		d.mu.Lock()
+		d.rmCalls = append(d.rmCalls, p)
+		delete(d.files, p)
+		d.mu.Unlock()
+		return 0, nil
+	}
+
+	if rest, ok := strings.CutPrefix(cmd, "if [ -d "); ok {
+		remotePath, afterDir, parsed := unquoteShellPath(rest)
+		if !parsed {
+			return 2, nil
+		}
+		// 1. Directory pre-check only: `if [ -d P ]; then exit 21; fi`
+		if afterDir == " ]; then exit 21; fi" {
+			d.mu.Lock()
+			isDir := d.dirs[remotePath]
+			d.mu.Unlock()
+			if isDir {
+				return 21, nil
+			}
+			return 0, nil
+		}
+		// 2. SSH combined check+write+wc: `if [ -d P ]; then exit 21; fi; cat > TMP && wc -c < TMP`
+		if afterWrite, ok := strings.CutPrefix(afterDir, " ]; then exit 21; fi; cat > "); ok {
+			tmpPath, _, tmpOK := unquoteShellPath(afterWrite)
+			if !tmpOK {
+				return 2, nil
+			}
+			d.mu.Lock()
+			isDir := d.dirs[remotePath]
+			failWrite, truncSize, hangWrite := d.failWrite, d.truncateSize, d.hangWrite
+			d.mu.Unlock()
+			if isDir {
+				return 21, nil
+			}
+			if hangWrite {
+				// Write partial bytes to temp file then block until cancelled.
+				partial := make([]byte, 4)
+				n, _ := stdin.Read(partial)
+				d.mu.Lock()
+				d.files[tmpPath] = append([]byte(nil), partial[:n]...)
+				d.mu.Unlock()
+				<-ctx.Done()
+				return 1, ctx.Err()
+			}
+			data, _ := io.ReadAll(stdin)
+			if failWrite {
+				d.mu.Lock()
+				d.files[tmpPath] = append([]byte(nil), data[:min(3, len(data))]...)
+				d.mu.Unlock()
+				return 1, nil
+			}
+			stored := data
+			if truncSize && len(stored) > 1 {
+				stored = stored[:len(stored)-1]
+			}
+			d.mu.Lock()
+			d.files[tmpPath] = stored
+			d.mu.Unlock()
+			_, _ = fmt.Fprintf(stdout, "%d\n", len(stored))
+			return 0, nil
+		}
+		// 3. Atomic move: `if [ -d P ]; then rm -f TMP; exit 21; fi; mv -f TMP P`
+		if afterRm, ok := strings.CutPrefix(afterDir, " ]; then rm -f "); ok {
+			tmpPath, afterTmp, tmpOK := unquoteShellPath(afterRm)
+			if !tmpOK {
+				return 2, nil
+			}
+			if !strings.HasPrefix(afterTmp, "; exit 21; fi; mv -f ") {
+				return 2, nil
+			}
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.dirs[remotePath] {
+				delete(d.files, tmpPath)
+				return 21, nil
+			}
+			content, exists := d.files[tmpPath]
+			if !exists {
+				return 1, nil
+			}
+			d.files[remotePath] = content
+			delete(d.files, tmpPath)
+			return 0, nil
+		}
+	}
+
+	if code, ok := d.fakeDeviceFiles.run(cmd, stdout); ok {
+		return code, nil
+	}
+	return 1, nil
+}
+
+// servePushSSH handles SSH exec channels for atomic hardware_file_push testing.
+func servePushSSH(t *testing.T, device *fakePushDevice, password string, trustHost bool) (string, int) {
 	t.Helper()
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -577,7 +716,13 @@ func servePushSSH(t *testing.T, device *fakeDeviceFiles, password string, trustH
 						return
 					}
 					go func() {
+						ctx, cancel := context.WithCancel(context.Background())
+						defer cancel()
 						for cr := range chReqs {
+							if cr.Type == "signal" {
+								cancel()
+								continue
+							}
 							if cr.Type != "exec" {
 								_ = cr.Reply(false, nil)
 								continue
@@ -585,24 +730,11 @@ func servePushSSH(t *testing.T, device *fakeDeviceFiles, password string, trustH
 							length := binary.BigEndian.Uint32(cr.Payload)
 							cmd := string(cr.Payload[4 : 4+length])
 							_ = cr.Reply(true, nil)
-							status := uint32(0)
-							if rest, ok := strings.CutPrefix(cmd, "cat > "); ok {
-								targetPath, _, parsed := unquoteShellPath(rest)
-								if !parsed {
-									status = 2
-								} else {
-									data, _ := io.ReadAll(ch)
-									device.mu.Lock()
-									device.calls = append(device.calls, cmd)
-									device.files[targetPath] = data
-									device.mu.Unlock()
-									_, _ = fmt.Fprintf(ch, "%d\n", len(data))
-								}
-							} else {
-								status = 1
-							}
-							_, _ = ch.SendRequest("exit-status", false, binary.BigEndian.AppendUint32(nil, status))
-							_ = ch.Close()
+							go func(c string) {
+								code, _ := device.execShell(ctx, c, ch, ch)
+								_, _ = ch.SendRequest("exit-status", false, binary.BigEndian.AppendUint32(nil, uint32(code)))
+								_ = ch.Close()
+							}(cmd)
 						}
 					}()
 				}
@@ -628,7 +760,7 @@ func servePushSSH(t *testing.T, device *fakeDeviceFiles, password string, trustH
 
 func TestHardwareFilePushADBAndSSHSecurityBoundaries(t *testing.T) {
 	base := newHardwareAuthorizationFixture(t, false)
-	device := &fakeDeviceFiles{files: map[string][]byte{}}
+	device := newFakePushDevice()
 	var adbPushCalls atomic.Int32
 	var mu sync.Mutex
 	var adbLastCmd string
@@ -648,9 +780,8 @@ func TestHardwareFilePushADBAndSSHSecurityBoundaries(t *testing.T) {
 
 	streamOut := func(ctx context.Context, connection, target string, args []string, stdout io.Writer, timeout time.Duration) (hardware.ADBExecResult, error) {
 		if len(args) == 2 && args[0] == "shell" {
-			if code, ok := device.run(args[1], stdout); ok {
-				return hardware.ADBExecResult{ExitCode: code}, nil
-			}
+			code, runErr := device.execShell(ctx, args[1], bytes.NewReader(nil), stdout)
+			return hardware.ADBExecResult{ExitCode: code}, runErr
 		}
 		return hardware.ADBExecResult{}, fmt.Errorf("unexpected streamOut args %q", args)
 	}
@@ -658,8 +789,20 @@ func TestHardwareFilePushADBAndSSHSecurityBoundaries(t *testing.T) {
 		adbPushCalls.Add(1)
 		if len(args) == 2 && args[0] == "exec-in" {
 			if rest, ok := strings.CutPrefix(args[1], "cat > "); ok {
-				remotePath, tail, parsed := unquoteShellPath(rest)
+				tmpPath, tail, parsed := unquoteShellPath(rest)
 				if parsed && tail == "" {
+					device.mu.Lock()
+					failWrite, truncSize, hangWrite := device.failWrite, device.truncateSize, device.hangWrite
+					device.mu.Unlock()
+					if hangWrite {
+						partial := make([]byte, 4)
+						n, _ := stdin.Read(partial)
+						device.mu.Lock()
+						device.files[tmpPath] = append([]byte(nil), partial[:n]...)
+						device.mu.Unlock()
+						<-ctx.Done()
+						return hardware.ADBExecResult{}, hardware.ErrADBStreamTimeout
+					}
 					data, readErr := io.ReadAll(stdin)
 					if readErr != nil {
 						return hardware.ADBExecResult{}, readErr
@@ -667,8 +810,18 @@ func TestHardwareFilePushADBAndSSHSecurityBoundaries(t *testing.T) {
 					mu.Lock()
 					adbLastCmd = args[1]
 					mu.Unlock()
+					if failWrite {
+						device.mu.Lock()
+						device.files[tmpPath] = append([]byte(nil), data[:min(3, len(data))]...)
+						device.mu.Unlock()
+						return hardware.ADBExecResult{ExitCode: 1}, nil
+					}
+					stored := data
+					if truncSize && len(stored) > 1 {
+						stored = stored[:len(stored)-1]
+					}
 					device.mu.Lock()
-					device.files[remotePath] = data
+					device.files[tmpPath] = stored
 					device.mu.Unlock()
 					return hardware.ADBExecResult{ExitCode: 0}, nil
 				}
@@ -733,8 +886,11 @@ func TestHardwareFilePushADBAndSSHSecurityBoundaries(t *testing.T) {
 	mu.Lock()
 	gotADBCmd := adbLastCmd
 	mu.Unlock()
-	if gotADBCmd != "cat > '/data/local/tmp/fw.bin'" {
-		t.Fatalf("adb command=%q", gotADBCmd)
+	if !strings.HasPrefix(gotADBCmd, "cat > '/data/local/tmp/.aha2-push-") || !strings.HasSuffix(gotADBCmd, ".tmp'") {
+		t.Fatalf("adb staging command=%q", gotADBCmd)
+	}
+	if temps := device.listTempFiles(); len(temps) != 0 {
+		t.Fatalf("adb_push left staging temp files: %v", temps)
 	}
 	if text := fmt.Sprint(pushedWS); strings.Contains(text, workDir) || strings.Contains(text, "192.0.2.24") || strings.Contains(text, base.secret) {
 		t.Fatalf("adb_push leaked local path or target: %v", pushedWS)
@@ -781,6 +937,10 @@ func TestHardwareFilePushADBAndSSHSecurityBoundaries(t *testing.T) {
 		{"empty", map[string]any{"source_path": "artifacts/empty.bin", "remote_path": "/data/local/tmp/x"}, "hardware_file_too_large"},
 		{"relative remote", map[string]any{"source_path": "artifacts/fw.bin", "remote_path": "tmp/x"}, "invalid_arguments"},
 		{"dir remote", map[string]any{"source_path": "artifacts/fw.bin", "remote_path": "/tmp/"}, "invalid_arguments"},
+		{"dotdot remote", map[string]any{"source_path": "artifacts/fw.bin", "remote_path": "/tmp/../etc/passwd"}, "invalid_arguments"},
+		{"dot remote", map[string]any{"source_path": "artifacts/fw.bin", "remote_path": "/tmp/./fw.bin"}, "invalid_arguments"},
+		{"trailing dotdot remote", map[string]any{"source_path": "artifacts/fw.bin", "remote_path": "/tmp/.."}, "invalid_arguments"},
+		{"double slash remote", map[string]any{"source_path": "artifacts/fw.bin", "remote_path": "/tmp//fw.bin"}, "invalid_arguments"},
 		{"wrong target protocol", map[string]any{"target": "ssh_push", "source_path": "artifacts/fw.bin", "remote_path": "/tmp/x"}, "hardware_push_unavailable"},
 	} {
 		tc.args["hardware_id"] = "device"
@@ -877,5 +1037,322 @@ func TestHardwareFilePushADBAndSSHSecurityBoundaries(t *testing.T) {
 	})
 	if !unknownKey.IsError || !strings.Contains(unknownKey.Text, "ssh_host_key_unknown") || strings.Contains(unknownKey.Text, base.secret) {
 		t.Fatalf("untrusted ssh_push=%#v", unknownKey)
+	}
+}
+
+func TestHardwareConnectLoginFailureAndTimeoutReturnErrors(t *testing.T) {
+	// 1. Auth failure returns non-200 HTTP & MCP isError=true without leaking stored secret.
+	f := newHardwareAuthorizationFixture(t, false)
+	go func() {
+		conn := f.connection(t)
+		serveLoginAndShell(t, conn, "fixture-user", f.secret, false, true, nil, nil)
+	}()
+	authFail := f.mcp(t, "hardware_connect", map[string]any{"hardware_id": "board", "login": true, "timeout_seconds": 5})
+	if !authFail.IsError || !strings.Contains(authFail.Text, "hardware_login_failed") || strings.Contains(authFail.Text, f.secret) {
+		t.Fatalf("connect(login:true) auth fail=%#v", authFail)
+	}
+	if res := f.mcp(t, "hardware_disconnect", map[string]any{"hardware_id": "board"}); res.IsError {
+		t.Fatalf("disconnect=%#v", res)
+	}
+	// Verify HTTP route returns 409 ok=false as well.
+	go func() {
+		conn := f.connection(t)
+		serveLoginAndShell(t, conn, "fixture-user", f.secret, false, true, nil, nil)
+	}()
+	httpAuth := agentRequest(t, f.server.URL+"/api/v1/agent/hardware/board/connect", http.MethodPost, f.token, map[string]any{"login": true, "timeout_seconds": 5})
+	var httpBody map[string]any
+	decodeResponse(t, httpAuth, &httpBody)
+	if httpAuth.StatusCode != http.StatusConflict || httpBody["ok"] != false || httpBody["error"] != "hardware_login_failed" || strings.Contains(fmt.Sprint(httpBody), f.secret) {
+		t.Fatalf("HTTP connect(login:true) auth fail status=%d body=%v", httpAuth.StatusCode, httpBody)
+	}
+
+	// 2. Timeout returns non-200 HTTP & MCP isError=true with hardware_login_timeout.
+	if res := f.mcp(t, "hardware_disconnect", map[string]any{"hardware_id": "board"}); res.IsError {
+		t.Fatalf("disconnect=%#v", res)
+	}
+	go func() {
+		conn := f.connection(t)
+		// Silent peer: drains wakeup without ever sending login or shell prompt.
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	timedOut := f.mcp(t, "hardware_connect", map[string]any{"hardware_id": "board", "login": true, "timeout_seconds": 3})
+	if !timedOut.IsError || !strings.Contains(timedOut.Text, "hardware_login_timeout") || strings.Contains(timedOut.Text, f.secret) {
+		t.Fatalf("connect(login:true) timeout=%#v", timedOut)
+	}
+}
+
+func TestHardwareFilePushAtomicReplaceFailureCleanupAndDirectoryRejection(t *testing.T) {
+	base := newHardwareAuthorizationFixture(t, false)
+	device := newFakePushDevice()
+
+	bound, err := base.h.database.Workspace(base.h.ctx, base.task.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := base.task.TaskWorkspacePath
+	if workDir == "" {
+		workDir = bound.RootPath
+	}
+	newPayload := []byte("new-firmware-payload-v2\n")
+	if err := os.WriteFile(filepath.Join(workDir, "fw.bin"), newPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	streamOut := func(ctx context.Context, connection, target string, args []string, stdout io.Writer, timeout time.Duration) (hardware.ADBExecResult, error) {
+		if len(args) == 2 && args[0] == "shell" {
+			code, runErr := device.execShell(ctx, args[1], bytes.NewReader(nil), stdout)
+			return hardware.ADBExecResult{ExitCode: code}, runErr
+		}
+		return hardware.ADBExecResult{}, fmt.Errorf("unexpected streamOut args %q", args)
+	}
+	streamIn := func(ctx context.Context, connection, target string, args []string, stdin io.Reader, stdout io.Writer, timeout time.Duration) (hardware.ADBExecResult, error) {
+		if len(args) == 2 && args[0] == "exec-in" {
+			if rest, ok := strings.CutPrefix(args[1], "cat > "); ok {
+				tmpPath, tail, parsed := unquoteShellPath(rest)
+				if parsed && tail == "" {
+					device.mu.Lock()
+					failWrite, truncSize, hangWrite := device.failWrite, device.truncateSize, device.hangWrite
+					device.mu.Unlock()
+					if hangWrite {
+						partial := make([]byte, 4)
+						n, _ := stdin.Read(partial)
+						device.mu.Lock()
+						device.files[tmpPath] = append([]byte(nil), partial[:n]...)
+						device.mu.Unlock()
+						<-ctx.Done()
+						return hardware.ADBExecResult{}, hardware.ErrADBStreamTimeout
+					}
+					data, readErr := io.ReadAll(stdin)
+					if readErr != nil {
+						return hardware.ADBExecResult{}, readErr
+					}
+					if failWrite {
+						device.mu.Lock()
+						device.files[tmpPath] = append([]byte(nil), data[:min(3, len(data))]...)
+						device.mu.Unlock()
+						return hardware.ADBExecResult{ExitCode: 1}, nil
+					}
+					stored := data
+					if truncSize && len(stored) > 1 {
+						stored = stored[:len(stored)-1]
+					}
+					device.mu.Lock()
+					device.files[tmpPath] = stored
+					device.mu.Unlock()
+					return hardware.ADBExecResult{ExitCode: 0}, nil
+				}
+			}
+		}
+		return hardware.ADBExecResult{}, fmt.Errorf("unexpected streamIn args %q", args)
+	}
+
+	sshHost, sshPort := servePushSSH(t, device, "ssh-"+base.secret, true)
+	now := time.Now().UTC()
+	router := domain.HardwareResource{
+		ID: domain.NewID("resource"), Description: "SSH atomic push", Mode: domain.HardwareModeNetwork,
+		Network:  domain.HardwareNetworkConfig{Host: sshHost, Port: sshPort, Protocol: domain.HardwareProtocolSSH, SSHAuth: domain.HardwareSSHAuthPassword},
+		Username: "root", CredentialRef: "fixture/ssh", PasswordConfigured: true, Access: domain.HardwareAccessReadWrite, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := base.h.database.UpsertHardwareResource(base.h.ctx, router); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.h.database.ReplaceTaskHardwareBindings(base.h.ctx, base.task.ID, []domain.TaskHardwareBinding{
+		{TaskID: base.task.ID, ID: "device", ResourceID: base.adb.ID},
+		{TaskID: base.task.ID, ID: "router", ResourceID: router.ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	secrets := &fakeSecretStore{values: map[string]string{"fixture/ssh": "ssh-" + base.secret}}
+	api := httptest.NewServer(New(Config{
+		Store: base.h.database, App: base.h.service, Auth: auth.NewService(base.h.database, "setup-test", time.Hour),
+		AgentCapabilities: base.h.caps, Hardware: base.manager, Secrets: secrets,
+		StreamADB: streamOut, StreamADBInput: streamIn, ScratchAttachmentLimit: 4096,
+	}).Handler())
+	t.Cleanup(api.Close)
+
+	push := func(args map[string]any) coreMCPToolCall {
+		t.Helper()
+		return coreMCPCallTool(t, api.URL+"/api/v1/agent/hardware/mcp", base.token, "hardware_file_push", args)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		hardwareID string
+		target     string
+	}{
+		{"adb_push", "device", "adb_push"},
+		{"ssh_push", "router", "ssh_push"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldBytes := []byte("existing-old-firmware-v1\n")
+			destPath := "/data/local/tmp/fw-" + tc.name + ".bin"
+			dirPath := "/data/local/tmp/dir-" + tc.name
+			device.mu.Lock()
+			device.files[destPath] = oldBytes
+			device.dirs[dirPath] = true
+			device.failWrite = false
+			device.truncateSize = false
+			device.hangWrite = false
+			device.mu.Unlock()
+
+			// 1. Existing directory is rejected without creating any temp file.
+			dirRes := push(map[string]any{"hardware_id": tc.hardwareID, "target": tc.target, "source_path": "fw.bin", "remote_path": dirPath})
+			if !dirRes.IsError || !strings.Contains(dirRes.Text, "hardware_remote_file_invalid") {
+				t.Fatalf("directory push=%#v", dirRes)
+			}
+			if temps := device.listTempFiles(); len(temps) != 0 {
+				t.Fatalf("directory rejection left temps: %v", temps)
+			}
+
+			// 2. Write failure cleans up temp file and preserves existing destination file.
+			device.mu.Lock()
+			device.failWrite = true
+			device.mu.Unlock()
+			failRes := push(map[string]any{"hardware_id": tc.hardwareID, "target": tc.target, "source_path": "fw.bin", "remote_path": destPath})
+			if !failRes.IsError || !strings.Contains(failRes.Text, "hardware_push_failed") {
+				t.Fatalf("write failure=%#v", failRes)
+			}
+			device.mu.Lock()
+			gotOld := string(device.files[destPath])
+			device.failWrite = false
+			device.mu.Unlock()
+			if gotOld != string(oldBytes) || len(device.listTempFiles()) != 0 {
+				t.Fatalf("write failure corrupted file=%q or left temps=%v", gotOld, device.listTempFiles())
+			}
+
+			// 3. Size verification mismatch cleans up temp file and preserves existing file.
+			device.mu.Lock()
+			device.truncateSize = true
+			device.mu.Unlock()
+			sizeRes := push(map[string]any{"hardware_id": tc.hardwareID, "target": tc.target, "source_path": "fw.bin", "remote_path": destPath})
+			if !sizeRes.IsError || !strings.Contains(sizeRes.Text, "hardware_push_verify_failed") {
+				t.Fatalf("size mismatch=%#v", sizeRes)
+			}
+			device.mu.Lock()
+			gotOld = string(device.files[destPath])
+			device.truncateSize = false
+			device.mu.Unlock()
+			if gotOld != string(oldBytes) || len(device.listTempFiles()) != 0 {
+				t.Fatalf("size mismatch corrupted file=%q or left temps=%v", gotOld, device.listTempFiles())
+			}
+
+			// 4. Timeout during write cleans up temp file with fresh context and preserves existing file.
+			device.mu.Lock()
+			device.hangWrite = true
+			device.mu.Unlock()
+			timeoutRes := push(map[string]any{"hardware_id": tc.hardwareID, "target": tc.target, "source_path": "fw.bin", "remote_path": destPath, "timeout_seconds": 1})
+			if !timeoutRes.IsError || !strings.Contains(timeoutRes.Text, "hardware_timeout") {
+				t.Fatalf("timeout push=%#v", timeoutRes)
+			}
+			device.mu.Lock()
+			gotOld = string(device.files[destPath])
+			device.hangWrite = false
+			device.mu.Unlock()
+			if gotOld != string(oldBytes) || len(device.listTempFiles()) != 0 {
+				t.Fatalf("timeout corrupted file=%q or left temps=%v", gotOld, device.listTempFiles())
+			}
+
+			// 5. Successful push atomically replaces existing file and leaves no temp file.
+			okRes := decodeToolJSON(t, push(map[string]any{"hardware_id": tc.hardwareID, "target": tc.target, "source_path": "fw.bin", "remote_path": destPath}))
+			if okRes["confirmed"] != true || okRes["size"] != float64(len(newPayload)) {
+				t.Fatalf("overwrite push=%v", okRes)
+			}
+			device.mu.Lock()
+			gotNew := string(device.files[destPath])
+			device.mu.Unlock()
+			if gotNew != string(newPayload) || len(device.listTempFiles()) != 0 {
+				t.Fatalf("overwrite result=%q temps=%v", gotNew, device.listTempFiles())
+			}
+		})
+	}
+}
+
+func TestHardwareExecBatchResponseStaysWithin64KiBWithMaxCommands(t *testing.T) {
+	// Stress-test 10 commands of 4090 bytes each (heavy quoting/escaping + large outputs)
+	// over SSH and verify the complete raw HTTP JSON-RPC response stays <= 64 KiB.
+	m := newMaterializeFixture(t, 4096)
+	host, port := serveMaterializeSSH(t, m.device, "ssh-"+m.secret)
+	now := time.Now().UTC()
+	router := domain.HardwareResource{
+		ID: domain.NewID("resource"), Description: "SSH batch cap", Mode: domain.HardwareModeNetwork,
+		Network:  domain.HardwareNetworkConfig{Host: host, Port: port, Protocol: domain.HardwareProtocolSSH, SSHAuth: domain.HardwareSSHAuthPassword},
+		Username: "root", CredentialRef: "fixture/ssh", PasswordConfigured: true, Access: domain.HardwareAccessReadWrite, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := m.h.database.UpsertHardwareResource(m.h.ctx, router); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.h.database.ReplaceTaskHardwareBindings(m.h.ctx, m.task.ID, []domain.TaskHardwareBinding{
+		{TaskID: m.task.ID, ID: "router", ResourceID: router.ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	commands := make([]string, 10)
+	for i := range commands {
+		prefix := fmt.Sprintf(`echo "cmd-%02d-\"quoted\"-`, i)
+		commands[i] = prefix + strings.Repeat("x\"", (4090-len(prefix))/2)
+		if len(commands[i]) > 4090 {
+			commands[i] = commands[i][:4090]
+		}
+	}
+	reqBody, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 12345, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "hardware_exec",
+			"arguments": map[string]any{"hardware_id": "router", "commands": commands},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, m.api.URL+"/api/v1/agent/hardware/mcp", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+m.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	rawResp, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, string(rawResp))
+	}
+	if len(rawResp) > agentHardwareMCPMaxResponseBytes {
+		t.Fatalf("batch MCP response=%d bytes exceeds 64 KiB cap (%d)", len(rawResp), agentHardwareMCPMaxResponseBytes)
+	}
+	var envelope struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rawResp, &envelope); err != nil || envelope.Result.IsError || len(envelope.Result.Content) != 1 {
+		t.Fatalf("unexpected envelope: err=%v body=%s", err, string(rawResp))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(envelope.Result.Content[0].Text), &payload); err != nil {
+		t.Fatalf("invalid tool JSON: %v", err)
+	}
+	if payload["truncated"] != true || payload["completed_commands"] != float64(10) {
+		t.Fatalf("expected truncated=true and completed_commands=10, got %v", payload)
+	}
+	results := payload["results"].([]any)
+	if len(results) != 10 {
+		t.Fatalf("expected 10 results, got %d", len(results))
+	}
+	for i, raw := range results {
+		entry := raw.(map[string]any)
+		if entry["exit_code"] != float64(0) || entry["completed"] != true {
+			t.Fatalf("result[%d] missing status: %v", i, entry)
+		}
 	}
 }

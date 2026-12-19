@@ -740,6 +740,26 @@ func (s *Server) connectHardware(writer http.ResponseWriter, request *http.Reque
 			writeJSON(writer, code, map[string]any{"ok": false, "error": errCode, "message": hardware.RedactSecretText(err.Error(), password)})
 			return
 		}
+		if !status.Connected || status.LoginStatus != "authenticated" {
+			errCode := "hardware_login_failed"
+			message := "设备尚未完成登录"
+			switch {
+			case !status.Connected:
+				errCode = "hardware_connect_failed"
+				message = "设备在登录期间断开连接"
+			case status.LoginStatus == "timeout":
+				errCode = "hardware_login_timeout"
+				message = "设备登录超时"
+			case status.LoginStatus == "failed":
+				errCode = "hardware_login_failed"
+				message = "设备认证失败，请核对已保存凭据"
+			}
+			s.audit(request, "task.hardware.connect_login_failed", "task", task.ID, map[string]any{
+				"hardware_id": group.ID, "transport": transport, "error": errCode,
+			})
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": errCode, "message": hardware.RedactSecretText(message, password)})
+			return
+		}
 	}
 	s.audit(request, "task.hardware.connect", "task", task.ID, map[string]any{
 		"hardware_id": group.ID, "transport": transport, "login": payload.Login,

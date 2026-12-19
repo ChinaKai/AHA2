@@ -202,3 +202,45 @@ func TestSSHAttachmentUploadRequiresSuccessfulExit(t *testing.T) {
 		t.Fatalf("unsuccessful remote exit became a successful copy: %v", err)
 	}
 }
+
+func TestStreamWorkspaceAttachmentWithTimeoutHonorsCallerTimeout(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "payload.bin"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	item := domain.Workspace{Transport: "native", RootPath: root}
+
+	// Custom timeout longer than the legacy 2-minute hard cap propagates to consume.
+	err := StreamWorkspaceAttachmentWithTimeout(t.Context(), item, root, "task-a", "main", "payload.bin", 1024, 5*time.Minute,
+		func(ctx context.Context, _ string, source io.Reader) error {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("expected deadline on stream context")
+			}
+			if remaining := time.Until(deadline); remaining < 4*time.Minute {
+				t.Fatalf("expected >4m remaining deadline, got %s", remaining)
+			}
+			_, err := io.ReadAll(source)
+			return err
+		})
+	if err != nil {
+		t.Fatalf("long timeout stream failed: %v", err)
+	}
+
+	// Short custom timeout also propagates accurately.
+	err = StreamWorkspaceAttachmentWithTimeout(t.Context(), item, root, "task-a", "main", "payload.bin", 1024, 300*time.Millisecond,
+		func(ctx context.Context, _ string, source io.Reader) error {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("expected deadline on stream context")
+			}
+			if remaining := time.Until(deadline); remaining <= 0 || remaining > time.Second {
+				t.Fatalf("expected short remaining deadline <=1s, got %s", remaining)
+			}
+			_, err := io.ReadAll(source)
+			return err
+		})
+	if err != nil {
+		t.Fatalf("short timeout stream failed: %v", err)
+	}
+}

@@ -52,7 +52,7 @@ func (s *Server) hardwareMCPOperations() []agentMCPOperation {
 		"grep_regex": map[string]any{"type": "boolean"},
 		"tail_lines": mcpInteger(1, hardwareMCPMaxTailLines),
 	})
-	exec.ResultFields = []string{"ok", "mode", "completed", "timed_out", "stopped_early", "total_commands", "completed_commands", "results", "exit_code", "stdout", "stderr", "stdout_truncated", "stderr_truncated", "stdout_bytes", "stderr_bytes", "output", "output_truncated", "total_lines", "matched_lines", "lines_truncated", "before_after", "next_after", "duration_ms"}
+	exec.ResultFields = []string{"ok", "mode", "completed", "timed_out", "stopped_early", "truncated", "total_commands", "completed_commands", "results", "exit_code", "stdout", "stderr", "stdout_truncated", "stderr_truncated", "stdout_bytes", "stderr_bytes", "output", "output_truncated", "total_lines", "matched_lines", "lines_truncated", "before_after", "next_after", "duration_ms"}
 	push := operation("hardware_file_push", "Push one Task workspace or scratch file (<=64 MiB) to a writable ADB or SSH device; returns size, sha256 and confirmed.", s.agentPushHardwareFile, map[string]any{
 		"target":          mcpEnum("adb_push", "ssh_push"),
 		"source_path":     mcpString(),
