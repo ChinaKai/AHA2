@@ -84,4 +84,247 @@ test("tab toggle closes even when pinned, inline pin toggles independently, and 
   assert.match(cssSource, /\.task-tool-panel\s*\{[^}]*grid-template-rows:\s*minmax\(0,1fr\)/);
   assert.match(cssSource, /\.task-tool-actions \.task-tool-inline-pin\.active \.icon\s*\{[^}]*transform:\s*rotate\(-45deg\)/);
   assert.match(cssSource, /\.desktop-observation\.is-stage-fullscreen,\s*\.desktop-browser-frame-stage\.is-stage-fullscreen\s*\{[^}]*position:\s*fixed !important;[^}]*inset:\s*0 !important;/);
+  assert.match(cssSource, /\.hardware-xterm\s*\{[^}]*z-index:\s*1;[^}]*isolation:\s*isolate;/);
+  assert.match(cssSource, /\.hardware-title-group-menu\.hardware-title-group-menu-portal\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*120;/);
+  assert.match(cssSource, /\.desktop-stage-overlay\s*\{[^}]*z-index:\s*6;/);
+  assert.match(cssSource, /@container ui-viewport \(max-width: 900px\)[\s\S]*?\.task-head \.task-tool-pill \.task-tool-inline-pin\s*\{\s*display:\s*none;\s*\}/);
+});
+
+test("hardware group switcher menu portals to document.body above terminal layers, switches lower devices, and cleans up on dismiss/stop", async () => {
+  const hwURL = pathToFileURL(resolve(root, "build/hardware_panel.js"));
+  const hw = await import(hwURL);
+  const hwSource = await readFile(hwURL, "utf8");
+  const {api} = await import(new URL(hwSource.match(/from "(\.\/api\.js[^"]*)"/)[1], hwURL));
+
+  // Pure positioning helper: normal downward placement, right-edge clamp, and bottom flip.
+  const down = hw.computeHardwareGroupMenuPosition({left: 20, top: 80, right: 160, bottom: 108, width: 140, height: 28}, 390, 844, 210);
+  assert.equal(down.flipped, false);
+  assert.equal(down.left, 20);
+  assert.equal(down.top, 112);
+  assert.equal(down.width, 180);
+
+  const clamped = hw.computeHardwareGroupMenuPosition({left: 310, top: 80, right: 380, bottom: 108, width: 70, height: 28}, 390, 844, 200);
+  assert.equal(clamped.left, 390 - clamped.width - 8);
+
+  const flipped = hw.computeHardwareGroupMenuPosition({left: 20, top: 760, right: 160, bottom: 788, width: 140, height: 28}, 390, 844, 200);
+  assert.equal(flipped.flipped, true);
+  assert.ok(flipped.top < 760);
+
+  // Real portal lifecycle test with fake DOM nodes.
+  const originals = Object.fromEntries(["window", "document", "Node", "HTMLElement", "Element"].map(key => [key, globalThis[key]]));
+  const origTerminal = api.hardwareTerminal;
+  const timers = new Map();
+  let timerID = 0;
+
+  class FakeEl {
+    constructor(id = "", classes = []) {
+      this.id = id;
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.classes = new Set(classes);
+      this.classList = {
+        add: (...names) => names.forEach(name => this.classes.add(name)),
+        remove: (...names) => names.forEach(name => this.classes.delete(name)),
+        contains: name => this.classes.has(name),
+        toggle: (name, force) => {
+          const next = force === undefined ? !this.classes.has(name) : Boolean(force);
+          if (next) this.classes.add(name); else this.classes.delete(name);
+          return next;
+        },
+      };
+      this.children = [];
+      this.parentElement = null;
+      this.isConnected = true;
+      this.hidden = false;
+      this.disabled = false;
+      this.textContent = "";
+      this.innerHTML = "";
+      this.scrollHeight = 216;
+      this.onclick = null;
+    }
+    appendChild(child) {
+      if (child.parentElement) {
+        const idx = child.parentElement.children.indexOf(child);
+        if (idx >= 0) child.parentElement.children.splice(idx, 1);
+      }
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    addEventListener(name, fn) {
+      if (!this.listeners.has(name)) this.listeners.set(name, new Set());
+      this.listeners.get(name).add(fn);
+    }
+    removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
+    fire(name, event = {}) {
+      const payload = {preventDefault() {}, stopPropagation() {}, target: this, currentTarget: this, ...event};
+      if (name === "click" && typeof this.onclick === "function") this.onclick(payload);
+      for (const fn of [...(this.listeners.get(name) || [])]) fn(payload);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    focus() { globalThis.document.activeElement = this; }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (sel.startsWith(".") && cur.classes.has(sel.slice(1))) return cur;
+        if (sel.startsWith("#") && cur.id === sel.slice(1)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      const results = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if (
+            (sel.startsWith("#") && child.id === sel.slice(1))
+            || (sel.startsWith(".") && child.classes.has(sel.slice(1)))
+            || (sel === "[data-hardware-title-group]" && child.dataset.hardwareTitleGroup !== undefined)
+            || (sel === "span" && child.tagName === "SPAN")
+          ) results.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
+    }
+    getBoundingClientRect() { return {left: 16, top: 88, right: 166, bottom: 116, width: 150, height: 28}; }
+  }
+
+  const doc = new FakeEl("doc");
+  const body = new FakeEl("body");
+  doc.appendChild(body);
+  doc.body = body;
+  doc.activeElement = null;
+  doc.documentElement = {style: {getPropertyValue: () => "1"}};
+  const panelBody = new FakeEl("task-tool-panel-body");
+  body.appendChild(panelBody);
+
+  const devices = ["LUCKFOX", "编译服务器", "阿里云", "T32P-5166", "meizu18", "T23P-57A8"];
+  const detail = {
+    task: {id: "task-hw-portal", status: "active", read_only: false},
+    hardware: devices.map((description, idx) => ({
+      id: `hw-${idx}`,
+      task_id: "task-hw-portal",
+      position: idx,
+      description,
+      mode: "network",
+      serial: {},
+      network: {host: `10.0.0.${idx + 1}`, port: 22, protocol: "ssh"},
+      access: "read_write",
+    })),
+    hardware_resources: [],
+  };
+
+  let hardwareRoot = null;
+  let switcher = null;
+  let trigger = null;
+  let menu = null;
+  let optionButtons = [];
+
+  const mountHardwareDOM = () => {
+    panelBody.children.length = 0;
+    hardwareRoot = new FakeEl("hardware-tool", ["hardware-tool"]);
+    hardwareRoot.dataset.taskId = detail.task.id;
+    switcher = new FakeEl("", ["hardware-title-group-switcher"]);
+    trigger = new FakeEl("hardware-title-group-trigger", ["hardware-title-group-trigger"]);
+    const span = new FakeEl();
+    span.tagName = "SPAN";
+    trigger.appendChild(span);
+    menu = new FakeEl("hardware-title-group-menu", ["hardware-title-group-menu"]);
+    menu.hidden = true;
+    optionButtons = detail.hardware.map(group => {
+      const btn = new FakeEl();
+      btn.dataset.hardwareTitleGroup = group.id;
+      btn.textContent = group.description;
+      menu.appendChild(btn);
+      return btn;
+    });
+    switcher.appendChild(trigger);
+    switcher.appendChild(menu);
+    hardwareRoot.appendChild(switcher);
+    panelBody.appendChild(hardwareRoot);
+  };
+
+  Object.defineProperty(panelBody, "innerHTML", {
+    get() { return ""; },
+    set() { mountHardwareDOM(); },
+  });
+
+  globalThis.Node = FakeEl;
+  globalThis.HTMLElement = FakeEl;
+  globalThis.Element = FakeEl;
+  globalThis.document = doc;
+  globalThis.window = {
+    innerWidth: 390,
+    innerHeight: 844,
+    setTimeout(fn) { const id = ++timerID; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    addEventListener(name, fn) { doc.addEventListener(`win:${name}`, fn); },
+    removeEventListener(name, fn) { doc.removeEventListener(`win:${name}`, fn); },
+  };
+  api.hardwareTerminal = async () => ({status: {connected: false}, stream: {items: [], latest_sequence: 0}});
+
+  try {
+    mountHardwareDOM();
+    hw.bindHardwarePanel(detail, () => {});
+
+    // Opening the dropdown portals #hardware-title-group-menu directly onto document.body at z-index 120.
+    trigger.fire("click");
+    assert.equal(menu.hidden, false);
+    assert.equal(menu.parentElement, body, "open menu must portal to document.body above xterm");
+    assert.equal(menu.classList.contains("hardware-title-group-menu-portal"), true);
+    assert.equal(menu.style.position, "fixed");
+    assert.equal(menu.style.zIndex, "120");
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+
+    // Clicking outside dismisses the portal and returns the menu home.
+    const outside = new FakeEl("outside");
+    doc.fire("pointerdown", {target: outside});
+    assert.equal(menu.hidden, true);
+    assert.equal(menu.parentElement, switcher);
+    assert.equal(menu.classList.contains("hardware-title-group-menu-portal"), false);
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+
+    // Re-open and click the bottom-most device ("T23P-57A8") -> switches cleanly and leaves no orphan portal on body.
+    trigger.fire("click");
+    assert.equal(menu.parentElement, body);
+    const lastOption = optionButtons[optionButtons.length - 1];
+    assert.equal(lastOption.textContent, "T23P-57A8");
+    lastOption.fire("click");
+    assert.equal(body.querySelectorAll(".hardware-title-group-menu-portal").length, 0);
+    assert.equal(trigger.querySelector("span").textContent, "T23P-57A8");
+
+    // Open again and stop panel (task switch / drawer close) -> cleans up portal with zero orphans.
+    trigger.fire("click");
+    assert.equal(menu.parentElement, body);
+    hw.stopHardwarePanel();
+    assert.equal(body.querySelectorAll(".hardware-title-group-menu-portal").length, 0);
+    assert.equal(menu.hidden, true);
+  } finally {
+    hw.stopHardwarePanel();
+    await new Promise(resolve => setImmediate(resolve));
+    api.hardwareTerminal = origTerminal;
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
 });

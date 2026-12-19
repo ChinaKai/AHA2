@@ -3,7 +3,7 @@ import {api} from "./api.js";
 import {mountHardwareTerminal} from "./hardware_terminal.js";
 import type {HardwareTerminalBinding} from "./hardware_terminal.js";
 import {icon} from "./icons.js";
-import {copyText, resizeGrowingTextarea} from "./ui_helpers.js";
+import {copyText, layoutRect, layoutViewportHeight, layoutViewportWidth, resizeGrowingTextarea} from "./ui_helpers.js";
 import type {
   HardwareGroup,
   HardwareIOEvent,
@@ -55,6 +55,41 @@ let pollGeneration = 0;
 let swappingPanelDOM = false;
 let pollTimer = 0;
 let activeTerminal: HardwareTerminalBinding | null = null;
+let cleanupGroupMenuPortal: (() => void) | null = null;
+
+function disposeGroupMenuPortal(): void {
+  const cleanup = cleanupGroupMenuPortal;
+  cleanupGroupMenuPortal = null;
+  cleanup?.();
+  if (typeof document !== "undefined" && document.body) {
+    document.body.querySelectorAll?.(".hardware-title-group-menu-portal").forEach(node => node.remove());
+  }
+}
+
+export function computeHardwareGroupMenuPosition(
+  triggerRect: {left: number; top: number; right: number; bottom: number; width: number; height: number},
+  viewportWidth: number,
+  viewportHeight: number,
+  contentHeight = 240,
+): {left: number; top: number; width: number; maxHeight: number; flipped: boolean} {
+  const pad = 8;
+  const gap = 4;
+  const safeVW = Math.max(200, viewportWidth || 360);
+  const safeVH = Math.max(200, viewportHeight || 640);
+  const maxAllowedWidth = Math.min(260, Math.max(160, safeVW - pad * 2));
+  const width = Math.round(Math.min(Math.max(triggerRect.width, 180), maxAllowedWidth));
+  const left = Math.round(Math.max(pad, Math.min(triggerRect.left, safeVW - width - pad)));
+  const spaceBelow = Math.max(0, safeVH - triggerRect.bottom - gap - pad);
+  const spaceAbove = Math.max(0, triggerRect.top - gap - pad);
+  const flipped = spaceBelow < 140 && spaceAbove > spaceBelow;
+  const available = flipped ? spaceAbove : spaceBelow;
+  const maxHeight = Math.round(Math.max(80, Math.min(260, available)));
+  const renderedHeight = Math.min(Math.max(contentHeight, 40), maxHeight);
+  const top = flipped
+    ? Math.round(Math.max(pad, triggerRect.top - gap - renderedHeight))
+    : Math.round(Math.max(pad, Math.min(triggerRect.bottom + gap, safeVH - maxHeight - pad)));
+  return {left, top, width, maxHeight, flipped};
+}
 
 const HARDWARE_AUTO_COPY_KEY = "aha2.hardware.autoCopy";
 
@@ -374,6 +409,7 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   const rerender = () => {
     const body = document.querySelector<HTMLElement>("#task-tool-panel-body");
     if (!body) return;
+    disposeGroupMenuPortal();
     swappingPanelDOM = true;
     try {
       body.innerHTML = renderHardwarePanel(detail);
@@ -436,31 +472,117 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   root.querySelector("#hardware-group-select")?.addEventListener("change", event => {
     selectGroup((event.currentTarget as HTMLSelectElement).value);
   });
-  const titleGroupTrigger = document.querySelector<HTMLButtonElement>("#hardware-title-group-trigger");
-  const titleGroupMenu = document.querySelector<HTMLElement>("#hardware-title-group-menu");
+  const titleGroupTrigger = root.querySelector<HTMLButtonElement>("#hardware-title-group-trigger")
+    || document.querySelector<HTMLButtonElement>("#hardware-title-group-trigger");
+  const titleGroupMenu = root.querySelector<HTMLElement>("#hardware-title-group-menu")
+    || document.querySelector<HTMLElement>("#hardware-title-group-menu");
   if (titleGroupTrigger && titleGroupMenu) {
     const switcher = titleGroupTrigger.closest<HTMLElement>(".hardware-title-group-switcher");
+    let menuListeners: Array<() => void> = [];
+    const detachMenuListeners = () => {
+      for (const off of menuListeners.splice(0)) off();
+    };
+    const clearMenuInlinePosition = () => {
+      titleGroupMenu.classList.remove("hardware-title-group-menu-portal");
+      titleGroupMenu.style.position = "";
+      titleGroupMenu.style.left = "";
+      titleGroupMenu.style.top = "";
+      titleGroupMenu.style.width = "";
+      titleGroupMenu.style.maxHeight = "";
+      titleGroupMenu.style.zIndex = "";
+    };
+    const restoreMenuHome = () => {
+      if (switcher && switcher.isConnected && titleGroupMenu.parentElement !== switcher) {
+        switcher.appendChild(titleGroupMenu);
+      } else if ((!switcher || !switcher.isConnected) && titleGroupMenu.parentElement === document.body) {
+        titleGroupMenu.remove();
+      }
+    };
     const closeTitleGroupMenu = () => {
+      detachMenuListeners();
       titleGroupMenu.hidden = true;
       titleGroupTrigger.setAttribute("aria-expanded", "false");
+      clearMenuInlinePosition();
+      restoreMenuHome();
+      if (cleanupGroupMenuPortal === closeTitleGroupMenu) cleanupGroupMenuPortal = null;
+    };
+    const positionTitleGroupMenu = () => {
+      if (!titleGroupTrigger.isConnected) {
+        closeTitleGroupMenu();
+        return;
+      }
+      const rect = layoutRect(titleGroupTrigger);
+      const vw = layoutViewportWidth();
+      const vh = layoutViewportHeight();
+      if ((rect.width <= 0 && rect.height <= 0) || rect.bottom < 0 || rect.top > vh) {
+        closeTitleGroupMenu();
+        return;
+      }
+      const pos = computeHardwareGroupMenuPosition(rect, vw, vh, titleGroupMenu.scrollHeight || 240);
+      titleGroupMenu.style.position = "fixed";
+      titleGroupMenu.style.left = `${pos.left}px`;
+      titleGroupMenu.style.top = `${pos.top}px`;
+      titleGroupMenu.style.width = `${pos.width}px`;
+      titleGroupMenu.style.maxHeight = `${pos.maxHeight}px`;
+      titleGroupMenu.style.zIndex = "120";
+    };
+    const openTitleGroupMenu = () => {
+      disposeGroupMenuPortal();
+      // Mount as a direct child of document.body so xterm.js and mobile
+      // terminal input overlays can never paint over or intercept menu taps.
+      if (document.body && titleGroupMenu.parentElement !== document.body) {
+        document.body.appendChild(titleGroupMenu);
+      }
+      titleGroupMenu.classList.add("hardware-title-group-menu-portal");
+      titleGroupMenu.hidden = false;
+      titleGroupTrigger.setAttribute("aria-expanded", "true");
+      positionTitleGroupMenu();
+      const onOutsidePointer = (event: Event) => {
+        const target = event.target;
+        if (target instanceof Node && (titleGroupMenu.contains(target) || titleGroupTrigger.contains(target))) return;
+        closeTitleGroupMenu();
+      };
+      const onKeydown = (event: KeyboardEvent) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeTitleGroupMenu();
+        titleGroupTrigger.focus();
+      };
+      const onFocusIn = (event: FocusEvent) => {
+        const target = event.target;
+        if (target instanceof Node && (titleGroupMenu.contains(target) || titleGroupTrigger.contains(target))) return;
+        closeTitleGroupMenu();
+      };
+      const onViewportResize = () => positionTitleGroupMenu();
+      const onViewportScroll = (event: Event) => {
+        if (event.target instanceof Node && titleGroupMenu.contains(event.target)) return;
+        positionTitleGroupMenu();
+      };
+      document.addEventListener("pointerdown", onOutsidePointer, true);
+      document.addEventListener("keydown", onKeydown, true);
+      document.addEventListener("focusin", onFocusIn, true);
+      window.addEventListener?.("resize", onViewportResize);
+      window.addEventListener?.("scroll", onViewportScroll, true);
+      menuListeners = [
+        () => document.removeEventListener("pointerdown", onOutsidePointer, true),
+        () => document.removeEventListener("keydown", onKeydown, true),
+        () => document.removeEventListener("focusin", onFocusIn, true),
+        () => window.removeEventListener?.("resize", onViewportResize),
+        () => window.removeEventListener?.("scroll", onViewportScroll, true),
+      ];
+      cleanupGroupMenuPortal = closeTitleGroupMenu;
     };
     titleGroupTrigger.onclick = () => {
-      const open = titleGroupMenu.hidden;
-      titleGroupMenu.hidden = !open;
-      titleGroupTrigger.setAttribute("aria-expanded", String(open));
+      if (titleGroupMenu.hidden) openTitleGroupMenu();
+      else closeTitleGroupMenu();
     };
     titleGroupMenu.querySelectorAll<HTMLButtonElement>("[data-hardware-title-group]").forEach(button => {
-      button.onclick = () => selectGroup(button.dataset.hardwareTitleGroup || "");
-    });
-    switcher?.addEventListener("focusout", event => {
-      if (event.relatedTarget instanceof Node && switcher.contains(event.relatedTarget)) return;
-      closeTitleGroupMenu();
-    });
-    switcher?.addEventListener("keydown", event => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      closeTitleGroupMenu();
-      titleGroupTrigger.focus();
+      button.onclick = () => {
+        const groupID = button.dataset.hardwareTitleGroup || "";
+        closeTitleGroupMenu();
+        selectGroup(groupID);
+      };
     });
   }
   root.querySelector("#hardware-connect")?.addEventListener("click", () => {
@@ -567,6 +689,7 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
 
 export function stopHardwarePanel(): void {
   pollGeneration++;
+  disposeGroupMenuPortal();
   if (pollTimer) window.clearTimeout(pollTimer);
   pollTimer = 0;
   activeTerminal?.dispose();
@@ -587,6 +710,7 @@ export function refreshHardwarePanel(detail: TaskDetail, notify: Notice, onChang
   reconcileTransport(state);
   const body = document.querySelector<HTMLElement>("#task-tool-panel-body");
   if (!body) return false;
+  disposeGroupMenuPortal();
   body.innerHTML = renderHardwarePanel(detail);
   bindHardwarePanel(detail, notify, onChange);
   return true;

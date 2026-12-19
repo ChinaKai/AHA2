@@ -262,13 +262,18 @@ async function testConversation(page, viewport) {
 
 const panelTools = ["hardware", "mail", "channel", "browser", "context", "memory"];
 
-async function assertPanelShell(page, panel, tool, label) {
+async function assertPanelShell(page, panel, tool, viewport, label) {
   assert.equal(await panel.locator(".task-tool-panel-head").count(), 0, `${label} must not render redundant shell header`);
   assert.equal(await panel.locator("#close-task-tool").count(), 0, `${label} must not render shell close button`);
   assert.equal(await panel.locator("#toggle-task-tool-mode").count(), 0, `${label} must not render panel fullscreen button`);
   const pin = page.locator(`#pin-task-tool[data-task-tool-pin="${tool}"]`);
-  await pin.waitFor();
-  assert.equal(await pin.getAttribute("aria-pressed"), "false", `${label} inline pin starts unpinned`);
+  assert.equal(await pin.count(), 1, `${label} active tab renders inline pin button`);
+  if (viewport.width > 900) {
+    await pin.waitFor({state: "visible"});
+    assert.equal(await pin.getAttribute("aria-pressed"), "false", `${label} inline pin starts unpinned`);
+  } else {
+    assert.equal(await pin.isVisible(), false, `${label} inline pin hides on narrow icon toolbar to avoid overflow`);
+  }
   if (tool === "context") {
     assert.equal(await panel.locator(".task-tool-panel-scope").innerText(), "Agent · main", label);
   } else {
@@ -286,7 +291,7 @@ async function testPanels(page, viewport) {
     const tab = page.locator(`[data-task-tool="${tool}"]`);
     await tab.click();
     await panel.waitFor();
-    await assertPanelShell(page, panel, tool, `${viewport.width}x${viewport.height} ${tool}`);
+    await assertPanelShell(page, panel, tool, viewport, `${viewport.width}x${viewport.height} ${tool}`);
     await fitsWidth(panel);
     if (tool === "hardware") {
       const hardware = page.locator("#hardware-tool");
@@ -399,7 +404,7 @@ try {
   for (const tool of panelTools) {
     const tab = page.locator(`[data-task-tool="${tool}"]`);
     await tab.click();
-    await assertPanelShell(page, panel, tool, `en-US 360x720 ${tool}`);
+    await assertPanelShell(page, panel, tool, {width: 360, height: 720}, `en-US 360x720 ${tool}`);
     await tab.click();
     await panel.waitFor({state: "detached"});
   }
