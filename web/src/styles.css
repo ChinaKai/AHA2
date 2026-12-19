@@ -2685,7 +2685,8 @@ label.model-add-override { margin-block: 10px 4px; }
   .task-head-subline .status { flex: 0 0 auto; padding: 2px 5px; font-size: 8px; }
   .task-head .task-branch { display: none; }
   .task-head .task-tool-actions { gap: 0; min-width: 0; overflow: hidden; padding: 0; border-radius: 5px; }
-  .task-head .task-tool-actions [data-tool-priority="secondary"] { display: inline-flex; }
+  .task-head .task-tool-actions [data-tool-priority="secondary"],
+  .task-screen.has-tool-open .task-head .task-tool-actions [data-tool-priority="secondary"] { display: inline-flex; }
   .task-head .task-tool-actions .task-tool-more,
   .task-head .task-tool-actions .task-tool-divider,
   .task-head .task-tool-actions .task-tool-label,

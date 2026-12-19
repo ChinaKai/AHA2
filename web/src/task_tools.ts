@@ -47,18 +47,23 @@ function isActiveBrowserSessionState(state?: string): boolean {
   return Boolean(state && state !== "closed" && state !== "error");
 }
 
+function isExpiredSharedControlTime(expiresAt: string | undefined, now: number): boolean {
+  if (!expiresAt) return false;
+  const parsed = Date.parse(expiresAt);
+  if (!Number.isFinite(parsed)) return false;
+  // Go zero time.Time (e.g. "0001-01-01T00:00:00Z", or year <= 1 with tz offset) means no expiry.
+  if (new Date(parsed).getUTCFullYear() <= 1) return false;
+  return parsed <= now;
+}
+
 export function hasActiveSharedControlTarget(probe?: SharedControlProbe | null, now = Date.now()): boolean {
   const session = probe?.desktop?.session;
-  if (session?.id) {
-    const expiresAt = session.expires_at ? Date.parse(session.expires_at) : NaN;
-    if (!Number.isFinite(expiresAt) || expiresAt > now) return true;
-  }
+  if (session?.id && !isExpiredSharedControlTime(session.expires_at, now)) return true;
   const browser = probe?.browser;
   if (isActiveBrowserSessionState(browser?.session?.state)) return true;
   if ((browser?.grants || []).some(grant => {
     if (grant.status !== "active") return false;
-    const expiresAt = grant.expires_at ? Date.parse(grant.expires_at) : NaN;
-    if (Number.isFinite(expiresAt) && expiresAt <= now) return false;
+    if (isExpiredSharedControlTime(grant.expires_at, now)) return false;
     return !grant.session || isActiveBrowserSessionState(grant.session.state);
   })) return true;
   return false;
@@ -156,6 +161,22 @@ export interface TaskToolMoreRootLike {
 
 export function syncTaskToolMoreExpanded(details: TaskToolMoreDetailsLike): void {
   details.querySelector("summary")?.setAttribute("aria-expanded", details.open ? "true" : "false");
+}
+
+export interface TaskToolMoreClickTargetLike {
+  closest(selector: string): {getAttribute?(name: string): string | null} | null;
+}
+
+export function closeTaskToolMoreOnItemClick(
+  more: TaskToolMoreDetailsLike,
+  target: TaskToolMoreClickTargetLike | null | undefined,
+): boolean {
+  if (!more.open || !target) return false;
+  const item = target.closest(".task-tool-more-item");
+  if (!item || item.getAttribute?.("aria-disabled") === "true") return false;
+  more.open = false;
+  syncTaskToolMoreExpanded(more);
+  return true;
 }
 
 export function closeTaskToolMoreMenus(

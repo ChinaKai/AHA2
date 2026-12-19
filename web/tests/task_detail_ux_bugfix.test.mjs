@@ -29,6 +29,7 @@ const {
 } = await import(fromBuild("task_agents"));
 const {
   closeTaskToolMoreMenus,
+  closeTaskToolMoreOnItemClick,
   hasActiveSharedControlTarget,
   renderTaskToolButtons,
   shouldAutoCollapseSharedControl,
@@ -185,6 +186,36 @@ test("desktop top bar renders grouped pure-text labels with overflow menu while 
   assert.equal(attrs.get("aria-expanded"), "false");
   assert.equal(focusedSummary, true);
 
+  // Clicking an enabled external link (e.g. Workspace without data-task-tool) inside "更多 ▾" closes the menu and syncs aria-expanded.
+  moreMenu.open = true;
+  syncTaskToolMoreExpanded(moreMenu);
+  assert.equal(attrs.get("aria-expanded"), "true");
+  const enabledWorkspaceLink = {
+    getAttribute() { return null; },
+    closest(selector) { return selector === ".task-tool-more-item" ? enabledWorkspaceLink : null; },
+  };
+  const workspaceLinkLabel = {
+    closest(selector) { return selector === ".task-tool-more-item" ? enabledWorkspaceLink : null; },
+  };
+  const disabledWorkspaceLink = {
+    getAttribute(name) { return name === "aria-disabled" ? "true" : null; },
+    closest(selector) { return selector === ".task-tool-more-item" ? disabledWorkspaceLink : null; },
+  };
+  const triggerTarget = {
+    closest() { return null; },
+  };
+  assert.equal(closeTaskToolMoreOnItemClick(moreMenu, triggerTarget), false);
+  assert.equal(moreMenu.open, true);
+  assert.equal(closeTaskToolMoreOnItemClick(moreMenu, disabledWorkspaceLink), false);
+  assert.equal(moreMenu.open, true);
+  assert.equal(attrs.get("aria-expanded"), "true");
+  assert.equal(closeTaskToolMoreOnItemClick(moreMenu, workspaceLinkLabel), true);
+  assert.equal(moreMenu.open, false);
+  assert.equal(attrs.get("aria-expanded"), "false");
+
+  const mainSource = await readFile(resolve(root, "src", "main.ts"), "utf8");
+  assert.match(mainSource, /\[data-task-tool-more\][\s\S]*?addEventListener\("click"[\s\S]*?closeTaskToolMoreOnItemClick\(more,\s*event\.target\)/);
+
   const css = await readFile(resolve(root, "src", "styles.css"), "utf8");
   // Desktop hides icons and collapses secondary entries when drawer opens or header narrows
   assert.match(css, /\.task-tool-actions \.task-tool-icon \{ display: none;/);
@@ -192,6 +223,75 @@ test("desktop top bar renders grouped pure-text labels with overflow menu while 
   assert.match(css, /@container ui-viewport \(max-width: 1220px\)/);
   // Mobile restores icons and hides text labels, status dots, dividers and More trigger
   assert.match(css, /@container ui-viewport \(max-width: 900px\)[\s\S]*?\.task-head \.task-tool-actions \.task-tool-label[\s\S]*?display: none !important;[\s\S]*?\.task-head \.task-tool-actions \.task-tool-icon \{ display: inline-flex; \}/);
+
+  // Mobile (<=760px) hides .task-tool-more, so secondary icons (workspace/mail/shared-control) must win cascade
+  // even when .task-screen.has-tool-open and @container (max-width: 1220px) are both active.
+  const extractAtBlocks = (source, header) => {
+    const blocks = [];
+    let from = 0;
+    while (true) {
+      const idx = source.indexOf(header, from);
+      if (idx === -1) break;
+      const open = source.indexOf("{", idx);
+      let depth = 0;
+      let end = open;
+      for (; end < source.length; end++) {
+        if (source[end] === "{") depth++;
+        else if (source[end] === "}") {
+          depth--;
+          if (depth === 0) break;
+        }
+      }
+      blocks.push({start: idx, body: source.slice(open + 1, end)});
+      from = end + 1;
+    }
+    return blocks;
+  };
+  const specificityScore = selector => {
+    const ids = (selector.match(/#[a-zA-Z_-][\w-]*/g) || []).length;
+    const classesAttrs = (selector.match(/(\.[a-zA-Z_-][\w-]*|\[[^\]]+\]|:(?!not\(|is\(|where\()[a-zA-Z_-][\w-]*)/g) || []).length;
+    return ids * 1000 + classesAttrs;
+  };
+  const mobileBlocks = extractAtBlocks(css, "@container ui-viewport (max-width: 760px)");
+  const taskHeadMobileBlock = mobileBlocks.find(b => b.body.includes(".task-head .task-tool-actions"));
+  assert.ok(taskHeadMobileBlock, "expected @container ui-viewport (max-width: 760px) block with .task-head .task-tool-actions");
+  assert.match(taskHeadMobileBlock.body, /\.task-screen\.has-tool-open\s+\.task-head\s+\.task-tool-actions\s+\[data-tool-priority="secondary"\][\s\S]*?display:\s*inline-flex;/);
+
+  // Verify cascade winner for a secondary tool icon inside .task-screen.has-tool-open at mobile width (e.g. 390px).
+  const activeSecondaryRules = [];
+  const collectDisplayRules = (chunk, baseOffset) => {
+    const ruleRe = /([^{}@]+)\{([^{}]+)\}/g;
+    for (const match of chunk.matchAll(ruleRe)) {
+      const displayMatch = match[2].match(/display\s*:\s*([^;]+)/);
+      if (!displayMatch) continue;
+      for (const rawSel of match[1].split(",")) {
+        const sel = rawSel.trim();
+        if (!sel.includes('[data-tool-priority="secondary"]')) continue;
+        activeSecondaryRules.push({
+          selector: sel,
+          display: displayMatch[1].trim(),
+          specificity: specificityScore(sel),
+          order: baseOffset + (match.index || 0),
+        });
+      }
+    }
+  };
+  const strippedAtBlocks = css.replace(/@(container|media)[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/g, match => " ".repeat(match.length));
+  collectDisplayRules(strippedAtBlocks, 0);
+  for (const b of extractAtBlocks(css, "@container ui-viewport (max-width: 1220px)")) collectDisplayRules(b.body, b.start);
+  for (const b of mobileBlocks) collectDisplayRules(b.body, b.start);
+  assert.ok(activeSecondaryRules.length >= 3, "expected desktop, <=1220px, and mobile rules for secondary tools");
+  activeSecondaryRules.sort((a, b) => (a.specificity - b.specificity) || (a.order - b.order));
+  const winner = activeSecondaryRules[activeSecondaryRules.length - 1];
+  assert.equal(winner.display, "inline-flex", `expected mobile secondary tool icon to stay visible when panel is open, but won by: ${winner.selector} { display: ${winner.display} }`);
+
+  // Verify 360px-430px phone width budget fits back button + title (>=60px) + all 7 tool icons without overflow.
+  const narrowPhoneBlock = extractAtBlocks(css, "@container ui-viewport (max-width: 440px)")[0];
+  assert.ok(narrowPhoneBlock, "expected @container ui-viewport (max-width: 440px) block");
+  const iconWidth = Number(narrowPhoneBlock.body.match(/\.task-head\s+\.task-tool-button\s*\{[^}]*width:\s*(\d+)px/)?.[1]);
+  assert.ok(Number.isFinite(iconWidth) && iconWidth > 0, "expected mobile phone icon width in <=440px block");
+  const totalFixedWidthAt360 = 16 /* padding-inline 8px*2 */ + 12 /* gap 6px*2 */ + 36 /* back */ + (7 * iconWidth + 2 /* border */);
+  assert.ok(360 - totalFixedWidthAt360 >= 60, `360px phone header should keep >=60px for title/status with 7 icons, got ${360 - totalFixedWidthAt360}px`);
 
   assert.equal(formatTaskHeaderAgents("auto", 2, 3), "auto · 2/3 Agents");
   assert.equal(formatTaskHeaderAgents("auto", 1, 3), "auto · 1/3 Agents");
@@ -281,6 +381,14 @@ test("empty shared control panel auto-collapses across task switches unless targ
   assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", session: {state: "closed"}}]}}, now), false);
   assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", session: {state: "ready"}}]}}, now), true);
   assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "2026-12-19T09:00:00Z", session: {state: "ready"}}]}}, now), false);
+  // Go zero time.Time (year <= 1) means "no expiry" and must not be treated as expired.
+  assert.equal(hasActiveSharedControlTarget({desktop: {session: {id: "s1", expires_at: "0001-01-01T00:00:00Z"}}}, now), true);
+  assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {desktop: {session: {id: "s1", expires_at: "0001-01-01T00:00:00Z"}}}, now), false);
+  assert.equal(hasActiveSharedControlTarget({desktop: {session: {id: "s1", expires_at: "0001-01-01T00:00:00+08:00"}}}, now), true);
+  assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "0001-01-01T00:00:00Z", session: {state: "ready"}}]}}, now), true);
+  assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "0001-01-01T08:00:00+08:00"}]}}, now), true);
+  assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "0000-01-01T00:00:00Z"}]}}, now), true);
+  assert.equal(hasActiveSharedControlTarget({desktop: {session: {id: "s1", expires_at: "2026-12-19T10:00:00Z"}}}, now), false);
 });
 
 test("Turn/Round bar unifies 6 Chinese stages, deduplicates idle card when turn_duration exists, and exposes interrupt when running", () => {
