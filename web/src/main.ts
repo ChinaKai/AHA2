@@ -35,7 +35,7 @@ import {renderComposerAgentOptions, renderComposerTools, renderConversationFilte
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
-import {TASK_TOOL_DEFAULT_WIDTH, closeTaskToolMoreMenus, closeTaskToolMoreOnItemClick, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldAutoCollapseSharedControl, syncTaskToolMoreExpanded, taskToolShortLabel} from "./task_tools.js";
+import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldAutoCollapseSharedControl, taskToolShortLabel} from "./task_tools.js";
 import type {SharedControlProbe, TaskTool, TaskToolMode} from "./task_tools.js";
 import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
@@ -6792,17 +6792,6 @@ function syncTaskMailIndicator(): void {
       badge?.remove();
     }
   });
-  const moreTrigger = document.querySelector<HTMLElement>(".task-tool-more-trigger");
-  if (moreTrigger) {
-    moreTrigger.classList.toggle("has-pending", pending > 0);
-    const badge = moreTrigger.querySelector<HTMLElement>(".task-tool-badge");
-    if (pending > 0) {
-      if (badge) badge.textContent = pending > 99 ? "99+" : String(pending);
-      else moreTrigger.insertAdjacentHTML("beforeend", `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>`);
-    } else {
-      badge?.remove();
-    }
-  }
 }
 
 function taskCtxHtml(): string {
@@ -6931,16 +6920,9 @@ function taskDetailView(detail: TaskDetail): string {
     task: detail.task.id,
     reason: viewerConfigured ? "" : t("workspaceViewer.unavailable"),
     content: `<span class="task-tool-icon" aria-hidden="true">${icon("folder")}</span><span class="task-tool-label">${workspaceShort}</span>`,
-    extraAttrs: 'data-tool-priority="secondary"',
   });
-  const workspaceMenuHTML = workspaceEntryHTML("task-tool-more-item", {
-    task: detail.task.id,
-    reason: viewerConfigured ? "" : t("workspaceViewer.unavailable"),
-    content: `<span class="task-tool-label">${workspaceShort}</span>`,
-    extraAttrs: 'role="menuitem"',
-  });
-  return shell(`<section class="task-screen${state.taskTool ? " has-tool-open" : ""}">
-    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: Boolean(detail.hardware?.length || detail.hardware_resources?.length), workspaceMenuHTML})}</div></header>
+  return shell(`<section class="task-screen">
+    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: Boolean(detail.hardware?.length || detail.hardware_resources?.length)})}</div></header>
     <div class="task-grid${toolLayout}" style="--task-tool-width:${state.taskToolWidth}%">
       ${chat}
       ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail), desktopTaskContent())}
@@ -8890,21 +8872,7 @@ function bindMessageComposer(): void {
     render();
   }));
   bindConversationLiveControls();
-  document.querySelectorAll<HTMLDetailsElement>("[data-task-tool-more]").forEach(more => {
-    syncTaskToolMoreExpanded(more);
-    more.addEventListener("toggle", () => syncTaskToolMoreExpanded(more));
-    more.addEventListener("click", event => {
-      if (event.target instanceof Element) {
-        closeTaskToolMoreOnItemClick(more, event.target);
-      }
-    });
-  });
   document.querySelectorAll<HTMLElement>("[data-task-tool]").forEach(button => button.addEventListener("click", async () => {
-    const more = button.closest<HTMLDetailsElement>("[data-task-tool-more]");
-    if (more) {
-      more.open = false;
-      syncTaskToolMoreExpanded(more);
-    }
     // Old layouts could still carry a permissions entry; it resolves to the
     // channel page that now hosts the approval section.
     const tool = (button.dataset.taskTool === "permissions" ? "channel" : button.dataset.taskTool) as TaskTool;
@@ -9528,16 +9496,8 @@ document.addEventListener("pointerdown", event => {
   for (const popover of document.querySelectorAll<HTMLDetailsElement>(".conversation-filter-popover[open]")) {
     if (!popover.contains(event.target)) popover.open = false;
   }
-  closeTaskToolMoreMenus(document, {exceptTarget: event.target});
   if (!event.target.closest("#slash-command-menu, #message-form textarea") &&
       document.querySelector("#slash-command-menu:not([hidden])")) dismissTaskSlashCommands();
-});
-
-document.addEventListener("keydown", event => {
-  if (event.key !== "Escape") return;
-  if (closeTaskToolMoreMenus(document, {restoreFocus: true})) {
-    event.preventDefault();
-  }
 });
 
 

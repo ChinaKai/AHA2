@@ -26,11 +26,11 @@ export function normalizePinnedTaskTool(value: unknown): TaskTool | "" {
   return tools.some(tool => tool.id === value) ? value as TaskTool : "";
 }
 
-const tools: Array<{id: TaskTool; label: string; iconName: string; group: "collab" | "inspect"; secondary?: boolean}> = [
+const tools: Array<{id: TaskTool; label: string; iconName: string; group: "collab" | "inspect"}> = [
   {id: "channel", label: "渠道", iconName: "channel", group: "collab"},
   {id: "hardware", label: "硬件调试", iconName: "hardware", group: "collab"},
-  {id: "mail", label: "邮件", iconName: "mail", group: "collab", secondary: true},
-  {id: "browser", label: "共享控制", iconName: "browser", group: "collab", secondary: true},
+  {id: "mail", label: "邮件", iconName: "mail", group: "collab"},
+  {id: "browser", label: "共享控制", iconName: "browser", group: "collab"},
   {id: "context", label: "Context", iconName: "context", group: "inspect"},
   {id: "memory", label: "Task Memory", iconName: "knowledge", group: "inspect"},
 ];
@@ -98,11 +98,10 @@ export function renderTaskToolButtons(
     pendingMail?: number;
     hardwareActive?: boolean;
     browserActive?: boolean;
-    workspaceMenuHTML?: string;
   } = {},
 ): string {
   const visible = tools.filter(tool => tool.id !== "channel" || options.includeChannel !== false);
-  const renderButton = (tool: typeof tools[number], inMenu: boolean): string => {
+  const renderButton = (tool: typeof tools[number]): string => {
     const connected = (tool.id === "channel" && Boolean(options.channelConnected))
       || (tool.id === "hardware" && Boolean(options.hardwareActive))
       || (tool.id === "browser" && Boolean(options.browserActive));
@@ -116,10 +115,7 @@ export function renderTaskToolButtons(
     const badge = pending > 0 ? `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>` : "";
     const shortLabel = taskToolShortLabel(tool.id);
     const dot = connected ? `<span class="task-tool-status-dot" aria-hidden="true"></span>` : "";
-    if (inMenu) {
-      return `<button type="button" role="menuitem" data-task-tool="${tool.id}" data-task-tool-overflow="true" class="task-tool-more-item ${active === tool.id ? "active" : ""} ${connected ? "connected" : ""} ${pending > 0 ? "has-pending" : ""}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}">${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
-    }
-    return `<button type="button" data-task-tool="${tool.id}" data-tool-priority="${tool.secondary ? "secondary" : "primary"}" class="icon-button task-tool-button ${active === tool.id ? "active" : ""} ${connected ? "connected" : ""} ${pending > 0 ? "has-pending" : ""}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}"><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
+    return `<button type="button" data-task-tool="${tool.id}" class="icon-button task-tool-button ${active === tool.id ? "active" : ""} ${connected ? "connected" : ""} ${pending > 0 ? "has-pending" : ""}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}"><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
   };
 
   const parts: string[] = [];
@@ -128,70 +124,10 @@ export function renderTaskToolButtons(
     if (prevGroup && prevGroup !== tool.group) {
       parts.push(`<span class="task-tool-divider" data-tool-divider="inspect" aria-hidden="true"></span>`);
     }
-    parts.push(renderButton(tool, false));
+    parts.push(renderButton(tool));
     prevGroup = tool.group;
   }
-
-  const secondary = visible.filter(tool => tool.secondary);
-  const moreActive = secondary.some(tool => tool.id === active);
-  const morePending = secondary.reduce((sum, tool) => sum + (tool.id === "mail" ? Math.max(0, Number(options.pendingMail) || 0) : 0), 0);
-  const moreBadge = morePending > 0 ? `<span class="task-tool-badge">${morePending > 99 ? "99+" : morePending}</span>` : "";
-  const moreItems = `${options.workspaceMenuHTML || ""}${secondary.map(tool => renderButton(tool, true)).join("")}`;
-  parts.push(`<span class="task-tool-divider task-tool-more-divider" aria-hidden="true"></span><details class="task-tool-more" data-task-tool-more>
-    <summary class="task-tool-button task-tool-more-trigger ${moreActive ? "active" : ""} ${morePending > 0 ? "has-pending" : ""}" title="${escapeHTML(t("task.tool.more"))}" aria-label="${escapeHTML(t("task.tool.more"))}" aria-haspopup="menu" aria-expanded="false"><span class="task-tool-label">${escapeHTML(t("task.tool.more"))} ▾</span>${moreBadge}</summary>
-    <div class="task-tool-more-menu" role="menu">${moreItems}</div>
-  </details>`);
   return parts.join("");
-}
-
-export interface TaskToolMoreSummaryLike {
-  setAttribute(name: string, value: string): void;
-  focus?: () => void;
-}
-
-export interface TaskToolMoreDetailsLike {
-  open: boolean;
-  contains?: (node: unknown) => boolean;
-  querySelector(selector: string): TaskToolMoreSummaryLike | null;
-}
-
-export interface TaskToolMoreRootLike {
-  querySelectorAll(selector: string): Iterable<TaskToolMoreDetailsLike>;
-}
-
-export function syncTaskToolMoreExpanded(details: TaskToolMoreDetailsLike): void {
-  details.querySelector("summary")?.setAttribute("aria-expanded", details.open ? "true" : "false");
-}
-
-export interface TaskToolMoreClickTargetLike {
-  closest(selector: string): {getAttribute?(name: string): string | null} | null;
-}
-
-export function closeTaskToolMoreOnItemClick(
-  more: TaskToolMoreDetailsLike,
-  target: TaskToolMoreClickTargetLike | null | undefined,
-): boolean {
-  if (!more.open || !target) return false;
-  const item = target.closest(".task-tool-more-item");
-  if (!item || item.getAttribute?.("aria-disabled") === "true") return false;
-  more.open = false;
-  syncTaskToolMoreExpanded(more);
-  return true;
-}
-
-export function closeTaskToolMoreMenus(
-  root: TaskToolMoreRootLike,
-  options: {exceptTarget?: unknown; restoreFocus?: boolean} = {},
-): boolean {
-  let closed = false;
-  for (const menu of root.querySelectorAll(".task-tool-more[open]")) {
-    if (options.exceptTarget && typeof menu.contains === "function" && menu.contains(options.exceptTarget)) continue;
-    menu.open = false;
-    syncTaskToolMoreExpanded(menu);
-    if (options.restoreFocus) menu.querySelector("summary")?.focus?.();
-    closed = true;
-  }
-  return closed;
 }
 
 export function taskToolTitle(tool: TaskTool | ""): string {

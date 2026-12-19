@@ -28,12 +28,9 @@ const {
   turnTokenUsage,
 } = await import(fromBuild("task_agents"));
 const {
-  closeTaskToolMoreMenus,
-  closeTaskToolMoreOnItemClick,
   hasActiveSharedControlTarget,
   renderTaskToolButtons,
   shouldAutoCollapseSharedControl,
-  syncTaskToolMoreExpanded,
 } = await import(fromBuild("task_tools"));
 const {renderDesktopPanel} = await import(fromBuild("desktop_panel"));
 
@@ -127,105 +124,38 @@ test("collapsed preview strips markdown table pipe syntax and adds a table tag",
   assert.match(preview, /class="message-preview-tag">含表格<\/span>/);
 });
 
-test("desktop top bar renders grouped pure-text labels with overflow menu while mobile CSS stays pure icons", async () => {
+test("desktop and mobile top bar always render all 7 tool entries without More overflow menu", async () => {
   const buttons = renderTaskToolButtons("context", {
     channelConnected: true,
     pendingPermissions: 1,
     pendingMail: 2,
-    workspaceMenuHTML: '<a class="task-tool-more-item workspace-viewer-entry" role="menuitem"><span class="task-tool-label">工作区</span></a>',
   });
-  // Group order: channel, hardware, mail, browser | context, memory + overflow menu
-  const labels = [...buttons.matchAll(/data-task-tool="([^"]+)"[^>]*data-tool-priority="(primary|secondary)"[\s\S]*?<span class="task-tool-label">([^<]+)<\/span>/g)]
-    .map(([, id, priority, text]) => `${id}:${priority}:${text}`);
+  // Group order: channel, hardware, mail, browser | context, memory (plus workspace in main.ts = 7 total)
+  const labels = [...buttons.matchAll(/data-task-tool="([^"]+)"[\s\S]*?<span class="task-tool-label">([^<]+)<\/span>/g)]
+    .map(([, id, text]) => `${id}:${text}`);
   assert.deepEqual(labels, [
-    "channel:primary:渠道",
-    "hardware:primary:硬件",
-    "mail:secondary:邮件",
-    "browser:secondary:共享",
-    "context:primary:上下文",
-    "memory:primary:记忆",
+    "channel:渠道",
+    "hardware:硬件",
+    "mail:邮件",
+    "browser:共享",
+    "context:上下文",
+    "memory:记忆",
   ]);
   assert.match(buttons, /data-task-tool="channel"[\s\S]*?class="task-tool-status-dot"/);
   assert.match(buttons, /data-tool-divider="inspect"/);
-  assert.match(buttons, /class="task-tool-more"[^>]*>[\s\S]*?aria-haspopup="menu"[^>]*aria-expanded="false"[\s\S]*?>更多 ▾<\/span>[\s\S]*?工作区[\s\S]*?邮件[\s\S]*?共享/);
-
-  // M4: "更多 ▾" menu closes on outside pointerdown & Escape, syncing aria-expanded and focus.
-  const attrs = new Map([["aria-expanded", "false"]]);
-  let focusedSummary = false;
-  const summaryEl = {
-    setAttribute(name, value) { attrs.set(name, value); },
-    focus() { focusedSummary = true; },
-  };
-  const insideNode = {id: "inside"};
-  const outsideNode = {id: "outside"};
-  const moreMenu = {
-    open: true,
-    contains(node) { return node === insideNode; },
-    querySelector(selector) { return selector === "summary" ? summaryEl : null; },
-  };
-  const rootEl = {
-    querySelectorAll(selector) {
-      return selector === ".task-tool-more[open]" && moreMenu.open ? [moreMenu] : [];
-    },
-  };
-  syncTaskToolMoreExpanded(moreMenu);
-  assert.equal(attrs.get("aria-expanded"), "true");
-  // Clicking inside keeps the menu open.
-  assert.equal(closeTaskToolMoreMenus(rootEl, {exceptTarget: insideNode}), false);
-  assert.equal(moreMenu.open, true);
-  // Clicking outside closes the menu and updates aria-expanded.
-  assert.equal(closeTaskToolMoreMenus(rootEl, {exceptTarget: outsideNode}), true);
-  assert.equal(moreMenu.open, false);
-  assert.equal(attrs.get("aria-expanded"), "false");
-  // Re-opening and dismissing with Escape closes it and restores focus to trigger.
-  moreMenu.open = true;
-  syncTaskToolMoreExpanded(moreMenu);
-  assert.equal(attrs.get("aria-expanded"), "true");
-  assert.equal(closeTaskToolMoreMenus(rootEl, {restoreFocus: true}), true);
-  assert.equal(moreMenu.open, false);
-  assert.equal(attrs.get("aria-expanded"), "false");
-  assert.equal(focusedSummary, true);
-
-  // Clicking an enabled external link (e.g. Workspace without data-task-tool) inside "更多 ▾" closes the menu and syncs aria-expanded.
-  moreMenu.open = true;
-  syncTaskToolMoreExpanded(moreMenu);
-  assert.equal(attrs.get("aria-expanded"), "true");
-  const enabledWorkspaceLink = {
-    getAttribute() { return null; },
-    closest(selector) { return selector === ".task-tool-more-item" ? enabledWorkspaceLink : null; },
-  };
-  const workspaceLinkLabel = {
-    closest(selector) { return selector === ".task-tool-more-item" ? enabledWorkspaceLink : null; },
-  };
-  const disabledWorkspaceLink = {
-    getAttribute(name) { return name === "aria-disabled" ? "true" : null; },
-    closest(selector) { return selector === ".task-tool-more-item" ? disabledWorkspaceLink : null; },
-  };
-  const triggerTarget = {
-    closest() { return null; },
-  };
-  assert.equal(closeTaskToolMoreOnItemClick(moreMenu, triggerTarget), false);
-  assert.equal(moreMenu.open, true);
-  assert.equal(closeTaskToolMoreOnItemClick(moreMenu, disabledWorkspaceLink), false);
-  assert.equal(moreMenu.open, true);
-  assert.equal(attrs.get("aria-expanded"), "true");
-  assert.equal(closeTaskToolMoreOnItemClick(moreMenu, workspaceLinkLabel), true);
-  assert.equal(moreMenu.open, false);
-  assert.equal(attrs.get("aria-expanded"), "false");
+  assert.doesNotMatch(buttons, /task-tool-more|data-tool-priority|更多/);
 
   const mainSource = await readFile(resolve(root, "src", "main.ts"), "utf8");
-  assert.match(mainSource, /\[data-task-tool-more\][\s\S]*?addEventListener\("click"[\s\S]*?closeTaskToolMoreOnItemClick\(more,\s*event\.target\)/);
+  assert.match(mainSource, /<div class="actions task-tool-actions">\$\{workspaceToolbarEntry\}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"><\/span>\$\{renderTaskToolButtons\(/);
+  assert.doesNotMatch(mainSource, /has-tool-open|task-tool-more|workspaceMenuHTML|closeTaskToolMore|data-tool-priority/);
 
   const css = await readFile(resolve(root, "src", "styles.css"), "utf8");
-  // Desktop hides icons and collapses secondary entries when drawer opens or header narrows
+  // Desktop (>900px) renders pure-text segmented toolbar and never collapses entries into a More menu
   assert.match(css, /\.task-tool-actions \.task-tool-icon \{ display: none;/);
-  assert.match(css, /\.task-screen\.has-tool-open \.task-tool-actions \[data-tool-priority="secondary"\]/);
-  assert.match(css, /@container ui-viewport \(max-width: 1220px\)/);
-  // Mobile restores icons and hides text labels, status dots, dividers and More trigger
-  assert.match(css, /@container ui-viewport \(max-width: 900px\)[\s\S]*?\.task-head \.task-tool-actions \.task-tool-label[\s\S]*?display: none !important;[\s\S]*?\.task-head \.task-tool-actions \.task-tool-icon \{ display: inline-flex; \}/);
+  assert.match(css, /\.task-tool-actions \.task-tool-label \{ display: inline;/);
+  assert.doesNotMatch(css, /\.task-tool-more|has-tool-open|data-tool-priority|max-width:\s*1220px/);
 
-  // Mobile (<=760px) hides .task-tool-more, so secondary icons (workspace/mail/shared-control) must win cascade
-  // even when .task-screen.has-tool-open and @container (max-width: 1220px) are both active.
+  // Extract balanced @container blocks to verify <=900px switches to pure icons without hiding any button
   const extractAtBlocks = (source, header) => {
     const blocks = [];
     let from = 0;
@@ -247,43 +177,12 @@ test("desktop top bar renders grouped pure-text labels with overflow menu while 
     }
     return blocks;
   };
-  const specificityScore = selector => {
-    const ids = (selector.match(/#[a-zA-Z_-][\w-]*/g) || []).length;
-    const classesAttrs = (selector.match(/(\.[a-zA-Z_-][\w-]*|\[[^\]]+\]|:(?!not\(|is\(|where\()[a-zA-Z_-][\w-]*)/g) || []).length;
-    return ids * 1000 + classesAttrs;
-  };
-  const mobileBlocks = extractAtBlocks(css, "@container ui-viewport (max-width: 760px)");
-  const taskHeadMobileBlock = mobileBlocks.find(b => b.body.includes(".task-head .task-tool-actions"));
-  assert.ok(taskHeadMobileBlock, "expected @container ui-viewport (max-width: 760px) block with .task-head .task-tool-actions");
-  assert.match(taskHeadMobileBlock.body, /\.task-screen\.has-tool-open\s+\.task-head\s+\.task-tool-actions\s+\[data-tool-priority="secondary"\][\s\S]*?display:\s*inline-flex;/);
-
-  // Verify cascade winner for a secondary tool icon inside .task-screen.has-tool-open at mobile width (e.g. 390px).
-  const activeSecondaryRules = [];
-  const collectDisplayRules = (chunk, baseOffset) => {
-    const ruleRe = /([^{}@]+)\{([^{}]+)\}/g;
-    for (const match of chunk.matchAll(ruleRe)) {
-      const displayMatch = match[2].match(/display\s*:\s*([^;]+)/);
-      if (!displayMatch) continue;
-      for (const rawSel of match[1].split(",")) {
-        const sel = rawSel.trim();
-        if (!sel.includes('[data-tool-priority="secondary"]')) continue;
-        activeSecondaryRules.push({
-          selector: sel,
-          display: displayMatch[1].trim(),
-          specificity: specificityScore(sel),
-          order: baseOffset + (match.index || 0),
-        });
-      }
-    }
-  };
-  const strippedAtBlocks = css.replace(/@(container|media)[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/g, match => " ".repeat(match.length));
-  collectDisplayRules(strippedAtBlocks, 0);
-  for (const b of extractAtBlocks(css, "@container ui-viewport (max-width: 1220px)")) collectDisplayRules(b.body, b.start);
-  for (const b of mobileBlocks) collectDisplayRules(b.body, b.start);
-  assert.ok(activeSecondaryRules.length >= 3, "expected desktop, <=1220px, and mobile rules for secondary tools");
-  activeSecondaryRules.sort((a, b) => (a.specificity - b.specificity) || (a.order - b.order));
-  const winner = activeSecondaryRules[activeSecondaryRules.length - 1];
-  assert.equal(winner.display, "inline-flex", `expected mobile secondary tool icon to stay visible when panel is open, but won by: ${winner.selector} { display: ${winner.display} }`);
+  const mobileIconBlock = extractAtBlocks(css, "@container ui-viewport (max-width: 900px)")[0];
+  assert.ok(mobileIconBlock, "expected @container ui-viewport (max-width: 900px) block");
+  assert.match(mobileIconBlock.body, /\.task-head \.task-tool-actions \.task-tool-divider,\s*\.task-head \.task-tool-actions \.task-tool-label,\s*\.task-head \.task-tool-actions \.task-tool-status-dot \{ display: none !important; \}/);
+  assert.match(mobileIconBlock.body, /\.task-head \.task-tool-actions \.task-tool-icon \{ display: inline-flex; \}/);
+  assert.match(mobileIconBlock.body, /\.task-head \.task-tool-button \{ width: 30px;/);
+  assert.doesNotMatch(mobileIconBlock.body, /\.task-tool-button[^{]*\{[^}]*display:\s*none/);
 
   // Verify 360px-430px phone width budget fits back button + title (>=60px) + all 7 tool icons without overflow.
   const narrowPhoneBlock = extractAtBlocks(css, "@container ui-viewport (max-width: 440px)")[0];

@@ -1728,6 +1728,9 @@ test("built web contains responsive application", async () => {
   assert.doesNotMatch(css, /\.conversation-event/);
   assert.match(css, /\.message\.agent-tool-message/);
   assert.match(css, /\.task-tool-actions/);
+  assert.doesNotMatch(css, /\.task-tool-more|has-tool-open|data-tool-priority/);
+  assert.doesNotMatch(script, /task-tool-more|has-tool-open|data-tool-priority/);
+  assert.match(css, /@container ui-viewport \(max-width: 900px\)[\s\S]*?\.task-head \.task-tool-actions \.task-tool-icon \{ display: inline-flex; \}/);
   assert.match(css, /\.agent-turn-row/);
   assert.match(css, /\.ctx-view/);
   assert.match(css, /\.task-tool-panel\.open/);
