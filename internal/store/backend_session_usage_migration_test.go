@@ -88,7 +88,7 @@ func TestBackendSessionUsageUpgradeFromV173(t *testing.T) {
 					total           float64
 					sequence        int64
 				}{
-					"claude-v173": {"claude", "superseded", domain.TokenUsage{Input: 15, CacheRead: 12, CacheWrite: 5, Output: 5, Reasoning: 3}, 32, 2},
+					"claude-v173": {"claude", "superseded", domain.TokenUsage{Input: 15, CacheRead: 12, CacheWrite: 5, Output: 5, Reasoning: 3}, 37, 2},
 					"codex-v173":  {"codex", "reset", domain.TokenUsage{Input: 100, CachedInput: 80, Output: 10}, 110, 3},
 				}
 				if len(stored) != len(want) {

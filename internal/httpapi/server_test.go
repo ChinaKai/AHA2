@@ -1303,7 +1303,7 @@ func TestTaskTotalTokensIncludesMainAndSubSessions(t *testing.T) {
 			ContextUsageJSON: `{"input_tokens":999,"cache_read_input_tokens":999,"output_tokens":999}`,
 		},
 	}
-	if actual := taskTotalTokens(turns, sessions, nil); actual != 138 {
+	if actual := taskTotalTokens(turns, sessions, nil); actual != 149 {
 		t.Fatalf("task total tokens = %v", actual)
 	}
 }
@@ -1350,7 +1350,7 @@ func TestContextMetricsAggregateSessionHistory(t *testing.T) {
 		"cache_creation_input_tokens": float64(5), "output_tokens": float64(10),
 		"reasoning_output_tokens": float64(3),
 	}
-	if got := usageTotalTokens(claude, "claude"); got != 190 {
+	if got := usageTotalTokens(claude, "claude"); got != 195 {
 		t.Fatalf("claude total = %v", got)
 	}
 	dshTurns := []domain.Turn{
@@ -1371,6 +1371,33 @@ func TestContextMetricsAggregateSessionHistory(t *testing.T) {
 	}
 	if got := usageNumber(metrics, "total_tokens"); got != 280 {
 		t.Fatalf("reset history total = %v, want 280; metrics=%#v", got, metrics)
+	}
+	if got, _ := metrics["context_collected"].(bool); got {
+		t.Fatalf("reset session reported context_collected=true: %#v", metrics)
+	}
+	// Heavy-cache Claude session: total must include cache creation tokens so
+	// total_tokens >= cached_input_tokens and equals uncached + cached + output.
+	heavyClaude := domain.TokenUsage{
+		Input: 420_000, CacheRead: 1_020_000_000, CacheWrite: 30_128_763, Output: 2_800_000,
+	}
+	heavySessions := []store.SessionUsage{{
+		BackendSession: domain.BackendSession{ID: "claude-heavy", Backend: "claude", Status: "active"},
+		Counters:       heavyClaude,
+		Total:          heavyClaude.Total("claude"),
+	}}
+	heavyMetrics := contextMetrics(domain.Turn{BackendSessionID: "claude-heavy", ContextWindow: 1_000_000}, heavySessions, heavySessions[0])
+	if usageNumber(heavyMetrics, "total_tokens") < usageNumber(heavyMetrics, "cached_input_tokens") {
+		t.Fatalf("total_tokens < cached_input_tokens: %#v", heavyMetrics)
+	}
+	wantHeavyTotal := usageNumber(heavyMetrics, "uncached_input_tokens") +
+		usageNumber(heavyMetrics, "cache_read_tokens") +
+		usageNumber(heavyMetrics, "cache_write_tokens") +
+		usageNumber(heavyMetrics, "output_tokens")
+	if got := usageNumber(heavyMetrics, "total_tokens"); got != wantHeavyTotal {
+		t.Fatalf("heavy total=%v, want uncached+cacheRead+cacheWrite+output=%v; metrics=%#v", got, wantHeavyTotal, heavyMetrics)
+	}
+	if collected, _ := heavyMetrics["context_collected"].(bool); collected {
+		t.Fatalf("missing context_tokens should report context_collected=false: %#v", heavyMetrics)
 	}
 }
 

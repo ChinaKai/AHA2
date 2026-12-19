@@ -26,14 +26,40 @@ export function normalizePinnedTaskTool(value: unknown): TaskTool | "" {
   return tools.some(tool => tool.id === value) ? value as TaskTool : "";
 }
 
-const tools: Array<{id: TaskTool; label: string; iconName: string}> = [
-  {id: "channel", label: "渠道", iconName: "channel"},
-  {id: "context", label: "Context", iconName: "context"},
-  {id: "hardware", label: "硬件调试", iconName: "hardware"},
-  {id: "mail", label: "邮件", iconName: "mail"},
-  {id: "browser", label: "共享控制", iconName: "browser"},
-  {id: "memory", label: "Task Memory", iconName: "knowledge"},
+const tools: Array<{id: TaskTool; label: string; iconName: string; group: "collab" | "inspect"; secondary?: boolean}> = [
+  {id: "channel", label: "渠道", iconName: "channel", group: "collab"},
+  {id: "hardware", label: "硬件调试", iconName: "hardware", group: "collab"},
+  {id: "mail", label: "邮件", iconName: "mail", group: "collab", secondary: true},
+  {id: "browser", label: "共享控制", iconName: "browser", group: "collab", secondary: true},
+  {id: "context", label: "Context", iconName: "context", group: "inspect"},
+  {id: "memory", label: "Task Memory", iconName: "knowledge", group: "inspect"},
 ];
+
+export interface SharedControlProbe {
+  desktop?: {session?: {id?: string; expires_at?: string} | null} | null;
+  browser?: {grants?: Array<{status?: string}>; session?: {status?: string} | null} | null;
+}
+
+export function hasActiveSharedControlTarget(probe?: SharedControlProbe | null, now = Date.now()): boolean {
+  const session = probe?.desktop?.session;
+  if (session?.id) {
+    const expiresAt = session.expires_at ? Date.parse(session.expires_at) : NaN;
+    if (!Number.isFinite(expiresAt) || expiresAt > now) return true;
+  }
+  const browser = probe?.browser;
+  if (browser?.session && browser.session.status === "active") return true;
+  if ((browser?.grants || []).some(grant => grant.status === "active")) return true;
+  return false;
+}
+
+export function shouldAutoCollapseSharedControl(
+  detail: Pick<TaskDetail, "task">,
+  probe?: SharedControlProbe | null,
+  now = Date.now(),
+): boolean {
+  if (detail.task.read_only || detail.task.status === "draft") return true;
+  return !hasActiveSharedControlTarget(probe, now);
+}
 
 function escapeHTML(value: unknown): string {
   return String(value ?? "")
@@ -41,12 +67,28 @@ function escapeHTML(value: unknown): string {
     .replaceAll('"', "&quot;").replaceAll("'", "&#039;");
 }
 
+export function taskToolShortLabel(tool: TaskTool | "workspace"): string {
+  return t(`task.tool.short.${tool}`);
+}
+
 export function renderTaskToolButtons(
   active: TaskTool | "",
-  options: {includeChannel?: boolean; channelConnected?: boolean; channelLabel?: string; pendingPermissions?: number; pendingMail?: number} = {},
+  options: {
+    includeChannel?: boolean;
+    channelConnected?: boolean;
+    channelLabel?: string;
+    pendingPermissions?: number;
+    pendingMail?: number;
+    hardwareActive?: boolean;
+    browserActive?: boolean;
+    workspaceMenuHTML?: string;
+  } = {},
 ): string {
-  return tools.filter(tool => tool.id !== "channel" || options.includeChannel !== false).map(tool => {
-    const connected = tool.id === "channel" && options.channelConnected;
+  const visible = tools.filter(tool => tool.id !== "channel" || options.includeChannel !== false);
+  const renderButton = (tool: typeof tools[number], inMenu: boolean): string => {
+    const connected = (tool.id === "channel" && Boolean(options.channelConnected))
+      || (tool.id === "hardware" && Boolean(options.hardwareActive))
+      || (tool.id === "browser" && Boolean(options.browserActive));
     const label = tool.id === "channel" && options.channelLabel ? options.channelLabel : taskToolTitle(tool.id);
     // Permission requests belong to the channel page, so its badge carries the
     // same pending count the removed permissions tool used to show.
@@ -55,8 +97,34 @@ export function renderTaskToolButtons(
       : 0;
     const labelWithPending = pending > 0 ? `${label}（${pending > 99 ? "99+" : pending} 条待审批）` : label;
     const badge = pending > 0 ? `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>` : "";
-    return `<button type="button" data-task-tool="${tool.id}" class="icon-button task-tool-button ${active === tool.id ? "active" : ""} ${connected ? "connected" : ""} ${pending > 0 ? "has-pending" : ""}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}">${icon(tool.iconName)}${badge}</button>`;
-  }).join("");
+    const shortLabel = taskToolShortLabel(tool.id);
+    const dot = connected ? `<span class="task-tool-status-dot" aria-hidden="true"></span>` : "";
+    if (inMenu) {
+      return `<button type="button" role="menuitem" data-task-tool="${tool.id}" data-task-tool-overflow="true" class="task-tool-more-item ${active === tool.id ? "active" : ""} ${connected ? "connected" : ""} ${pending > 0 ? "has-pending" : ""}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}">${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
+    }
+    return `<button type="button" data-task-tool="${tool.id}" data-tool-priority="${tool.secondary ? "secondary" : "primary"}" class="icon-button task-tool-button ${active === tool.id ? "active" : ""} ${connected ? "connected" : ""} ${pending > 0 ? "has-pending" : ""}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}"><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
+  };
+
+  const parts: string[] = [];
+  let prevGroup = "";
+  for (const tool of visible) {
+    if (prevGroup && prevGroup !== tool.group) {
+      parts.push(`<span class="task-tool-divider" data-tool-divider="inspect" aria-hidden="true"></span>`);
+    }
+    parts.push(renderButton(tool, false));
+    prevGroup = tool.group;
+  }
+
+  const secondary = visible.filter(tool => tool.secondary);
+  const moreActive = secondary.some(tool => tool.id === active);
+  const morePending = secondary.reduce((sum, tool) => sum + (tool.id === "mail" ? Math.max(0, Number(options.pendingMail) || 0) : 0), 0);
+  const moreBadge = morePending > 0 ? `<span class="task-tool-badge">${morePending > 99 ? "99+" : morePending}</span>` : "";
+  const moreItems = `${options.workspaceMenuHTML || ""}${secondary.map(tool => renderButton(tool, true)).join("")}`;
+  parts.push(`<details class="task-tool-more" data-task-tool-more>
+    <summary class="task-tool-button task-tool-more-trigger ${moreActive ? "active" : ""} ${morePending > 0 ? "has-pending" : ""}" title="${escapeHTML(t("task.tool.more"))}" aria-label="${escapeHTML(t("task.tool.more"))}"><span class="task-tool-label">${escapeHTML(t("task.tool.more"))} ▾</span>${moreBadge}</summary>
+    <div class="task-tool-more-menu" role="menu">${moreItems}</div>
+  </details>`);
+  return parts.join("");
 }
 
 export function taskToolTitle(tool: TaskTool | ""): string {

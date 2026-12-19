@@ -90,7 +90,10 @@ func legacyContextMetrics(
 		}
 	}
 	inputTokens := float64(0)
+	uncachedInputTokens := float64(0)
 	cachedTokens := float64(0)
+	cacheReadTokens := float64(0)
+	cacheWriteTokens := float64(0)
 	outputTokens := float64(0)
 	reasoningTokens := float64(0)
 	currentTotal := float64(0)
@@ -116,14 +119,22 @@ func legacyContextMetrics(
 		} else {
 			historyTotal += total
 		}
+		counters := domain.ReadTokenUsage(usage)
 		inputTokens += usageNumber(usage, "input_tokens")
+		uncachedInputTokens += counters.UncachedInput(session.Backend)
+		cacheReadTokens += counters.CacheReadTokens()
+		cacheWriteTokens += counters.CacheWrite
 		cachedTokens += usageCachedTokens(usage)
 		outputTokens += usageNumber(usage, "output_tokens")
 		reasoningTokens += usageNumber(usage, "reasoning_output_tokens")
 	}
 	if !currentIncluded && len(turn.Usage) > 0 && (active.ID != "" || len(sessions) == 0) {
+		counters := domain.ReadTokenUsage(turn.Usage)
 		currentTotal = usageTotalTokens(turn.Usage, backend)
 		inputTokens += usageNumber(turn.Usage, "input_tokens")
+		uncachedInputTokens += counters.UncachedInput(backend)
+		cacheReadTokens += counters.CacheReadTokens()
+		cacheWriteTokens += counters.CacheWrite
 		cachedTokens += usageCachedTokens(turn.Usage)
 		outputTokens += usageNumber(turn.Usage, "output_tokens")
 		reasoningTokens += usageNumber(turn.Usage, "reasoning_output_tokens")
@@ -134,6 +145,7 @@ func legacyContextMetrics(
 		contextTokens = 0
 		contextPercent = 0
 	}
+	contextCollected := contextTokens > 0 && usageNumber(turn.Usage, "context_inconsistent") == 0
 	sessionStatus := active.Status
 	if sessionStatus == "" {
 		sessionStatus = latestSession.Status
@@ -143,7 +155,10 @@ func legacyContextMetrics(
 		"history_tokens":          historyTotal,
 		"current_total_tokens":    currentTotal,
 		"input_tokens":            inputTokens,
+		"uncached_input_tokens":   uncachedInputTokens,
 		"cached_input_tokens":     cachedTokens,
+		"cache_read_tokens":       cacheReadTokens,
+		"cache_write_tokens":      cacheWriteTokens,
 		"output_tokens":           outputTokens,
 		"reasoning_output_tokens": reasoningTokens,
 		"aha_prompt_chars":        turn.PromptChars,
@@ -151,6 +166,7 @@ func legacyContextMetrics(
 		"context_tokens":          contextTokens,
 		"context_window":          turn.ContextWindow,
 		"context_percent":         contextPercent,
+		"context_collected":       contextCollected,
 		"session_size_bytes":      int64(0),
 		"session_exists":          false,
 		"session_active":          active.ID != "",

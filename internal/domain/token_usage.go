@@ -44,13 +44,27 @@ func (u TokenUsage) CacheReadTokens() float64 {
 	return u.CacheRead
 }
 
+func (u TokenUsage) usesSeparateCacheInput(backend string) bool {
+	return backend == "claude" || backend == "dsh" || (backend == "" && (u.CacheRead > 0 || u.CacheWrite > 0))
+}
+
+func (u TokenUsage) UncachedInput(backend string) float64 {
+	if u.usesSeparateCacheInput(backend) {
+		return u.Input
+	}
+	if uncached := u.Input - u.CacheReadTokens(); uncached > 0 {
+		return uncached
+	}
+	return 0
+}
+
 func (u TokenUsage) Total(backend string) float64 {
 	if backend == "dsh" && u.ReportedTotal > 0 {
 		return u.ReportedTotal
 	}
 	total := u.Input + u.Output
-	if backend == "claude" || backend == "dsh" {
-		total += u.CacheReadTokens()
+	if u.usesSeparateCacheInput(backend) {
+		total += u.CacheReadTokens() + u.CacheWrite
 	}
 	return total
 }

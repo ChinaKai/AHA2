@@ -1,7 +1,7 @@
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
 import {t, tr} from "./i18n.js";
-import {markdownSummary, renderMarkdown} from "./markdown.js";
+import {hasMarkdownTable, markdownSummary, renderMarkdown} from "./markdown.js";
 import {channelTargetLabel, conversationItemsWithContent, renderConversationWithOrchestration, visibleAgentText} from "./task_agents.js";
 import {stableTextSignature} from "./ui_helpers.js";
 import type {ConversationItem, TaskDetail} from "./types.js";
@@ -51,8 +51,101 @@ export function readableConversationText(item: Pick<ConversationItem, "category"
   return text;
 }
 
-function renderConversationItem(item: ConversationItem): string {
+const WATCHDOG_UPDATE_KINDS = new Set([
+  "agent_stalled",
+  "agent_stalled_heartbeat",
+  "agent_resumed",
+  "claude_exit_grace_expired",
+]);
+
+const WATCHDOG_SUMMARY_PATTERN = /^(?:Backend 已连续\s+.+?(?:无新事件|未产生新的流式事件)|Backend 仍未产生新的流式事件|Backend 已恢复活动|仍在等待未退出的工具：|Claude 已返回答复，但未按时退出|Backend has had no new events|Backend activity resumed)/i;
+
+export function isSystemWatchdogUpdate(item: ConversationItem): boolean {
+  if (item.kind === "user_message" || item.category !== "update") return false;
+  if (WATCHDOG_UPDATE_KINDS.has(item.kind)) return true;
+  return WATCHDOG_SUMMARY_PATTERN.test(visibleAgentText(item.summary));
+}
+
+export function coalesceWatchdogUpdates(items: ConversationItem[]): ConversationItem[] {
+  const result: ConversationItem[] = [];
+  let index = 0;
+  while (index < items.length) {
+    const item = items[index];
+    if (!isSystemWatchdogUpdate(item)) {
+      result.push(item);
+      index += 1;
+      continue;
+    }
+    const run: ConversationItem[] = [item];
+    while (index + 1 < items.length && isSystemWatchdogUpdate(items[index + 1])) {
+      index += 1;
+      run.push(items[index]);
+    }
+    if (run.length === 1) {
+      result.push(item);
+    } else {
+      const latest = run[run.length - 1];
+      result.push({
+        ...run[0],
+        kind: "watchdog_update_group",
+        summary: latest.summary,
+        created_at: latest.created_at,
+        payload: {
+          ...(run[0].payload || {}),
+          watchdog_items: run.map(entry => ({
+            id: entry.id,
+            kind: entry.kind,
+            summary: readableConversationText(entry),
+            created_at: entry.created_at,
+            agent_id: entry.from_agent_id || entry.agent_id || "main",
+          })),
+        },
+      });
+    }
+    index += 1;
+  }
+  return result;
+}
+
+export function latestMainReplyId(items: ConversationItem[]): string {
+  let fallback = "";
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.kind !== "agent_message" || item.category !== "chat") continue;
+    const sender = item.from_agent_id || item.agent_id || "main";
+    if (sender === "main") return item.id;
+    if (!fallback) fallback = item.id;
+  }
+  return fallback;
+}
+
+function renderWatchdogRow(item: ConversationItem): string {
+  const text = readableConversationText(item);
+  const time = messageTime(item.created_at);
+  const sender = item.from_agent_id || item.agent_id || "main";
+  const signature = stableTextSignature([item.kind, item.summary, item.created_at, sender]);
+  return `<aside data-message-id="${escapeHTML(item.id)}" data-message-signature="${signature}" class="message-system-status-row"><span class="system-status-dot" aria-hidden="true"></span><strong>${escapeHTML(sender)}</strong><span class="system-status-text">${escapeHTML(text)}</span><time>${escapeHTML(time)}</time></aside>`;
+}
+
+function renderWatchdogGroup(item: ConversationItem): string {
+  const entries = Array.isArray(item.payload?.watchdog_items)
+    ? item.payload.watchdog_items as Array<{id?: string; summary?: string; created_at?: string; agent_id?: string}>
+    : [];
+  const latest = entries[entries.length - 1];
+  const latestText = String(latest?.summary || readableConversationText(item));
+  const latestTime = messageTime(String(latest?.created_at || item.created_at));
+  const summary = t("conversation.watchdogSummary", {count: entries.length, latest: latestText});
+  const signature = stableTextSignature([item.kind, entries]);
+  const list = entries.map(entry =>
+    `<li><time>${escapeHTML(messageTime(String(entry.created_at || "")))}</time><strong>${escapeHTML(entry.agent_id || "main")}</strong><span>${escapeHTML(entry.summary || "")}</span></li>`
+  ).join("");
+  return `<details data-message-id="${escapeHTML(item.id)}" data-message-signature="${signature}" class="message-system-status-group"><summary><span class="system-status-dot" aria-hidden="true"></span><span class="system-status-summary">${escapeHTML(summary)}</span><time>${escapeHTML(latestTime)}</time></summary><ul class="message-system-status-list">${list}</ul></details>`;
+}
+
+function renderConversationItem(item: ConversationItem, defaultExpanded = false): string {
   if (isPetSilentInspection(item)) return renderPetSilentInspection(item);
+  if (item.kind === "watchdog_update_group") return renderWatchdogGroup(item);
+  if (isSystemWatchdogUpdate(item)) return renderWatchdogRow(item);
   const time = messageTime(item.created_at);
   const routeKind = item.route_kind || "";
   const routed = ["assignment", "agent_result", "agent_error", "main_followup", "collaboration_fallback", "collaboration_result", "channel_reply", "session_control"].includes(routeKind) || ["agent_assignment", "agent_result_routed", "agent_error_routed", "agent_main_followup", "agent_collaboration_fallback", "collaboration_result_routed", "collaboration_error_routed", "agent_channel_reply", "backend_session_compacted", "backend_session_reset"].includes(item.kind);
@@ -75,10 +168,13 @@ function renderConversationItem(item: ConversationItem): string {
   const characters = Array.from(text);
   const characterCount = characters.length;
   const collapsible = characterCount > messageCollapseChars;
+  const expandedByDefault = Boolean(collapsible && defaultExpanded);
+  const hasTable = collapsible && hasMarkdownTable(text);
   const preview = collapsible ? `${Array.from(markdownSummary(text)).slice(0, messagePreviewChars - 1).join("").trimEnd()}…` : text;
+  const previewTag = hasTable ? ` <span class="message-preview-tag">${escapeHTML(t("conversation.hasTable"))}</span>` : "";
   const output = String(payload.output_tail || "");
-  const signature = stableTextSignature([item.kind, item.category, item.route_kind, item.summary, payload, item.created_at, sender]);
-  return `<article data-message-signature="${signature}" class="message ${user ? "user" : "agent"} ${update ? "agent-update-message" : ""} ${reasoning ? "agent-reasoning-message" : ""} ${tool ? "agent-tool-message" : ""} ${routed ? "agent-routed-message" : ""} ${error ? "agent-error-message" : ""}" data-message-id="${escapeHTML(item.id)}" data-message-chars="${characterCount}" data-copy-message-source="${escapeHTML(text)}"><header><strong>${escapeHTML(sender)}</strong>${badge ? `<span>${badge}</span>` : ""}<time>${time}</time>${collapsible ? `<button type="button" data-collapse-message class="message-toggle" hidden>${tr("收起")}</button>` : ""}<button type="button" data-copy-message class="message-copy icon-button" title="复制">${icon("copy")}</button></header><div class="message-bubble"><div class="message-text markdown-body message-preview">${collapsible ? escapeHTML(preview) : renderMarkdown(text)}</div>${collapsible ? `<div class="message-text markdown-body message-full-text" hidden>${renderMarkdown(text)}</div><button type="button" data-toggle-message class="message-toggle" aria-expanded="false">${t("conversation.expandMessage", {count: characterCount.toLocaleString()})}</button>` : ""}${renderAttachments(item)}${output ? `<details class="message-output"><summary>查看输出摘要</summary><pre>${escapeHTML(output)}</pre></details>` : ""}</div></article>`;
+  const signature = stableTextSignature([item.kind, item.category, item.route_kind, item.summary, payload, item.created_at, sender, expandedByDefault]);
+  return `<article data-message-signature="${signature}" data-default-expanded="${expandedByDefault ? "true" : "false"}" class="message ${user ? "user" : "agent"} ${expandedByDefault ? "expanded" : ""} ${update ? "agent-update-message" : ""} ${reasoning ? "agent-reasoning-message" : ""} ${tool ? "agent-tool-message" : ""} ${routed ? "agent-routed-message" : ""} ${error ? "agent-error-message" : ""}" data-message-id="${escapeHTML(item.id)}" data-message-chars="${characterCount}" data-copy-message-source="${escapeHTML(text)}"><header><strong>${escapeHTML(sender)}</strong>${badge ? `<span>${badge}</span>` : ""}<time>${time}</time>${collapsible ? `<button type="button" data-collapse-message class="message-toggle"${expandedByDefault ? "" : " hidden"}>${tr("收起")}</button>` : ""}<button type="button" data-copy-message class="message-copy icon-button" title="复制">${icon("copy")}</button></header><div class="message-bubble"><div class="message-text markdown-body message-preview"${expandedByDefault ? " hidden" : ""}>${collapsible ? `${escapeHTML(preview)}${previewTag}` : renderMarkdown(text)}</div>${collapsible ? `<div class="message-text markdown-body message-full-text"${expandedByDefault ? "" : " hidden"}>${renderMarkdown(text)}</div><button type="button" data-toggle-message class="message-toggle" aria-expanded="${expandedByDefault ? "true" : "false"}">${expandedByDefault ? tr("收起") : t("conversation.expandMessage", {count: characterCount.toLocaleString()})}</button>` : ""}${renderAttachments(item)}${output ? `<details class="message-output"><summary>查看输出摘要</summary><pre>${escapeHTML(output)}</pre></details>` : ""}</div></article>`;
 }
 
 export function isPetSilentInspection(item: ConversationItem): boolean {
@@ -159,7 +255,9 @@ export function coalesceToolConversationItems(items: ConversationItem[]): Conver
 // one row and delivered channel replies are hidden by their status card, so
 // these are also the only rows that can be measured or windowed.
 export function conversationRenderableItems(items: ConversationItem[]): ConversationItem[] {
-  return conversationItemsWithContent(coalesceToolConversationItems(withoutSupersededStreamItems(items)));
+  return coalesceWatchdogUpdates(
+    conversationItemsWithContent(coalesceToolConversationItems(withoutSupersededStreamItems(items))),
+  );
 }
 
 // A Turn keeps at most one backend stream placeholder (route_kind
@@ -292,10 +390,11 @@ export function renderConversationList(
   windowOptions?: ConversationWindowOptions,
 ): string {
   const renderable = conversationRenderableItems(items);
+  const latestReply = latestMainReplyId(renderable);
   const window = windowOptions
     ? conversationWindow(renderable.map(item => item.id), windowOptions)
     : null;
   const visible = window ? renderable.slice(window.start, window.end) : renderable;
-  const history = (renderConversationWithOrchestration(visible, detail, renderConversationItem, renderable) || `<div class="empty">暂无符合筛选条件的记录。</div>`) + imagePreviewDialog();
+  const history = (renderConversationWithOrchestration(visible, detail, item => renderConversationItem(item, item.id === latestReply), renderable) || `<div class="empty">暂无符合筛选条件的记录。</div>`) + imagePreviewDialog();
   return `${hasMore ? `<button type="button" id="load-older-conversation" class="load-older">加载更早记录</button>` : ""}${window ? conversationSpacer("top", window.topHeight) : ""}${history}${window ? conversationSpacer("bottom", window.bottomHeight) : ""}`;
 }

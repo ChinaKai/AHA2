@@ -1496,7 +1496,7 @@ test("built web contains responsive application", async () => {
   assert.match(taskTools, /iconName: "browser"/);
   assert.match(script, /state\.taskTool === tool/);
   assert.doesNotMatch(script, /Context Evidence|knowledge-mini|project_knowledge|global_knowledge/);
-  assert.match(script, /<details class="prompt-snapshot" open>/);
+  assert.match(script, /<details class="prompt-snapshot">/);
   assert.match(script, /prompt-snapshot-body markdown-body/);
   assert.match(script, /renderMarkdown\(context\.prompt/);
   assert.match(script, /markdown\.js\?v=[a-f0-9]{12}/);
@@ -1769,8 +1769,8 @@ test("built web contains responsive application", async () => {
   assert.doesNotMatch(conversation, /conversation-event/);
   assert.match(conversation, /visibleAgentText/);
   assert.doesNotMatch(agents, /aha2_checkpoint/);
-  assert.match(agents, /Session 唤醒/);
-  assert.match(agents, /Backend 启动/);
+  assert.match(agents, /conversation\.turn\.session/);
+  assert.match(agents, /conversation\.turn\.backend/);
   assert.doesNotMatch(agents, /Turn Cache/);
   assert.match(agents, /context\.cached/);
   assert.doesNotMatch(agents, /cap_workspace_read|cap_task_create|cap_clone_hardware/);
@@ -2113,7 +2113,7 @@ test("removed live inbox switch copy has no translation", async () => {
   }
 });
 
-test("round card reports uncached turn input and hides ambiguous cache usage", async () => {
+test("round card reports uncached turn input and isolates it from session context metrics", async () => {
   const root = resolve(import.meta.dirname, "..");
   const {renderAgentTurnCard} = await import(pathToFileURL(resolve(root, "build", "task_agents.js")));
   const html = renderAgentTurnCard({
@@ -2123,17 +2123,17 @@ test("round card reports uncached turn input and hides ambiguous cache usage", a
     turns: [{
       id: "turn-1", task_id: "task-1", round_id: "round-1", agent_id: "main", sequence: 2,
       generation: 1, attempt: 1, status: "running", instruction: "", prompt_chars: 0,
-      context_window: 258400, usage: {input_tokens: 1200, cached_input_tokens: 800, context_tokens: 128592},
+      context_window: 258400, usage: {input_tokens: 1200, cached_input_tokens: 800, output_tokens: 6200, context_tokens: 128592},
       created_at: "",
     }],
     event_cursor: 0,
     server_time_ms: 0,
-  }, "live", {input_tokens: 2500, output_tokens: 75});
-  assert.match(html, /<small>Input<\/small><strong>2\.5K<\/strong>/);
-  assert.match(html, /<small>Output<\/small><strong>75<\/strong>/);
+  }, "live", {input_tokens: 39_700_000, output_tokens: 2_800_000});
+  assert.match(html, /<small>Input<\/small><strong>400<\/strong>/);
+  assert.match(html, /<small>Output<\/small><strong>6\.2K<\/strong>/);
   assert.match(html, /<small>Context<\/small><strong>128\.6K \/ 258\.4K<\/strong>/);
   assert.doesNotMatch(html, /<small>Turn Cache<\/small>/);
-  assert.doesNotMatch(html, /<small>Input<\/small><strong>128\.6K<\/strong>/);
+  assert.doesNotMatch(html, /39\.7M|2\.8M/);
 });
 
 test("round summary shows the backend activity and collapses terminal rounds", async () => {
@@ -2209,7 +2209,7 @@ test("round summary shows the backend activity and collapses terminal rounds", a
     turns: [{...base.turns[0], status: "succeeded", finished_at_ms: 20000}],
     activity: {phase: "done", elapsed_ms: 0, attempt: 1, round_id: "round-1", turn_id: "turn-1", agent_id: "main"},
   }, "live");
-  assert.match(done, /Round 2 · <span class="round-summary-phase">完成<span class="round-summary-sep">·<\/span><time class="round-total-time" data-round-time="total">01:00<\/time>/);
+  assert.match(done, /Turn 2 · <span class="round-summary-phase">完成<span class="round-summary-sep">·<\/span><time class="round-total-time" data-round-time="total">01:00<\/time>/);
   assert.doesNotMatch(done, /role="status"/);
   assert.doesNotMatch(done, /data-round-time="step"/);
   assert.match(done, /<details>/);
@@ -2219,7 +2219,7 @@ test("round summary shows the backend activity and collapses terminal rounds", a
     turns: [{...base.turns[0], status: "failed", error: "backend exploded"}],
     activity: {phase: "failed", elapsed_ms: 0, attempt: 1, round_id: "round-1", turn_id: "turn-1", agent_id: "main"},
   }, "live");
-  assert.match(failed, /Round 2 · <span class="round-summary-phase">失败<span class="round-summary-sep">·<\/span><time class="round-total-time" data-round-time="total">01:00<\/time>/);
+  assert.match(failed, /Turn 2 · <span class="round-summary-phase">失败<span class="round-summary-sep">·<\/span><time class="round-total-time" data-round-time="total">01:00<\/time>/);
   assert.doesNotMatch(failed, /role="status"/);
   assert.match(failed, /backend exploded/);
 

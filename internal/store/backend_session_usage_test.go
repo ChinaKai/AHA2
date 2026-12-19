@@ -95,7 +95,7 @@ func TestBackendSessionUsageMigrationResumesAndRepairs(t *testing.T) {
 	}
 	defer reopened.Close()
 
-	want := map[string]float64{"claude": 21 * claudeTurns, "codex": 110, "dsh": 49, "no-snapshot": 6}
+	want := map[string]float64{"claude": 23 * claudeTurns, "codex": 110, "dsh": 49, "no-snapshot": 6}
 	read := func() map[string]SessionUsage {
 		t.Helper()
 		sessions, err := reopened.ListSessionUsageForAgent(ctx, task.ID, "main")
@@ -151,7 +151,7 @@ func TestBackendSessionUsageTerminalWrites(t *testing.T) {
 		{"claude", `{"input_tokens":10,"cache_read_input_tokens":8,"output_tokens":3}`,
 			`{"input_tokens":20,"cache_read_input_tokens":9,"cache_creation_input_tokens":2,"output_tokens":4}`,
 			`{"input_tokens":10,"cache_read_input_tokens":8,"output_tokens":3}`,
-			`{"input_tokens":20,"cache_read_input_tokens":9,"cache_creation_input_tokens":2,"output_tokens":4}`, 21, 54},
+			`{"input_tokens":20,"cache_read_input_tokens":9,"cache_creation_input_tokens":2,"output_tokens":4}`, 21, 56},
 		{"codex", `{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}`,
 			`{"input_tokens":130,"cached_input_tokens":100,"output_tokens":15}`,
 			`{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}`,

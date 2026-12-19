@@ -35,8 +35,8 @@ import {renderComposerAgentOptions, renderComposerTools, renderConversationFilte
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
-import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel} from "./task_tools.js";
-import type {TaskTool, TaskToolMode} from "./task_tools.js";
+import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldAutoCollapseSharedControl, taskToolShortLabel} from "./task_tools.js";
+import type {SharedControlProbe, TaskTool, TaskToolMode} from "./task_tools.js";
 import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
 import {
@@ -44,6 +44,7 @@ import {
   contextPercent,
   filterTaskSkillOptions,
   formatDuration,
+  formatTaskHeaderAgents,
   isActiveTurn,
   latestAgentTurns,
   agentConfigChanged,
@@ -3542,11 +3543,31 @@ function showTaskLoading(task: Task): void {
   render();
 }
 
+async function probeSharedControlForPinnedTask(detail: TaskDetail, version: number): Promise<void> {
+  const taskID = detail.task.id;
+  if (detail.task.read_only || detail.task.status === "draft") return;
+  const [desktopResult, browserResult] = await Promise.allSettled([
+    api.request<{status?: SharedControlProbe["desktop"]}>(`/api/v1/tasks/${encodeURIComponent(taskID)}/desktop`),
+    api.taskBrowser(taskID),
+  ]);
+  if (version !== taskOpenVersion || !state.selectedTask || state.selectedTask.task.id !== taskID) return;
+  if (state.taskTool !== "" || state.taskToolPinned !== "browser") return;
+  const probe: SharedControlProbe = {
+    desktop: desktopResult.status === "fulfilled" ? (desktopResult.value?.status || null) : null,
+    browser: browserResult.status === "fulfilled" ? (browserResult.value?.browser || null) : null,
+  };
+  if (!shouldAutoCollapseSharedControl(detail, probe)) {
+    state.taskTool = "browser";
+    render();
+  }
+}
+
 async function openTask(taskID: string): Promise<void> {
   // Opening a Task takes priority over any idle warm-up or queued list refresh.
   cancelSecondaryPrefetch();
   secondaryPrefetchDone = true;
   const openStartedAt = performance.now();
+  const previousTaskID = state.selectedTask?.task.id || "";
   const version = ++taskOpenVersion;
   openingTaskID = taskID;
   const summary = taskListItems().find(task => task.id === taskID) || state.tasks.find(task => task.id === taskID);
@@ -3580,13 +3601,21 @@ async function openTask(taskID: string): Promise<void> {
     state.taskContext = null;
     // The channel page is always a valid destination: channel-hosted and
     // read-only Tasks render approvals only, so a pinned channel stays open.
+    // An empty Shared Control panel must not stay pinned across task switches:
+    // collapse immediately on switch and reopen only if the target task has an
+    // active shared desktop or browser target.
+    const switchingTasks = Boolean(previousTaskID && previousTaskID !== taskID);
+    const shouldProbeSharedControl = state.taskToolPinned === "browser"
+      && (switchingTasks || detail.task.read_only || detail.task.status === "draft");
     state.taskTool = state.taskToolPinned;
+    if (shouldProbeSharedControl) state.taskTool = "";
     state.taskDetailLoading = false;
     commandPalette.rememberTask(taskID);
     requestConversationBottom();
     if (detail.task.read_only || detail.task.status === "draft") closeEvents();
     else openEvents(taskID, state.taskEventCursor);
     render();
+    if (shouldProbeSharedControl) void probeSharedControlForPinnedTask(detail, version);
     // The band rides on state.tasks; switching Tasks must not leave it showing
     // the snapshot from before the switch.
     refreshListData();
@@ -3642,13 +3671,22 @@ function taskChannelToolLabel(pending = state.selectedTask ? taskPermissionPendi
 }
 
 function updateTaskChannelButton(): void {
-  const button = document.querySelector<HTMLButtonElement>('[data-task-tool="channel"]');
-  if (!button) return;
+  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-task-tool="channel"]');
+  if (!buttons.length) return;
   const connected = Boolean(state.taskChannelDestination);
   const label = taskChannelButtonLabel(state.taskChannelDestination);
-  button.classList.toggle("connected", connected);
-  button.title = taskChannelToolLabel();
-  button.setAttribute("aria-label", label);
+  const tooltip = taskChannelToolLabel();
+  buttons.forEach(button => {
+    button.classList.toggle("connected", connected);
+    button.title = tooltip;
+    button.setAttribute("aria-label", label);
+    const dot = button.querySelector<HTMLElement>(".task-tool-status-dot");
+    if (connected && !dot) {
+      button.querySelector<HTMLElement>(".task-tool-label")?.insertAdjacentHTML("beforebegin", `<span class="task-tool-status-dot" aria-hidden="true"></span>`);
+    } else if (!connected && dot) {
+      dot.remove();
+    }
+  });
 }
 
 async function loadTaskChannelDestination(taskID: string, version: number): Promise<void> {
@@ -6321,16 +6359,16 @@ function captureConversationMessageState(list: HTMLElement | null): Map<string, 
   for (const node of conversationMessageNodes(list)) {
     const key = node.dataset.messageId || "";
     if (!key) continue;
+    const defaultExpanded = node.dataset.defaultExpanded === "true";
     const state = {
       expanded: node.classList.contains("expanded"),
       details: [...node.querySelectorAll("details")].map(detail => detail.open),
     };
-    if (state.expanded || state.details.some(Boolean)) {
+    if (state.expanded !== defaultExpanded || state.details.some(Boolean)) {
       captured.set(key, state);
       conversationMessageUI.set(key, state);
     } else {
-      // The reader collapsed this row: drop the remembered state so recycling
-      // cannot resurrect it later.
+      // Returned to default state: drop the remembered override.
       conversationMessageUI.delete(key);
     }
   }
@@ -6342,7 +6380,7 @@ function restoreConversationMessageState(root: HTMLElement, captured: Map<string
     const key = node.dataset.messageId || "";
     const state = captured.get(key) || conversationMessageUI.get(key);
     if (!state) continue;
-    if (state.expanded) setMessageExpanded(node, true);
+    setMessageExpanded(node, state.expanded);
     node.querySelectorAll("details").forEach((detail, index) => {
       if (state.details[index] !== undefined) detail.open = state.details[index];
     });
@@ -6619,8 +6657,14 @@ function syncCompletedTaskFrozen(detail: TaskDetail): void {
   const frozenSlot = document.querySelector<HTMLElement>("#task-frozen-slot");
   if (frozenSlot) frozenSlot.innerHTML = completedTaskBannerHtml(detail);
   const turnSlot = document.querySelector<HTMLElement>("#agent-turn-slot");
-  const nextTurn = renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics, state.selectedTaskAgent);
-  if (turnSlot && turnSlot.innerHTML !== nextTurn) turnSlot.innerHTML = nextTurn;
+  const nextTurn = renderAgentTurnCard(detail, state.taskRealtimeState, undefined, state.selectedTaskAgent, {
+    conversationItems: state.taskConversation,
+    canInterrupt: !taskComposerFlags(detail).readOnly,
+  });
+  if (turnSlot && turnSlot.innerHTML !== nextTurn) {
+    turnSlot.innerHTML = nextTurn;
+    bindTurnInterruptButton(turnSlot);
+  }
 }
 
 function reopenTaskDialog(detail: TaskDetail): string {
@@ -6710,38 +6754,54 @@ function taskPermissionSectionHtml(detail: TaskDetail): string {
 // SSE refreshes only patch the conversation. Keep the channel toolbar badge in
 // sync so a request created while the Task is open is visible without reloading.
 function syncTaskPermissionIndicators(detail: TaskDetail): void {
-  const button = document.querySelector<HTMLButtonElement>('[data-task-tool="channel"]');
-  if (!button) return;
+  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-task-tool="channel"]');
+  if (!buttons.length) return;
   const pending = taskPermissionPendingCount(detail);
-  const badge = button.querySelector<HTMLElement>(".task-tool-badge");
   const label = taskChannelToolLabel(pending);
-  button.classList.toggle("has-pending", pending > 0);
-  button.title = label;
-  button.setAttribute("aria-label", taskChannelButtonLabel(state.taskChannelDestination));
-  if (pending > 0) {
-    if (badge) badge.textContent = pending > 99 ? "99+" : String(pending);
-    else button.insertAdjacentHTML("beforeend", `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>`);
-  } else {
-    badge?.remove();
-  }
+  const aria = taskChannelButtonLabel(state.taskChannelDestination);
+  buttons.forEach(button => {
+    const badge = button.querySelector<HTMLElement>(".task-tool-badge");
+    button.classList.toggle("has-pending", pending > 0);
+    button.title = label;
+    button.setAttribute("aria-label", aria);
+    if (pending > 0) {
+      if (badge) badge.textContent = pending > 99 ? "99+" : String(pending);
+      else button.insertAdjacentHTML("beforeend", `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>`);
+    } else {
+      badge?.remove();
+    }
+  });
 }
 
 // The mail tool is the only entry point; mirror the pending approval count on
 // its toolbar button so a mail_* SSE event is visible without a full render.
 function syncTaskMailIndicator(): void {
-  const button = document.querySelector<HTMLButtonElement>('[data-task-tool="mail"]');
-  if (!button) return;
+  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-task-tool="mail"]');
+  if (!buttons.length) return;
   const pending = taskMailPendingCount();
-  const badge = button.querySelector<HTMLElement>(".task-tool-badge");
   const label = pending > 0 ? `邮件（${pending} 条待审批）` : "邮件";
-  button.classList.toggle("has-pending", pending > 0);
-  button.title = label;
-  button.setAttribute("aria-label", label);
-  if (pending > 0) {
-    if (badge) badge.textContent = pending > 99 ? "99+" : String(pending);
-    else button.insertAdjacentHTML("beforeend", `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>`);
-  } else {
-    badge?.remove();
+  buttons.forEach(button => {
+    const badge = button.querySelector<HTMLElement>(".task-tool-badge");
+    button.classList.toggle("has-pending", pending > 0);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    if (pending > 0) {
+      if (badge) badge.textContent = pending > 99 ? "99+" : String(pending);
+      else button.insertAdjacentHTML("beforeend", `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>`);
+    } else {
+      badge?.remove();
+    }
+  });
+  const moreTrigger = document.querySelector<HTMLElement>(".task-tool-more-trigger");
+  if (moreTrigger) {
+    moreTrigger.classList.toggle("has-pending", pending > 0);
+    const badge = moreTrigger.querySelector<HTMLElement>(".task-tool-badge");
+    if (pending > 0) {
+      if (badge) badge.textContent = pending > 99 ? "99+" : String(pending);
+      else moreTrigger.insertAdjacentHTML("beforeend", `<span class="task-tool-badge">${pending > 99 ? "99+" : pending}</span>`);
+    } else {
+      badge?.remove();
+    }
   }
 }
 
@@ -6756,8 +6816,8 @@ function taskCtxHtml(): string {
     || Boolean(state.selectedTask?.turns.some(turn => turn.agent_id === state.selectedTaskAgent && isActiveTurn(turn.status)));
   return `<div class="ctx-view">
     ${renderContextMetrics(context, sessionActionDisabled)}
+    <details class="prompt-snapshot"><summary>${t("context.prompt")}</summary><div class="prompt-snapshot-body markdown-body">${renderMarkdown(context.prompt || t("context.noPrompt"))}</div></details>
     ${renderLiveInbox(context.live_inbox)}
-    <details class="prompt-snapshot" open><summary>${t("context.prompt")}</summary><div class="prompt-snapshot-body markdown-body">${renderMarkdown(context.prompt || t("context.noPrompt"))}</div></details>
   </div>`;
 }
 
@@ -6786,9 +6846,9 @@ function taskMailPendingCount(): number {
 }
 
 function workspaceEntryHTML(className: string, {task = "", workspace = "", project = "", reason = "",
-  label = t("workspaceViewer.open"), content = icon("folder"), detailsID = "",
-}: {task?: string; workspace?: string; project?: string; reason?: string; label?: string; content?: string; detailsID?: string}): string {
-  return `<a class="${className} workspace-viewer-entry" data-workspace-entry="${reason ? "" : escapeHTML(task)}" data-workspace-id="${reason ? "" : escapeHTML(workspace)}" data-workspace-project="${escapeHTML(project)}" ${project ? 'role="link"' : ""} ${detailsID ? `aria-describedby="${escapeHTML(detailsID)}"` : ""} aria-disabled="true" aria-label="${escapeHTML(project && reason ? `${label} — ${reason}` : label)}" title="${escapeHTML(reason || t("common.loading"))}" target="_blank" rel="noopener">${content}</a>`;
+  label = t("workspaceViewer.open"), content = icon("folder"), detailsID = "", extraAttrs = "",
+}: {task?: string; workspace?: string; project?: string; reason?: string; label?: string; content?: string; detailsID?: string; extraAttrs?: string}): string {
+  return `<a class="${className} workspace-viewer-entry" data-workspace-entry="${reason ? "" : escapeHTML(task)}" data-workspace-id="${reason ? "" : escapeHTML(workspace)}" data-workspace-project="${escapeHTML(project)}" ${project ? 'role="link"' : ""} ${detailsID ? `aria-describedby="${escapeHTML(detailsID)}"` : ""} ${extraAttrs} aria-disabled="true" aria-label="${escapeHTML(project && reason ? `${label} — ${reason}` : label)}" title="${escapeHTML(reason || t("common.loading"))}" target="_blank" rel="noopener">${content}</a>`;
 }
 
 function bindWorkspaceEntries(root: ParentNode = document): void {
@@ -6845,13 +6905,14 @@ function taskDetailView(detail: TaskDetail): string {
     ? (selectedAgent.runtime_config_error || "模型配置不可用，请修改模型配置") : "";
   const project = state.projects.find(item => item.id === detail.task.project_id);
   const workspace = state.workspaces.find(item => item.id === detail.task.workspace_id);
-  const taskMeta = `${detail.task.project_id === "project_pet" ? t("pet.settings.pet") : project?.name || "-"} · ${workspace?.name || "-"} · ${detail.task.collaboration_mode || "auto"} · ${detail.task.max_agents || 3} Agents`;
+  const agentCount = detail.agents.length || (draft ? 0 : 1);
+  const taskMeta = `${detail.task.project_id === "project_pet" ? t("pet.settings.pet") : project?.name || "-"} · ${workspace?.name || "-"} · ${formatTaskHeaderAgents(detail.task.collaboration_mode, agentCount, detail.task.max_agents)}`;
   const chat = `<section class="conversation">
     ${archivedReadOnly ? `<div class="task-failure-banner remote-readonly"><strong>渠道归档只读</strong><span>该渠道实例已归档</span><small>历史内容可查看和导出，不能继续执行或修改</small></div>` : remoteReadOnly ? `<div class="task-failure-banner remote-readonly"><strong>其他设备的只读 Task</strong><span>所属设备：${escapeHTML(detail.task.owner_device_id || "未知")}</span><small>可查看同步历史，不能在本机执行或修改</small><div class="remote-readonly-actions"><button type="button" id="takeover-task">${icon("copy")}接管到本机</button><button type="button" class="danger" data-retire-remote-task="${detail.task.id}">${icon("close")}移除孤立任务</button></div></div>` : ""}
     <div id="task-failure-slot">${taskFailureBannerHtml(detail)}</div>
     ${draft ? `<div class="task-failure-banner task-draft-banner"><strong>任务尚未启动</strong><span>可以先配置 Agent、Skill 和硬件调试，准备好后再启动。</span><button type="button" id="start-task" class="primary">${icon("play")}启动任务</button></div>` : ""}
     <div class="conversation-stream">${renderConversationFilter(state.taskCategories, state.taskConversation.length)}<div class="messages" id="conversation-list">${loadingDetail ? `<div class="task-detail-loading" role="status">${icon("spinner", true)}<strong>正在打开任务</strong><small>加载最近 ${initialConversationPageSize} 条消息…</small></div>` : conversationListHtml()}</div><button type="button" id="conversation-new-messages" class="conversation-new-messages" hidden>${t("conversation.newMessagesFallback")}</button><button class="command-palette-fab task-search-fab" data-command-palette-open aria-label="${t("palette.search")}">${icon("search")}</button></div>
-    <div id="agent-turn-slot">${renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics, state.selectedTaskAgent)}</div>
+    <div id="agent-turn-slot">${renderAgentTurnCard(detail, state.taskRealtimeState, undefined, state.selectedTaskAgent, {conversationItems: state.taskConversation, canInterrupt: !taskComposerFlags(detail).readOnly})}</div>
     <div id="task-frozen-slot">${completedTaskBannerHtml(detail)}</div>
     ${messageComposerOpenTag(detail, {runtimeError})}${messageComposerHtml(detail, {activeTurn: Boolean(activeTurn), runtimeError})}</${messageComposerElement(detail)}>
   </section>`;
@@ -6861,8 +6922,21 @@ function taskDetailView(detail: TaskDetail): string {
   // Tasks render only the approval section, never the route form.
   const channelVisible = true;
   const viewerConfigured = !remoteReadOnly && !archivedReadOnly && (detail.task.task_workspace_path || (detail.task.isolation !== "worktree" && workspace?.root_path));
-  return shell(`<section class="task-screen">
-    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceEntryHTML("task-tool-button", {task: detail.task.id, reason: viewerConfigured ? "" : t("workspaceViewer.unavailable")})}${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount()})}</div></header>
+  const workspaceShort = escapeHTML(taskToolShortLabel("workspace"));
+  const workspaceToolbarEntry = workspaceEntryHTML("task-tool-button", {
+    task: detail.task.id,
+    reason: viewerConfigured ? "" : t("workspaceViewer.unavailable"),
+    content: `<span class="task-tool-icon" aria-hidden="true">${icon("folder")}</span><span class="task-tool-label">${workspaceShort}</span>`,
+    extraAttrs: 'data-tool-priority="secondary"',
+  });
+  const workspaceMenuHTML = workspaceEntryHTML("task-tool-more-item", {
+    task: detail.task.id,
+    reason: viewerConfigured ? "" : t("workspaceViewer.unavailable"),
+    content: `<span class="task-tool-label">${workspaceShort}</span>`,
+    extraAttrs: 'role="menuitem"',
+  });
+  return shell(`<section class="task-screen${state.taskTool ? " has-tool-open" : ""}">
+    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: Boolean(detail.hardware?.length || detail.hardware_resources?.length), workspaceMenuHTML})}</div></header>
     <div class="task-grid${toolLayout}" style="--task-tool-width:${state.taskToolWidth}%">
       ${chat}
       ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail), desktopTaskContent())}
@@ -7171,7 +7245,13 @@ function updateTaskLiveRegions(): void {
     scrollConversationToBottom = false;
   }
   const turnSlot = document.querySelector<HTMLElement>("#agent-turn-slot");
-  if (turnSlot) replaceRegionHTML(turnSlot, renderAgentTurnCard(detail, state.taskRealtimeState, state.taskContext?.context.metrics, state.selectedTaskAgent));
+  if (turnSlot) {
+    replaceRegionHTML(turnSlot, renderAgentTurnCard(detail, state.taskRealtimeState, undefined, state.selectedTaskAgent, {
+      conversationItems: state.taskConversation,
+      canInterrupt: !taskComposerFlags(detail).readOnly,
+    }));
+    bindTurnInterruptButton(turnSlot);
+  }
   const failureSlot = document.querySelector<HTMLElement>("#task-failure-slot");
   const nextFailure = taskFailureBannerHtml(detail);
   if (failureSlot && failureSlot.innerHTML !== nextFailure) failureSlot.innerHTML = nextFailure;
@@ -7203,6 +7283,7 @@ function updateTaskLiveRegions(): void {
   } else if (toolBody && state.taskTool) {
     replaceRegionHTML(toolBody, renderTaskToolContent(state.taskTool, detail, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(detail)));
     bindSessionActions();
+    bindMemoryGoalToggle(toolBody);
     if (state.taskTool === "channel") bindTaskChannelPanel();
     if (state.taskTool === "mail") bindTaskMailPanel(detail, state.taskMailOptions, taskMailActions());
   }
@@ -8806,6 +8887,8 @@ function bindMessageComposer(): void {
   }));
   bindConversationLiveControls();
   document.querySelectorAll<HTMLElement>("[data-task-tool]").forEach(button => button.addEventListener("click", async () => {
+    const more = button.closest<HTMLDetailsElement>("[data-task-tool-more]");
+    if (more) more.open = false;
     // Old layouts could still carry a permissions entry; it resolves to the
     // channel page that now hosts the approval section.
     const tool = (button.dataset.taskTool === "permissions" ? "channel" : button.dataset.taskTool) as TaskTool;
@@ -8866,6 +8949,8 @@ function bindMessageComposer(): void {
     render();
   }));
   bindSessionActions();
+  bindTurnInterruptButton(document);
+  bindMemoryGoalToggle(document);
   const closeTaskTool = document.querySelector<HTMLButtonElement>("#close-task-tool");
   if (closeTaskTool) closeTaskTool.onclick = () => {
     stopTaskToolPanels();
@@ -8915,6 +9000,41 @@ function bindTaskToolsAndPanels(): void {
     mail: {reload: reloadMailResources, notify: setMessage},
     browser: {reload: reloadBrowserResources, notify: setMessage},
     notify: setMessage,
+  });
+}
+
+function bindTurnInterruptButton(root: ParentNode = document): void {
+  root.querySelectorAll<HTMLButtonElement>("[data-interrupt-round]").forEach(button => {
+    if (button.dataset.interruptBound === "true") return;
+    button.dataset.interruptBound = "true";
+    button.addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const roundID = button.dataset.interruptRound || "";
+      const taskID = state.selectedTask?.task.id || "";
+      if (!roundID || !taskID) return;
+      void runWithFeedback(button, t("round.interrupting"), async () => {
+        await api.interruptRound(roundID);
+        await refreshTaskRuntime(taskID);
+        updateTaskLiveRegions();
+      });
+    });
+  });
+}
+
+function bindMemoryGoalToggle(root: ParentNode = document): void {
+  root.querySelectorAll<HTMLButtonElement>("[data-memory-goal-toggle]").forEach(button => {
+    if (button.dataset.goalToggleBound === "true") return;
+    button.dataset.goalToggleBound = "true";
+    button.addEventListener("click", () => {
+      const body = button.closest(".memory-goal")?.querySelector<HTMLElement>(".memory-goal-body");
+      if (!body) return;
+      const expanded = button.getAttribute("aria-expanded") === "true";
+      const next = !expanded;
+      body.classList.toggle("clamped", !next);
+      button.setAttribute("aria-expanded", String(next));
+      button.textContent = next ? tr("收起") : tr("展开完整目标");
+    });
   });
 }
 

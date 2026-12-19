@@ -174,10 +174,86 @@ export function compactNumber(value: number): string {
   return String(Math.round(value));
 }
 
-function roundInputTokens(usage: Record<string, number> | undefined): number {
-  const input = usageNumber(usage, "input_tokens");
-  const cached = usageNumber(usage, "cached_input_tokens");
-  return Math.max(0, input - cached);
+export function formatTaskHeaderAgents(
+  collaborationMode?: string,
+  agentsCount?: number,
+  maxAgents?: number,
+): string {
+  const mode = collaborationMode || "auto";
+  if (mode === "single") return "single";
+  const limit = Math.max(1, Number(maxAgents || 3));
+  const existing = Math.max(0, Number(agentsCount ?? 0));
+  return `${mode} · ${existing}/${limit} Agents`;
+}
+
+export interface TurnTokenUsage {
+  input: number;
+  output: number;
+  contextTokens: number;
+}
+
+// Per-Turn token usage strictly isolated from session-cumulative context metrics.
+// Codex reports cached_input_tokens inside input_tokens; Claude/DSH report
+// uncached input_tokens separately from cache read/creation tokens.
+export function turnTokenUsage(usage: Record<string, number> | undefined): TurnTokenUsage {
+  const rawInput = usageNumber(usage, "input_tokens");
+  const cachedInput = usageNumber(usage, "cached_input_tokens");
+  const cacheRead = usageNumber(usage, "cache_read_input_tokens");
+  const cacheWrite = usageNumber(usage, "cache_creation_input_tokens");
+  const input = cachedInput > 0 && rawInput >= cachedInput && cacheRead === 0 && cacheWrite === 0
+    ? Math.max(0, rawInput - cachedInput)
+    : Math.max(0, rawInput);
+  return {
+    input,
+    output: Math.max(0, usageNumber(usage, "output_tokens")),
+    contextTokens: Math.max(0, usageNumber(usage, "context_tokens")),
+  };
+}
+
+export interface ContextUsageSummary {
+  total: number;
+  uncachedInput: number;
+  cached: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+  reasoning: number;
+}
+
+// Normalizes session cumulative counters so Total >= Cached and the breakdown
+// (uncached input + cached + output) stays self-consistent across backends.
+export function summarizeContextUsage(metrics: TaskContextDetail["context"]["metrics"] = {}): ContextUsageSummary {
+  const rawTotal = Math.max(0, Number(metrics.total_tokens || 0));
+  const output = Math.max(0, Number(metrics.output_tokens || 0));
+  const reasoning = Math.max(0, Number(metrics.reasoning_output_tokens || 0));
+  if (metrics.uncached_input_tokens !== undefined) {
+    const uncachedInput = Math.max(0, Number(metrics.uncached_input_tokens || 0));
+    const cacheRead = Math.max(0, Number(metrics.cache_read_tokens ?? 0));
+    const cacheWrite = Math.max(0, Number(metrics.cache_write_tokens ?? 0));
+    const cached = Math.max(Math.max(0, Number(metrics.cached_input_tokens || 0)), cacheRead + cacheWrite);
+    return {
+      total: Math.max(rawTotal, uncachedInput + cached + output),
+      uncachedInput,
+      cached,
+      cacheRead,
+      cacheWrite,
+      output,
+      reasoning,
+    };
+  }
+  const rawInput = Math.max(0, Number(metrics.input_tokens || 0));
+  const cached = Math.max(0, Number(metrics.cached_input_tokens || 0));
+  const codexInclusive = cached > 0 && rawInput >= cached && rawTotal > 0 && rawTotal <= rawInput + output + 1;
+  const uncachedInput = codexInclusive ? Math.max(0, rawInput - cached) : rawInput;
+  return {
+    total: Math.max(rawTotal, uncachedInput + cached + output),
+    uncachedInput,
+    cached,
+    cacheRead: cached,
+    cacheWrite: 0,
+    output,
+    reasoning,
+  };
 }
 
 function metricNumber(value: number): string {
@@ -198,23 +274,46 @@ export function renderContextMetrics(context: TaskContextDetail["context"], sess
   const percent = Number(metrics.context_percent ?? context.context_percent ?? 0);
   const contextTokens = Number(metrics.context_tokens || context.usage?.context_tokens || 0);
   const contextWindow = Number(metrics.context_window || context.context_window || 0);
+  const inconsistent = usageNumber(context.usage, "context_inconsistent") > 0;
+  const contextCollected = !inconsistent && contextTokens > 0 && metrics.context_collected !== false;
+  const windowValue = contextCollected
+    ? (contextWindow > 0 ? `${percent.toFixed(1)}%` : compactNumber(contextTokens))
+    : t("context.uncollected");
+  const windowDetail = contextCollected
+    ? (contextWindow > 0 ? `${compactNumber(contextTokens)} / ${compactNumber(contextWindow)}` : t("context.windowUnknown", {count: compactNumber(contextTokens)}))
+    : (contextWindow > 0 ? t("context.uncollectedWithWindow", {window: compactNumber(contextWindow)}) : t("context.uncollectedDetail"));
+  const meterPercent = contextCollected && contextWindow > 0 ? Math.max(0, Math.min(100, percent)) : 0;
+  const summary = summarizeContextUsage(metrics);
+  const cachedDetail = summary.cacheWrite > 0
+    ? t("context.cachedBreakdown", {read: compactNumber(summary.cacheRead), write: compactNumber(summary.cacheWrite)})
+    : t("context.cachedDetail");
+  const outputDetail = summary.reasoning > 0
+    ? t("context.outputReasoning", {count: compactNumber(summary.reasoning)})
+    : t("context.outputDetail");
   const rows = [
-    [t("context.total"), metricNumber(Number(metrics.total_tokens || 0)), t("context.totalDetail")],
-    [t("context.input"), metricNumber(Number(metrics.input_tokens || 0)), t("context.inputDetail")],
-    [t("context.cached"), metricNumber(Number(metrics.cached_input_tokens || 0)), t("context.cachedDetail")],
-    [t("context.output"), metricNumber(Number(metrics.output_tokens || 0)), t("context.outputDetail")],
-    [t("context.reasoning"), metricNumber(Number(metrics.reasoning_output_tokens || 0)), t("context.reasoningDetail")],
-    ["AHA", metricNumber(Number(metrics.aha_prompt_tokens || 0)), t("context.characters", {
-      count: metricNumber(Number(metrics.aha_prompt_chars || context.prompt_chars || 0)),
-    })],
-    [t("task.tool.context"), contextWindow > 0 ? `${percent.toFixed(1)}%` : t("context.unknown"), contextWindow > 0
-      ? `${compactNumber(contextTokens)} / ${compactNumber(contextWindow)}`
-      : t("context.windowUnknown", {count: compactNumber(contextTokens)})],
-    [t("context.session"), metricBytes(Number(metrics.session_size_bytes || 0)), t(metrics.session_exists ? "context.sessionFile" : "context.sessionUnavailable"), sessionID],
+    [t("context.total"), metricNumber(summary.total), t("context.totalDetail")],
+    [t("context.uncachedInput"), metricNumber(summary.uncachedInput), t("context.uncachedInputDetail")],
+    [t("context.cached"), metricNumber(summary.cached), cachedDetail],
+    [t("context.output"), metricNumber(summary.output), outputDetail],
   ];
-  return `<section class="ctx-token-grid">${rows.map(([label, value, detail, id]) =>
-    `<div><small>${label}</small><strong>${value}</strong><span>${detail}</span>${id ? `<div class="session-id-row"><code class="session-id" title="${escapeHTML(id)}">${escapeHTML(id)}</code><button type="button" class="icon-button" data-copy-session-id="${escapeHTML(id)}" title="${t("context.copySession")}" aria-label="${t("context.copySession")}">${icon("copy")}</button></div>` : ""}</div>`
-  ).join("")}</section><div class="ctx-session-actions"><span>${escapeHTML(context.agent_id || "main")} · ${t("context.session")}</span><button type="button" data-session-action="compact" ${controlsDisabled ? "disabled" : ""}>${t("task.action.compact")}</button><button type="button" data-session-action="reset" class="danger" ${controlsDisabled ? "disabled" : ""}>${t("task.action.reset")}</button></div>`;
+  const sessionLabel = t(metrics.session_exists ? "context.sessionFile" : "context.sessionUnavailable");
+  const ahaTokens = Number(metrics.aha_prompt_tokens || 0);
+  const ahaChars = Number(metrics.aha_prompt_chars || context.prompt_chars || 0);
+  return `<section class="ctx-window-card">
+    <div class="ctx-window-head">
+      <div class="ctx-window-title"><small>${t("context.windowTitle")}</small><strong>${escapeHTML(windowValue)}</strong></div>
+      <span class="ctx-window-detail">${escapeHTML(windowDetail)}</span>
+    </div>
+    <progress class="context-meter" max="100" value="${meterPercent.toFixed(1)}"></progress>
+  </section>
+  <section class="ctx-token-grid">${rows.map(([label, value, detail]) =>
+    `<div><small>${label}</small><strong>${value}</strong><span>${detail}</span></div>`
+  ).join("")}</section>
+  <div class="ctx-meta-strip">
+    <div class="ctx-meta-item"><small>AHA</small><strong>${metricNumber(ahaTokens)}</strong><span>${t("context.characters", {count: metricNumber(ahaChars)})}</span></div>
+    <div class="ctx-meta-item"><small>${t("context.session")}</small><strong>${metricBytes(Number(metrics.session_size_bytes || 0))}</strong><span>${sessionLabel}</span>${sessionID ? `<div class="session-id-row"><code class="session-id" title="${escapeHTML(sessionID)}">${escapeHTML(sessionID)}</code><button type="button" class="icon-button" data-copy-session-id="${escapeHTML(sessionID)}" title="${t("context.copySession")}" aria-label="${t("context.copySession")}">${icon("copy")}</button></div>` : ""}</div>
+  </div>
+  <div class="ctx-session-actions"><span>${escapeHTML(context.agent_id || "main")} · ${t("context.session")}</span><button type="button" data-session-action="compact" ${controlsDisabled ? "disabled" : ""}>${t("task.action.compact")}</button><button type="button" data-session-action="reset" class="danger" ${controlsDisabled ? "disabled" : ""}>${t("task.action.reset")}</button></div>`;
 }
 
 export function renderLiveInbox(inbox?: TaskLiveInbox): string {
@@ -270,11 +369,35 @@ export function latestAgentTurns(turns: Turn[]): Turn[] {
   );
 }
 
+export function shouldHideIdleRoundCard(
+  detail: TaskDetail,
+  conversationItems: ConversationItem[] = [],
+  selectedAgentID = "",
+): boolean {
+  if (!conversationItems.length) return false;
+  const round = detail.latest_round;
+  const turns = latestAgentTurns(detail.turns || []);
+  if (!round || !turns.length) return false;
+  if (turns.some(turn => isActiveTurn(turn.status))) return false;
+  if (turns.some(turn => turn.status === "failed" || turn.status === "blocked")) return false;
+  const multi = turns.length > 1;
+  const focus = (multi ? turns.find(turn => turn.agent_id === selectedAgentID) : undefined)
+    || turns.find(turn => turn.agent_id === "main")
+    || turns[0];
+  const lastDuration = [...conversationItems].reverse().find(item => item.kind === "turn_duration");
+  if (!lastDuration) return false;
+  const payload = lastDuration.payload || {};
+  if (lastDuration.turn_id && focus.id && lastDuration.turn_id === focus.id) return true;
+  if (Number(payload.turn_sequence || 0) > 0 && Number(payload.turn_sequence) === Number(focus.sequence || 0)) return true;
+  return conversationItems[conversationItems.length - 1]?.kind === "turn_duration";
+}
+
 export function renderAgentTurnCard(
   detail: TaskDetail,
   realtimeState: TaskRealtimeState,
-  contextMetrics?: TaskContextDetail["context"]["metrics"],
+  _contextMetrics?: TaskContextDetail["context"]["metrics"],
   selectedAgentID = "",
+  options: {conversationItems?: ConversationItem[]; canInterrupt?: boolean} = {},
 ): string {
   const round = detail.latest_round;
   const turns = latestAgentTurns(detail.turns || []);
@@ -285,6 +408,9 @@ export function renderAgentTurnCard(
       return `<section class="agent-turn-card empty-turn"><strong>任务已完成</strong><small>重新打开任务后才能开始下一轮</small></section>`;
     }
     return `<section class="agent-turn-card empty-turn"><strong>等待下一轮</strong><small>新消息将创建 Agent Turn</small></section>`;
+  }
+  if (shouldHideIdleRoundCard(detail, options.conversationItems, selectedAgentID)) {
+    return "";
   }
   const active = turns.filter(turn => isActiveTurn(turn.status));
   const failure = [...turns].reverse().find(turn => turn.status === "failed" || turn.status === "blocked");
@@ -308,14 +434,19 @@ export function renderAgentTurnCard(
       <span class="agent-state ${statusClass(state)}">${escapeHTML(state)}</span>
       <time${liveElapsedAttributes(elapsed, isActiveTurn(turn.status))}>${formatDuration(elapsed)}</time>
       <progress class="context-meter" max="100" value="${percent.toFixed(1)}"></progress>
-      <code>ctx ${percent ? percent.toFixed(1) + "%" : "?"}</code>
+      <code>${percent ? `ctx ${percent.toFixed(1)}%` : escapeHTML(t("context.uncollected"))}</code>
       ${turn.attempt > 1 ? `<small>Attempt ${turn.attempt}</small>` : "<small></small>"}
     </div>`;
   }).join("");
   const focus = selectedTurn || active.find(turn => turn.agent_id === "main") || active[0] || turns[0];
   const usage = focus.usage || {};
-  const inputTokens = Number(contextMetrics?.input_tokens ?? roundInputTokens(usage));
-  const outputTokens = Number(contextMetrics?.output_tokens ?? usageNumber(usage, "output_tokens"));
+  // Strictly isolate per-Turn token usage from session-cumulative context metrics.
+  const turnTokens = turnTokenUsage(usage);
+  const focusWindow = Number(focus.context_window || 0);
+  const focusContextCollected = turnTokens.contextTokens > 0 && !usageNumber(usage, "context_inconsistent");
+  const focusContextDisplay = focusContextCollected
+    ? `${compactNumber(turnTokens.contextTokens)} / ${focusWindow > 0 ? compactNumber(focusWindow) : t("context.unknown")}`
+    : (focusWindow > 0 ? `${t("context.uncollected")} / ${compactNumber(focusWindow)}` : t("context.uncollected"));
   const activity = detail.activity || null;
   // In a multi-Agent round the summary describes one Agent: the selected one, or
   // the focus Agent when the selection has no Turn this round. Activity is
@@ -330,6 +461,7 @@ export function renderAgentTurnCard(
     focus.finished_at_ms || focus.finished_at,
   ));
   const stepElapsed = Number.isFinite(activityElapsed) && activityElapsed >= 0 ? activityElapsed : focusElapsed;
+  const turnNumber = Number(focus.sequence || round.sequence || 0);
   // Both clocks tick every second through updateLiveDurations. The live region
   // only wraps the event word, so the clocks are never announced repeatedly.
   const subjectName = multi && (selectedTurn || active.length)
@@ -339,28 +471,34 @@ export function renderAgentTurnCard(
     : multi && !subjectActive
     ? `<span class="round-summary-phase">${subjectName}${escapeHTML(terminalRoundLabel(focus.status === "succeeded" ? "completed" : focus.status, null))}<span class="round-summary-sep">·</span><time class="round-total-time" data-round-time="total">${formatDuration(focusElapsed)}</time></span>`
     : subjectActive
-    ? `<span class="round-summary-phase">${subjectName}<span class="round-activity" data-round-event="${escapeHTML(liveActivity?.phase || "thinking")}" role="status" aria-live="polite"><span class="round-activity-text">${escapeHTML(liveEventLabel(liveActivity))}</span></span><span class="round-summary-sep">·</span><time class="round-step-time" data-round-time="step"${liveElapsedAttributes(stepElapsed, true)}>${formatDuration(stepElapsed)}</time><span class="round-summary-sep">·</span><time class="round-total-time" data-round-time="total"${liveElapsedAttributes(roundElapsed, true)}>${formatDuration(roundElapsed)}</time></span>`
+    ? `<span class="round-summary-phase">${subjectName}<span class="round-activity" data-round-event="${escapeHTML(liveActivity?.phase || "thinking")}" role="status" aria-live="polite"><span class="round-activity-text">${escapeHTML(liveEventLabel(liveActivity))}</span></span><span class="round-summary-sep">·</span><span class="round-time-pair"><small>${escapeHTML(t("round.time.step"))}</small><time class="round-step-time" data-round-time="step"${liveElapsedAttributes(stepElapsed, true)}>${formatDuration(stepElapsed)}</time></span><span class="round-summary-sep">·</span><span class="round-time-pair"><small>${escapeHTML(t("round.time.total"))}</small><time class="round-total-time" data-round-time="total"${liveElapsedAttributes(roundElapsed, true)}>${formatDuration(roundElapsed)}</time></span></span>`
     : `<span class="round-summary-phase">${escapeHTML(terminalRoundLabel(round.status, activity))}<span class="round-summary-sep">·</span><time class="round-total-time" data-round-time="total">${formatDuration(roundElapsed)}</time></span>`;
+  const interruptButton = active.length > 0 && options.canInterrupt !== false && taskWritable(detail.task)
+    ? `<button type="button" class="turn-interrupt-button" data-interrupt-round="${escapeHTML(round.id)}" title="${escapeHTML(t("round.interruptTitle"))}">${escapeHTML(t("round.interrupt"))}</button>`
+    : "";
   return `<section class="agent-turn-card ${active.length ? "active" : ""}">
-    <details>
-      <summary><span>Round ${round.sequence} · ${summaryLine}</span><small>${turns.length} Agents · ${active.length} active</small><code data-round-channel class="round-channel ${realtimeState}">${realtimeState === "live" ? "SSE" : realtimeState === "fallback" ? "2s" : "..."}</code></summary>
-      <div class="agent-turn-rows">${rows}</div>
-      <div class="turn-stage-grid">
-        <span><small>排队</small><strong>${formatDuration(Number(focus.queue_duration_ms || 0))}</strong></span>
-        <span><small>Context 准备</small><strong>${formatDuration(Number(focus.context_prepare_duration_ms || 0))}</strong></span>
-        <span><small>Session 唤醒</small><strong>${formatDuration(Number(focus.session_wake_duration_ms || 0))}</strong></span>
-        <span><small>Backend 启动</small><strong>${formatDuration(Number(focus.backend_start_duration_ms || 0))}</strong></span>
-        <span><small>Agent 活跃</small><strong${liveElapsedAttributes(Number(focus.active_duration_ms || 0), isActiveTurn(focus.status) && Boolean(focus.first_event_at_ms || focus.first_event_at))}>${formatDuration(Number(focus.active_duration_ms || 0))}</strong></span>
-        <span><small>结果收尾</small><strong>${formatDuration(Number(focus.finalize_duration_ms || 0))}</strong></span>
-      </div>
-      <div class="turn-stage-grid turn-token-grid">
-        <span><small>Input</small><strong>${compactNumber(inputTokens)}</strong></span>
-        <span><small>Output</small><strong>${compactNumber(outputTokens)}</strong></span>
-        <span><small>Context</small><strong>${compactNumber(usageNumber(usage, "context_tokens"))} / ${compactNumber(Number(focus.context_window || 0))}</strong></span>
-      </div>
-      ${timestampMs(focus.stalled_at_ms || focus.stalled_at) > 0 ? `<div class="turn-stalled-note"><strong>等待 Backend 流事件</strong><span>可能处于模型推理、网络重连或上游排队，AHA 会在空闲超时后中断并自动重试一次；有工具未退出时，静默满 30 分钟才取消本轮。</span></div>` : ""}
-      ${failure ? `<div class="turn-failure"><strong>${escapeHTML(failure.agent_id)} 失败</strong><span>${escapeHTML(failure.error || "Backend 执行失败，未返回详细原因")}</span></div>` : ""}
-    </details>
+    <div class="agent-turn-bar">
+      <details>
+        <summary><span>Turn ${turnNumber} · ${summaryLine}</span><small>${turns.length} Agents · ${active.length} active</small><code data-round-channel class="round-channel ${realtimeState}">${realtimeState === "live" ? "SSE" : realtimeState === "fallback" ? "2s" : "..."}</code></summary>
+        <div class="agent-turn-rows">${rows}</div>
+        <div class="turn-stage-grid">
+          <span><small>${t("conversation.turn.queue")}</small><strong>${formatDuration(Number(focus.queue_duration_ms || 0))}</strong></span>
+          <span><small>${t("conversation.turn.context")}</small><strong>${formatDuration(Number(focus.context_prepare_duration_ms || 0))}</strong></span>
+          <span><small>${t("conversation.turn.session")}</small><strong>${formatDuration(Number(focus.session_wake_duration_ms || 0))}</strong></span>
+          <span><small>${t("conversation.turn.backend")}</small><strong>${formatDuration(Number(focus.backend_start_duration_ms || 0))}</strong></span>
+          <span><small>${t("conversation.turn.active")}</small><strong${liveElapsedAttributes(Number(focus.active_duration_ms || 0), isActiveTurn(focus.status) && Boolean(focus.first_event_at_ms || focus.first_event_at))}>${formatDuration(Number(focus.active_duration_ms || 0))}</strong></span>
+          <span><small>${t("conversation.turn.finalize")}</small><strong>${formatDuration(Number(focus.finalize_duration_ms || 0))}</strong></span>
+        </div>
+        <div class="turn-stage-grid turn-token-grid">
+          <span><small>Input</small><strong>${compactNumber(turnTokens.input)}</strong></span>
+          <span><small>Output</small><strong>${compactNumber(turnTokens.output)}</strong></span>
+          <span><small>Context</small><strong>${escapeHTML(focusContextDisplay)}</strong></span>
+        </div>
+        ${timestampMs(focus.stalled_at_ms || focus.stalled_at) > 0 ? `<div class="turn-stalled-note"><strong>等待 Backend 流事件</strong><span>可能处于模型推理、网络重连或上游排队，AHA 会在空闲超时后中断并自动重试一次；有工具未退出时，静默满 30 分钟才取消本轮。</span></div>` : ""}
+        ${failure ? `<div class="turn-failure"><strong>${escapeHTML(failure.agent_id)} 失败</strong><span>${escapeHTML(failure.error || "Backend 执行失败，未返回详细原因")}</span></div>` : ""}
+      </details>
+      ${interruptButton}
+    </div>
   </section>`;
 }
 
@@ -388,7 +526,7 @@ export function renderTaskAgentSelectors(
 
 export function renderTaskContextSummary(detail: TaskDetail): string {
   return latestAgentTurns(detail.turns || []).map(turn =>
-    `${escapeHTML(turn.agent_id)} · ctx ${contextPercent(turn) ? contextPercent(turn).toFixed(1) + "%" : "窗口未配置"}`
+    `${escapeHTML(turn.agent_id)} · ${contextPercent(turn) ? `ctx ${contextPercent(turn).toFixed(1)}%` : escapeHTML(t("context.uncollected"))}`
   ).join("<br>") || "-";
 }
 
@@ -463,8 +601,12 @@ export function renderTaskMemory(memory?: TaskMemory, turns: Turn[] = []): strin
     </li>`;
   }).join("");
 
+  const goalText = memory?.current_goal || "-";
+  const goalLong = goalText.length > 260 || goalText.split("\n").length > 5;
+  const goalBody = `<p class="memory-goal-body${goalLong ? " clamped" : ""}">${escapeHTML(goalText)}</p>${goalLong ? `<button type="button" class="memory-goal-toggle" data-memory-goal-toggle aria-expanded="false">${tr("展开完整目标")}</button>` : ""}`;
+
   return `<div class="memory-card">
-    <section class="memory-goal"><header><strong>${tr("目标")}</strong></header><p>${escapeHTML(memory?.current_goal || "-")}</p>${goalMeta}</section>
+    <section class="memory-goal"><header><strong>${tr("目标")}</strong></header>${goalBody}${goalMeta}</section>
     <section class="memory-section"><header><strong>${tr("现在到哪了")}</strong>${updated ? `<small>${escapeHTML(updated)}</small>` : ""}</header>${staleNote}${memory?.status ? `<p class="memory-status">${escapeHTML(memory.status)}</p>` : `<p class="memory-empty">${tr("暂无")}</p>`}</section>
     <section class="memory-section"><header><strong>${tr("下一步")}</strong></header>${memoryList(memory?.next_steps || [], true)}</section>
     <section class="memory-section"><header><strong>${tr("已定的约束")}</strong></header>${constraintList}</section>
@@ -523,7 +665,7 @@ function renderChannelOutreachCard(item: ConversationItem): string {
     const role = String(recipient.collaboration_role || (recipient.is_bot ? "机器人" : "群成员"));
     return `<div><strong>${escapeHTML(name)}</strong><span>${escapeHTML(role)}</span><b>${escapeHTML(status)}</b></div>`;
   }).join("");
-  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 主动路由</strong><span>${purposeLabel}</span><time>${systemCardTime(item)}</time></header>${rows ? `<p class="aha-channel-route-target" data-i18n-ignore>${escapeHTML(destination)}</p>` : ""}<p>${escapeHTML(message)}</p><div>${rows || `<div><strong>${escapeHTML(destination)}</strong><span>群聊</span><b>${escapeHTML(status)}</b></div>`}</div></article>`;
+  return `<article data-message-id="${escapeHTML(item.id)}" data-message-signature="${stableTextSignature([item])}" class="aha-orchestration-card aha-channel-route-card"><header><strong>${icon("send")}AHA 主动路由</strong><span>${purposeLabel}</span><time>${systemCardTime(item)}</time></header>${rows ? `<p class="aha-channel-route-target" data-i18n-ignore>${escapeHTML(destination)}</p>` : ""}<div class="aha-route-message aha-channel-outreach-message">${escapeHTML(message)}</div><div>${rows || `<div><strong>${escapeHTML(destination)}</strong><span>群聊</span><b>${escapeHTML(status)}</b></div>`}</div></article>`;
 }
 
 function renderChannelReplyCard(item: ConversationItem, repeatedReply: boolean): string {

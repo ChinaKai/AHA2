@@ -362,9 +362,72 @@ export function renderMarkdown(value: unknown): string {
   return renderBlocks(source.split("\n"));
 }
 
+export function hasMarkdownTable(value?: string): boolean {
+  const lines = String(value || "").replace(/\r\n?/g, "\n").split("\n");
+  let fenceClose: RegExp | null = null;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (fenceClose) {
+      if (fenceClose.test(line)) fenceClose = null;
+      continue;
+    }
+    const fence = isFence(line);
+    if (fence) {
+      fenceClose = new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}\\s*$`);
+      continue;
+    }
+    if (line.includes("|") && index + 1 < lines.length && tableAlignments(lines[index + 1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cleanMarkdownTablesForSummary(value: string): string {
+  const lines = value.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let fenceClose: RegExp | null = null;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (fenceClose) {
+      if (fenceClose.test(line)) fenceClose = null;
+      out.push(line);
+      continue;
+    }
+    const fence = isFence(line);
+    if (fence) {
+      fenceClose = new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}\\s*$`);
+      out.push(line);
+      continue;
+    }
+    if (line.includes("|") && index + 1 < lines.length && tableAlignments(lines[index + 1])) {
+      const headers = splitTableRow(line).filter(Boolean);
+      index += 2;
+      const rows: string[] = [];
+      while (index < lines.length && lines[index].trim() && lines[index].includes("|") && !startsBlock(lines, index)) {
+        const cells = splitTableRow(lines[index]).filter(Boolean);
+        if (cells.length) rows.push(cells.join(" · "));
+        index += 1;
+      }
+      index -= 1;
+      const headerText = headers.join(" / ");
+      const bodyText = rows.slice(0, 3).join("；");
+      if (headerText && bodyText) out.push(`${headerText}：${bodyText}`);
+      else if (headerText) out.push(headerText);
+      else if (bodyText) out.push(bodyText);
+      continue;
+    }
+    if (/^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?\s*$/.test(line)) {
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
 export function markdownSummary(value?: string): string {
   const codeSpans: string[] = [];
-  const source = (value || "")
+  const source = cleanMarkdownTablesForSummary(value || "")
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-+*]\s+|\d+[.)]\s+)/gm, "")
     .replace(/^[ \t]*(?:`{3,}|~{3,}).*$/gm, "")
     .replace(/(?<![`\\])(`+)(?!`)([\s\S]+?)(?<!`)\1(?!`)/g, (_, _marker, code: string) => {

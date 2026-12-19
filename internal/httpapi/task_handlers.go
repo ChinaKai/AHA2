@@ -1212,7 +1212,7 @@ func activeContextSession(sessions []store.SessionUsage) store.SessionUsage {
 }
 
 func contextMetrics(turn domain.Turn, sessions []store.SessionUsage, active store.SessionUsage) map[string]any {
-	var inputTokens, cachedTokens, outputTokens, reasoningTokens, currentTotal, historyTotal float64
+	var inputTokens, uncachedInputTokens, cachedTokens, cacheReadTokens, cacheWriteTokens, outputTokens, reasoningTokens, currentTotal, historyTotal float64
 	turnSessionFound := false
 	for _, session := range sessions {
 		counters, total := session.Counters, session.Total
@@ -1243,6 +1243,9 @@ func contextMetrics(turn domain.Turn, sessions []store.SessionUsage, active stor
 			historyTotal += total
 		}
 		inputTokens += counters.Input
+		uncachedInputTokens += counters.UncachedInput(session.Backend)
+		cacheReadTokens += counters.CacheReadTokens()
+		cacheWriteTokens += counters.CacheWrite
 		cachedTokens += counters.CacheReadTokens() + counters.CacheWrite
 		outputTokens += counters.Output
 		reasoningTokens += counters.Reasoning
@@ -1253,6 +1256,9 @@ func contextMetrics(turn domain.Turn, sessions []store.SessionUsage, active stor
 		counters := domain.ReadTokenUsage(turn.Usage)
 		currentTotal += counters.Total(active.Backend)
 		inputTokens += counters.Input
+		uncachedInputTokens += counters.UncachedInput(active.Backend)
+		cacheReadTokens += counters.CacheReadTokens()
+		cacheWriteTokens += counters.CacheWrite
 		cachedTokens += counters.CacheReadTokens() + counters.CacheWrite
 		outputTokens += counters.Output
 		reasoningTokens += counters.Reasoning
@@ -1263,6 +1269,7 @@ func contextMetrics(turn domain.Turn, sessions []store.SessionUsage, active stor
 		contextTokens = 0
 		contextPercent = 0
 	}
+	contextCollected := contextTokens > 0 && usageNumber(turn.Usage, "context_inconsistent") == 0
 	sessionStatus := active.Status
 	if sessionStatus == "" && len(sessions) > 0 {
 		sessionStatus = sessions[len(sessions)-1].Status
@@ -1272,7 +1279,10 @@ func contextMetrics(turn domain.Turn, sessions []store.SessionUsage, active stor
 		"history_tokens":          historyTotal,
 		"current_total_tokens":    currentTotal,
 		"input_tokens":            inputTokens,
+		"uncached_input_tokens":   uncachedInputTokens,
 		"cached_input_tokens":     cachedTokens,
+		"cache_read_tokens":       cacheReadTokens,
+		"cache_write_tokens":      cacheWriteTokens,
 		"output_tokens":           outputTokens,
 		"reasoning_output_tokens": reasoningTokens,
 		"aha_prompt_chars":        turn.PromptChars,
@@ -1280,6 +1290,7 @@ func contextMetrics(turn domain.Turn, sessions []store.SessionUsage, active stor
 		"context_tokens":          contextTokens,
 		"context_window":          turn.ContextWindow,
 		"context_percent":         contextPercent,
+		"context_collected":       contextCollected,
 		"session_size_bytes":      int64(0),
 		"session_exists":          false,
 		"session_active":          active.ID != "",
@@ -1298,20 +1309,7 @@ func cloneUsage(usage map[string]any) map[string]any {
 }
 
 func usageTotalTokens(usage map[string]any, backend string) float64 {
-	if backend == "dsh" {
-		if total := usageNumber(usage, "total_tokens"); total > 0 {
-			return total
-		}
-	}
-	total := usageNumber(usage, "input_tokens") + usageNumber(usage, "output_tokens")
-	if backend == "claude" || backend == "dsh" {
-		cacheRead := usageNumber(usage, "cached_input_tokens")
-		if cacheRead <= 0 {
-			cacheRead = usageNumber(usage, "cache_read_input_tokens")
-		}
-		total += cacheRead
-	}
-	return total
+	return domain.ReadTokenUsage(usage).Total(backend)
 }
 
 func applyRoundTiming(round *domain.TaskRound, now time.Time) {

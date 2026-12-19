@@ -28,6 +28,7 @@ var taskListUsageSQL = `
 		       ` + taskUsageSum("output_tokens") + `,
 		       ` + taskUsageSum("cached_input_tokens") + `,
 		       ` + taskUsageSum("cache_read_input_tokens") + `,
+		       ` + taskUsageSum("cache_creation_input_tokens") + `,
 		       ` + taskUsageSum("total_tokens") + `
 		FROM turns t INDEXED BY idx_turns_token_usage
 		LEFT JOIN sessions b ON b.id=t.backend_session_id AND b.task_id=t.task_id AND t.backend_session_id<>'' AND b.has_preferred_snapshot=1
@@ -36,12 +37,12 @@ var taskListUsageSQL = `
 		GROUP BY t.task_id,t.backend_session_id,CASE WHEN t.backend_session_id='' THEN t.sequence ELSE 0 END
 	)
 	SELECT u.task_id,COALESCE(b.backend,r.backend,''),COALESCE(b.context_usage_json,''),u.usage_json,
-	       u.input_tokens,u.output_tokens,u.cached_input_tokens,u.cache_read_input_tokens,u.total_tokens
+	       u.input_tokens,u.output_tokens,u.cached_input_tokens,u.cache_read_input_tokens,u.cache_creation_input_tokens,u.total_tokens
 	FROM turn_usage u
 	LEFT JOIN sessions b ON b.id=u.backend_session_id AND b.task_id=u.task_id AND u.backend_session_id<>''
 	LEFT JOIN runtime_config_snapshots r ON r.id=u.runtime_config_snapshot_id AND b.id IS NULL
 	UNION ALL
-	SELECT b.task_id,b.backend,b.context_usage_json,'',0,0,0,0,0
+	SELECT b.task_id,b.backend,b.context_usage_json,'',0,0,0,0,0,0
 	FROM sessions b
 	WHERE NOT EXISTS(
 		SELECT 1 FROM turn_usage u WHERE u.task_id=b.task_id AND u.backend_session_id=b.id AND b.id<>''
@@ -73,7 +74,7 @@ func (s *Store) TaskListTokenTotals(ctx context.Context, taskIDs []string) (map[
 		var taskID, backend, snapshot, latest string
 		var counters domain.TokenUsage
 		if err := rows.Scan(&taskID, &backend, &snapshot, &latest, &counters.Input, &counters.Output,
-			&counters.CachedInput, &counters.CacheRead, &counters.ReportedTotal); err != nil {
+			&counters.CachedInput, &counters.CacheRead, &counters.CacheWrite, &counters.ReportedTotal); err != nil {
 			return nil, err
 		}
 		switch backend {

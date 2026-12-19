@@ -89,16 +89,26 @@ test("conversation preview shows plain text and the full message renders safe ma
     kind: "agent_message",
     summary,
     created_at: "2026-09-05T00:00:00Z",
+  }, {
+    id: "message-2",
+    task_id: "task-1",
+    agent_id: "main",
+    stream_agent_id: "main",
+    category: "chat",
+    kind: "agent_message",
+    summary: "Latest short reply",
+    created_at: "2026-09-05T00:01:00Z",
   }], null, false);
-  assert.equal((html.match(/class="message-text markdown-body/g) || []).length, 2);
-  assert.equal((html.match(/<h1>Preview/g) || []).length, 1);
-  assert.match(html, /message-preview">Preview unsafe long/);
-  assert.match(html, /data-collapse-message[^>]*hidden/);
-  assert.match(html, /class="message-text markdown-body message-preview"/);
-  assert.match(html, /class="message-text markdown-body message-full-text" hidden/);
-  assert.match(html, /data-copy-message-source="# Preview\n\n\[unsafe\]\(javascript:alert\(1\)\)/);
-  assert.doesNotMatch(html, /href="javascript:/i);
-  assert.match(html, /data-toggle-message/);
+  const first = html.match(/<article[^>]*data-message-id="message-1"[\s\S]*?<\/article>/)?.[0] || "";
+  assert.equal((first.match(/class="message-text markdown-body/g) || []).length, 2);
+  assert.equal((first.match(/<h1>Preview/g) || []).length, 1);
+  assert.match(first, /message-preview">Preview unsafe long/);
+  assert.match(first, /data-collapse-message[^>]*hidden/);
+  assert.match(first, /class="message-text markdown-body message-preview"/);
+  assert.match(first, /class="message-text markdown-body message-full-text" hidden/);
+  assert.match(first, /data-copy-message-source="# Preview\n\n\[unsafe\]\(javascript:alert\(1\)\)/);
+  assert.doesNotMatch(first, /href="javascript:/i);
+  assert.match(first, /data-toggle-message/);
 });
 
 test("built conversation module uses the versioned markdown module", async () => {

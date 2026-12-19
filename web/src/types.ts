@@ -1449,7 +1449,10 @@ export interface TaskContextDetail {
       history_tokens?: number;
       current_total_tokens?: number;
       input_tokens?: number;
+      uncached_input_tokens?: number;
       cached_input_tokens?: number;
+      cache_read_tokens?: number;
+      cache_write_tokens?: number;
       output_tokens?: number;
       reasoning_output_tokens?: number;
       aha_prompt_chars?: number;
@@ -1457,6 +1460,7 @@ export interface TaskContextDetail {
       context_tokens?: number;
       context_window?: number;
       context_percent?: number;
+      context_collected?: boolean;
       session_size_bytes?: number;
       session_exists?: boolean;
       session_active?: boolean;

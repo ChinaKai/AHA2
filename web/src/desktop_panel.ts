@@ -458,8 +458,11 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
             <button type="button" id="desktop-wheel-speed" class="desktop-wheel-speed" title="滚动灵敏度：点击切换" aria-label="滚动灵敏度，当前 2 倍" aria-live="polite">2×</button>
           </div>
         </div>
-        <p id="desktop-capture-status" class="desktop-empty desktop-capture-notice" role="status">尚无窗口画面</p>
-        <button type="button" id="desktop-empty-target" class="desktop-empty-target">${icon("browser")}选择共享目标</button>
+        <div id="desktop-empty-stage" class="desktop-empty-stage">
+          <span class="desktop-empty-icon" aria-hidden="true">${icon("monitor")}</span>
+          <p id="desktop-capture-status" class="desktop-empty desktop-capture-notice" role="status">${tr("当前任务尚无共享目标")}</p>
+          <button type="button" id="desktop-empty-target" class="desktop-empty-target">${icon("browser")}${tr("选择共享目标")}</button>
+        </div>
       </div>
       <section id="desktop-targets-popover" class="desktop-popover" role="dialog" aria-label="共享目标" hidden>
         <div class="desktop-mode-row"><span id="desktop-mode-status"></span></div>
@@ -754,7 +757,14 @@ function updateDOM(binding: Binding): void {
   root.querySelector<HTMLButtonElement>("#desktop-new-desktop")!.disabled = !canShare
     || Boolean(state.targets && !state.targets.desktop_switch_supported);
   text("#desktop-target-reason", errorMessages[state.targets?.desktop_reason || ""] || state.targets?.desktop_reason || "");
-  root.querySelector<HTMLElement>("#desktop-empty-target")!.hidden = Boolean(session) || state.browserMode;
+  const showEmptyTarget = !session && !state.browserMode;
+  root.querySelector<HTMLElement>("#desktop-empty-target")!.hidden = !showEmptyTarget;
+  const emptyStage = root.querySelector<HTMLElement>("#desktop-empty-stage");
+  if (emptyStage) {
+    emptyStage.classList.toggle("is-empty-target", showEmptyTarget);
+    const emptyIcon = emptyStage.querySelector<HTMLElement>(".desktop-empty-icon");
+    if (emptyIcon) emptyIcon.hidden = !showEmptyTarget;
+  }
   root.querySelector<HTMLButtonElement>("#desktop-refresh")!.disabled = Boolean(state.busy);
   // Revocation remains available even while a native operation is pending.
   // In browser mode the same header button closes the browser sharing switch,
@@ -843,9 +853,10 @@ function updateDOM(binding: Binding): void {
   const accessNotice = state.status && (!state.status.shared_control_supported || (session && session.controller !== "shared")) ? statusText(state) : "";
   const captureStatus = errorMessages[observation?.capture_error || ""] || observation?.capture_error || accessNotice
     || (hasImage ? "" : session ? (session.switching ? "正在切换共享目标..." : "窗口画面不可用")
-      : state.sessionNote || (state.status && !state.status.supported && !state.status.foreground_supported ? statusText(state) : "尚无共享目标"));
+      : state.sessionNote || (state.status && !state.status.supported && !state.status.foreground_supported ? statusText(state) : tr("当前任务尚无共享目标")));
   text("#desktop-capture-status", captureStatus);
   root.querySelector<HTMLElement>("#desktop-capture-status")!.hidden = !captureStatus;
+  if (emptyStage) emptyStage.hidden = !showEmptyTarget && !captureStatus;
   const highlight = root.querySelector<HTMLElement>("#desktop-highlight")!;
   // Shown in both modes: it marks the element the next click would act on.
   highlight.hidden = !hasImage || !element || element.width <= 0 || element.height <= 0;
