@@ -685,6 +685,8 @@ try {
   assert.equal(await page.evaluate(() => document.activeElement === menu), true);
   assert.deepEqual(await page.evaluate(() => menuChanges), []);
   await page.keyboard.press("Escape");
+  if (await page.locator("#desktop-targets-popover").isVisible()) await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelector("#desktop-targets-popover")?.hidden === true);
   await page.evaluate(() => { observer.disconnect(); clearInterval(chatTimer); menu.blur(); });
   const oldView = latestStream().viewID;
   rejectSockets = true;

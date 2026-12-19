@@ -64,9 +64,12 @@ test("inline pin renders only inside the active tab pill with distinct accessibl
 
   const activeUnpinned = taskTools.renderTaskToolButtons("browser", {browserActive: true, pinned: false});
   assert.equal((activeUnpinned.match(/id="pin-task-tool"/g) || []).length, 1);
-  assert.match(activeUnpinned, /<span class="task-tool-pill active connected" data-task-tool-pill="browser"><button type="button" data-task-tool="browser"[^>]*aria-expanded="true" aria-pressed="true"[^>]*>[\s\S]*?<\/button><button type="button" id="pin-task-tool" data-task-tool-pin="browser" class="icon-button task-tool-pin task-tool-inline-pin" title="固定面板" aria-label="固定面板" aria-pressed="false">/);
+  assert.match(activeUnpinned, /<span class="task-tool-pill active connected" data-task-tool-pill="browser"><button type="button" data-task-tool="browser"[^>]*aria-expanded="true"[^>]*>[\s\S]*?<\/button><button type="button" id="pin-task-tool" data-task-tool-pin="browser" class="icon-button task-tool-pin task-tool-inline-pin" title="固定面板" aria-label="固定面板" aria-pressed="false">/);
+  // Main tab buttons use aria-expanded only (no duplicate aria-pressed); inline pin owns aria-pressed.
+  assert.doesNotMatch(activeUnpinned, /data-task-tool="browser"[^>]*aria-pressed=/);
   // Inactive tabs stay plain buttons without a pin icon.
-  assert.match(activeUnpinned, /<button type="button" data-task-tool="memory"[^>]*aria-expanded="false" aria-pressed="false"/);
+  assert.match(activeUnpinned, /<button type="button" data-task-tool="memory"[^>]*aria-expanded="false"/);
+  assert.doesNotMatch(activeUnpinned, /data-task-tool="memory"[^>]*aria-pressed=/);
   assert.doesNotMatch(activeUnpinned, /data-task-tool-pin="memory"/);
 
   const activePinned = taskTools.renderTaskToolButtons("memory", {pinned: true});
@@ -79,7 +82,7 @@ test("tab toggle closes even when pinned, inline pin toggles independently, and 
   assert.match(mainSource, /if \(state\.taskTool === tool\) \{\s*if \(state\.taskToolPinned === tool\) \{\s*state\.taskToolPinned = "";\s*persistTaskToolLayout\(\);\s*\}\s*state\.taskTool = "";\s*render\(\);\s*return;\s*\}/);
   assert.match(mainSource, /if \(state\.taskToolPinned\) \{\s*state\.taskToolPinned = tool;\s*persistTaskToolLayout\(\);\s*\}/);
   assert.match(mainSource, /\[data-task-tool-backdrop\]/);
-  assert.match(mainSource, /if \(!state\.taskTool \|\| state\.taskToolPinned === state\.taskTool\) return;/);
+  assert.match(mainSource, /layoutViewportWidth\(\) > 900 && state\.taskToolPinned === state\.taskTool/);
   assert.doesNotMatch(mainSource, /#close-task-tool|#toggle-task-tool-mode|task-tool-fullscreen/);
   assert.match(cssSource, /\.task-tool-panel\s*\{[^}]*grid-template-rows:\s*minmax\(0,1fr\)/);
   assert.match(cssSource, /\.task-tool-actions \.task-tool-inline-pin\.active \.icon\s*\{[^}]*transform:\s*rotate\(-45deg\)/);

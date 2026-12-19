@@ -134,7 +134,7 @@ export function renderTaskToolButtons(
     const dot = connected ? `<span class="task-tool-status-dot" aria-hidden="true"></span>` : "";
     const isActive = active === tool.id;
     const classes = `icon-button task-tool-button${isActive ? " active" : ""}${connected ? " connected" : ""}${pending > 0 ? " has-pending" : ""}`;
-    const mainButton = `<button type="button" data-task-tool="${tool.id}" class="${classes}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}" aria-expanded="${isActive}" aria-pressed="${isActive}"><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
+    const mainButton = `<button type="button" data-task-tool="${tool.id}" class="${classes}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}" aria-expanded="${isActive}"><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
     if (!isActive) return mainButton;
     const pinned = Boolean(options.pinned);
     const pinLabel = tr(pinned ? "取消固定" : "固定面板");

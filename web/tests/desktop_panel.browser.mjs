@@ -199,19 +199,14 @@ try {
     assert.equal(await editor.inputValue(), "Draft survives polling");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "desktop-text-input");
     assert.equal(await page.evaluate(() => desktop.refreshDesktopPanel(detail, () => {})), false);
-    const header = page.locator(".desktop-task-header");
-    assert.doesNotMatch(await header.innerText(), /当前任务|Current task/);
-    const headerBox = await header.boundingBox();
-    const heading = await header.locator("h3").boundingBox();
-    assert.equal(headerBox.height, 52);
-    assert.ok(Math.abs(heading.y + heading.height / 2 - headerBox.y - headerBox.height / 2) <= 1);
-    const actions = await header.getByRole("button").evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().toJSON()));
-    assert.equal(actions.length, 3);
-    for (const action of actions) {
-      assert.equal(action.height, 30);
-      assert.ok(Math.abs(action.top + action.height / 2 - heading.y - heading.height / 2) <= 1);
-      assert.ok(action.left >= heading.x + heading.width && action.right <= headerBox.x + headerBox.width);
-    }
+    assert.equal(await page.locator(".desktop-task-header, .task-tool-panel-head, #close-task-tool, #toggle-task-tool-mode").count(), 0);
+    const controls = page.locator(".desktop-header-controls");
+    const controlsBox = await controls.boundingBox();
+    const rootBox = await page.locator("#desktop-tool").boundingBox();
+    assert.ok(controlsBox && rootBox && Math.abs(controlsBox.y - rootBox.y) <= 1, "shared control bar starts flush at panel top");
+    const fsBtn = page.locator("#desktop-fullscreen");
+    assert.equal(await fsBtn.isVisible(), true);
+    assert.equal(await fsBtn.getAttribute("aria-label"), "画面全屏");
     const overflow = await page.evaluate(() => ({
       document: document.documentElement.scrollWidth > innerWidth,
       panel: document.querySelector("#task-tool-panel-body").scrollWidth > document.querySelector("#task-tool-panel-body").clientWidth,

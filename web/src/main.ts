@@ -9012,7 +9012,8 @@ function bindMessageComposer(): void {
   bindMemoryGoalToggle(document);
   const taskToolBackdrop = document.querySelector<HTMLButtonElement>("[data-task-tool-backdrop]");
   if (taskToolBackdrop) taskToolBackdrop.onclick = () => {
-    if (!state.taskTool || state.taskToolPinned === state.taskTool) return;
+    if (!state.taskTool) return;
+    if (layoutViewportWidth() > 900 && state.taskToolPinned === state.taskTool) return;
     stopTaskToolPanels();
     state.taskTool = "";
     render();

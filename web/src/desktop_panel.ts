@@ -2123,6 +2123,7 @@ function shareTarget(binding: Binding, createDesktop = false): void {
   const effects = "会移动宿主鼠标、输入键盘、改变窗口焦点或切换桌面。不是虚拟机，也不提供输入隔离。";
   const consent = window.confirm(`共同控制：${label || "共享目标"}${switchNotice}${monitor ? `\n显示器：${desktopMonitorLabel(monitor, state.targets?.monitors.indexOf(monitor))}` : ""}\n\n授权当前任务的 Main Agent 和 Owner 共同查看并操作这个目标，无需交接控制权。\n${effects}\n\n${state.status?.session ? "更换共享目标后旧目标授权立即失效。" : ""}确认共同共享？`);
   if (!consent) return;
+  setPopover(binding, "");
   const session = state.status?.session;
   void mutate(binding, session ? "/switch" : "/session", {
     ...(session ? {session_id: session.id, revision: session.revision} : {}),

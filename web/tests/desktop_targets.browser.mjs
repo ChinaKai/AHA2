@@ -18,7 +18,8 @@ await mkdir(output, {recursive: true});
 const mainSource = await readFile(resolve(root, "web/build/app.js"), "utf8");
 const desktopImport = mainSource.match(/import\("(\.\/desktop_panel\.js[^"]*)"\)/)[1].replace("./", "/");
 const layoutHooks = mainSource.slice(mainSource.indexOf("function applyTaskToolLayout()"), mainSource.indexOf("function selectedConversationCategories()"));
-assert.ok(layoutHooks.includes("toggle.onclick"));
+assert.ok(layoutHooks.includes("resizer.addEventListener"));
+assert.ok(!layoutHooks.includes("toggle-task-tool-mode"));
 const csp = (await readFile(resolve(root, "internal/httpapi/server.go"), "utf8")).match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
 const bootstrap = `
 import * as desktop from "${desktopImport}";
@@ -96,6 +97,7 @@ try {
   let backgroundDesktopSupported = false;
   const requests = [];
   let targetReads = 0;
+  await page.route("**/api/v1/tasks/*/browser", route => route.fulfill({json: {browser: {grants: [], profiles: [], tabs: []}}}));
   await page.route("**/api/v1/tasks/*/desktop**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -155,14 +157,14 @@ try {
   const assertControlRows = async () => {
     const geometry = await page.evaluate(() => {
       const box = selector => document.querySelector(selector).getBoundingClientRect();
-      const header = box(".desktop-task-header"), picture = box("#desktop-picture-controls");
+      const controls = box(".desktop-header-controls"), picture = box("#desktop-picture-controls");
       const viewport = box("#desktop-viewport"), input = box("#desktop-input"), root = box("#desktop-tool");
       const inRow = (selector, row) => [...document.querySelectorAll(selector)].filter(node => node.getClientRects().length).every(node => {
         const b = node.getBoundingClientRect();
         return b.left >= row.left && b.right <= row.right && b.top >= row.top && b.bottom <= row.bottom;
       });
       return {
-        ordered: picture.top >= header.bottom && viewport.top >= picture.bottom && input.top >= viewport.bottom && input.bottom <= root.bottom,
+        ordered: Math.abs(controls.top - root.top) <= 1 && picture.top >= controls.bottom - 1 && viewport.top >= picture.bottom - 1 && input.top >= viewport.bottom - 1 && input.bottom <= root.bottom + 1,
         compact: picture.height <= 42 && input.height <= 46,
         qualityFits: inRow("#desktop-picture-controls button, #desktop-zoom, #desktop-zoom-value", picture),
         inputFits: inRow("#desktop-input button, #desktop-text-input", input),
@@ -288,7 +290,7 @@ try {
   for (const viewport of [{width: 1440, height: 900}, {width: 390, height: 844}, {width: 320, height: 740}, {width: 844, height: 390}]) {
     await page.setViewportSize(viewport);
     await page.waitForTimeout(100);
-    assert.equal(await page.locator("h3").filter({hasText: "共享控制"}).count(), 1);
+    assert.equal(await page.locator("h3").filter({hasText: "共享控制"}).count(), 0);
     assert.equal(await page.locator(".desktop-task-header").count(), 0);
     const geometry = await page.evaluate(() => {
       const root = document.querySelector("#desktop-tool").getBoundingClientRect();
