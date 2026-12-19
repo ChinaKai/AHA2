@@ -61,3 +61,53 @@ func TestTaskListTokenTotalsPreserveProviderAndLegacyRules(t *testing.T) {
 	}
 	checkTotals()
 }
+
+func TestTaskListTokenTotalsIncludeCacheCreationTokens(t *testing.T) {
+	ctx := t.Context()
+	database, err := Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	conn := rawConn(t, database)
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO runtime_config_snapshots(id,workspace_id,backend,model_id,wire_model,env_group_id,env_group_revision,created_at)
+		VALUES ('claude-snap','w','claude','m','wire','e',1,''),
+		       ('dsh-snap','w','dsh','m','wire','e',1,''),
+		       ('agy-snap','w','agy','m','wire','e',1,'');
+		INSERT INTO backend_sessions(id,task_id,agent_id,workspace_id,backend,model_id,env_group_revision,status,context_usage_json,created_at,last_used_at)
+		VALUES ('claude-sess','task-claude','main','w','claude','m',1,'active','{}','',''),
+		       ('claude-snap-only','task-claude','main','w','claude','m',1,'active','{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":5}','',''),
+		       ('dsh-sess','task-dsh','main','w','dsh','m',1,'active','{}','',''),
+		       ('agy-sess','task-agy','main','w','agy','m',1,'active','{"input_tokens":1000,"cached_input_tokens":800,"cache_creation_input_tokens":500,"output_tokens":100}','','');
+		INSERT INTO turns(id,task_id,agent_id,sequence,input_message_id,status,runtime_config_snapshot_id,queued_at,backend_session_id,usage_json)
+		VALUES ('c1','task-claude','main',1,'m','succeeded','claude-snap','','claude-sess','{"input_tokens":100,"cache_read_input_tokens":200,"cache_creation_input_tokens":300,"output_tokens":40}'),
+		       ('c2','task-claude','main',2,'m','succeeded','claude-snap','','claude-sess','{"input_tokens":50,"cache_read_input_tokens":100,"cache_creation_input_tokens":150,"output_tokens":10}'),
+		       ('d1','task-dsh','main',1,'m','succeeded','dsh-snap','','dsh-sess','{"input_tokens":10,"cached_input_tokens":8,"cache_creation_input_tokens":4,"output_tokens":3}');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// task-claude: turns (150 + 300 + 450 + 50 = 950) + snapshot-only (10 + 20 + 30 + 5 = 65) = 1015
+	// task-dsh: 10 + 8 + 4 + 3 = 25
+	// task-agy: max(1000, 800+500) + 100 = 1400
+	want := map[string]float64{
+		"task-claude": 1015,
+		"task-dsh":    25,
+		"task-agy":    1400,
+	}
+	checkTotals := func() {
+		t.Helper()
+		got, err := database.TaskListTokenTotals(ctx, []string{"task-claude", "task-dsh", "task-agy"})
+		if err != nil || !maps.Equal(got, want) {
+			t.Fatalf("task list totals with cache_creation_input_tokens = %v, err = %v, want %v", got, err, want)
+		}
+	}
+	checkTotals()
+	if _, err := database.db.ExecContext(ctx, `DROP INDEX idx_turns_token_usage`); err != nil {
+		t.Fatal(err)
+	}
+	checkTotals()
+}

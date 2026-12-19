@@ -52,7 +52,7 @@ func (u TokenUsage) UncachedInput(backend string) float64 {
 	if u.usesSeparateCacheInput(backend) {
 		return u.Input
 	}
-	if uncached := u.Input - u.CacheReadTokens(); uncached > 0 {
+	if uncached := u.Input - u.CacheReadTokens() - u.CacheWrite; uncached > 0 {
 		return uncached
 	}
 	return 0
@@ -65,6 +65,10 @@ func (u TokenUsage) Total(backend string) float64 {
 	total := u.Input + u.Output
 	if u.usesSeparateCacheInput(backend) {
 		total += u.CacheReadTokens() + u.CacheWrite
+		return total
+	}
+	if minTotal := u.UncachedInput(backend) + u.CacheReadTokens() + u.CacheWrite + u.Output; minTotal > total {
+		return minTotal
 	}
 	return total
 }

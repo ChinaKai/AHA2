@@ -193,15 +193,23 @@ export interface TurnTokenUsage {
 }
 
 // Per-Turn token usage strictly isolated from session-cumulative context metrics.
-// Codex reports cached_input_tokens inside input_tokens; Claude/DSH report
+// Codex/agy report cached tokens inside input_tokens; Claude/DSH report
 // uncached input_tokens separately from cache read/creation tokens.
-export function turnTokenUsage(usage: Record<string, number> | undefined): TurnTokenUsage {
+export function turnTokenUsage(usage: Record<string, number> | undefined, backend = ""): TurnTokenUsage {
   const rawInput = usageNumber(usage, "input_tokens");
   const cachedInput = usageNumber(usage, "cached_input_tokens");
   const cacheRead = usageNumber(usage, "cache_read_input_tokens");
   const cacheWrite = usageNumber(usage, "cache_creation_input_tokens");
-  const input = cachedInput > 0 && rawInput >= cachedInput && cacheRead === 0 && cacheWrite === 0
-    ? Math.max(0, rawInput - cachedInput)
+  const normalizedBackend = backend.trim().toLowerCase();
+  const separateCacheInput = normalizedBackend === "claude" || normalizedBackend === "dsh"
+    || (!normalizedBackend && (cacheRead > 0 || cacheWrite > 0));
+  const subtractCached = !separateCacheInput && (
+    normalizedBackend === "codex" || normalizedBackend === "agy"
+      ? (cachedInput > 0 || cacheWrite > 0)
+      : (cachedInput > 0 && rawInput >= cachedInput)
+  );
+  const input = subtractCached
+    ? Math.max(0, rawInput - cachedInput - cacheWrite)
     : Math.max(0, rawInput);
   return {
     input,
@@ -349,14 +357,16 @@ export function renderLiveInbox(inbox?: TaskLiveInbox): string {
     <ul class="ctx-live-inbox-list">${rows}</ul>${more}</details>`;
 }
 
+export function hasCollectedContext(turn: Turn): boolean {
+  const usage = turn.usage;
+  return usageNumber(usage, "context_tokens") > 0 && !usageNumber(usage, "context_inconsistent");
+}
+
 export function contextPercent(turn: Turn): number {
   const window = Number(turn.context_window || 0);
-  if (!window) return 0;
-  const usage = turn.usage;
-  if (usageNumber(usage, "context_inconsistent")) return 0;
-  const contextTokens = usageNumber(usage, "context_tokens");
-  const estimated = Number(turn.prompt_chars || 0) / 4;
-  return Math.max(0, Math.min(100, (contextTokens || estimated) / window * 100));
+  if (!window || !hasCollectedContext(turn)) return 0;
+  const contextTokens = usageNumber(turn.usage, "context_tokens");
+  return Math.max(0, Math.min(100, contextTokens / window * 100));
 }
 
 export function latestAgentTurns(turns: Turn[]): Turn[] {
@@ -382,8 +392,8 @@ export function shouldHideIdleRoundCard(
   const round = detail.latest_round;
   const turns = latestAgentTurns(detail.turns || []);
   if (!round || !turns.length) return false;
-  if (turns.some(turn => isActiveTurn(turn.status))) return false;
-  if (turns.some(turn => turn.status === "failed" || turn.status === "blocked")) return false;
+  if (round.status && round.status !== "completed" && round.status !== "succeeded") return false;
+  if (turns.some(turn => turn.status !== "succeeded")) return false;
   const multi = turns.length > 1;
   const focus = (multi ? turns.find(turn => turn.agent_id === selectedAgentID) : undefined)
     || turns.find(turn => turn.agent_id === "main")
@@ -391,6 +401,7 @@ export function shouldHideIdleRoundCard(
   const lastDuration = [...conversationItems].reverse().find(item => item.kind === "turn_duration");
   if (!lastDuration) return false;
   const payload = lastDuration.payload || {};
+  if (payload.status && payload.status !== "succeeded") return false;
   if (lastDuration.turn_id && focus.id && lastDuration.turn_id === focus.id) return true;
   if (Number(payload.turn_sequence || 0) > 0 && Number(payload.turn_sequence) === Number(focus.sequence || 0)) return true;
   return conversationItems[conversationItems.length - 1]?.kind === "turn_duration";
@@ -425,7 +436,8 @@ export function renderAgentTurnCard(
   const multi = turns.length > 1;
   const selectedTurn = multi ? turns.find(turn => turn.agent_id === selectedAgentID) : undefined;
   const rows = turns.map(turn => {
-    const percent = contextPercent(turn);
+    const collected = hasCollectedContext(turn);
+    const percent = collected ? contextPercent(turn) : 0;
     const stalled = isActiveTurn(turn.status) && timestampMs(turn.stalled_at_ms || turn.stalled_at) > 0;
     const state = stalled ? "stalled" : turn.attempt > 1 && isActiveTurn(turn.status) ? "retrying" : turn.status;
     const elapsed = Number(turn.elapsed_ms || durationMs(
@@ -438,16 +450,17 @@ export function renderAgentTurnCard(
       <span class="agent-state ${statusClass(state)}">${escapeHTML(state)}</span>
       <time${liveElapsedAttributes(elapsed, isActiveTurn(turn.status))}>${formatDuration(elapsed)}</time>
       <progress class="context-meter" max="100" value="${percent.toFixed(1)}"></progress>
-      <code>${percent ? `ctx ${percent.toFixed(1)}%` : escapeHTML(t("context.uncollected"))}</code>
+      <code>${collected && percent > 0 ? `ctx ${percent.toFixed(1)}%` : escapeHTML(t("context.uncollected"))}</code>
       ${turn.attempt > 1 ? `<small>Attempt ${turn.attempt}</small>` : "<small></small>"}
     </div>`;
   }).join("");
   const focus = selectedTurn || active.find(turn => turn.agent_id === "main") || active[0] || turns[0];
   const usage = focus.usage || {};
+  const focusAgent = (detail.agents || []).find(agent => agent.agent_id === focus.agent_id);
   // Strictly isolate per-Turn token usage from session-cumulative context metrics.
-  const turnTokens = turnTokenUsage(usage);
+  const turnTokens = turnTokenUsage(usage, focusAgent?.backend || "");
   const focusWindow = Number(focus.context_window || 0);
-  const focusContextCollected = turnTokens.contextTokens > 0 && !usageNumber(usage, "context_inconsistent");
+  const focusContextCollected = hasCollectedContext(focus);
   const focusContextDisplay = focusContextCollected
     ? `${compactNumber(turnTokens.contextTokens)} / ${focusWindow > 0 ? compactNumber(focusWindow) : t("context.unknown")}`
     : (focusWindow > 0 ? `${t("context.uncollected")} / ${compactNumber(focusWindow)}` : t("context.uncollected"));
@@ -529,9 +542,10 @@ export function renderTaskAgentSelectors(
 }
 
 export function renderTaskContextSummary(detail: TaskDetail): string {
-  return latestAgentTurns(detail.turns || []).map(turn =>
-    `${escapeHTML(turn.agent_id)} · ${contextPercent(turn) ? `ctx ${contextPercent(turn).toFixed(1)}%` : escapeHTML(t("context.uncollected"))}`
-  ).join("<br>") || "-";
+  return latestAgentTurns(detail.turns || []).map(turn => {
+    const percent = contextPercent(turn);
+    return `${escapeHTML(turn.agent_id)} · ${hasCollectedContext(turn) && percent > 0 ? `ctx ${percent.toFixed(1)}%` : escapeHTML(t("context.uncollected"))}`;
+  }).join("<br>") || "-";
 }
 
 function renderTaskLines(lines: TaskLine[]): string {

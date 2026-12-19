@@ -15,19 +15,24 @@ const {
 } = await import(fromBuild("conversation_ui"));
 const {hasMarkdownTable, markdownSummary} = await import(fromBuild("markdown"));
 const {
+  contextPercent,
   formatTaskHeaderAgents,
+  hasCollectedContext,
   renderAgentTurnCard,
   renderContextMetrics,
   renderConversationWithOrchestration,
+  renderTaskContextSummary,
   renderTaskMemory,
   shouldHideIdleRoundCard,
   summarizeContextUsage,
   turnTokenUsage,
 } = await import(fromBuild("task_agents"));
 const {
+  closeTaskToolMoreMenus,
   hasActiveSharedControlTarget,
   renderTaskToolButtons,
   shouldAutoCollapseSharedControl,
+  syncTaskToolMoreExpanded,
 } = await import(fromBuild("task_tools"));
 const {renderDesktopPanel} = await import(fromBuild("desktop_panel"));
 
@@ -141,7 +146,44 @@ test("desktop top bar renders grouped pure-text labels with overflow menu while 
   ]);
   assert.match(buttons, /data-task-tool="channel"[\s\S]*?class="task-tool-status-dot"/);
   assert.match(buttons, /data-tool-divider="inspect"/);
-  assert.match(buttons, /class="task-tool-more"[^>]*>[\s\S]*?>更多 ▾<\/span>[\s\S]*?工作区[\s\S]*?邮件[\s\S]*?共享/);
+  assert.match(buttons, /class="task-tool-more"[^>]*>[\s\S]*?aria-haspopup="menu"[^>]*aria-expanded="false"[\s\S]*?>更多 ▾<\/span>[\s\S]*?工作区[\s\S]*?邮件[\s\S]*?共享/);
+
+  // M4: "更多 ▾" menu closes on outside pointerdown & Escape, syncing aria-expanded and focus.
+  const attrs = new Map([["aria-expanded", "false"]]);
+  let focusedSummary = false;
+  const summaryEl = {
+    setAttribute(name, value) { attrs.set(name, value); },
+    focus() { focusedSummary = true; },
+  };
+  const insideNode = {id: "inside"};
+  const outsideNode = {id: "outside"};
+  const moreMenu = {
+    open: true,
+    contains(node) { return node === insideNode; },
+    querySelector(selector) { return selector === "summary" ? summaryEl : null; },
+  };
+  const rootEl = {
+    querySelectorAll(selector) {
+      return selector === ".task-tool-more[open]" && moreMenu.open ? [moreMenu] : [];
+    },
+  };
+  syncTaskToolMoreExpanded(moreMenu);
+  assert.equal(attrs.get("aria-expanded"), "true");
+  // Clicking inside keeps the menu open.
+  assert.equal(closeTaskToolMoreMenus(rootEl, {exceptTarget: insideNode}), false);
+  assert.equal(moreMenu.open, true);
+  // Clicking outside closes the menu and updates aria-expanded.
+  assert.equal(closeTaskToolMoreMenus(rootEl, {exceptTarget: outsideNode}), true);
+  assert.equal(moreMenu.open, false);
+  assert.equal(attrs.get("aria-expanded"), "false");
+  // Re-opening and dismissing with Escape closes it and restores focus to trigger.
+  moreMenu.open = true;
+  syncTaskToolMoreExpanded(moreMenu);
+  assert.equal(attrs.get("aria-expanded"), "true");
+  assert.equal(closeTaskToolMoreMenus(rootEl, {restoreFocus: true}), true);
+  assert.equal(moreMenu.open, false);
+  assert.equal(attrs.get("aria-expanded"), "false");
+  assert.equal(focusedSummary, true);
 
   const css = await readFile(resolve(root, "src", "styles.css"), "utf8");
   // Desktop hides icons and collapses secondary entries when drawer opens or header narrows
@@ -158,10 +200,30 @@ test("desktop top bar renders grouped pure-text labels with overflow menu while 
 
 test("Turn token usage is isolated from session context metrics and context totals stay self-consistent", () => {
   // Isolate Turn usage from session cumulative metrics (task-1122 jump bug)
-  const claudeTurn = turnTokenUsage({input_tokens: 14, cache_read_input_tokens: 12000, output_tokens: 6200, context_tokens: 0});
+  const claudeTurn = turnTokenUsage({input_tokens: 14, cache_read_input_tokens: 12000, output_tokens: 6200, context_tokens: 0}, "claude");
   assert.deepEqual(claudeTurn, {input: 14, output: 6200, contextTokens: 0});
-  const codexTurn = turnTokenUsage({input_tokens: 1000, cached_input_tokens: 800, output_tokens: 50, context_tokens: 128000});
+  const codexTurn = turnTokenUsage({input_tokens: 1000, cached_input_tokens: 800, output_tokens: 50, context_tokens: 128000}, "codex");
   assert.deepEqual(codexTurn, {input: 200, output: 50, contextTokens: 128000});
+  // M1: DSH reports non-cached input_tokens separately from cached_input_tokens (even when cache_write == 0).
+  const dshTurn = turnTokenUsage({input_tokens: 120, cached_input_tokens: 80, output_tokens: 30, context_tokens: 200}, "dsh");
+  assert.deepEqual(dshTurn, {input: 120, output: 30, contextTokens: 200});
+  const dshReadHeavyTurn = turnTokenUsage({input_tokens: 40, cached_input_tokens: 800, output_tokens: 15, context_tokens: 840}, "dsh");
+  assert.deepEqual(dshReadHeavyTurn, {input: 40, output: 15, contextTokens: 840});
+  const agyTurn = turnTokenUsage({input_tokens: 1500, cached_input_tokens: 800, cache_creation_input_tokens: 500, output_tokens: 100, context_tokens: 1500}, "agy");
+  assert.deepEqual(agyTurn, {input: 200, output: 100, contextTokens: 1500});
+  const dshCardHTML = renderAgentTurnCard({
+    task: baseTask,
+    latest_round: {id: "round-dsh", task_id: "task-1207", sequence: 10, status: "running", elapsed_ms: 5000, created_at: ""},
+    agents: [{task_id: "task-1207", agent_id: "main", role: "main", status: "running", title: "", runtime_config_snapshot_id: "snap-1", inherit_main: false, backend: "dsh", proxy_enabled: false, fast_mode: false, runtime_config_valid: true, unread_count: 0, created_at: "", updated_at: ""}],
+    turns: [{
+      id: "turn-dsh", task_id: "task-1207", round_id: "round-dsh", agent_id: "main", sequence: 10,
+      generation: 1, attempt: 1, status: "running", instruction: "", prompt_chars: 0,
+      context_window: 1_000_000, usage: {input_tokens: 120, cached_input_tokens: 80, output_tokens: 30}, created_at: "",
+    }],
+    event_cursor: 0,
+    server_time_ms: 0,
+  }, "live", undefined, "main");
+  assert.match(dshCardHTML, /<small>本轮输入<\/small><strong>120<\/strong>/);
 
   // Heavy-cache Claude session: Total >= Cached and Total == uncached + cached + output
   const heavySummary = summarizeContextUsage({
@@ -211,6 +273,14 @@ test("empty shared control panel auto-collapses across task switches unless targ
   assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {desktop: {session: {id: "s1", expires_at: "2026-12-19T09:00:00Z"}}}, now), true);
   assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {desktop: {session: {id: "s1", expires_at: "2026-12-19T11:00:00Z"}}}, now), false);
   assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {browser: {grants: [{status: "active"}]}}, now), false);
+  // S1: BrowserSession uses `state` (starting/ready/auth_required/busy vs closed/error), not `status`.
+  assert.equal(hasActiveSharedControlTarget({browser: {session: {state: "ready"}}}, now), true);
+  assert.equal(hasActiveSharedControlTarget({browser: {session: {state: "busy"}}}, now), true);
+  assert.equal(hasActiveSharedControlTarget({browser: {session: {state: "closed"}}}, now), false);
+  assert.equal(hasActiveSharedControlTarget({browser: {session: {state: "error"}}}, now), false);
+  assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", session: {state: "closed"}}]}}, now), false);
+  assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", session: {state: "ready"}}]}}, now), true);
+  assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "2026-12-19T09:00:00Z", session: {state: "ready"}}]}}, now), false);
 });
 
 test("Turn/Round bar unifies 6 Chinese stages, deduplicates idle card when turn_duration exists, and exposes interrupt when running", () => {
@@ -232,6 +302,44 @@ test("Turn/Round bar unifies 6 Chinese stages, deduplicates idle card when turn_
   }];
   assert.equal(shouldHideIdleRoundCard(idleDetail, trailingDuration, "main"), true);
   assert.equal(renderAgentTurnCard(idleDetail, "live", undefined, "main", {conversationItems: trailingDuration}), "");
+
+  // M2: interrupted Turn must never be hidden even when trailing turn_duration exists.
+  const interruptedDetail = {
+    ...idleDetail,
+    latest_round: {...idleDetail.latest_round, status: "interrupted"},
+    turns: [{...idleDetail.turns[0], status: "interrupted"}],
+  };
+  const interruptedDuration = [{
+    ...trailingDuration[0],
+    payload: {turn_sequence: 76, elapsed_ms: 12000, status: "interrupted"},
+  }];
+  assert.equal(shouldHideIdleRoundCard(interruptedDetail, interruptedDuration, "main"), false);
+  const interruptedHTML = renderAgentTurnCard(interruptedDetail, "live", undefined, "main", {conversationItems: interruptedDuration});
+  assert.match(interruptedHTML, /Turn 76 ·/);
+  assert.match(interruptedHTML, /interrupted/);
+
+  // M3: prompt_chars > 0 with context_tokens === 0 must show "未采集" and 0.0 meter across rows & summary (no fake estimate).
+  const uncollectedTurn = {
+    ...idleDetail.turns[0],
+    status: "running",
+    prompt_chars: 12000,
+    context_window: 1_000_000,
+    usage: {input_tokens: 14, output_tokens: 6200, context_tokens: 0},
+  };
+  assert.equal(hasCollectedContext(uncollectedTurn), false);
+  assert.equal(contextPercent(uncollectedTurn), 0);
+  const uncollectedRunningDetail = {
+    ...idleDetail,
+    latest_round: {...idleDetail.latest_round, status: "running"},
+    turns: [uncollectedTurn],
+  };
+  const uncollectedRowHTML = renderAgentTurnCard(uncollectedRunningDetail, "live", undefined, "main");
+  assert.match(uncollectedRowHTML, /<progress class="context-meter" max="100" value="0\.0"><\/progress>/);
+  assert.match(uncollectedRowHTML, /<code>未采集<\/code>/);
+  assert.doesNotMatch(uncollectedRowHTML, /ctx 0\.3%/);
+  const uncollectedSummaryHTML = renderTaskContextSummary(uncollectedRunningDetail);
+  assert.equal(uncollectedSummaryHTML, "main · 未采集");
+  assert.doesNotMatch(uncollectedSummaryHTML, /ctx 0\.3%/);
 
   const runningDetail = {
     ...idleDetail,

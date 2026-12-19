@@ -37,7 +37,14 @@ const tools: Array<{id: TaskTool; label: string; iconName: string; group: "colla
 
 export interface SharedControlProbe {
   desktop?: {session?: {id?: string; expires_at?: string} | null} | null;
-  browser?: {grants?: Array<{status?: string}>; session?: {status?: string} | null} | null;
+  browser?: {
+    grants?: Array<{status?: string; expires_at?: string; session?: {state?: string} | null}>;
+    session?: {state?: string} | null;
+  } | null;
+}
+
+function isActiveBrowserSessionState(state?: string): boolean {
+  return Boolean(state && state !== "closed" && state !== "error");
 }
 
 export function hasActiveSharedControlTarget(probe?: SharedControlProbe | null, now = Date.now()): boolean {
@@ -47,8 +54,13 @@ export function hasActiveSharedControlTarget(probe?: SharedControlProbe | null, 
     if (!Number.isFinite(expiresAt) || expiresAt > now) return true;
   }
   const browser = probe?.browser;
-  if (browser?.session && browser.session.status === "active") return true;
-  if ((browser?.grants || []).some(grant => grant.status === "active")) return true;
+  if (isActiveBrowserSessionState(browser?.session?.state)) return true;
+  if ((browser?.grants || []).some(grant => {
+    if (grant.status !== "active") return false;
+    const expiresAt = grant.expires_at ? Date.parse(grant.expires_at) : NaN;
+    if (Number.isFinite(expiresAt) && expiresAt <= now) return false;
+    return !grant.session || isActiveBrowserSessionState(grant.session.state);
+  })) return true;
   return false;
 }
 
@@ -121,10 +133,44 @@ export function renderTaskToolButtons(
   const moreBadge = morePending > 0 ? `<span class="task-tool-badge">${morePending > 99 ? "99+" : morePending}</span>` : "";
   const moreItems = `${options.workspaceMenuHTML || ""}${secondary.map(tool => renderButton(tool, true)).join("")}`;
   parts.push(`<span class="task-tool-divider task-tool-more-divider" aria-hidden="true"></span><details class="task-tool-more" data-task-tool-more>
-    <summary class="task-tool-button task-tool-more-trigger ${moreActive ? "active" : ""} ${morePending > 0 ? "has-pending" : ""}" title="${escapeHTML(t("task.tool.more"))}" aria-label="${escapeHTML(t("task.tool.more"))}"><span class="task-tool-label">${escapeHTML(t("task.tool.more"))} ▾</span>${moreBadge}</summary>
+    <summary class="task-tool-button task-tool-more-trigger ${moreActive ? "active" : ""} ${morePending > 0 ? "has-pending" : ""}" title="${escapeHTML(t("task.tool.more"))}" aria-label="${escapeHTML(t("task.tool.more"))}" aria-haspopup="menu" aria-expanded="false"><span class="task-tool-label">${escapeHTML(t("task.tool.more"))} ▾</span>${moreBadge}</summary>
     <div class="task-tool-more-menu" role="menu">${moreItems}</div>
   </details>`);
   return parts.join("");
+}
+
+export interface TaskToolMoreSummaryLike {
+  setAttribute(name: string, value: string): void;
+  focus?: () => void;
+}
+
+export interface TaskToolMoreDetailsLike {
+  open: boolean;
+  contains?: (node: unknown) => boolean;
+  querySelector(selector: string): TaskToolMoreSummaryLike | null;
+}
+
+export interface TaskToolMoreRootLike {
+  querySelectorAll(selector: string): Iterable<TaskToolMoreDetailsLike>;
+}
+
+export function syncTaskToolMoreExpanded(details: TaskToolMoreDetailsLike): void {
+  details.querySelector("summary")?.setAttribute("aria-expanded", details.open ? "true" : "false");
+}
+
+export function closeTaskToolMoreMenus(
+  root: TaskToolMoreRootLike,
+  options: {exceptTarget?: unknown; restoreFocus?: boolean} = {},
+): boolean {
+  let closed = false;
+  for (const menu of root.querySelectorAll(".task-tool-more[open]")) {
+    if (options.exceptTarget && typeof menu.contains === "function" && menu.contains(options.exceptTarget)) continue;
+    menu.open = false;
+    syncTaskToolMoreExpanded(menu);
+    if (options.restoreFocus) menu.querySelector("summary")?.focus?.();
+    closed = true;
+  }
+  return closed;
 }
 
 export function taskToolTitle(tool: TaskTool | ""): string {

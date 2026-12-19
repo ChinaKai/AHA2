@@ -35,7 +35,7 @@ import {renderComposerAgentOptions, renderComposerTools, renderConversationFilte
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
-import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldAutoCollapseSharedControl, taskToolShortLabel} from "./task_tools.js";
+import {TASK_TOOL_DEFAULT_WIDTH, closeTaskToolMoreMenus, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldAutoCollapseSharedControl, syncTaskToolMoreExpanded, taskToolShortLabel} from "./task_tools.js";
 import type {SharedControlProbe, TaskTool, TaskToolMode} from "./task_tools.js";
 import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
@@ -8890,9 +8890,16 @@ function bindMessageComposer(): void {
     render();
   }));
   bindConversationLiveControls();
+  document.querySelectorAll<HTMLDetailsElement>("[data-task-tool-more]").forEach(more => {
+    syncTaskToolMoreExpanded(more);
+    more.addEventListener("toggle", () => syncTaskToolMoreExpanded(more));
+  });
   document.querySelectorAll<HTMLElement>("[data-task-tool]").forEach(button => button.addEventListener("click", async () => {
     const more = button.closest<HTMLDetailsElement>("[data-task-tool-more]");
-    if (more) more.open = false;
+    if (more) {
+      more.open = false;
+      syncTaskToolMoreExpanded(more);
+    }
     // Old layouts could still carry a permissions entry; it resolves to the
     // channel page that now hosts the approval section.
     const tool = (button.dataset.taskTool === "permissions" ? "channel" : button.dataset.taskTool) as TaskTool;
@@ -9516,8 +9523,16 @@ document.addEventListener("pointerdown", event => {
   for (const popover of document.querySelectorAll<HTMLDetailsElement>(".conversation-filter-popover[open]")) {
     if (!popover.contains(event.target)) popover.open = false;
   }
+  closeTaskToolMoreMenus(document, {exceptTarget: event.target});
   if (!event.target.closest("#slash-command-menu, #message-form textarea") &&
       document.querySelector("#slash-command-menu:not([hidden])")) dismissTaskSlashCommands();
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape") return;
+  if (closeTaskToolMoreMenus(document, {restoreFocus: true})) {
+    event.preventDefault();
+  }
 });
 
 
