@@ -22,6 +22,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/desktop"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
+	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 // createPetTaskInStore is createPetDomainHTTPTask for fixtures that own their
@@ -171,6 +172,37 @@ func TestBrowserMCPEveryOperationForOrdinaryAndPetTasks(t *testing.T) {
 			fetched := call("browser_download_get", map[string]any{"grant_id": grant, "download_id": download})
 			if fetched.IsError || !strings.Contains(fetched.Text, "YSxiCjEsMgo=") {
 				t.Fatalf("download=%#v", fetched)
+			}
+			boundWS, err := f.store.Workspace(context.Background(), f.task.WorkspaceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			workDir := f.task.TaskWorkspacePath
+			if workDir == "" {
+				workDir = boundWS.RootPath
+			}
+			scratchDir, err := workspace.EnsureScratchDir(context.Background(), boundWS, workDir, f.task.ID, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			host.DownloadFiles[download] = browser.HostDownloadFile{
+				Download: browser.HostDownload{ID: download, Filename: "report.csv", Size: 8},
+				Body:     io.NopCloser(bytes.NewReader([]byte("a,b\n1,2\n"))),
+			}
+			var materialized struct {
+				OK        bool   `json:"ok"`
+				Path      string `json:"path"`
+				Filename  string `json:"filename"`
+				Size      int64  `json:"size"`
+				SHA256    string `json:"sha256"`
+				MediaType string `json:"media_type"`
+			}
+			decodeMCPText(t, call("browser_download_materialize", map[string]any{"grant_id": grant, "download_id": download}), &materialized)
+			if !materialized.OK || materialized.Filename != "report.csv" || materialized.Size != 8 || !strings.HasPrefix(materialized.Path, scratchDir) {
+				t.Fatalf("materialize=%+v scratch=%q", materialized, scratchDir)
+			}
+			if diskBytes, readErr := os.ReadFile(materialized.Path); readErr != nil || string(diskBytes) != "a,b\n1,2\n" {
+				t.Fatalf("materialized content=%q err=%v", diskBytes, readErr)
 			}
 			if result := call("browser_tab_close", map[string]any{"grant_id": grant, "tab_id": tab}); result.IsError || host.CloseTabCalls != 1 {
 				t.Fatalf("close=%#v", result)

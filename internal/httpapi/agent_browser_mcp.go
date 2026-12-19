@@ -201,7 +201,7 @@ func (s *Server) callAgentBrowserMCPTool(writer http.ResponseWriter, request *ht
 			writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
 			return
 		}
-		if operation.Tool.Name == "browser_open" && s.app.AgentBrowserMCPChannelBound(request.Context(), call) {
+		if (operation.Tool.Name == "browser_open" || operation.Tool.Name == "browser_download_materialize") && s.app.AgentBrowserMCPChannelBound(request.Context(), call) {
 			auditResult = "denied"
 			writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
 			return

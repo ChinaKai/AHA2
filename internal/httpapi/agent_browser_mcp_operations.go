@@ -46,6 +46,7 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 		op("browser_frame", "Read one authorized frame as base64.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
 		op("browser_downloads_list", "List this grant's downloads.", http.MethodGet, s.agentBrowserDownloads, false, false, nil),
 		op("browser_download_get", "Read a grant's bounded download.", http.MethodGet, s.agentBrowserDownload, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
+		op("browser_download_materialize", "Stream a grant's download into Agent scratch.", http.MethodPost, s.agentBrowserDownloadMaterialize, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
 		op("browser_bookmarks_list", "List grant bookmarks.", http.MethodGet, s.agentBrowserBookmarks, false, false, nil),
 		op("browser_cookie_metadata", "Read cookie metadata only (no values).", http.MethodGet, s.browserMCPCookieMetadata, false, false, map[string]any{"url": mcpString(), "domain": mcpString()}),
 		op("browser_release", "Revoke this Task's browser grant.", http.MethodDelete, s.agentBrowserRelease, false, true, nil),
@@ -57,7 +58,7 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 		if items[index].Tool.Name == "browser_cookie_metadata" {
 			items[index].QueryFields = []string{"url", "domain"}
 		}
-		if items[index].Tool.Name == "browser_download_get" {
+		if items[index].Tool.Name == "browser_download_get" || items[index].Tool.Name == "browser_download_materialize" {
 			items[index].PathFields["download_id"] = "download"
 		}
 	}
@@ -200,6 +201,12 @@ func browserMCPSafeResult(name string, result map[string]any) map[string]any {
 		view["bookmarks"] = items
 	case "browser_downloads_list":
 		view["downloads"] = result["downloads"]
+	case "browser_download_materialize":
+		view["path"] = result["path"]
+		view["filename"] = result["filename"]
+		view["size"] = result["size"]
+		view["sha256"] = result["sha256"]
+		view["media_type"] = result["media_type"]
 	case "browser_cookie_metadata":
 		view["cookies"] = result["cookies"]
 	case "browser_frame", "browser_download_get":

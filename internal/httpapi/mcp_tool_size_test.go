@@ -35,7 +35,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		"aha2_core":      {10, []string{"inbox_wait", "memory_update", "attachment_upload"}},
 		"aha2_knowledge": {7, []string{"knowledge_guide", "knowledge_submit"}},
 		"aha2_workspace": {6, []string{"workspace_process_list"}},
-		"aha2_browser":   {17, []string{"browser_status", "browser_open"}},
+		"aha2_browser":   {18, []string{"browser_status", "browser_open", "browser_download_materialize"}},
 		"aha2_desktop":   {5, []string{"desktop_status"}},
 		"aha2_hardware":  {7, []string{"hardware_adb_exec"}},
 		"aha2_mail":      {6, []string{"mail_send"}},
@@ -95,7 +95,7 @@ func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 		tools, schema, withSummary int
 	}{
 		{"five_servers", false, 84, 49_000, 72_000},
-		{"full_resources", true, 106, 58_000, 87_000},
+		{"full_resources", true, 106, 58_000, 88_000},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			count, schema := 0, 0

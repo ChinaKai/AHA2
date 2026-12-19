@@ -467,18 +467,35 @@ func validDownloadID(value string) bool {
 }
 
 func safeDownloadFilename(raw string) string {
-	name := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, "\\") {
+		return "download.bin"
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' })
+	if len(parts) == 0 {
+		return "download.bin"
+	}
+	name := strings.TrimSpace(parts[len(parts)-1])
 	name = strings.Map(func(char rune) rune {
-		if char == '/' || char == '\\' || char == 0 || char == '\r' || char == '\n' || char == 0x7f {
+		if char < 0x20 || char == 0x7f || char == '/' || char == '\\' {
 			return -1
 		}
 		return char
 	}, name)
+	name = strings.TrimLeft(name, ". ")
+	name = strings.TrimRight(name, ". ")
 	if name == "" || name == "." || name == ".." {
 		return "download.bin"
 	}
-	for len(name) > MaxFilenameBytes {
-		name = name[:len(name)-1]
+	if len(name) > MaxFilenameBytes {
+		runes := []rune(name)
+		for len(string(runes)) > MaxFilenameBytes && len(runes) > 0 {
+			runes = runes[:len(runes)-1]
+		}
+		name = strings.TrimRight(string(runes), ". ")
+		if name == "" {
+			return "download.bin"
+		}
 	}
 	return name
 }

@@ -25,6 +25,41 @@ type AgentAttachmentMaterialization struct {
 	MediaType string `json:"media_type"`
 }
 
+type AgentBrowserDownloadMaterialization struct {
+	workspace.ScratchAttachment
+	Filename  string `json:"filename"`
+	MediaType string `json:"media_type"`
+}
+
+func (s *Service) MaterializeAgentBrowserDownload(ctx context.Context, call AgentCallContext, downloadID, filename string, source io.Reader, expectedSize, limit int64) (AgentBrowserDownloadMaterialization, error) {
+	safeDownloadID, ok := workspace.SanitizeScratchSegment(downloadID)
+	if !ok {
+		return AgentBrowserDownloadMaterialization{}, workspace.ErrScratchAttachmentDestination
+	}
+	safeFilename := workspace.SanitizeScratchFilename(filename, "download.bin")
+	if limit <= 0 || limit > workspace.MaxScratchAttachmentBytes || expectedSize > limit {
+		return AgentBrowserDownloadMaterialization{
+			ScratchAttachment: workspace.ScratchAttachment{Size: expectedSize},
+			Filename:          safeFilename,
+		}, workspace.ErrScratchAttachmentTooLarge
+	}
+	boundWorkspace, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
+	if err != nil {
+		return AgentBrowserDownloadMaterialization{}, workspace.ErrScratchAttachmentDestination
+	}
+	result, err := workspace.MaterializeScratchStream(ctx, boundWorkspace, workDir, call.Task.ID, call.Turn.AgentID, source, workspace.ScratchStreamRequest{
+		Subdirs:      []string{"browser-downloads", safeDownloadID},
+		Filename:     safeFilename,
+		ExpectedSize: expectedSize,
+		Limit:        limit,
+	})
+	return AgentBrowserDownloadMaterialization{
+		ScratchAttachment: result.ScratchAttachment,
+		Filename:          safeFilename,
+		MediaType:         result.MediaType,
+	}, err
+}
+
 func (s *Service) MaterializeAgentAttachment(ctx context.Context, call AgentCallContext, attachmentID string, limit int64) (AgentAttachmentMaterialization, error) {
 	if !agentAttachmentID.MatchString(attachmentID) {
 		return AgentAttachmentMaterialization{}, ErrAgentAttachmentInvalidID

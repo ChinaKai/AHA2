@@ -217,7 +217,7 @@ func BrowserMCPToolNames() []string {
 	return BrowserMCPToolNamesFor(true)
 }
 
-var browserMCPExtraReadNames = []string{"browser_frame", "browser_downloads_list", "browser_download_get", "browser_bookmarks_list", "browser_cookie_metadata"}
+var browserMCPExtraReadNames = []string{"browser_frame", "browser_downloads_list", "browser_download_get", "browser_download_materialize", "browser_bookmarks_list", "browser_cookie_metadata"}
 var browserMCPWriteNames = []string{"browser_open", "browser_tab_open", "browser_tab_bind_current", "browser_tab_activate", "browser_tab_close", "browser_navigate", "browser_action", "browser_upload", "browser_release"}
 
 func BrowserMCPToolNamesFor(write bool) []string {

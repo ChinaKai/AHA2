@@ -371,6 +371,7 @@ Profile, including pages the Owner opened manually:
 - `POST /api/v1/agent/browser/grants/{grant}/tabs/{tab}/files` — upload one or more files by content
 - `GET /api/v1/agent/browser/grants/{grant}/downloads` — list captured downloads
 - `GET /api/v1/agent/browser/grants/{grant}/downloads/{download}` — fetch a download's bytes
+- `POST /api/v1/agent/browser/grants/{grant}/downloads/{download}/materialize` — stream a download directly into Agent scratch (`aha2_browser.browser_download_materialize`; supports >2 MiB files up to the scratch limit, returns `{path,filename,size,sha256,media_type}`)
 - `GET /api/v1/agent/browser/grants/{grant}/cookies?url=...` (or `?domain=...`) — export cookies
 - `POST /api/v1/agent/browser/grants/{grant}/cookies` — import cookies
 - `DELETE /api/v1/agent/browser/grants/{grant}/tabs/{tab}` — close the tab

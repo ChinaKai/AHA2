@@ -269,10 +269,11 @@ func (s *Service) collabMCPDetail() domain.MCPServer {
 func (s *Service) browserMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	descriptions := map[string]string{
-		"browser_status":    "读取当前 Task 浏览器租约状态、授权 ID、能力列表、标签页数量与按需开启标志；不含 Profile 路径、Cookie 或凭据。",
-		"browser_tabs_list": "列出当前授权下的标签页 ID、标题、站点与去掉 query/fragment 的网址；不含页面内容。",
-		"browser_snapshot":  "读取当前标签页的可读文本与最多 200 个元素（ref/role/name/bounds）；不含输入值、HTML、Cookie 或可执行动作。",
-		"browser_open":      "按 owner 为当前 Task 绑定的 Profile 按需打开或幂等复用共享浏览器（支持分窗时自动分窗），可选传入 url 打开标签页；不接受 profile_id。",
+		"browser_status":               "读取当前 Task 浏览器租约状态、授权 ID、能力列表、标签页数量与按需开启标志；不含 Profile 路径、Cookie 或凭据。",
+		"browser_tabs_list":            "列出当前授权下的标签页 ID、标题、站点与去掉 query/fragment 的网址；不含页面内容。",
+		"browser_snapshot":             "读取当前标签页的可读文本与最多 200 个元素（ref/role/name/bounds）；不含输入值、HTML、Cookie 或可执行动作。",
+		"browser_open":                 "按 owner 为当前 Task 绑定的 Profile 按需打开或幂等复用共享浏览器（支持分窗时自动分窗），可选传入 url 打开标签页；不接受 profile_id。",
+		"browser_download_materialize": "将当前授权下的浏览器下载流式落盘到当前 Agent 的 scratch 目录，仅返回路径、文件名、字节数、SHA-256 和媒体类型；支持大于 2 MiB 的大文件，不经模型上下文且不自动解压。",
 	}
 	tools := make([]domain.MCPTool, 0, len(BrowserMCPToolNames()))
 	for _, name := range BrowserMCPToolNames() {
