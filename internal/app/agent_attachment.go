@@ -122,6 +122,17 @@ func (s *Service) UploadAgentAttachment(ctx context.Context, claims agentapi.Cla
 }
 
 func (s *Service) StreamAgentBrowserUploadFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, consume func(context.Context, string, io.Reader) error) error {
+	return s.streamAgentWorkspaceFile(ctx, call, rawPath, limit, consume)
+}
+
+// StreamAgentHardwarePushFile streams one regular file from the Task workspace
+// or the calling Agent's scratch directory through the shared traversal- and
+// symlink-safe workspace streamer.
+func (s *Service) StreamAgentHardwarePushFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, consume func(context.Context, string, io.Reader) error) error {
+	return s.streamAgentWorkspaceFile(ctx, call, rawPath, limit, consume)
+}
+
+func (s *Service) streamAgentWorkspaceFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, consume func(context.Context, string, io.Reader) error) error {
 	bound, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
 	if err != nil {
 		return workspace.ErrAttachmentUploadSource

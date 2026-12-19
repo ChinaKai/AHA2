@@ -195,7 +195,7 @@ func TestAgentHardwareMCPToolsListSchemas(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("tools/list status=%d", status)
 	}
-	want := []string{"hardware_adb_exec", "hardware_connect", "hardware_disconnect", "hardware_exec", "hardware_file_materialize", "hardware_list", "hardware_login", "hardware_send", "hardware_terminal_read"}
+	want := []string{"hardware_adb_exec", "hardware_connect", "hardware_disconnect", "hardware_exec", "hardware_file_materialize", "hardware_file_push", "hardware_list", "hardware_login", "hardware_send", "hardware_terminal_read"}
 	sort.Strings(names)
 	if len(names) != len(want) {
 		t.Fatalf("tools=%v", names)

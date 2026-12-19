@@ -72,6 +72,7 @@ var agentTokenRoutePolicies = map[string]agentTokenRoutePolicy{
 	// Pulls read the device into the caller's scratch and work on read-only
 	// hardware; the handler requires a writable call for source adb_exec.
 	"POST /api/v1/agent/hardware/{hardware}/materialize": {Domain: "hardware", Access: agentRouteRead, Mode: agentRouteResource},
+	"POST /api/v1/agent/hardware/{hardware}/push":        {Domain: "hardware", Access: agentRouteWrite, Mode: agentRouteResource},
 	"POST /api/v1/agent/hardware/{hardware}/login":       {Domain: "hardware", Access: agentRouteWrite, Mode: agentRouteResource},
 	"POST /api/v1/agent/hardware/{hardware}/send":        {Domain: "hardware", Access: agentRouteWrite, Mode: agentRouteResource},
 	"POST /api/v1/agent/knowledge/candidates":            {Domain: "knowledge", Access: agentRouteWrite, Mode: agentRouteBusiness},

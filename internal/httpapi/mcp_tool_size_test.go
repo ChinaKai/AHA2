@@ -37,7 +37,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		"aha2_workspace": {6, []string{"workspace_process_list"}},
 		"aha2_browser":   {19, []string{"browser_status", "browser_open", "browser_download_materialize", "browser_upload_file"}},
 		"aha2_desktop":   {5, []string{"desktop_status"}},
-		"aha2_hardware":  {9, []string{"hardware_adb_exec", "hardware_exec", "hardware_file_materialize"}},
+		"aha2_hardware":  {10, []string{"hardware_adb_exec", "hardware_exec", "hardware_file_materialize", "hardware_file_push"}},
 		"aha2_mail":      {6, []string{"mail_send"}},
 		"aha2_channel":   {9, []string{"channel_reply", "channel_outreach", "channel_doc_write"}},
 		"aha2_collab":    {4, []string{"collab_batch_submit", "collab_agent_config", "collab_runtime_options"}},
@@ -90,7 +90,11 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 // +2,343 B including summaries in both scenarios (measured on top of
 // task-1217), and raised each limit by that increment. Measured after it:
 // five_servers 83 tools / 49,810 B / 73,465 B, full_resources 109 tools /
-// 59,802 B / 90,867 B.
+// 59,802 B / 90,867 B. task-1233 added hardware_file_push and wait/batch/filter
+// options on hardware_terminal_read/hardware_connect/hardware_exec: +1 tool,
+// +1,305 B schema and +1,590 B including summaries in both scenarios. Measured
+// after it: five_servers 84 tools / 51,554 B / 75,494 B, full_resources 110
+// tools / 61,546 B / 92,896 B (still well under the 139 / 100,672 B ceiling).
 func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 	const estimatedSummaryBytes = 285
 	catalog := builtinMCPTools()
@@ -99,8 +103,8 @@ func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 		maximal                    bool
 		tools, schema, withSummary int
 	}{
-		{"five_servers", false, 86, 50_800, 74_400},
-		{"full_resources", true, 109, 60_300, 91_400},
+		{"five_servers", false, 87, 52_200, 76_100},
+		{"full_resources", true, 110, 61_700, 93_100},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			count, schema := 0, 0

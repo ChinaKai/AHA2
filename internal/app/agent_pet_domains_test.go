@@ -36,7 +36,7 @@ func TestPetDomainRuntimeUsesCurrentBindingsPermissionsAndMode(t *testing.T) {
 		t.Fatal("single pet received collaboration tools")
 	}
 	coreTools := mcpDomainTools(allowed, coreMCPName)
-	if len(mcpDomainTools(allowed, hardwareMCPName)) != 9 || len(coreTools) != 9 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
+	if len(mcpDomainTools(allowed, hardwareMCPName)) != 10 || len(coreTools) != 9 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
 		t.Fatalf("unexpected tools: %v", allowed)
 	}
 	if !slices.Contains(coreTools, "mcp__aha2_core__attachment_upload") || slices.Contains(coreTools, "mcp__aha2_core__task_message") {

@@ -299,15 +299,16 @@ func (s *Service) browserMCPDetail() domain.MCPServer {
 func (s *Service) hardwareMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	descriptions := map[string]string{
-		"hardware_connect":          "连接当前 Task 已绑定的设备；保留资源权限与 host key 检查，不接收或返回凭据。",
+		"hardware_connect":          "连接当前 Task 已绑定的设备；支持 login=true 一步自动登录并返回最终状态与 next_after；保留资源权限与 host key 检查，不接收或返回凭据。",
 		"hardware_disconnect":       "断开已绑定设备连接。",
 		"hardware_send":             "向已绑定、可读写的连接发送数据；返回 before_after/next_after，带 wait_ms 或 expect 时直接返回窗口内新输出。",
 		"hardware_login":            "用服务端已保存的凭据登录设备。不接收密码。可用 force 重登。",
 		"hardware_adb_exec":         "执行设备范围的 ADB 命令；不允许 host 管理或配对。encoding 默认 auto，文本输出直接返回 stdout。",
-		"hardware_exec":             "在已连接的串口/Telnet/SSH 设备上执行一条 shell 命令并直接返回输出和退出码；超时明确返回 timed_out。",
+		"hardware_exec":             "在串口/Telnet/SSH 设备上执行单条或批量（1-10 条）shell 命令；支持 auto_connect 自动起手、stop_on_error 与服务端 grep/tail_lines 裁剪。",
 		"hardware_file_materialize": "把 ADB 拉取/ADB 命令输出/SSH 拉取的设备文件流式落到自己的 scratch，只返回路径、字节数、SHA-256 和媒体类型。",
+		"hardware_file_push":        "把当前 Task 工作区或自己 scratch 内的普通文件受控推送到可写 ADB/SSH 设备（上限 64 MiB），返回字节数、SHA-256 与目标确认状态。",
 		"hardware_list":             "列出当前 Task 绑定的硬件资源 ID、名称、说明（如有）、模式、权限、连接方式、协议、登录状态与健康状态；不含密码、凭据引用、串口设备或网络配置。",
-		"hardware_terminal_read":    "只读已绑定设备的终端记录，单次响应上限 64 KiB。text 默认合并分片并去 ANSI，可按方向/grep/tail_lines 过滤；用 base64 或 hex 读取原始接收字节。",
+		"hardware_terminal_read":    "只读已绑定设备的终端记录，单次响应上限 64 KiB。支持 wait_for/wait_regex 零写入等待关键字；text 默认合并分片并去 ANSI，可按方向/grep/tail_lines 过滤；base64/hex 读取原始接收字节。",
 	}
 	tools := make([]domain.MCPTool, 0, len(HardwareMCPToolNames()))
 	for _, name := range HardwareMCPToolNames() {

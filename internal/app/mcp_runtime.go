@@ -259,7 +259,7 @@ func HardwareMCPToolNames() []string {
 	return HardwareMCPToolNamesFor(true)
 }
 
-var hardwareMCPWriteToolNames = []string{"hardware_connect", "hardware_disconnect", "hardware_send", "hardware_login", "hardware_adb_exec", "hardware_exec"}
+var hardwareMCPWriteToolNames = []string{"hardware_connect", "hardware_disconnect", "hardware_send", "hardware_login", "hardware_adb_exec", "hardware_exec", "hardware_file_push"}
 
 func HardwareMCPToolNamesFor(write bool) []string {
 	names := append([]string{}, hardwareMCPToolNames...)

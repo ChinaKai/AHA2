@@ -19,9 +19,11 @@ const (
 	waitAgentInboxRoute           = "POST /api/v1/agent/turn/inbox/wait"
 	waitAgentCollaborationRoute   = "POST /api/v1/agent/collaboration/batches/{batch}/wait"
 	agentADBExecRoute             = "POST /api/v1/agent/hardware/{hardware}/adb/exec"
+	agentHardwareConnectRoute     = "POST /api/v1/agent/hardware/{hardware}/connect"
 	agentHardwareSendRoute        = "POST /api/v1/agent/hardware/{hardware}/send"
 	agentHardwareExecRoute        = "POST /api/v1/agent/hardware/{hardware}/exec"
 	agentHardwareMaterializeRoute = "POST /api/v1/agent/hardware/{hardware}/materialize"
+	agentHardwarePushRoute        = "POST /api/v1/agent/hardware/{hardware}/push"
 	hardwareADBPairRoute          = "POST /api/v1/hardware-resources/{id}/adb/pair"
 )
 
@@ -39,9 +41,11 @@ var longPollingRoutes = map[string]struct{}{
 	waitAgentInboxRoute:           {},
 	waitAgentCollaborationRoute:   {},
 	agentADBExecRoute:             {},
+	agentHardwareConnectRoute:     {},
 	agentHardwareSendRoute:        {},
 	agentHardwareExecRoute:        {},
 	agentHardwareMaterializeRoute: {},
+	agentHardwarePushRoute:        {},
 	hardwareADBPairRoute:          {},
 }
 

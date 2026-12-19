@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -262,7 +263,7 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 		var args hardwareTerminalReadArguments
 		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil {
 			auditResult = "invalid"
-			invalidToolError("hardware_terminal_read accepts hardware_id, transport, after, limit, encoding, direction, coalesce, strip_ansi, grep, grep_regex and tail_lines")
+			invalidToolError("hardware_terminal_read accepts hardware_id, transport, after, limit, encoding, direction, coalesce, strip_ansi, grep, grep_regex, tail_lines, wait_for, wait_regex and timeout_seconds")
 			return
 		}
 		hardwareID := strings.TrimSpace(args.HardwareID)
@@ -480,6 +481,8 @@ type agentHardwareMCPTerminal struct {
 	LinesTruncated bool     `json:"lines_truncated,omitempty"`
 	Truncated      bool     `json:"truncated"`
 	NextAfter      int64    `json:"next_after"`
+	Matched        *bool    `json:"matched,omitempty"`
+	TimedOut       *bool    `json:"timed_out,omitempty"`
 	// lineStarts holds the starting row sequence of each line for the fit.
 	lineStarts []int64
 }
@@ -510,6 +513,13 @@ func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.Agen
 		return agentHardwareMCPTerminal{}, "", &hardwareMCPError{
 			code: "hardware_transport_invalid", message: "hardware group does not configure that transport",
 		}
+	}
+	if options.waitMode() {
+		view, waitErr := s.agentHardwareMCPTerminalWait(ctx, group, transport, requestID, after, limit, options)
+		if waitErr != nil {
+			return agentHardwareMCPTerminal{}, "", waitErr
+		}
+		return view, group.ID, nil
 	}
 	page, err := s.hardwareHistoryPage(ctx, group, transport, after, limit)
 	if err != nil {
@@ -542,6 +552,139 @@ func (s *Server) agentHardwareMCPTerminalRead(ctx context.Context, call app.Agen
 		return agentHardwareMCPTerminal{}, "", err
 	}
 	return view, group.ID, nil
+}
+
+// agentHardwareMCPTerminalWait waits read-only for new terminal output after
+// cursor `after` to match options.WaitFor/WaitRegex, never transmitting any
+// bytes to the device. Both read_only and read_write bindings are supported.
+func (s *Server) agentHardwareMCPTerminalWait(ctx context.Context, group domain.HardwareGroup, transport string, requestID json.RawMessage, after int64, limit int, options hardwareTerminalReadOptions) (agentHardwareMCPTerminal, error) {
+	var liveEvents <-chan hardware.LiveEvent
+	if s.hardware != nil {
+		if events, cancelSub, err := s.hardware.Subscribe(group.TaskID, group.ID, transport); err == nil {
+			liveEvents = events
+			defer cancelSub()
+		}
+	}
+	deadline := time.Now().Add(time.Duration(options.TimeoutSeconds) * time.Second)
+	scanAfter := after
+	firstPoll := true
+	var raw []domain.HardwareIOEvent
+	rawBytes := 0
+	dropped := false
+	matched := false
+	matchOpts := options
+	if matchOpts.Direction == "all" {
+		matchOpts.Direction = "rx"
+	}
+	for {
+		if ctx.Err() != nil {
+			return agentHardwareMCPTerminal{}, ctx.Err()
+		}
+		grew := false
+		if firstPoll && scanAfter == 0 {
+			page, err := s.store.HardwareIOPage(ctx, group.TaskID, group.ID, transport, 0, limit)
+			if err != nil {
+				if ctx.Err() != nil {
+					return agentHardwareMCPTerminal{}, ctx.Err()
+				}
+				return agentHardwareMCPTerminal{}, &hardwareMCPError{
+					code: "hardware_io_failed", message: "terminal output could not be read",
+				}
+			}
+			firstPoll = false
+			if page.LatestSequence > scanAfter {
+				scanAfter = page.LatestSequence
+			}
+			for _, item := range page.Items {
+				if item.Sequence > scanAfter {
+					scanAfter = item.Sequence
+				}
+				raw = append(raw, item)
+				rawBytes += len(item.Data)
+				grew = true
+			}
+			for rawBytes > hardwareWaitBufferBytes && len(raw) > 1 {
+				rawBytes -= len(raw[0].Data)
+				raw = raw[1:]
+				dropped = true
+			}
+		} else {
+			firstPoll = false
+			for {
+				page, err := s.store.HardwareIOPage(ctx, group.TaskID, group.ID, transport, scanAfter, 500)
+				if err != nil {
+					if ctx.Err() != nil {
+						return agentHardwareMCPTerminal{}, ctx.Err()
+					}
+					return agentHardwareMCPTerminal{}, &hardwareMCPError{
+						code: "hardware_io_failed", message: "terminal output could not be read",
+					}
+				}
+				if len(page.Items) == 0 {
+					break
+				}
+				advanced := false
+				for _, item := range page.Items {
+					if item.Sequence <= scanAfter {
+						continue
+					}
+					scanAfter = item.Sequence
+					advanced = true
+					raw = append(raw, item)
+					rawBytes += len(item.Data)
+					grew = true
+				}
+				for rawBytes > hardwareWaitBufferBytes && len(raw) > 1 {
+					rawBytes -= len(raw[0].Data)
+					raw = raw[1:]
+					dropped = true
+				}
+				if !page.HasMore || !advanced {
+					break
+				}
+			}
+		}
+		if grew {
+			redacted := s.redactHardwareHistory(group, domain.HardwareIOPage{Items: slices.Clone(raw)})
+			textPage := hardware.TextHistory(redacted)
+			items := hardwareTerminalTextItems(textPage.Items, matchOpts)
+			for _, line := range hardwareTerminalLines(items) {
+				if options.matchesWait(line.text) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			break
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		timer := time.NewTimer(min(hardwareWaitPollInterval, remaining))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return agentHardwareMCPTerminal{}, ctx.Err()
+		case <-liveEvents:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	finalPage := s.redactHardwareHistory(group, domain.HardwareIOPage{Items: slices.Clone(raw), HasMore: dropped})
+	view := agentHardwareMCPTerminalTextView(group.ID, transport, after, finalPage, options)
+	if scanAfter > view.NextAfter {
+		view.NextAfter = scanAfter
+	}
+	matchedVal := matched
+	timedOutVal := !matched
+	view.Matched = &matchedVal
+	view.TimedOut = &timedOutVal
+	if options.lineMode() {
+		return fitHardwareMCPTerminalLines(requestID, view, after, options.TailLines > 0)
+	}
+	return fitHardwareMCPTerminalResponse(requestID, view, after)
 }
 
 // agentHardwareMCPTerminalView bounds one page. NextAfter starts at the
@@ -722,6 +865,9 @@ func hardwareMCPErrorCode(err error) (string, string) {
 	if errors.As(err, &operation) {
 		return operation.Code, operation.Code
 	}
+	if errors.Is(err, context.Canceled) {
+		return "operation_cancelled", "hardware operation was cancelled"
+	}
 	if errors.Is(err, errHardwareMCPResponseTooLarge) {
 		return "hardware_response_too_large", "response exceeds the size budget"
 	}
@@ -755,28 +901,31 @@ func agentHardwareMCPTools() []mcpTool {
 		},
 		{
 			Name:        "hardware_terminal_read",
-			Description: "Read terminal history (64 KiB cap); continue with next_after. text merges rows, strips ANSI; grep/tail_lines return lines. base64/hex: exact rows.",
+			Description: "Read terminal history (64 KiB cap); continue with next_after. text merges rows, strips ANSI; wait_for waits read-only (0 TX); grep/tail_lines return lines; base64/hex exact rows.",
 			InputSchema: object(map[string]any{
 				"hardware_id": map[string]any{
 					"type": "string", "minLength": 1, "maxLength": 64,
 					"pattern": "^[a-z0-9][a-z0-9_-]{0,63}$", "description": "ID from hardware_list.",
 				},
 				"transport": map[string]any{
-					"type": "string", "enum": []string{"serial", "network"}, "description": "Defaults to the group's transport.",
+					"type": "string", "enum": []string{"serial", "network"}, "description": "Defaults to group transport.",
 				},
 				"encoding": map[string]any{"type": "string", "enum": []string{"text", "base64", "hex"}, "default": "text"},
 				"after": map[string]any{
-					"type": "integer", "minimum": 0, "description": "Use next_after; zero reads latest.",
+					"type": "integer", "minimum": 0, "description": "Use next_after; 0 reads latest.",
 				},
 				"limit": map[string]any{
 					"type": "integer", "minimum": 1, "maximum": agentHardwareMCPMaxLimit, "default": agentHardwareMCPDefaultLimit,
 				},
-				"direction":  map[string]any{"type": "string", "enum": []string{"all", "rx", "tx"}},
-				"coalesce":   map[string]any{"type": "boolean"},
-				"strip_ansi": map[string]any{"type": "boolean"},
-				"grep":       map[string]any{"type": "string", "maxLength": hardwareMCPMaxGrepBytes},
-				"grep_regex": map[string]any{"type": "boolean"},
-				"tail_lines": map[string]any{"type": "integer", "minimum": 1, "maximum": hardwareMCPMaxTailLines},
+				"direction":       map[string]any{"type": "string", "enum": []string{"all", "rx", "tx"}},
+				"coalesce":        map[string]any{"type": "boolean"},
+				"strip_ansi":      map[string]any{"type": "boolean"},
+				"grep":            map[string]any{"type": "string", "maxLength": hardwareMCPMaxGrepBytes},
+				"grep_regex":      map[string]any{"type": "boolean"},
+				"tail_lines":      map[string]any{"type": "integer", "minimum": 1, "maximum": hardwareMCPMaxTailLines},
+				"wait_for":        map[string]any{"type": "string", "maxLength": hardwareMCPMaxWaitForBytes},
+				"wait_regex":      map[string]any{"type": "boolean"},
+				"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": hardwareMCPMaxWaitTimeoutSec},
 			}, "hardware_id"),
 		},
 		{

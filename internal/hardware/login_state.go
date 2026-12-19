@@ -1,6 +1,7 @@
 package hardware
 
 import (
+	"context"
 	"regexp"
 	"strings"
 	"time"
@@ -72,6 +73,57 @@ func (manager *Manager) Login(taskID, hardwareID, transport string, options Logi
 		session.maybeAutoLogin(nil)
 	}
 	return session.statusFor(taskID, hardwareID, false), nil
+}
+
+// IsImplicitLoginWaiting reports whether a freshly connected session is still
+// passively waiting for its first prompt without having sent any credentials.
+func (manager *Manager) IsImplicitLoginWaiting(taskID, hardwareID, transport string) bool {
+	key := attachmentKey(taskID, hardwareID, transport)
+	manager.mu.Lock()
+	session := manager.attachments[key]
+	manager.mu.Unlock()
+	if session == nil {
+		return false
+	}
+	session.mu.RLock()
+	defer session.mu.RUnlock()
+	return !session.closing && session.status == "running" &&
+		session.loginArmed && session.loginImplicit &&
+		!session.usernameSent && !session.passwordSent
+}
+
+// WaitForLogin blocks until any armed login attempt reaches a terminal state
+// (authenticated, failed, timeout, cancelled or disconnected) or ctx ends.
+// When no login is armed it returns the current status immediately.
+func (manager *Manager) WaitForLogin(ctx context.Context, taskID, hardwareID, transport string) (domain.HardwareTerminalStatus, error) {
+	key := attachmentKey(taskID, hardwareID, transport)
+	manager.mu.Lock()
+	session := manager.attachments[key]
+	manager.mu.Unlock()
+	if session == nil {
+		return domain.HardwareTerminalStatus{}, ErrNotConnected
+	}
+	for {
+		session.mu.RLock()
+		item, ok := session.attachments[key]
+		closing := session.closing
+		running := session.status == "running"
+		armed := session.loginArmed
+		done := session.loginDone
+		status := session.statusForLocked(taskID, hardwareID, item.readOnly)
+		session.mu.RUnlock()
+		if !ok || closing || !running {
+			return status, ErrNotConnected
+		}
+		if !armed || done == nil {
+			return status, nil
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return session.statusFor(taskID, hardwareID, item.readOnly), ctx.Err()
+		}
+	}
 }
 
 func (session *terminalSession) startLoginLocked(key string, options LoginOptions) (bool, error) {

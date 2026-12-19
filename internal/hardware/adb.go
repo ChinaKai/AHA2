@@ -564,6 +564,13 @@ var ErrADBStreamTimeout = errors.New("ADB command timed out")
 // pulled files) never sit in a host buffer or temporary file. A writer error
 // stops the command. stderr is kept (bounded) for diagnostics.
 func StreamADB(ctx context.Context, connection, target string, arguments []string, stdout io.Writer, timeout time.Duration) (ADBExecResult, error) {
+	return StreamADBInput(ctx, connection, target, arguments, nil, stdout, timeout)
+}
+
+// StreamADBInput runs one device command pinned to the bound target with
+// optional streaming stdin and stdout. Large files stream directly without
+// buffering on the host.
+func StreamADBInput(ctx context.Context, connection, target string, arguments []string, stdin io.Reader, stdout io.Writer, timeout time.Duration) (ADBExecResult, error) {
 	if len(arguments) == 0 {
 		return ADBExecResult{}, fmt.Errorf("ADB command arguments are required")
 	}
@@ -571,10 +578,14 @@ func StreamADB(ctx context.Context, connection, target string, arguments []strin
 	if err != nil {
 		return ADBExecResult{}, err
 	}
-	return streamADBWithExecutable(ctx, executable, connection, target, arguments, stdout, timeout)
+	return streamADBWithIO(ctx, executable, connection, target, arguments, stdin, stdout, timeout)
 }
 
 func streamADBWithExecutable(ctx context.Context, executable, connection, target string, arguments []string, stdout io.Writer, timeout time.Duration) (ADBExecResult, error) {
+	return streamADBWithIO(ctx, executable, connection, target, arguments, nil, stdout, timeout)
+}
+
+func streamADBWithIO(ctx context.Context, executable, connection, target string, arguments []string, stdin io.Reader, stdout io.Writer, timeout time.Duration) (ADBExecResult, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -605,15 +616,23 @@ func streamADBWithExecutable(ctx context.Context, executable, connection, target
 	}
 	runCtx, stop := context.WithCancel(commandCtx)
 	defer stop()
-	output := &stopOnErrorWriter{writer: stdout, stop: stop}
+	var output *stopOnErrorWriter
 	stderr := &limitedADBWriter{limit: 64 << 10}
 	command := exec.CommandContext(runCtx, executable, append([]string{"-s", resolved}, arguments...)...)
-	command.Stdout = output
+	if stdin != nil {
+		command.Stdin = stdin
+	}
+	if stdout != nil {
+		output = &stopOnErrorWriter{writer: stdout, stop: stop}
+		command.Stdout = output
+	} else {
+		command.Stdout = io.Discard
+	}
 	command.Stderr = stderr
 	configureADBCommand(command)
 	runErr := command.Run()
 	result := ADBExecResult{Endpoint: resolved, Stderr: stderr.Bytes(), Duration: time.Since(startedAt)}
-	if output.err != nil {
+	if output != nil && output.err != nil {
 		return result, output.err
 	}
 	if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {

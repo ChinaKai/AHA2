@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -683,6 +684,24 @@ func (s *Server) connectHardware(writer http.ResponseWriter, request *http.Reque
 		writeError(writer, http.StatusServiceUnavailable, "hardware_runtime_unavailable")
 		return
 	}
+	var payload struct {
+		Login          bool `json:"login"`
+		TimeoutSeconds int  `json:"timeout_seconds"`
+	}
+	if request.Body != nil {
+		if err := decodeJSON(request, &payload); err != nil && !errors.Is(err, io.EOF) {
+			writeError(writer, http.StatusBadRequest, "invalid_json")
+			return
+		}
+	}
+	if payload.TimeoutSeconds != 0 && (payload.TimeoutSeconds < 3 || payload.TimeoutSeconds > 300) {
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_login_options_invalid", "message": "timeout_seconds 必须在 3 到 300 之间"})
+		return
+	}
+	if payload.Login && readOnly {
+		writeJSON(writer, http.StatusForbidden, map[string]any{"ok": false, "error": "hardware_read_only", "message": "当前硬件组或 Task 为只读"})
+		return
+	}
 	password := ""
 	if group.CredentialRef != "" && s.secrets != nil {
 		password, _ = s.secrets.Get(group.CredentialRef)
@@ -699,16 +718,116 @@ func (s *Server) connectHardware(writer http.ResponseWriter, request *http.Reque
 		if hardware.IsUnknownSSHHostKey(err) {
 			code = "ssh_host_key_unknown"
 		}
-		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": code, "message": err.Error()})
+		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": code, "message": hardware.RedactSecretText(err.Error(), password)})
 		return
 	}
+	if payload.Login {
+		status, err = s.ensureHardwareLoggedIn(request.Context(), task.ID, group, transport, payload.TimeoutSeconds, true)
+		if err != nil {
+			code := http.StatusConflict
+			if errors.Is(err, hardware.ErrReadOnly) {
+				code = http.StatusForbidden
+			}
+			errCode := hardwarePublicErrorCode(err, "hardware_login_failed")
+			if errors.Is(err, context.Canceled) {
+				errCode = "operation_cancelled"
+			} else if errors.Is(err, context.DeadlineExceeded) {
+				errCode = "hardware_login_timeout"
+			}
+			s.audit(request, "task.hardware.connect_login_failed", "task", task.ID, map[string]any{
+				"hardware_id": group.ID, "transport": transport, "error": errCode,
+			})
+			writeJSON(writer, code, map[string]any{"ok": false, "error": errCode, "message": hardware.RedactSecretText(err.Error(), password)})
+			return
+		}
+	}
 	s.audit(request, "task.hardware.connect", "task", task.ID, map[string]any{
-		"hardware_id": group.ID, "transport": transport,
+		"hardware_id": group.ID, "transport": transport, "login": payload.Login,
 	})
 	writeJSON(writer, http.StatusOK, map[string]any{
-		"ok": true, "status": status, "login_status": status.LoginStatus,
-		"next_after": s.hardwareLatestSequence(request.Context(), group, transport),
+		"ok":            true,
+		"status":        status,
+		"connected":     status.Connected,
+		"login_status":  status.LoginStatus,
+		"authenticated": status.Connected && status.LoginStatus == "authenticated",
+		"next_after":    s.hardwareLatestSequence(request.Context(), group, transport),
 	})
+}
+
+const hardwareAutoLoginGrace = 150 * time.Millisecond
+
+func (s *Server) ensureHardwareLoggedIn(ctx context.Context, taskID string, group domain.HardwareGroup, transport string, timeoutSeconds int, requireCredentials bool) (domain.HardwareTerminalStatus, error) {
+	status := s.hardware.Status(taskID, group.ID, transport, false)
+	if !status.Connected {
+		return status, hardware.ErrNotConnected
+	}
+	if status.LoginStatus == "authenticated" {
+		return status, nil
+	}
+	if status.LoginStatus == "not_configured" {
+		if requireCredentials {
+			return status, hardware.ErrLoginCredentialsNotConfigured
+		}
+		return status, nil
+	}
+	if status.LoginStatus == "read_only" {
+		return status, hardware.ErrReadOnly
+	}
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = 30
+	}
+	loginTimeout := timeoutSeconds
+	if loginTimeout < 3 {
+		loginTimeout = 3
+	}
+	if loginTimeout > 300 {
+		loginTimeout = 300
+	}
+	// Give the internal session loginTimeout slightly ahead of loginCtx so a
+	// timeout cleanly lands on loginStatus="timeout".
+	loginCtx, cancel := context.WithTimeout(ctx, time.Duration(loginTimeout)*time.Second+250*time.Millisecond)
+	defer cancel()
+
+	if s.hardware.IsImplicitLoginWaiting(taskID, group.ID, transport) {
+		graceCtx, graceCancel := context.WithTimeout(loginCtx, hardwareAutoLoginGrace)
+		waited, waitErr := s.hardware.WaitForLogin(graceCtx, taskID, group.ID, transport)
+		graceCancel()
+		if waitErr == nil {
+			return waited, nil
+		}
+		if ctx.Err() != nil {
+			return waited, ctx.Err()
+		}
+		if errors.Is(waitErr, hardware.ErrNotConnected) {
+			return waited, waitErr
+		}
+	}
+
+	status = s.hardware.Status(taskID, group.ID, transport, false)
+	if !status.Connected {
+		return status, hardware.ErrNotConnected
+	}
+	if status.LoginStatus == "authenticated" {
+		return status, nil
+	}
+	if status.LoginStatus != "username_sent" && status.LoginStatus != "credentials_sent" {
+		var err error
+		status, err = s.hardware.Login(taskID, group.ID, transport, hardware.LoginOptions{
+			Wakeup:         true,
+			TimeoutSeconds: loginTimeout,
+			Retries:        1,
+		})
+		if err != nil {
+			return status, err
+		}
+	}
+	waited, err := s.hardware.WaitForLogin(loginCtx, taskID, group.ID, transport)
+	if err != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		_, _ = s.hardware.Login(taskID, group.ID, transport, hardware.LoginOptions{Cancel: true})
+		waited = s.hardware.Status(taskID, group.ID, transport, false)
+		return waited, context.DeadlineExceeded
+	}
+	return waited, err
 }
 
 func (s *Server) hardwareSSHHostKey(writer http.ResponseWriter, request *http.Request) {

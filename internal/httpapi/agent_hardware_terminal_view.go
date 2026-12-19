@@ -14,25 +14,46 @@ const (
 	// hardwareMCPCoalesceBytes bounds one merged text row. It equals the
 	// retained record size, so a merged row is never larger than a raw one
 	// and the response fit never has to cut inside a merged row.
-	hardwareMCPCoalesceBytes = 4096
-	hardwareMCPMaxGrepBytes  = 256
-	hardwareMCPMaxTailLines  = 2000
-	hardwareMCPMaxLineBytes  = 2048
+	hardwareMCPCoalesceBytes         = 4096
+	hardwareMCPMaxGrepBytes          = 256
+	hardwareMCPMaxTailLines          = 2000
+	hardwareMCPMaxLineBytes          = 2048
+	hardwareMCPMaxWaitForBytes       = 256
+	hardwareMCPDefaultWaitTimeoutSec = 10
+	hardwareMCPMaxWaitTimeoutSec     = 60
 )
 
 // hardwareTerminalReadOptions are the text-mode reading aids. In base64/hex
 // mode only Direction may be set; the exact bytes and row split are kept.
 type hardwareTerminalReadOptions struct {
-	Direction string
-	Coalesce  bool
-	StripANSI bool
-	Grep      string
-	GrepRegex *regexp.Regexp
-	TailLines int
+	Direction      string
+	Coalesce       bool
+	StripANSI      bool
+	Grep           string
+	GrepRegex      *regexp.Regexp
+	TailLines      int
+	WaitFor        string
+	WaitRegex      *regexp.Regexp
+	TimeoutSeconds int
 }
 
 func (options hardwareTerminalReadOptions) lineMode() bool {
 	return options.Grep != "" || options.GrepRegex != nil || options.TailLines > 0
+}
+
+func (options hardwareTerminalReadOptions) waitMode() bool {
+	return options.WaitFor != "" || options.WaitRegex != nil
+}
+
+func (options hardwareTerminalReadOptions) matchesWait(line string) bool {
+	switch {
+	case options.WaitRegex != nil:
+		return options.WaitRegex.MatchString(line)
+	case options.WaitFor != "":
+		return strings.Contains(line, options.WaitFor)
+	default:
+		return false
+	}
 }
 
 func (options hardwareTerminalReadOptions) matches(line string) bool {
@@ -49,17 +70,20 @@ func (options hardwareTerminalReadOptions) matches(line string) bool {
 // hardwareTerminalReadArguments is the MCP argument shape of
 // hardware_terminal_read.
 type hardwareTerminalReadArguments struct {
-	HardwareID string `json:"hardware_id"`
-	Transport  string `json:"transport"`
-	Encoding   string `json:"encoding"`
-	After      int64  `json:"after"`
-	Limit      int    `json:"limit"`
-	Direction  string `json:"direction"`
-	Coalesce   *bool  `json:"coalesce"`
-	StripANSI  *bool  `json:"strip_ansi"`
-	Grep       string `json:"grep"`
-	GrepRegex  bool   `json:"grep_regex"`
-	TailLines  int    `json:"tail_lines"`
+	HardwareID     string `json:"hardware_id"`
+	Transport      string `json:"transport"`
+	Encoding       string `json:"encoding"`
+	After          int64  `json:"after"`
+	Limit          int    `json:"limit"`
+	Direction      string `json:"direction"`
+	Coalesce       *bool  `json:"coalesce"`
+	StripANSI      *bool  `json:"strip_ansi"`
+	Grep           string `json:"grep"`
+	GrepRegex      bool   `json:"grep_regex"`
+	TailLines      int    `json:"tail_lines"`
+	WaitFor        string `json:"wait_for"`
+	WaitRegex      bool   `json:"wait_regex"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
 }
 
 // terminalReadOptions validates the reading aids. text defaults coalesce and
@@ -76,8 +100,9 @@ func (args hardwareTerminalReadArguments) terminalReadOptions(encoding string) (
 	}
 	if encoding != "text" {
 		if (args.Coalesce != nil && *args.Coalesce) || (args.StripANSI != nil && *args.StripANSI) ||
-			args.Grep != "" || args.GrepRegex || args.TailLines != 0 {
-			return options, "coalesce, strip_ansi, grep and tail_lines need encoding text; base64 and hex keep exact rows"
+			args.Grep != "" || args.GrepRegex || args.TailLines != 0 ||
+			args.WaitFor != "" || args.WaitRegex || args.TimeoutSeconds != 0 {
+			return options, "coalesce, strip_ansi, grep, tail_lines and wait_for need encoding text; base64 and hex keep exact rows"
 		}
 		return options, ""
 	}
@@ -102,6 +127,34 @@ func (args hardwareTerminalReadArguments) terminalReadOptions(encoding string) (
 		return options, "tail_lines must be between 1 and 2000"
 	}
 	options.TailLines = args.TailLines
+	if len(args.WaitFor) > hardwareMCPMaxWaitForBytes || strings.ContainsAny(args.WaitFor, "\x00\r\n") {
+		return options, "wait_for must be at most 256 bytes on one line"
+	}
+	if args.WaitRegex {
+		if args.WaitFor == "" {
+			return options, "wait_regex needs wait_for"
+		}
+		pattern, err := regexp.Compile(args.WaitFor)
+		if err != nil {
+			return options, "wait_for is not a valid RE2 regular expression"
+		}
+		options.WaitRegex = pattern
+	} else {
+		options.WaitFor = args.WaitFor
+	}
+	if args.TimeoutSeconds < 0 || args.TimeoutSeconds > hardwareMCPMaxWaitTimeoutSec {
+		return options, "timeout_seconds must be between 1 and 60"
+	}
+	if args.TimeoutSeconds > 0 && !options.waitMode() {
+		return options, "timeout_seconds needs wait_for"
+	}
+	if options.waitMode() {
+		if args.TimeoutSeconds == 0 {
+			options.TimeoutSeconds = hardwareMCPDefaultWaitTimeoutSec
+		} else {
+			options.TimeoutSeconds = args.TimeoutSeconds
+		}
+	}
 	return options, ""
 }
 

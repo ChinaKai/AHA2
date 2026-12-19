@@ -79,7 +79,10 @@ type Config struct {
 	ExecuteADBTCP       func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	// StreamADB runs one device command and streams stdout to a writer
 	// (hardware_file_materialize). Nil uses hardware.StreamADB.
-	StreamADB         func(context.Context, string, string, []string, io.Writer, time.Duration) (hardware.ADBExecResult, error)
+	StreamADB func(context.Context, string, string, []string, io.Writer, time.Duration) (hardware.ADBExecResult, error)
+	// StreamADBInput runs one device command with streaming stdin and optional
+	// stdout (hardware_file_push). Nil uses hardware.StreamADBInput.
+	StreamADBInput    func(context.Context, string, string, []string, io.Reader, io.Writer, time.Duration) (hardware.ADBExecResult, error)
 	ListADBUSBDevices func(context.Context) (hardware.ADBUSBDeviceList, error)
 	Version           string
 	WebVersion        string
@@ -152,6 +155,7 @@ type Server struct {
 	executeADBUSB            func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	executeADBTCP            func(context.Context, string, []string, []byte, time.Duration) (hardware.ADBExecResult, error)
 	streamADB                func(context.Context, string, string, []string, io.Writer, time.Duration) (hardware.ADBExecResult, error)
+	streamADBInput           func(context.Context, string, string, []string, io.Reader, io.Writer, time.Duration) (hardware.ADBExecResult, error)
 	listADBUSBDevices        func(context.Context) (hardware.ADBUSBDeviceList, error)
 	adbForwards              *adbForwardRegistry
 	adbForwardMu             sync.Mutex // serializes forward add/remove from authorization through the registry update
@@ -224,6 +228,10 @@ func New(config Config) *Server {
 	streamADB := config.StreamADB
 	if streamADB == nil {
 		streamADB = hardware.StreamADB
+	}
+	streamADBInput := config.StreamADBInput
+	if streamADBInput == nil {
+		streamADBInput = hardware.StreamADBInput
 	}
 	listADBUSBDevices := config.ListADBUSBDevices
 	if listADBUSBDevices == nil {
@@ -302,6 +310,7 @@ func New(config Config) *Server {
 		executeADBUSB:            executeADBUSB,
 		executeADBTCP:            executeADBTCP,
 		streamADB:                streamADB,
+		streamADBInput:           streamADBInput,
 		listADBUSBDevices:        listADBUSBDevices,
 		adbForwards:              newADBForwardRegistry(),
 		version:                  config.Version,
@@ -662,13 +671,14 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/tasks/{id}/hardware/{hardware}/send", s.withAuth(http.HandlerFunc(s.sendHardware)))
 	mux.Handle("GET /api/v1/agent/hardware", s.withAgentCapability(http.HandlerFunc(s.agentHardware)))
 	mux.Handle("GET /api/v1/agent/hardware/{hardware}/terminal", s.withAgentCapability(http.HandlerFunc(s.agentHardwareTerminal)))
-	mux.Handle("POST /api/v1/agent/hardware/{hardware}/connect", s.withAgentCapability(http.HandlerFunc(s.agentConnectHardware)))
+	mux.Handle(agentHardwareConnectRoute, s.withAgentCapability(http.HandlerFunc(s.agentConnectHardware)))
 	mux.Handle("POST /api/v1/agent/hardware/{hardware}/disconnect", s.withAgentCapability(http.HandlerFunc(s.agentDisconnectHardware)))
 	mux.Handle(agentHardwareSendRoute, s.withAgentCapability(http.HandlerFunc(s.agentSendHardware)))
 	mux.Handle("POST /api/v1/agent/hardware/{hardware}/login", s.withAgentCapability(http.HandlerFunc(s.agentLoginHardware)))
 	mux.Handle(agentADBExecRoute, s.withAgentCapability(http.HandlerFunc(s.agentADBExec)))
 	mux.Handle(agentHardwareExecRoute, s.withAgentCapability(http.HandlerFunc(s.agentExecHardware)))
 	mux.Handle(agentHardwareMaterializeRoute, s.withAgentCapability(http.HandlerFunc(s.agentMaterializeHardwareFile)))
+	mux.Handle(agentHardwarePushRoute, s.withAgentCapability(http.HandlerFunc(s.agentPushHardwareFile)))
 	mux.Handle("GET /api/v1/agent/processes", s.withAgentCapability(http.HandlerFunc(s.agentProcesses)))
 	mux.Handle("POST /api/v1/agent/processes", s.withAgentCapability(http.HandlerFunc(s.startAgentProcess)))
 	mux.Handle("GET /api/v1/agent/processes/{name}", s.withAgentCapability(http.HandlerFunc(s.agentProcessStatus)))

@@ -26,10 +26,11 @@ const (
 	hardwareSendMaxWait         = 15 * time.Second
 	hardwareSendExpectWait      = 5 * time.Second
 	hardwareExpectMaxBytes      = 256
-	hardwareExecMaxCommandBytes = 4096
-	hardwareExecDefaultTimeout  = 30
-	hardwareExecMaxTimeout      = 120
-	hardwareExecCaptureBytes    = 1 << 20
+	hardwareExecMaxCommandBytes  = 4096
+	hardwareExecMaxBatchCommands = 10
+	hardwareExecDefaultTimeout   = 30
+	hardwareExecMaxTimeout       = 120
+	hardwareExecCaptureBytes     = 1 << 20
 )
 
 // hardwareOutputWait is the received text in one wait window: ANSI stripped,
@@ -142,10 +143,17 @@ func tailUTF8(value string, limit int) string {
 
 // boundedOutput returns at most hardwareWaitOutputBytes of the tail.
 func boundedOutput(text string) (string, bool) {
-	if len(text) <= hardwareWaitOutputBytes {
+	return boundedOutputLimit(text, hardwareWaitOutputBytes)
+}
+
+func boundedOutputLimit(text string, limit int) (string, bool) {
+	if limit < 0 {
+		limit = 0
+	}
+	if len(text) <= limit {
 		return text, false
 	}
-	return tailUTF8(text, hardwareWaitOutputBytes), true
+	return tailUTF8(text, limit), true
 }
 
 // hardwareExpectMatcher builds the expect matcher: a plain substring, or an
@@ -180,9 +188,102 @@ func hardwareExecLock(taskID, hardwareID, transport string) *sync.Mutex {
 }
 
 type hardwareExecInput struct {
-	Command        string `json:"command"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	LineEnding     string `json:"line_ending"`
+	Command        string   `json:"command"`
+	Commands       []string `json:"commands"`
+	StopOnError    bool     `json:"stop_on_error"`
+	AutoConnect    bool     `json:"auto_connect"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
+	LineEnding     string   `json:"line_ending"`
+	Grep           string   `json:"grep"`
+	GrepRegex      bool     `json:"grep_regex"`
+	TailLines      int      `json:"tail_lines"`
+}
+
+type hardwareExecOutputFilter struct {
+	Grep      string
+	GrepRegex *regexp.Regexp
+	TailLines int
+}
+
+func (f hardwareExecOutputFilter) active() bool {
+	return f.Grep != "" || f.GrepRegex != nil || f.TailLines > 0
+}
+
+func (f hardwareExecOutputFilter) matches(line string) bool {
+	switch {
+	case f.GrepRegex != nil:
+		return f.GrepRegex.MatchString(line)
+	case f.Grep != "":
+		return strings.Contains(line, f.Grep)
+	default:
+		return true
+	}
+}
+
+type hardwareExecFilteredOutput struct {
+	Text           string
+	TotalLines     int
+	MatchedLines   int
+	LinesTruncated bool
+}
+
+func parseHardwareExecOutputFilter(grep string, grepRegex bool, tailLines int) (hardwareExecOutputFilter, string) {
+	var filter hardwareExecOutputFilter
+	if len(grep) > hardwareMCPMaxGrepBytes || strings.ContainsAny(grep, "\x00\r\n") {
+		return filter, "grep 必须是 256 字节以内的单行文本"
+	}
+	if grepRegex {
+		if grep == "" {
+			return filter, "grep_regex 需要配合 grep 使用"
+		}
+		pattern, err := regexp.Compile(grep)
+		if err != nil {
+			return filter, "grep 不是合法的 RE2 正则表达式"
+		}
+		filter.GrepRegex = pattern
+	} else {
+		filter.Grep = grep
+	}
+	if tailLines < 0 || tailLines > hardwareMCPMaxTailLines {
+		return filter, "tail_lines 必须在 1 到 2000 之间"
+	}
+	filter.TailLines = tailLines
+	return filter, ""
+}
+
+func applyHardwareExecFilter(text string, filter hardwareExecOutputFilter) hardwareExecFilteredOutput {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	if normalized == "" {
+		return hardwareExecFilteredOutput{}
+	}
+	trimmed := strings.TrimSuffix(normalized, "\n")
+	lines := strings.Split(trimmed, "\n")
+	matched := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if filter.matches(line) {
+			matched = append(matched, line)
+		}
+	}
+	matchedCount := len(matched)
+	linesTruncated := false
+	if filter.TailLines > 0 && len(matched) > filter.TailLines {
+		matched = matched[len(matched)-filter.TailLines:]
+		linesTruncated = true
+	}
+	return hardwareExecFilteredOutput{
+		Text:           strings.Join(matched, "\n"),
+		TotalLines:     len(lines),
+		MatchedLines:   matchedCount,
+		LinesTruncated: linesTruncated,
+	}
+}
+
+func validHardwareExecCommand(raw string) (string, bool) {
+	command := strings.TrimSpace(raw)
+	if command == "" || len(raw) > hardwareExecMaxCommandBytes || strings.ContainsAny(raw, "\x00\r\n") || !utf8.ValidString(raw) {
+		return "", false
+	}
+	return command, true
 }
 
 // limitedCapture keeps the first limit bytes and counts the rest.
@@ -200,13 +301,14 @@ func (capture *limitedCapture) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// agentExecHardware runs one shell command on a bound, writable terminal
-// device and returns its result directly. SSH uses a separate exec channel
-// (exact exit status, separate stdout/stderr, the PTY is untouched). Serial,
-// Telnet and raw TCP send the command to the interactive shell between two
-// unique markers and wait for the end marker with the exit status. A missing
-// end marker is reported as timed_out with the output received so far, never
-// as success. ADB devices use hardware_adb_exec.
+// agentExecHardware runs one shell command (or a sequential batch of 1..10
+// commands) on a bound, writable terminal device and returns its result
+// directly. SSH uses a separate exec channel (exact exit status, separate
+// stdout/stderr, the PTY is untouched). Serial, Telnet and raw TCP send the
+// command to the interactive shell between two unique markers and wait for the
+// end marker with the exit status. A missing end marker is reported as
+// timed_out with the output received so far, never as success. ADB devices use
+// hardware_adb_exec.
 func (s *Server) agentExecHardware(writer http.ResponseWriter, request *http.Request) {
 	if !s.bindAgentTask(writer, request) {
 		return
@@ -228,9 +330,42 @@ func (s *Server) agentExecHardware(writer http.ResponseWriter, request *http.Req
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
-	command := strings.TrimSpace(payload.Command)
-	if command == "" || len(payload.Command) > hardwareExecMaxCommandBytes || strings.ContainsAny(payload.Command, "\x00\r\n") || !utf8.ValidString(payload.Command) {
-		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_exec_command_invalid", "message": "command 必须是 1 到 4096 字节的单行文本"})
+	hasSingle := payload.Command != ""
+	hasBatch := payload.Commands != nil
+	if hasSingle && hasBatch {
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_exec_command_invalid", "message": "command 与 commands 不能同时提供"})
+		return
+	}
+	if !hasSingle && !hasBatch {
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_exec_command_invalid", "message": "必须提供 command 或 commands"})
+		return
+	}
+	var commands []string
+	if hasBatch {
+		if len(payload.Commands) < 1 || len(payload.Commands) > hardwareExecMaxBatchCommands {
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_exec_command_invalid", "message": "commands 数量必须在 1 到 10 之间"})
+			return
+		}
+		commands = make([]string, 0, len(payload.Commands))
+		for _, raw := range payload.Commands {
+			cmd, valid := validHardwareExecCommand(raw)
+			if !valid {
+				writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_exec_command_invalid", "message": "commands 中每条命令都必须是 1 到 4096 字节的单行文本"})
+				return
+			}
+			commands = append(commands, cmd)
+		}
+	} else {
+		cmd, valid := validHardwareExecCommand(payload.Command)
+		if !valid {
+			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_exec_command_invalid", "message": "command 必须是 1 到 4096 字节的单行文本"})
+			return
+		}
+		commands = []string{cmd}
+	}
+	filter, filterProblem := parseHardwareExecOutputFilter(payload.Grep, payload.GrepRegex, payload.TailLines)
+	if filterProblem != "" {
+		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "hardware_exec_filter_invalid", "message": filterProblem})
 		return
 	}
 	timeoutSeconds := payload.TimeoutSeconds
@@ -260,10 +395,93 @@ func (s *Server) agentExecHardware(writer http.ResponseWriter, request *http.Req
 	defer lock.Unlock()
 	timeout := time.Duration(timeoutSeconds) * time.Second
 	if protocol == domain.HardwareProtocolSSH {
-		s.execHardwareSSH(writer, request, task, group, transport, command, timeout)
+		if hasBatch {
+			s.execHardwareSSHBatch(writer, request, task, group, transport, commands, payload.StopOnError, timeout, filter)
+		} else {
+			s.execHardwareSSH(writer, request, task, group, transport, commands[0], timeout, filter)
+		}
 		return
 	}
-	s.execHardwareTerminal(writer, request, task, group, transport, command, payload.LineEnding, timeout)
+	if !s.ensureTerminalReadyForExec(writer, request, task, group, transport, payload.AutoConnect, timeoutSeconds) {
+		return
+	}
+	if hasBatch {
+		s.execHardwareTerminalBatch(writer, request, task, group, transport, commands, payload.StopOnError, payload.LineEnding, timeout, filter)
+		return
+	}
+	s.execHardwareTerminal(writer, request, task, group, transport, commands[0], payload.LineEnding, timeout, filter)
+}
+
+func (s *Server) ensureTerminalReadyForExec(writer http.ResponseWriter, request *http.Request, task domain.Task, group domain.HardwareGroup, transport string, autoConnect bool, timeoutSeconds int) bool {
+	status := s.hardware.Status(task.ID, group.ID, transport, false)
+	password := s.hardwarePassword(group)
+	if !status.Connected {
+		if !autoConnect {
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_not_connected", "message": "请先 hardware_connect"})
+			return false
+		}
+		var err error
+		status, err = s.hardware.Connect(request.Context(), hardware.ConnectRequest{
+			TaskID: task.ID, HardwareID: group.ID, Transport: transport, Group: group,
+			Password: password, ReadOnly: false,
+		})
+		if err != nil {
+			code := "hardware_connect_failed"
+			if hardware.IsUnknownSSHHostKey(err) {
+				code = "ssh_host_key_unknown"
+			}
+			s.audit(request, "task.hardware.exec_failed", "task", task.ID, map[string]any{"hardware_id": group.ID, "transport": transport, "mode": "terminal", "error": code})
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": code, "message": hardware.RedactSecretText(err.Error(), password)})
+			return false
+		}
+	}
+	if !autoConnect {
+		switch status.LoginStatus {
+		case "waiting", "username_sent", "credentials_sent":
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_login_pending", "message": "登录尚未完成，稍后重试"})
+			return false
+		case "login_required", "failed", "timeout":
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_login_required", "message": "终端停在登录提示，先 hardware_login"})
+			return false
+		}
+		return true
+	}
+	if status.LoginStatus == "authenticated" || status.LoginStatus == "not_configured" {
+		return true
+	}
+	status, err := s.ensureHardwareLoggedIn(request.Context(), task.ID, group, transport, timeoutSeconds, false)
+	if err != nil {
+		httpStatus := http.StatusConflict
+		if errors.Is(err, hardware.ErrReadOnly) {
+			httpStatus = http.StatusForbidden
+		}
+		errCode := hardwarePublicErrorCode(err, "hardware_login_failed")
+		if errors.Is(err, context.Canceled) {
+			errCode = "operation_cancelled"
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			errCode = "hardware_login_timeout"
+		}
+		s.audit(request, "task.hardware.exec_failed", "task", task.ID, map[string]any{"hardware_id": group.ID, "transport": transport, "mode": "terminal", "error": errCode})
+		writeJSON(writer, httpStatus, map[string]any{"ok": false, "error": errCode, "message": hardware.RedactSecretText(err.Error(), password)})
+		return false
+	}
+	if !status.Connected {
+		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_connect_failed", "message": "设备在登录期间断开连接"})
+		return false
+	}
+	switch status.LoginStatus {
+	case "authenticated", "not_configured":
+		return true
+	case "failed":
+		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_login_failed", "message": "设备认证失败，请核对已保存凭据"})
+		return false
+	case "timeout":
+		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_login_timeout", "message": "设备自动登录超时"})
+		return false
+	default:
+		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_login_required", "message": "设备尚未完成登录"})
+		return false
+	}
 }
 
 func (s *Server) hardwarePassword(group domain.HardwareGroup) string {
@@ -274,46 +492,170 @@ func (s *Server) hardwarePassword(group domain.HardwareGroup) string {
 	return password
 }
 
-func (s *Server) execHardwareSSH(writer http.ResponseWriter, request *http.Request, task domain.Task, group domain.HardwareGroup, transport, command string, timeout time.Duration) {
-	password := s.hardwarePassword(group)
-	ctx, cancel := context.WithTimeout(request.Context(), timeout)
+type sshExecOneResult struct {
+	exitCode        int
+	timedOut        bool
+	stdout          string
+	stderr          string
+	stdoutTruncated bool
+	stderrTruncated bool
+	stdoutBytes     int64
+	stderrBytes     int64
+	filtered        hardwareExecFilteredOutput
+	filterActive    bool
+	durationMS      int64
+}
+
+func (s *Server) runOneSSHExec(ctx context.Context, task domain.Task, group domain.HardwareGroup, transport, password, command string, timeout time.Duration, filter hardwareExecOutputFilter, outputBudget int) (sshExecOneResult, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	stdout := &limitedCapture{limit: hardwareExecCaptureBytes}
 	stderr := &limitedCapture{limit: hardwareExecCaptureBytes}
 	startedAt := time.Now()
-	exitCode, err := s.hardware.RunSSHCommand(ctx, hardware.ConnectRequest{
+	exitCode, err := s.hardware.RunSSHCommand(cmdCtx, hardware.ConnectRequest{
 		TaskID: task.ID, HardwareID: group.ID, Transport: transport, Group: group, Password: password,
 	}, command, stdout, stderr)
-	timedOut := err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+	timedOut := err != nil && errors.Is(cmdCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	if err != nil && !timedOut {
+		return sshExecOneResult{}, err
+	}
+	stdoutText, stdoutTruncated := redactedExecText(stdout, password)
+	stderrText, stderrTruncated := redactedExecText(stderr, password)
+	var filtered hardwareExecFilteredOutput
+	if filter.active() {
+		filtered = applyHardwareExecFilter(stdoutText, filter)
+		stdoutText = filtered.Text
+		stdoutTruncated = stdoutTruncated || filtered.LinesTruncated
+	}
+	stderrCap := min(6<<10, outputBudget/4)
+	if stderrCap < 1024 {
+		stderrCap = min(1024, outputBudget)
+	}
+	stderrText, stderrCut := boundedHead(stderrText, stderrCap)
+	stdoutText, stdoutCut := boundedHead(stdoutText, max(0, outputBudget-len(stderrText)))
+	return sshExecOneResult{
+		exitCode:        exitCode,
+		timedOut:        timedOut,
+		stdout:          stdoutText,
+		stderr:          stderrText,
+		stdoutTruncated: stdoutTruncated || stdoutCut,
+		stderrTruncated: stderrTruncated || stderrCut,
+		stdoutBytes:     stdout.total,
+		stderrBytes:     stderr.total,
+		filtered:        filtered,
+		filterActive:    filter.active(),
+		durationMS:      time.Since(startedAt).Milliseconds(),
+	}, nil
+}
+
+func (s *Server) execHardwareSSH(writer http.ResponseWriter, request *http.Request, task domain.Task, group domain.HardwareGroup, transport, command string, timeout time.Duration, filter hardwareExecOutputFilter) {
+	password := s.hardwarePassword(group)
+	res, err := s.runOneSSHExec(request.Context(), task, group, transport, password, command, timeout, filter, hardwareWaitOutputBytes)
+	if err != nil {
 		code := "hardware_exec_failed"
 		if hardware.IsUnknownSSHHostKey(err) {
 			code = "ssh_host_key_unknown"
+		} else if errors.Is(err, context.Canceled) {
+			code = "operation_cancelled"
 		}
 		s.audit(request, "task.hardware.exec_failed", "task", task.ID, map[string]any{"hardware_id": group.ID, "transport": transport, "mode": "ssh_exec", "error": code})
 		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": code, "message": hardware.RedactSecretText(err.Error(), password)})
 		return
 	}
-	stdoutText, stdoutTruncated := redactedExecText(stdout, password)
-	stderrText, stderrTruncated := redactedExecText(stderr, password)
-	// Keep diagnostic stderr even when stdout fills the shared allowance.
-	stderrText, stderrCut := boundedHead(stderrText, 6<<10)
-	stdoutText, stdoutCut := boundedHead(stdoutText, hardwareWaitOutputBytes-len(stderrText))
 	result := map[string]any{
-		"ok": true, "mode": "ssh_exec", "completed": !timedOut, "timed_out": timedOut,
-		"stdout": stdoutText, "stderr": stderrText,
-		"stdout_truncated": stdoutTruncated || stdoutCut, "stderr_truncated": stderrTruncated || stderrCut,
-		"stdout_bytes": stdout.total, "stderr_bytes": stderr.total,
-		"duration_ms": time.Since(startedAt).Milliseconds(),
+		"ok": true, "mode": "ssh_exec", "completed": !res.timedOut, "timed_out": res.timedOut,
+		"stdout": res.stdout, "stderr": res.stderr,
+		"stdout_truncated": res.stdoutTruncated, "stderr_truncated": res.stderrTruncated,
+		"stdout_bytes": res.stdoutBytes, "stderr_bytes": res.stderrBytes,
+		"duration_ms": res.durationMS,
 	}
-	if !timedOut {
-		result["exit_code"] = exitCode
+	if !res.timedOut {
+		result["exit_code"] = res.exitCode
+	}
+	if res.filterActive {
+		result["total_lines"] = res.filtered.TotalLines
+		result["matched_lines"] = res.filtered.MatchedLines
+		result["lines_truncated"] = res.filtered.LinesTruncated
 	}
 	s.audit(request, "task.hardware.exec", "task", task.ID, map[string]any{
 		"hardware_id": group.ID, "transport": transport, "mode": "ssh_exec", "command_bytes": len(command),
-		"timed_out": timedOut, "exit_code": exitCode, "stdout_bytes": stdout.total, "stderr_bytes": stderr.total,
+		"timed_out": res.timedOut, "exit_code": res.exitCode, "stdout_bytes": res.stdoutBytes, "stderr_bytes": res.stderrBytes,
 	})
 	writeJSON(writer, http.StatusOK, result)
+}
+
+func (s *Server) execHardwareSSHBatch(writer http.ResponseWriter, request *http.Request, task domain.Task, group domain.HardwareGroup, transport string, commands []string, stopOnError bool, timeout time.Duration, filter hardwareExecOutputFilter) {
+	password := s.hardwarePassword(group)
+	startedAt := time.Now()
+	perCmdBudget := max(4<<10, min(hardwareWaitOutputBytes, (48<<10)/len(commands)))
+	results := make([]map[string]any, 0, len(commands))
+	completedCommands := 0
+	anyTimedOut := false
+	stoppedEarly := false
+	for index, command := range commands {
+		if request.Context().Err() != nil {
+			stoppedEarly = true
+			break
+		}
+		res, err := s.runOneSSHExec(request.Context(), task, group, transport, password, command, timeout, filter, perCmdBudget)
+		if err != nil {
+			code := "hardware_exec_failed"
+			if hardware.IsUnknownSSHHostKey(err) {
+				code = "ssh_host_key_unknown"
+			} else if errors.Is(err, context.Canceled) {
+				code = "operation_cancelled"
+			}
+			s.audit(request, "task.hardware.exec_failed", "task", task.ID, map[string]any{"hardware_id": group.ID, "transport": transport, "mode": "ssh_exec", "error": code})
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": code, "message": hardware.RedactSecretText(err.Error(), password)})
+			return
+		}
+		entry := map[string]any{
+			"command":          command,
+			"output":           res.stdout,
+			"output_truncated": res.stdoutTruncated,
+			"completed":        !res.timedOut,
+			"timed_out":        res.timedOut,
+			"duration_ms":      res.durationMS,
+		}
+		if !res.timedOut {
+			entry["exit_code"] = res.exitCode
+			completedCommands++
+		} else {
+			anyTimedOut = true
+		}
+		if res.stderr != "" {
+			entry["stderr"] = res.stderr
+			entry["stderr_truncated"] = res.stderrTruncated
+		}
+		if res.filterActive {
+			entry["total_lines"] = res.filtered.TotalLines
+			entry["matched_lines"] = res.filtered.MatchedLines
+			entry["lines_truncated"] = res.filtered.LinesTruncated
+		}
+		results = append(results, entry)
+		if stopOnError && (res.timedOut || res.exitCode != 0) {
+			if index < len(commands)-1 {
+				stoppedEarly = true
+			}
+			break
+		}
+	}
+	s.audit(request, "task.hardware.exec", "task", task.ID, map[string]any{
+		"hardware_id": group.ID, "transport": transport, "mode": "ssh_exec",
+		"command_count": len(commands), "completed_commands": completedCommands,
+		"stopped_early": stoppedEarly, "timed_out": anyTimedOut,
+	})
+	writeJSON(writer, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"mode":               "ssh_exec",
+		"completed":          !anyTimedOut && !stoppedEarly && completedCommands == len(commands),
+		"timed_out":          anyTimedOut,
+		"stopped_early":      stoppedEarly,
+		"total_commands":     len(commands),
+		"completed_commands": completedCommands,
+		"results":            results,
+		"duration_ms":        time.Since(startedAt).Milliseconds(),
+	})
 }
 
 // redactedExecText turns captured bytes into valid UTF-8 text with every
@@ -335,24 +677,22 @@ func boundedHead(text string, limit int) (string, bool) {
 
 const hardwareExecMarkerPrefix = "__AHA_X"
 
-func (s *Server) execHardwareTerminal(writer http.ResponseWriter, request *http.Request, task domain.Task, group domain.HardwareGroup, transport, command, lineEnding string, timeout time.Duration) {
-	status := s.hardware.Status(task.ID, group.ID, transport, false)
-	if !status.Connected {
-		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_not_connected", "message": "请先 hardware_connect"})
-		return
-	}
-	switch status.LoginStatus {
-	case "waiting", "username_sent", "credentials_sent":
-		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_login_pending", "message": "登录尚未完成，稍后重试"})
-		return
-	case "login_required", "failed", "timeout":
-		writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "hardware_login_required", "message": "终端停在登录提示，先 hardware_login"})
-		return
-	}
+type terminalExecOneResult struct {
+	output          string
+	outputTruncated bool
+	exitCode        int
+	completed       bool
+	beforeAfter     int64
+	nextAfter       int64
+	filtered        hardwareExecFilteredOutput
+	filterActive    bool
+	durationMS      int64
+}
+
+func (s *Server) runOneTerminalExec(ctx context.Context, task domain.Task, group domain.HardwareGroup, transport, command, lineEnding, source string, timeout time.Duration, filter hardwareExecOutputFilter, outputBudget int) (terminalExecOneResult, error) {
 	nonceBytes := make([]byte, 8)
 	if _, err := rand.Read(nonceBytes); err != nil {
-		writeError(writer, http.StatusInternalServerError, "hardware_exec_failed")
-		return
+		return terminalExecOneResult{}, err
 	}
 	nonce := hex.EncodeToString(nonceBytes)
 	// The echoed command line holds `"__AHA_X""<nonce>_B"`; only the shell's
@@ -374,13 +714,43 @@ func (s *Server) execHardwareTerminal(writer http.ResponseWriter, request *http.
 		}
 	}
 	line += map[string]string{"lf": "\n", "crlf": "\r\n", "cr": "\r"}[lineEnding]
+	before := s.hardwareLatestSequence(ctx, group, transport)
+	startedAt := time.Now()
+	if err := s.hardware.Send(task.ID, group.ID, transport, line, "text", source); err != nil {
+		return terminalExecOneResult{}, err
+	}
+	wait := s.hardwareWaitOutput(ctx, group, transport, before, timeout, func(text string) bool {
+		return end.MatchString(text)
+	})
+	output, exitCode, completed := parseHardwareExecOutput(wait.text, begin, end)
+	var filtered hardwareExecFilteredOutput
+	linesTruncated := false
+	if filter.active() {
+		filtered = applyHardwareExecFilter(output, filter)
+		output = filtered.Text
+		linesTruncated = filtered.LinesTruncated
+	}
+	output, cut := boundedOutputLimit(output, outputBudget)
+	return terminalExecOneResult{
+		output:          output,
+		outputTruncated: cut || wait.truncated || linesTruncated,
+		exitCode:        exitCode,
+		completed:       completed,
+		beforeAfter:     before,
+		nextAfter:       wait.nextAfter,
+		filtered:        filtered,
+		filterActive:    filter.active(),
+		durationMS:      time.Since(startedAt).Milliseconds(),
+	}, nil
+}
+
+func (s *Server) execHardwareTerminal(writer http.ResponseWriter, request *http.Request, task domain.Task, group domain.HardwareGroup, transport, command, lineEnding string, timeout time.Duration, filter hardwareExecOutputFilter) {
 	source := "web"
 	if claims, ok := agentClaimsFromContext(request.Context()); ok {
 		source = "agent:" + claims.AgentID
 	}
-	before := s.hardwareLatestSequence(request.Context(), group, transport)
-	startedAt := time.Now()
-	if err := s.hardware.Send(task.ID, group.ID, transport, line, "text", source); err != nil {
+	res, err := s.runOneTerminalExec(request.Context(), task, group, transport, command, lineEnding, source, timeout, filter, hardwareWaitOutputBytes)
+	if err != nil {
 		code := http.StatusConflict
 		if errors.Is(err, hardware.ErrReadOnly) {
 			code = http.StatusForbidden
@@ -388,25 +758,102 @@ func (s *Server) execHardwareTerminal(writer http.ResponseWriter, request *http.
 		writeJSON(writer, code, map[string]any{"ok": false, "error": hardwarePublicErrorCode(err, "hardware_send_failed"), "message": err.Error()})
 		return
 	}
-	wait := s.hardwareWaitOutput(request.Context(), group, transport, before, timeout, func(text string) bool {
-		return end.MatchString(text)
-	})
-	output, exitCode, completed := parseHardwareExecOutput(wait.text, begin, end)
-	output, cut := boundedOutput(output)
 	result := map[string]any{
-		"ok": true, "mode": "terminal", "completed": completed, "timed_out": !completed,
-		"output": output, "output_truncated": cut || wait.truncated,
-		"before_after": before, "next_after": wait.nextAfter,
-		"duration_ms": time.Since(startedAt).Milliseconds(),
+		"ok": true, "mode": "terminal", "completed": res.completed, "timed_out": !res.completed,
+		"output": res.output, "output_truncated": res.outputTruncated,
+		"before_after": res.beforeAfter, "next_after": res.nextAfter,
+		"duration_ms": res.durationMS,
 	}
-	if completed {
-		result["exit_code"] = exitCode
+	if res.completed {
+		result["exit_code"] = res.exitCode
+	}
+	if res.filterActive {
+		result["total_lines"] = res.filtered.TotalLines
+		result["matched_lines"] = res.filtered.MatchedLines
+		result["lines_truncated"] = res.filtered.LinesTruncated
 	}
 	s.audit(request, "task.hardware.exec", "task", task.ID, map[string]any{
 		"hardware_id": group.ID, "transport": transport, "mode": "terminal", "command_bytes": len(command),
-		"timed_out": !completed, "exit_code": exitCode,
+		"timed_out": !res.completed, "exit_code": res.exitCode,
 	})
 	writeJSON(writer, http.StatusOK, result)
+}
+
+func (s *Server) execHardwareTerminalBatch(writer http.ResponseWriter, request *http.Request, task domain.Task, group domain.HardwareGroup, transport string, commands []string, stopOnError bool, lineEnding string, timeout time.Duration, filter hardwareExecOutputFilter) {
+	source := "web"
+	if claims, ok := agentClaimsFromContext(request.Context()); ok {
+		source = "agent:" + claims.AgentID
+	}
+	startedAt := time.Now()
+	perCmdBudget := max(4<<10, min(hardwareWaitOutputBytes, (48<<10)/len(commands)))
+	before := s.hardwareLatestSequence(request.Context(), group, transport)
+	nextAfter := before
+	results := make([]map[string]any, 0, len(commands))
+	completedCommands := 0
+	anyTimedOut := false
+	stoppedEarly := false
+	for index, command := range commands {
+		if request.Context().Err() != nil {
+			stoppedEarly = true
+			break
+		}
+		res, err := s.runOneTerminalExec(request.Context(), task, group, transport, command, lineEnding, source, timeout, filter, perCmdBudget)
+		if err != nil {
+			code := http.StatusConflict
+			if errors.Is(err, hardware.ErrReadOnly) {
+				code = http.StatusForbidden
+			}
+			writeJSON(writer, code, map[string]any{"ok": false, "error": hardwarePublicErrorCode(err, "hardware_send_failed"), "message": err.Error()})
+			return
+		}
+		if res.nextAfter > nextAfter {
+			nextAfter = res.nextAfter
+		}
+		entry := map[string]any{
+			"command":          command,
+			"output":           res.output,
+			"output_truncated": res.outputTruncated,
+			"completed":        res.completed,
+			"timed_out":        !res.completed,
+			"duration_ms":      res.durationMS,
+		}
+		if res.completed {
+			entry["exit_code"] = res.exitCode
+			completedCommands++
+		} else {
+			anyTimedOut = true
+		}
+		if res.filterActive {
+			entry["total_lines"] = res.filtered.TotalLines
+			entry["matched_lines"] = res.filtered.MatchedLines
+			entry["lines_truncated"] = res.filtered.LinesTruncated
+		}
+		results = append(results, entry)
+		if stopOnError && (!res.completed || res.exitCode != 0) {
+			if index < len(commands)-1 {
+				stoppedEarly = true
+			}
+			break
+		}
+	}
+	s.audit(request, "task.hardware.exec", "task", task.ID, map[string]any{
+		"hardware_id": group.ID, "transport": transport, "mode": "terminal",
+		"command_count": len(commands), "completed_commands": completedCommands,
+		"stopped_early": stoppedEarly, "timed_out": anyTimedOut,
+	})
+	writeJSON(writer, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"mode":               "terminal",
+		"completed":          !anyTimedOut && !stoppedEarly && completedCommands == len(commands),
+		"timed_out":          anyTimedOut,
+		"stopped_early":      stoppedEarly,
+		"total_commands":     len(commands),
+		"completed_commands": completedCommands,
+		"results":            results,
+		"before_after":       before,
+		"next_after":         nextAfter,
+		"duration_ms":        time.Since(startedAt).Milliseconds(),
+	})
 }
 
 // parseHardwareExecOutput extracts the command output between the begin
