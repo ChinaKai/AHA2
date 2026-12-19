@@ -1402,7 +1402,9 @@ test("built web contains responsive application", async () => {
   assert.match(css, /\.conversation \{[^}]*height:\s*100%;[^}]*overflow:\s*hidden/);
   assert.match(css, /\.task-tool-panel \{[^}]*min-height:\s*0;[^}]*overflow:\s*hidden/);
   assert.match(css, /#task-tool-panel-body \{[^}]*height:\s*100%;[^}]*min-height:\s*0;[^}]*overflow:\s*auto/);
-  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-grid\.task-tool-open\.task-tool-split \.task-tool-panel \{[^}]*position: absolute;/);
+  assert.match(css, /@container ui-viewport \(max-width: 900px\)[\s\S]*?\.task-grid\.task-tool-open \.task-tool-panel,\s*\.task-grid\.task-tool-open\.task-tool-split \.task-tool-panel \{[^}]*position: absolute;[^}]*inset: 0;[^}]*width: 100%;[^}]*border-left: 0;[^}]*box-shadow: none;/);
+  assert.match(css, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-grid\.task-tool-open \.task-tool-panel,\s*\.task-grid\.task-tool-open\.task-tool-split \.task-tool-panel \{[^}]*position: absolute;[^}]*inset: 0;[^}]*width: 100%;[^}]*border-left: 0;[^}]*box-shadow: none;/);
+  assert.doesNotMatch(css, /\.task-tool-panel\s*\{[^}]*calc\(100% - 24px\)/);
   assert.match(script, /addEventListener\("paste",/);
   assert.match(script, /clipboardImageFiles\(event\)/);
   assert.match(script, /item\.type\.startsWith\("image\/"\)/);
@@ -1412,7 +1414,8 @@ test("built web contains responsive application", async () => {
   assert.match(hardwarePanel, /connectHardware/);
   assert.match(hardwarePanel, /sendHardware/);
   assert.doesNotMatch(hardwarePanel, /hardware-save-top/);
-  assert.match(hardwarePanel, /hardware-config-collapse/);
+  assert.doesNotMatch(hardwarePanel, /hardware-group-row|hardware-group-select|hardware-config-collapse|hardware-manage-resources/);
+  assert.doesNotMatch(css, /\.hardware-group-row|#hardware-config-collapse/);
   assert.match(hardwarePanel, /hardware-config-toggle/);
   assert.match(hardwarePanel, /configCollapsed/);
   assert.match(hardwarePanel, /renderHardwareGroupSwitcher/);
@@ -1432,7 +1435,7 @@ test("built web contains responsive application", async () => {
   assert.match(hardwarePanel, /data-hardware-resource-select/);
   assert.match(hardwarePanel, /hardware-toggle/);
   assert.match(hardwarePanel, /updateTaskHardwareBindings/);
-  assert.match(hardwarePanel, /data-view-link="#resources\?tab=hardware"/);
+  assert.match(hardwarePanel, /data-view-link href="#resources\?tab=hardware"/);
   assert.doesNotMatch(hardwarePanel, /data-view="hardware"/);
   assert.doesNotMatch(hardwarePanel, /hardware-config-form/);
   assert.doesNotMatch(hardwarePanel, /aha2:hardware-draft:/);

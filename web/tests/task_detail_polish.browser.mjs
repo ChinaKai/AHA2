@@ -293,6 +293,11 @@ async function testPanels(page, viewport) {
     await panel.waitFor();
     await assertPanelShell(page, panel, tool, viewport, `${viewport.width}x${viewport.height} ${tool}`);
     await fitsWidth(panel);
+    if (viewport.width <= 760) {
+      const panelRect = await panel.boundingBox();
+      assert.ok(panelRect && Math.abs(panelRect.x) <= 1 && Math.abs(panelRect.width - viewport.width) <= 1,
+        `${viewport.width}x${viewport.height} ${tool} panel must be edge-to-edge full width, got ${JSON.stringify(panelRect)}`);
+    }
     if (tool === "hardware") {
       const hardware = page.locator("#hardware-tool");
       const config = hardware.locator(".hardware-config");
@@ -313,7 +318,8 @@ async function testPanels(page, viewport) {
       assert.equal(await config.getByText(board.description, {exact: true}).filter({visible: true}).count(), 1);
       assert.equal(await config.getByRole("switch", {name: /T32P/}).getAttribute("aria-checked"), "true");
       assert.equal(await config.getByRole("switch", {name: /T32P/}).innerText(), "已启用");
-      await fitsInside(config.locator("#hardware-manage-resources"), body);
+      assert.equal(await config.locator(".hardware-group-row, #hardware-group-select, #hardware-config-collapse, #hardware-manage-resources").count(), 0);
+      await fitsInside(config.locator(".hardware-resource-picker-head"), body);
       assert.equal(await console.isVisible(), false);
       await config.locator("summary").click();
       await page.locator("#hardware-tool.config-collapsed").waitFor();

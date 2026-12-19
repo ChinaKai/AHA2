@@ -66,7 +66,26 @@ function apiFixture(boundDevices, allResources = boundDevices, language = "zh-CN
     latest_round: null,
     hardware: boundDevices,
     hardware_resources: allResources,
-    memory: {current_goal: "Verify hardware panel layout"},
+    memory: {
+      current_goal: "Verify hardware panel layout and mobile full-width drawer across all six panels",
+      status: "Checking edge-to-edge layout and overflow at 390x844",
+      next_steps: ["Verify channel/hardware/mail/browser/context/memory"],
+      constraints: ["No horizontal overflow on mobile"],
+      goal_history: [{change_type: "set", created_at: at, reason: "Mobile full-width check", goal_after: "Edge-to-edge 6 panels"}],
+    },
+  };
+  const channelGroup = {
+    conversation_id: "group-1",
+    endpoint_kind: "group_digital_human",
+    display_name: "设备联调群",
+    instance_name: "飞书",
+    target_task_id: task.id,
+  };
+  const channelData = {
+    destinations: [channelGroup, {...channelGroup, conversation_id: "group-2", display_name: "其他测试群", target_task_id: ""}],
+    route: {id: "route-1", conversation_id: "group-1", instance_id: "channel-1"},
+    contacts: [],
+    members: Array.from({length: 10}, (_, i) => ({identity_link_id: `member-${i}`, display_name: `成员 ${i}`, source: "provider"})),
   };
   const workspace = {
     id: "workspace_hw",
@@ -101,11 +120,35 @@ function apiFixture(boundDevices, allResources = boundDevices, language = "zh-CN
       case "/api/v1/tasks":
         json = {tasks: [task]};
         break;
+      case "/api/v1/mail/accounts":
+        json = {accounts: []};
+        break;
+      case "/api/v1/browser/profiles":
+        json = {profiles: [], sessions: [], host: {ready: false}};
+        break;
       default:
         if (!path.startsWith("/api/v1/tasks/" + task.id)) break;
         if (pathInTask === "") json = detail;
-        else if (pathInTask === "/channel-routes") json = {destinations: [], route: null, contacts: [], members: []};
-        else if (pathInTask.includes("/conversation")) json = {conversation: {items: [], latest_sequence: 0}};
+        else if (pathInTask === "/channel-routes") json = channelData;
+        else if (pathInTask === "/mail") json = {accounts: [], templates: [], messages: [], attachments: [], build_artifacts: []};
+        else if (pathInTask === "/desktop") {
+          json = {status: {supported: true, foreground_supported: true, shared_control_supported: true, targets_supported: true, session: null}};
+        } else if (pathInTask === "/desktop/targets") {
+          json = {targets: {windows: [], desktops: [], monitors: [{name: "Display 1", id: "display-1", primary: true, width: 1920, height: 1080}]}};
+        } else if (pathInTask.includes("/context")) {
+          json = {
+            context: {
+              agent_id: "main",
+              prompt: "Fixture prompt for mobile full-width check",
+              metrics: {
+                session_id: "sess-hw-layout",
+                session_active: true,
+                total_tokens: 2000,
+                cached_input_tokens: 1200,
+              },
+            },
+          };
+        } else if (pathInTask.includes("/conversation")) json = {conversation: {items: [], latest_sequence: 0}};
         else if (pathInTask.includes("/hardware/") && pathInTask.endsWith("/terminal")) {
           const isNet = pathInTask.includes("/network/");
           json = {
@@ -119,14 +162,14 @@ function apiFixture(boundDevices, allResources = boundDevices, language = "zh-CN
   };
 }
 
-async function openHardwarePanel(browser, viewport, {boundDevices = devices, allResources = devices, toolWidth = 65, language = "zh-CN"} = {}) {
+async function openTaskPage(browser, viewport, {boundDevices = devices, allResources = devices, toolWidth = 65, language = "zh-CN", persistLayout = true} = {}) {
   const context = await browser.newContext({viewport, locale: language});
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(10000);
   await page.route("**/api/v1/**", apiFixture(boundDevices, allResources, language));
-  await page.addInitScript(({taskObj, width}) => {
+  await page.addInitScript(({taskObj, width, shouldPersist}) => {
     window.EventSource = class extends EventTarget {
       constructor() {
         super();
@@ -135,14 +178,23 @@ async function openHardwarePanel(browser, viewport, {boundDevices = devices, all
       }
       close() { clearInterval(this.timer); }
     };
-    localStorage.setItem("aha2.task-tool-layout", JSON.stringify({width, pinnedTool: ""}));
+    if (shouldPersist) {
+      localStorage.setItem("aha2.task-tool-layout", JSON.stringify({width, pinnedTool: ""}));
+    } else {
+      localStorage.removeItem("aha2.task-tool-layout");
+    }
     sessionStorage.setItem("aha2.navigation", JSON.stringify({view: "tasks", taskID: taskObj.id, task: taskObj, agentID: "main"}));
-  }, {taskObj: task, width: toolWidth});
+  }, {taskObj: task, width: toolWidth, shouldPersist: persistLayout});
   await page.goto(origin);
   await page.locator("#message-form textarea:enabled").waitFor();
-  await page.locator('[data-task-tool="hardware"]').click();
-  await page.locator("#hardware-tool").waitFor();
   return {context, page, errors};
+}
+
+async function openHardwarePanel(browser, viewport, options = {}) {
+  const opened = await openTaskPage(browser, viewport, options);
+  await opened.page.locator('[data-task-tool="hardware"]').click();
+  await opened.page.locator("#hardware-tool").waitFor();
+  return opened;
 }
 
 function assertClose(actual, expected, tolerance, label) {
@@ -197,7 +249,8 @@ try {
         const consoleEl = document.querySelector(".hardware-console");
         const consoleRect = consoleEl.getBoundingClientRect();
         const summary = document.querySelector(".hardware-config > summary");
-        const collapseBtn = document.querySelector("#hardware-config-collapse");
+        const configBody = document.querySelector(".hardware-config-body");
+        const pickerHead = document.querySelector(".hardware-resource-picker-head");
         const toggleBtn = document.querySelector("#hardware-config-toggle");
         return {
           body: {top: body.top, left: body.left, width: body.width, height: body.height},
@@ -205,7 +258,9 @@ try {
           consoleRect: {top: consoleRect.top, left: consoleRect.left, right: consoleRect.right, width: consoleRect.width, height: consoleRect.height},
           consoleVisibility: getComputedStyle(consoleEl).visibility,
           summaryDisplay: getComputedStyle(summary).display,
-          collapseDisplay: getComputedStyle(collapseBtn).display,
+          removedControls: document.querySelectorAll(".hardware-group-row, #hardware-group-select, #hardware-config-collapse, #hardware-manage-resources").length,
+          firstBodyChildClass: configBody?.firstElementChild?.className || "",
+          pickerHeadText: pickerHead?.textContent?.trim() || "",
           toggleActive: toggleBtn.classList.contains("active"),
           toggleExpanded: toggleBtn.getAttribute("aria-expanded"),
         };
@@ -217,7 +272,9 @@ try {
       assert.ok(expandedMetrics.consoleRect.left >= expandedMetrics.configRect.right - 2, "wide expanded console must sit right of config");
       assertClose(expandedMetrics.consoleRect.height, expandedMetrics.body.height, 2, "wide expanded console height");
       assert.equal(expandedMetrics.summaryDisplay, "none", "wide expanded config hides mobile summary bar");
-      assert.notEqual(expandedMetrics.collapseDisplay, "none", "wide expanded config shows collapse icon button");
+      assert.equal(expandedMetrics.removedControls, 0, "wide expanded config must not render removed .hardware-group-row controls");
+      assert.equal(expandedMetrics.firstBodyChildClass, "hardware-binding-config", "config body must start directly with hardware resource picker");
+      assert.match(expandedMetrics.pickerHeadText, /系统硬件资源/);
       assert.equal(expandedMetrics.toggleActive, true);
       assert.equal(expandedMetrics.toggleExpanded, "true");
 
@@ -241,10 +298,10 @@ try {
       assertClose(restoredMetrics.consoleWidth, restoredMetrics.bodyWidth, 2, "restored console full width");
       assert.equal(restoredMetrics.ariaExpanded, "false");
 
-      // Expand again, then collapse via #hardware-config-collapse -> stays in sync
+      // Expand and collapse a second time via #hardware-config-toggle -> stays in sync
       await page.locator("#hardware-config-toggle").click();
       await page.locator("#hardware-tool:not(.config-collapsed) .hardware-config[open]").waitFor();
-      await page.locator("#hardware-config-collapse").click();
+      await page.locator("#hardware-config-toggle").click();
       await page.locator("#hardware-tool.config-collapsed").waitFor();
       assert.equal(await page.locator("#hardware-config-toggle").getAttribute("aria-expanded"), "false");
 
@@ -328,6 +385,8 @@ try {
           configRect: {top: configRect.top, left: configRect.left, width: configRect.width, height: configRect.height},
           consoleVisibility: getComputedStyle(consoleEl).visibility,
           summaryText: summary.textContent.trim(),
+          removedControls: document.querySelectorAll(".hardware-group-row, #hardware-group-select, #hardware-config-collapse, #hardware-manage-resources").length,
+          pickerHeadText: document.querySelector(".hardware-resource-picker-head")?.textContent?.trim() || "",
           hitInsideConfig: Boolean(centerHit && centerHit.closest(".hardware-config")),
         };
       });
@@ -335,6 +394,8 @@ try {
       assertClose(mobileExpanded.configRect.height, mobileExpanded.body.height, 2, "mobile expanded config height");
       assert.equal(mobileExpanded.consoleVisibility, "hidden", "mobile expanded hides underlying console");
       assert.equal(mobileExpanded.summaryText, "返回终端");
+      assert.equal(mobileExpanded.removedControls, 0, "mobile expanded config must not render removed .hardware-group-row controls");
+      assert.match(mobileExpanded.pickerHeadText, /系统硬件资源/);
       assert.equal(mobileExpanded.hitInsideConfig, true, "xterm must not bleed through mobile config overlay");
 
       // Click summary "返回终端" -> returns to terminal and syncs toolbar toggle
@@ -350,13 +411,34 @@ try {
     }
   }
 
-  // 3. Empty state (no hardware bound): opens config by default on both wide and mobile
+  // 3. Empty state (no hardware bound): opens config by default on both wide and mobile, and can be collapsed cleanly
   for (const viewport of [{width: 1700, height: 960}, {width: 390, height: 844}]) {
     const {context, page, errors} = await openHardwarePanel(browser, viewport, {boundDevices: [], allResources: [], toolWidth: 65});
     try {
       await page.locator("#hardware-tool:not(.config-collapsed) .hardware-config[open]").waitFor();
+      assert.equal(await page.locator(".hardware-group-row, #hardware-group-select, #hardware-config-collapse, #hardware-manage-resources").count(), 0);
       assert.match(await page.locator(".hardware-empty").innerText(), /系统还没有硬件资源/);
       assert.equal(await page.locator("#hardware-config-toggle").getAttribute("aria-expanded"), "true");
+      if (viewport.width >= 1000) {
+        const emptyWide = await page.evaluate(() => {
+          const configRect = document.querySelector(".hardware-config").getBoundingClientRect();
+          const consoleEl = document.querySelector(".hardware-console");
+          const consoleRect = consoleEl.getBoundingClientRect();
+          return {
+            consoleVisibility: getComputedStyle(consoleEl).visibility,
+            configRight: configRect.right,
+            consoleLeft: consoleRect.left,
+          };
+        });
+        assert.equal(emptyWide.consoleVisibility, "visible");
+        assert.ok(emptyWide.consoleLeft >= emptyWide.configRight - 2, "wide empty state keeps console toolbar side-by-side");
+        await page.locator("#hardware-config-toggle").click();
+        await page.locator("#hardware-tool.config-collapsed").waitFor();
+      } else {
+        await page.locator(".hardware-config > summary").click();
+        await page.locator("#hardware-tool.config-collapsed").waitFor();
+        assert.equal(await page.locator(".hardware-console").evaluate(el => getComputedStyle(el).visibility), "visible");
+      }
       assert.deepEqual(errors, []);
       console.log(`Empty hardware state verified at ${viewport.width}x${viewport.height}`);
     } finally {
@@ -376,6 +458,115 @@ try {
       assert.equal((await page.locator(".hardware-config > summary").innerText()).trim(), "Back to terminal");
       assert.deepEqual(errors, []);
       console.log("English hardware config toggle & back-to-terminal copy verified (en-US)");
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 5. Mobile 390x844 full-width edge-to-edge verification for all 6 task tool panels (split & non-split)
+  const sixPanels = [
+    {tool: "channel", readySelector: "#task-channel-route-form"},
+    {tool: "hardware", readySelector: "#hardware-tool"},
+    {tool: "mail", readySelector: ".task-mail-panel"},
+    {tool: "browser", readySelector: "#desktop-tool"},
+    {tool: "context", readySelector: ".ctx-token-grid"},
+    {tool: "memory", readySelector: ".task-memory-tool"},
+  ];
+  for (const mode of [{name: "persisted-split", persistLayout: true, stripSplitClass: false}, {name: "non-split", persistLayout: false, stripSplitClass: true}]) {
+    const {context, page, errors} = await openTaskPage(browser, {width: 390, height: 844}, {toolWidth: 42, persistLayout: mode.persistLayout});
+    try {
+      for (const {tool, readySelector} of sixPanels) {
+        const tab = page.locator(`[data-task-tool="${tool}"]`);
+        await tab.click();
+        const panel = page.locator(`.task-tool-panel.open[data-task-panel="${tool}"]`);
+        await panel.waitFor({state: "visible"});
+        await panel.locator(readySelector).waitFor({state: "visible"});
+        if (mode.stripSplitClass) {
+          await page.evaluate(() => {
+            document.querySelector(".task-grid")?.classList.remove("task-tool-split");
+          });
+        }
+        // Wait for layout/transition settle so getBoundingClientRect reflects final position.
+        await page.waitForFunction(panelTool => {
+          const el = document.querySelector(`.task-tool-panel.open[data-task-panel="${panelTool}"]`);
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return Math.abs(r.left) <= 1 && Math.abs(r.width - 390) <= 1;
+        }, tool, {timeout: 3000});
+
+        const metrics = await page.evaluate(panelTool => {
+          const el = document.querySelector(`.task-tool-panel.open[data-task-panel="${panelTool}"]`);
+          const body = document.querySelector("#task-tool-panel-body");
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          const leftEdgeHit = document.elementFromPoint(8, rect.top + 40);
+          return {
+            left: rect.left,
+            right: rect.right,
+            width: rect.width,
+            borderLeftWidth: style.borderLeftWidth,
+            boxShadow: style.boxShadow,
+            docScrollWidth: document.documentElement.scrollWidth,
+            panelScrollWidth: el.scrollWidth,
+            panelClientWidth: el.clientWidth,
+            bodyScrollWidth: body ? body.scrollWidth : 0,
+            bodyClientWidth: body ? body.clientWidth : 0,
+            leftEdgeInsidePanel: Boolean(leftEdgeHit && leftEdgeHit.closest(".task-tool-panel")),
+          };
+        }, tool);
+
+        assertClose(metrics.left, 0, 1, `${mode.name} ${tool} panel left`);
+        assertClose(metrics.right, 390, 1, `${mode.name} ${tool} panel right`);
+        assertClose(metrics.width, 390, 1, `${mode.name} ${tool} panel width`);
+        assert.equal(metrics.borderLeftWidth, "0px", `${mode.name} ${tool} panel border-left`);
+        assert.equal(metrics.boxShadow, "none", `${mode.name} ${tool} panel box-shadow`);
+        assert.ok(metrics.docScrollWidth <= 391, `${mode.name} ${tool} document horizontal overflow: ${metrics.docScrollWidth}`);
+        assert.ok(metrics.panelScrollWidth <= metrics.panelClientWidth + 1, `${mode.name} ${tool} panel horizontal overflow: ${metrics.panelScrollWidth} > ${metrics.panelClientWidth}`);
+        assert.ok(metrics.bodyScrollWidth <= metrics.bodyClientWidth + 1, `${mode.name} ${tool} body horizontal overflow: ${metrics.bodyScrollWidth} > ${metrics.bodyClientWidth}`);
+        assert.equal(metrics.leftEdgeInsidePanel, true, `${mode.name} ${tool} left 8px point must hit panel, not backdrop/conversation`);
+
+        // Clicking active tab icon closes the panel cleanly.
+        await tab.click();
+        await page.locator(".task-tool-panel.open").waitFor({state: "detached"});
+      }
+      assert.deepEqual(errors, []);
+      console.log(`All 6 task tool panels verified full-width 390x844 (${mode.name})`);
+    } finally {
+      await context.close();
+    }
+  }
+
+  // 6. Tablet/narrow breakpoint (840x900, within max-width: 900px) covers 100% of .task-grid with no 24px gap
+  {
+    const {context, page, errors} = await openTaskPage(browser, {width: 840, height: 900}, {toolWidth: 42, persistLayout: true});
+    try {
+      await page.locator('[data-task-tool="memory"]').click();
+      await page.locator('.task-tool-panel.open[data-task-panel="memory"]').waitFor({state: "visible"});
+      const tabletMetrics = await page.evaluate(() => {
+        const grid = document.querySelector(".task-grid").getBoundingClientRect();
+        const panel = document.querySelector('.task-tool-panel.open[data-task-panel="memory"]');
+        const rect = panel.getBoundingClientRect();
+        const style = getComputedStyle(panel);
+        return {
+          gridLeft: grid.left,
+          gridRight: grid.right,
+          gridWidth: grid.width,
+          panelLeft: rect.left,
+          panelRight: rect.right,
+          panelWidth: rect.width,
+          borderLeftWidth: style.borderLeftWidth,
+          boxShadow: style.boxShadow,
+        };
+      });
+      assertClose(tabletMetrics.panelLeft, tabletMetrics.gridLeft, 2, "840px panel left flush with task-grid");
+      assertClose(tabletMetrics.panelRight, tabletMetrics.gridRight, 2, "840px panel right flush with task-grid");
+      assertClose(tabletMetrics.panelWidth, tabletMetrics.gridWidth, 2, "840px panel full task-grid width");
+      assert.equal(tabletMetrics.borderLeftWidth, "0px");
+      assert.equal(tabletMetrics.boxShadow, "none");
+      await page.locator('[data-task-tool="memory"]').click();
+      await page.locator(".task-tool-panel.open").waitFor({state: "detached"});
+      assert.deepEqual(errors, []);
+      console.log("Narrow breakpoint (840x900) task tool panel full-width verified");
     } finally {
       await context.close();
     }

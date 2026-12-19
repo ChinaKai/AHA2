@@ -10,7 +10,8 @@ import {pathToFileURL} from "node:url";
 
 const root = resolve(import.meta.dirname, "../..");
 const tools = resolve(root, ".tools/web-validation");
-const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
+const playwrightModule = process.env.AHA_PLAYWRIGHT_MODULE || resolve(tools, "node_modules/playwright/index.mjs");
+const {chromium} = await import(pathToFileURL(playwrightModule));
 const launchOptions = process.env.AHA_BROWSER_EXECUTABLE
   ? {executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]}
   : await (async () => {
@@ -178,16 +179,18 @@ try {
   const newID = saved.bindings[saved.bindings.length - 1].id;
   assert.deepEqual(saved.bindings.map(item => item.resource_id), ["resource-a", "resource-b"]);
   assert.equal(Object.hasOwn(saved.bindings[0], "access"), false);
-  await page.selectOption("#hardware-group-select", newID);
+  await page.click(`[data-hardware-resource-select="${newID}"]`);
 
   // The enabled resource becomes usable immediately, with its own transport and
   // task-level access.
   const view = await page.evaluate(() => {
-    const select = document.querySelector("#hardware-group-select");
+    const items = [...document.querySelectorAll("#hardware-title-group-menu [data-hardware-title-group]")];
+    const active = items.find(node => node.classList.contains("active"));
     const connect = document.querySelector("#hardware-connect");
     return {
-      selected: select ? select.value : null,
-      options: select ? [...select.options].map(option => option.value) : [],
+      removedSelect: document.querySelector("#hardware-group-select") !== null,
+      selected: active ? active.dataset.hardwareTitleGroup : null,
+      options: items.map(node => node.dataset.hardwareTitleGroup),
       connectDisabled: connect ? connect.disabled : null,
       transportLabel: (document.querySelector(".hardware-transport-label") || {}).textContent || "",
       transportSwitches: document.querySelectorAll("[data-hardware-transport]").length,
@@ -196,6 +199,7 @@ try {
   });
   console.log("after save:", JSON.stringify({newID, ...view}));
 
+  assert.equal(view.removedSelect, false, "removed #hardware-group-select must not be rendered");
   assert.ok(view.options.includes(newID), `the new group is not in the picker: ${JSON.stringify(view)}`);
   assert.equal(view.selected, newID, `the picker did not follow the saved group: ${JSON.stringify(view)}`);
   assert.equal(view.transportLabel, "网络", `the transport did not follow the resource: ${JSON.stringify(view)}`);

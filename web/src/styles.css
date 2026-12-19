@@ -1078,10 +1078,6 @@ body.shared-stage-fullscreen .assistant-layer { display: none; }
 .hardware-config > summary .icon { flex: 0 0 auto; width: 14px; height: 14px; }
 .hardware-config[open] + .hardware-console { visibility: hidden; }
 .hardware-config-body { padding: 12px; }
-.hardware-group-row { display: flex; align-items: center; gap: 6px; margin: 0 0 10px; }
-.hardware-group-row select { flex: 1; min-width: 0; height: 34px; }
-.hardware-group-row button { flex: 0 0 34px; width: 34px; min-height: 34px; padding: 0; }
-#hardware-config-collapse { display: none; }
 #hardware-config-form { display: grid; gap: 9px; }
 #hardware-config-form label { gap: 4px; font-size: 9px; }
 #hardware-config-form textarea { min-height: 52px; resize: vertical; }
@@ -1292,7 +1288,6 @@ body.shared-stage-fullscreen .assistant-layer { display: none; }
   .hardware-tool .hardware-console { grid-column: 2; grid-row: 1; visibility: visible; }
   .hardware-tool.config-collapsed .hardware-console { grid-column: 1; grid-row: 1; visibility: visible; }
   .hardware-tool .hardware-config[open] + .hardware-console { grid-column: 2; grid-row: 1; visibility: visible; }
-  #hardware-config-collapse { display: inline-flex; }
 }
 .hardware-transport-switch { display: flex; overflow: hidden; border: 1px solid #cfd5dc; border-radius: 5px; }
 .hardware-transport-switch button { min-height: 30px; padding: 0 10px; border: 0; border-right: 1px solid #dfe3e8; border-radius: 0; font-size: 9px; }
@@ -2532,7 +2527,8 @@ label.model-add-override { margin-block: 10px 4px; }
 @container ui-viewport (max-width: 900px) {
   .task-grid.task-tool-open.task-tool-split { grid-template-columns: minmax(0,1fr); }
   .task-grid.task-tool-open.task-tool-split .task-tool-backdrop { position: absolute; inset: 0; z-index: 19; display: block; width: 100%; height: 100%; padding: 0; border: 0; background: rgba(15,23,42,.22); cursor: pointer; }
-  .task-grid.task-tool-open.task-tool-split .task-tool-panel { position: absolute; top: 0; right: 0; bottom: 0; left: auto; z-index: 20; width: calc(100% - 24px); grid-column: auto; border-left: 1px solid var(--line); box-shadow: -6px 0 20px rgba(15,23,42,.12); }
+  .task-grid.task-tool-open .task-tool-panel,
+  .task-grid.task-tool-open.task-tool-split .task-tool-panel { position: absolute; inset: 0; z-index: 20; width: 100%; grid-column: auto; border-left: 0; box-shadow: none; }
   .task-grid.task-tool-open.task-tool-split .task-tool-resizer { display: none; }
   .task-head .task-tool-actions { gap: 0; min-width: 0; overflow: hidden; padding: 0; border-radius: 5px; }
   .task-head .task-tool-actions .task-tool-divider,
@@ -2711,7 +2707,8 @@ label.model-add-override { margin-block: 10px 4px; }
   .task-head > button { width: 36px; min-height: 36px; padding: 0; }
   .task-grid, .task-screen .task-grid, .task-grid.task-tool-open.task-tool-split { grid-template-columns: minmax(0,1fr); width: 100%; max-width: 100%; min-width: 0; height: calc(100% - var(--task-head-h)); border-right: 0; border-left: 0; overflow-x: hidden; }
   .task-grid.task-tool-open.task-tool-split .task-tool-backdrop { position: absolute; inset: 0; z-index: 19; display: block; width: 100%; height: 100%; padding: 0; border: 0; background: rgba(15,23,42,.22); cursor: pointer; }
-  .task-grid.task-tool-open.task-tool-split .task-tool-panel { position: absolute; top: 0; right: 0; bottom: 0; left: auto; z-index: 20; width: calc(100% - 24px); grid-column: auto; border-left: 1px solid var(--line); box-shadow: -6px 0 20px rgba(15,23,42,.12); }
+  .task-grid.task-tool-open .task-tool-panel,
+  .task-grid.task-tool-open.task-tool-split .task-tool-panel { position: absolute; inset: 0; z-index: 20; width: 100%; grid-column: auto; border-left: 0; box-shadow: none; }
   .task-grid.task-tool-open.task-tool-split .task-tool-resizer { display: none; }
   .hardware-console-toolbar { gap: 5px; padding: 5px; }
   .hardware-transport-switch button { min-height: 28px; padding: 0 7px; }

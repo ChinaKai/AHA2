@@ -53,6 +53,8 @@ test("hardware group switcher and context agent scope are preserved inside their
   const hardwareHTML = taskTools.renderTaskToolPanel("hardware", detail, "main", "", "split");
   assert.match(hardwareHTML, /class="hardware-console-toolbar">\s*<button type="button" id="hardware-config-toggle" class="icon-button hardware-config-toggle" title="连接配置" aria-label="连接配置" aria-expanded="false" aria-controls="hardware-config">[\s\S]*?<\/button>\s*<div class="hardware-title-group-switcher">[\s\S]*id="hardware-title-group-trigger"[^>]*><span>主控板<\/span>/);
   assert.match(hardwareHTML, /data-hardware-title-group="hw-2"/);
+  assert.doesNotMatch(hardwareHTML, /hardware-group-row|hardware-group-select|hardware-config-collapse|hardware-manage-resources/);
+  assert.match(hardwareHTML, /<div class="hardware-config-body">\s*<div class="hardware-binding-config">\s*<div class="hardware-resource-picker-head"><strong>系统硬件资源<\/strong>/);
 
   const contextHTML = taskTools.renderTaskToolPanel("context", detail, "worker-a", '<div class="ctx-view">ctx</div>', "split");
   assert.match(contextHTML, /id="task-tool-panel-body">\s*<div class="task-tool-context-scope"><small class="task-tool-panel-scope" title="Agent · worker-a">Agent · worker-a<\/small><\/div>/);
@@ -340,13 +342,17 @@ test("hardware panel CSS eliminates wide-screen row override, removes 42px colla
   assert.doesNotMatch(cssSource, /\.hardware-console\s*\{[^}]*grid-row:\s*2;/, ".hardware-console must not declare grid-row: 2");
   assert.match(cssSource, /\.hardware-config:not\(\[open\]\)\s*\{\s*display:\s*none;\s*\}/);
   assert.match(cssSource, /\.hardware-config\[open\]\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;[^}]*z-index:\s*4;/);
-  const wideBlock = cssSource.slice(wideContainerIdx, cssSource.indexOf("}\n", cssSource.indexOf("#hardware-config-collapse", wideContainerIdx)) + 1);
+  assert.doesNotMatch(cssSource, /\.hardware-group-row|#hardware-config-collapse/);
+  const wideBlock = cssSource.slice(wideContainerIdx, cssSource.indexOf("\n}\n", wideContainerIdx) + 2);
   assert.match(wideBlock, /\.hardware-tool\.config-collapsed\s*\{[^}]*grid-template-columns:\s*minmax\(0,1fr\);/);
   assert.doesNotMatch(wideBlock, /42px/);
   assert.match(wideBlock, /\.hardware-tool \.hardware-config\[open\] \+ \.hardware-console\s*\{[^}]*grid-column:\s*2;[^}]*grid-row:\s*1;[^}]*visibility:\s*visible;/);
+  assert.match(cssSource, /@container ui-viewport \(max-width: 900px\)[\s\S]*?\.task-grid\.task-tool-open \.task-tool-panel,\s*\.task-grid\.task-tool-open\.task-tool-split \.task-tool-panel\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;[^}]*width:\s*100%;[^}]*border-left:\s*0;[^}]*box-shadow:\s*none;/);
+  assert.match(cssSource, /@container ui-viewport \(max-width: 760px\)[\s\S]*?\.task-grid\.task-tool-open \.task-tool-panel,\s*\.task-grid\.task-tool-open\.task-tool-split \.task-tool-panel\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;[^}]*width:\s*100%;[^}]*border-left:\s*0;[^}]*box-shadow:\s*none;/);
+  assert.doesNotMatch(cssSource, /\.task-tool-panel\s*\{[^}]*calc\(100% - 24px\)/);
 });
 
-test("hardware toolbar config toggle stays synchronized with collapse button and details toggle events", async () => {
+test("hardware toolbar config toggle stays synchronized with details toggle events", async () => {
   const hwURL = pathToFileURL(resolve(root, "build/hardware_panel.js"));
   const hw = await import(hwURL);
   const hwSource = await readFile(hwURL, "utf8");
@@ -431,10 +437,8 @@ test("hardware toolbar config toggle stays synchronized with collapse button and
   doc.activeElement = null;
   const hardwareRoot = new FakeEl("hardware-tool", ["hardware-tool", "config-collapsed"]);
   const config = new FakeEl("hardware-config", ["hardware-config"]);
-  const collapseBtn = new FakeEl("hardware-config-collapse", ["icon-button"]);
   const toggleBtn = new FakeEl("hardware-config-toggle", ["icon-button", "hardware-config-toggle"]);
   toggleBtn.setAttribute("aria-expanded", "false");
-  config.appendChild(collapseBtn);
   hardwareRoot.appendChild(config);
   hardwareRoot.appendChild(toggleBtn);
   body.appendChild(hardwareRoot);
@@ -465,20 +469,11 @@ test("hardware toolbar config toggle stays synchronized with collapse button and
     assert.equal(toggleBtn.classList.contains("active"), true);
     assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
 
-    // Clicking collapse button inside config collapses it and returns focus to toolbar toggle.
-    collapseBtn.fire("click");
+    // Clicking toolbar toggle a second time collapses config.
+    toggleBtn.fire("click");
     assert.equal(config.open, false);
     assert.equal(hardwareRoot.classList.contains("config-collapsed"), true);
     assert.equal(toggleBtn.classList.contains("active"), false);
-    assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
-    assert.equal(doc.activeElement, toggleBtn);
-
-    // Clicking toolbar toggle opens again, and clicking it a second time collapses.
-    toggleBtn.fire("click");
-    assert.equal(config.open, true);
-    toggleBtn.fire("click");
-    assert.equal(config.open, false);
-    assert.equal(hardwareRoot.classList.contains("config-collapsed"), true);
     assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
 
     // Native <details> toggle (e.g. clicking narrow-screen <summary>返回终端</summary> or setting details.open) stays in sync.

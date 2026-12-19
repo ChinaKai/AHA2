@@ -138,8 +138,8 @@ try {
   assert.match(phoneChoice, /已配对/);
 
   const selectGroup = async id => {
-    await page.selectOption("#hardware-group-select", id);
-    await page.waitForFunction(value => document.querySelector("#hardware-group-select")?.value === value, id);
+    await page.click(`[data-hardware-resource-select="${id}"]`);
+    await page.waitForFunction(value => document.querySelector(`#hardware-title-group-menu [data-hardware-title-group="${value}"]`)?.classList.contains("active"), id);
     return page.evaluate(() => ({
       endpoint: document.querySelector("#hardware-endpoint")?.textContent || "",
       connectDisabled: document.querySelector("#hardware-connect")?.disabled ?? null,

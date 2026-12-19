@@ -208,12 +208,6 @@ function currentStream(state: PanelState): StreamState {
   return state.streams[key] ||= {items: [], latest: 0, status: null, lastError: ""};
 }
 
-function groupOptions(state: PanelState): string {
-  return state.groups.map((group, index) =>
-    `<option value="${escapeHTML(group.id)}" ${group.id === state.selectedID ? "selected" : ""}>${escapeHTML(group.description || `硬件 ${index + 1}`)}</option>`,
-  ).join("");
-}
-
 function selectedGroupLabel(state: PanelState): string {
   const index = state.groups.findIndex(group => group.id === state.selectedID);
   const group = index >= 0 ? state.groups[index] : undefined;
@@ -338,11 +332,6 @@ export function renderHardwarePanel(detail: TaskDetail): string {
     <details id="hardware-config" class="hardware-config" ${state.configCollapsed ? "" : "open"}>
       <summary>${icon("chevron-left")}<span class="hardware-config-back-label">返回终端</span></summary>
       <div class="hardware-config-body">
-        <div class="hardware-group-row">
-          <select id="hardware-group-select" aria-label="已启用硬件" ${state.groups.length === 1 && !remoteReadOnly && state.resources.some(resource => resource.id === (group?.resource_id || group?.id)) ? "hidden" : ""}>${groupOptions(state) || '<option value="">当前任务未启用硬件</option>'}</select>
-          <button type="button" id="hardware-config-collapse" class="icon-button" title="收起硬件资源" aria-label="收起硬件资源">${icon("panel")}</button>
-          ${remoteReadOnly ? "" : `<button type="button" id="hardware-manage-resources" class="icon-button" data-view-link="#resources?tab=hardware" title="管理硬件资源" aria-label="管理硬件资源">${icon("hardware")}</button>`}
-        </div>
         <div class="hardware-binding-config">
           ${remoteReadOnly ? `<div class="field-help">这是其他设备的只读 Task，硬件绑定仅供查看；在本机接管后才能重新选择资源。</div>` : `<div class="hardware-resource-picker-head"><strong>系统硬件资源</strong><span>开启后仅供当前任务使用</span></div>
           <div class="hardware-resource-picker">${resourcePicker(state) || `<div class="hardware-empty"><p>系统还没有硬件资源</p><a class="desktop-browser-cta" data-view-link href="#resources?tab=hardware">前往硬件资源页添加</a></div>`}</div>`}
@@ -417,10 +406,6 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   configToggle?.addEventListener("click", () => {
     syncConfigState(!state.configCollapsed);
   });
-  root.querySelector("#hardware-config-collapse")?.addEventListener("click", () => {
-    syncConfigState(true);
-    configToggle?.focus();
-  });
 
   const rerender = () => {
     const body = document.querySelector<HTMLElement>("#task-tool-panel-body");
@@ -485,9 +470,6 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
     state.transport = group?.mode === "network" ? "network" : "serial";
     rerender();
   };
-  root.querySelector("#hardware-group-select")?.addEventListener("change", event => {
-    selectGroup((event.currentTarget as HTMLSelectElement).value);
-  });
   const titleGroupTrigger = root.querySelector<HTMLButtonElement>("#hardware-title-group-trigger")
     || document.querySelector<HTMLButtonElement>("#hardware-title-group-trigger");
   const titleGroupMenu = root.querySelector<HTMLElement>("#hardware-title-group-menu")

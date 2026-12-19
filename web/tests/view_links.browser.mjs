@@ -129,13 +129,13 @@ try {
   await page.getByText("前往硬件资源页添加").click();
   await expectResources("hardware", "hardware empty state");
 
-  // The manage button while the address bar already shows the target hash:
-  // no hashchange fires, the click alone has to navigate.
+  // Clicking the hardware empty-state link while the address bar already shows
+  // the target hash: no hashchange fires, the click alone has to navigate.
   await openTask("hardware");
   await page.evaluate(() => history.replaceState(null, "", "#resources?tab=hardware"));
   await page.waitForSelector("#back-tasks");
-  await page.click("#hardware-manage-resources");
-  await expectResources("hardware", "hardware manage button with the same hash");
+  await page.getByText("前往硬件资源页添加").click();
+  await expectResources("hardware", "hardware empty-state link with the same hash");
 
   // Mail panel without any account.
   await openTask("mail");

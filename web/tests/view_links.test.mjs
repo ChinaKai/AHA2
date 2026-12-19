@@ -66,11 +66,11 @@ const hardwareDetail = (id, overrides = {}) => ({
   hardware: [], hardware_resources: [], ...overrides,
 });
 
-test("the hardware panel links its empty state and manage button to the hardware tab", () => {
+test("the hardware panel links its empty state to the hardware tab and omits removed manage button", () => {
   const html = hardware.renderHardwarePanel(hardwareDetail("task-hw-empty"));
   assert.doesNotMatch(html, /data-view="hardware"/, "the retired hardware view name must not come back");
   assert.match(html, /<a class="desktop-browser-cta" data-view-link href="#resources\?tab=hardware">前往硬件资源页添加<\/a>/);
-  assert.match(html, /id="hardware-manage-resources"[^>]*data-view-link="#resources\?tab=hardware"/);
+  assert.doesNotMatch(html, /hardware-group-row|hardware-group-select|hardware-config-collapse|hardware-manage-resources/);
   const remote = hardware.renderHardwarePanel(hardwareDetail("task-hw-remote", {task: {id: "task-hw-remote", status: "active", read_only: true}}));
   assert.doesNotMatch(remote, /data-view-link/, "a remote read-only Task cannot manage hardware");
 });
