@@ -237,7 +237,9 @@ func isTerminalBrowserWaitError(err error) bool {
 	switch code {
 	case "browser_capability_denied", "browser_grant_forbidden", "browser_grant_revoked",
 		"browser_grant_expired", "browser_grant_not_found", "browser_tab_not_found",
-		"browser_unavailable", "browser_session_not_found", "browser_session_changed":
+		"browser_tab_forbidden", "browser_unavailable", "browser_session_not_found",
+		"browser_session_changed", "browser_session_closed", "browser_profile_in_use",
+		"browser_profile_locked", "browser_window_closed":
 		return true
 	default:
 		return false
@@ -286,6 +288,7 @@ type browserWaitForOutcome struct {
 	hasSnapshot  bool
 	lastSnapshot browser.HostSnapshot
 	lastErr      error
+	terminalErr  error
 	cancelled    bool
 }
 
@@ -326,7 +329,7 @@ func (s *Server) waitForBrowserCondition(ctx context.Context, service *browser.S
 				break
 			}
 			if isTerminalBrowserWaitError(err) {
-				out.timedOut = true
+				out.terminalErr = err
 				break
 			}
 		}
@@ -569,7 +572,12 @@ func (s *Server) callAgentBrowserMCPNavigate(
 			return nil, nil, nil, ctx.Err()
 		}
 		result["wait_timed_out"] = waitOut.timedOut
-		if waitOut.hasSnapshot {
+		if waitOut.terminalErr != nil {
+			code, message := browserMCPErrorCode(waitOut.terminalErr)
+			log.Printf("agent browser mcp tool browser_navigate wait_for failed: %s", code)
+			result["wait_error"] = code
+			result["wait_error_message"] = message
+		} else if waitOut.hasSnapshot {
 			snapCopy := waitOut.lastSnapshot
 			cachedSnap = &snapCopy
 			if waitOut.lastSnapshot.URL != "" {
@@ -581,9 +589,6 @@ func (s *Server) callAgentBrowserMCPNavigate(
 			if waitOut.lastSnapshot.Title != "" {
 				tabView["title"] = waitOut.lastSnapshot.Title
 			}
-		} else if waitOut.lastErr != nil && isTerminalBrowserWaitError(waitOut.lastErr) {
-			code, _ := browserMCPErrorCode(waitOut.lastErr)
-			result["wait_error"] = code
 		}
 	}
 	imageBlock := s.attachBrowserAfterArtifacts(
@@ -653,22 +658,6 @@ type browserDownloadWaitOutcome struct {
 	cancelled     bool
 }
 
-func sanitizeMCPDownloadFilename(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	parts := strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' })
-	if len(parts) == 0 {
-		return ""
-	}
-	name := strings.TrimSpace(parts[len(parts)-1])
-	if name == "." || name == ".." {
-		return ""
-	}
-	return name
-}
-
 func waitForBrowserDownload(
 	ctx context.Context,
 	service *browser.Service,
@@ -679,7 +668,6 @@ func waitForBrowserDownload(
 ) browserDownloadWaitOutcome {
 	out := browserDownloadWaitOutcome{newDownloads: []browser.HostDownload{}}
 	if baseline.err != nil {
-		out.timedOut = true
 		out.err = baseline.err
 		return out
 	}
@@ -703,15 +691,15 @@ func waitForBrowserDownload(
 			out.err = nil
 			newDone := make([]browser.HostDownload, 0)
 			for _, d := range status.Downloads {
-				if !baseline.completed[d.ID] {
-					d.Filename = sanitizeMCPDownloadFilename(d.Filename)
+				if !baseline.completed[d.ID] && !baseline.inProgress[d.ID] {
+					d.Filename = browser.SafeDownloadFilename(d.Filename)
 					newDone = append(newDone, d)
 				}
 			}
 			newLive := make([]browser.HostInProgressDownload, 0)
 			for _, d := range status.InProgress {
-				if !baseline.inProgress[d.ID] {
-					d.Filename = sanitizeMCPDownloadFilename(d.Filename)
+				if !baseline.inProgress[d.ID] && !baseline.completed[d.ID] {
+					d.Filename = browser.SafeDownloadFilename(d.Filename)
 					newLive = append(newLive, d)
 				}
 			}
@@ -728,7 +716,6 @@ func waitForBrowserDownload(
 				break
 			}
 			if isTerminalBrowserWaitError(err) {
-				out.timedOut = true
 				break
 			}
 		}
@@ -917,6 +904,15 @@ func (s *Server) callAgentBrowserMCPAction(
 				if waitOut.cancelled {
 					return nil, nil, nil, nil, ctx.Err()
 				}
+				if waitOut.terminalErr != nil {
+					stepWaitTimedOut = true
+					result["wait_timed_out"] = false
+					code, message := browserMCPErrorCode(waitOut.terminalErr)
+					log.Printf("agent browser mcp tool browser_action step %d wait_for failed: %s", i, code)
+					result["wait_error"] = code
+					result["wait_error_message"] = message
+					break
+				}
 				if waitOut.hasSnapshot {
 					snapCopy := waitOut.lastSnapshot
 					cachedSnap = &snapCopy
@@ -925,10 +921,6 @@ func (s *Server) callAgentBrowserMCPAction(
 					stepWaitTimedOut = true
 					result["wait_timed_out"] = true
 					result["timed_out_step"] = i
-					if !waitOut.hasSnapshot && waitOut.lastErr != nil && isTerminalBrowserWaitError(waitOut.lastErr) {
-						code, _ := browserMCPErrorCode(waitOut.lastErr)
-						result["wait_error"] = code
-					}
 					break
 				}
 				result["wait_timed_out"] = false
@@ -947,12 +939,14 @@ func (s *Server) callAgentBrowserMCPAction(
 			return nil, nil, nil, nil, ctx.Err()
 		}
 		result["wait_timed_out"] = waitOut.timedOut
-		if waitOut.hasSnapshot {
+		if waitOut.terminalErr != nil {
+			code, message := browserMCPErrorCode(waitOut.terminalErr)
+			log.Printf("agent browser mcp tool browser_action wait_for failed: %s", code)
+			result["wait_error"] = code
+			result["wait_error_message"] = message
+		} else if waitOut.hasSnapshot {
 			snapCopy := waitOut.lastSnapshot
 			cachedSnap = &snapCopy
-		} else if waitOut.lastErr != nil && isTerminalBrowserWaitError(waitOut.lastErr) {
-			code, _ := browserMCPErrorCode(waitOut.lastErr)
-			result["wait_error"] = code
 		}
 	}
 

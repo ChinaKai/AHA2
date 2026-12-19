@@ -552,19 +552,65 @@ func (s *Server) agentBrowserMCPGrant(ctx context.Context, taskID, grantID strin
 	return s.browser, grant, nil
 }
 
+// safeBrowserMCPErrorCode maps browser error codes through a closed allowlist.
+// Unknown or diagnostic-bearing upstream codes never leave this boundary.
+func safeBrowserMCPErrorCode(raw string) (string, bool) {
+	switch strings.TrimSpace(raw) {
+	case "browser_action_failed", "browser_action_invalid", "browser_activation_failed",
+		"browser_auth_required", "browser_auto_open_disabled", "browser_auto_open_invalid",
+		"browser_auto_open_profile_missing", "browser_bookmarks_failed", "browser_capability_denied",
+		"browser_chrome_unavailable", "browser_chromium_unavailable", "browser_cookie_export_failed",
+		"browser_cookie_import_failed", "browser_cookie_invalid", "browser_download_failed",
+		"browser_download_materialize_failed", "browser_download_not_found", "browser_download_scratch_unavailable",
+		"browser_download_too_large", "browser_download_transfer_interrupted", "browser_download_workspace_unsupported",
+		"browser_edge_unavailable", "browser_element_not_actionable", "browser_element_not_found",
+		"browser_element_stale", "browser_fence_expired", "browser_fence_invalid",
+		"browser_fence_stale", "browser_fence_timeout", "browser_frame_failed",
+		"browser_grant_expired", "browser_grant_forbidden", "browser_grant_invalid",
+		"browser_grant_not_found", "browser_grant_revoked", "browser_host_bad_response",
+		"browser_host_error", "browser_host_node_missing", "browser_host_not_ready",
+		"browser_host_request_invalid", "browser_host_script_missing", "browser_host_start_failed",
+		"browser_host_starting", "browser_host_timeout", "browser_host_unauthorized",
+		"browser_host_unavailable", "browser_kind_mismatch", "browser_kind_unsupported",
+		"browser_launch_failed", "browser_lease_hold_failed", "browser_lease_hold_release_failed",
+		"browser_navigation_failed", "browser_no_current_page", "browser_operation_busy",
+		"browser_operation_failed", "browser_profile_host_mismatch", "browser_profile_in_use",
+		"browser_profile_invalid", "browser_profile_locked", "browser_profile_not_found",
+		"browser_profile_unavailable", "browser_profile_unsupported", "browser_sandbox_unavailable",
+		"browser_session_changed", "browser_session_closed", "browser_session_not_found",
+		"browser_session_not_ready", "browser_snapshot_failed", "browser_tab_forbidden",
+		"browser_tab_list_failed", "browser_tab_not_active", "browser_tab_not_found",
+		"browser_task_ended", "browser_task_not_found", "browser_task_profile_limit",
+		"browser_unavailable", "browser_upload_failed", "browser_upload_file_unavailable",
+		"browser_upload_invalid", "browser_upload_path_invalid", "browser_upload_too_large",
+		"browser_upload_transfer_interrupted", "browser_upload_workspace_unsupported",
+		"browser_url_invalid", "browser_window_closed", "browser_window_unsupported":
+		return strings.TrimSpace(raw), true
+	default:
+		return "browser_operation_failed", false
+	}
+}
+
 // browserMCPErrorCode produces a stable classification plus a public message.
-// The message is browser.PublicMessage, which already hides host diagnostics;
-// page text, element names, titles and URLs never enter an error.
+// Unknown or unrecognized browser.Error codes fall back to the fixed generic
+// code and message so upstream diagnostic text or paths never leak into tool
+// responses or logs.
 func browserMCPErrorCode(err error) (string, string) {
 	var operation *agentOperationError
 	if errors.As(err, &operation) {
-		return operation.Code, operation.Code
+		if code, ok := safeBrowserMCPErrorCode(operation.Code); ok {
+			return code, code
+		}
+		if operation.Code != "" {
+			return operation.Code, operation.Code
+		}
+		return "browser_operation_failed", "browser operation failed"
 	}
 	var typed *browser.Error
 	if errors.As(err, &typed) {
-		code := strings.TrimSpace(typed.Code)
-		if code == "" {
-			code = "browser_operation_failed"
+		code, ok := safeBrowserMCPErrorCode(typed.Code)
+		if !ok {
+			return "browser_operation_failed", "browser operation failed"
 		}
 		return code, browser.PublicMessage(typed)
 	}

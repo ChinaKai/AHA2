@@ -8,10 +8,12 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/browser"
 	"github.com/ChinaKai/AHA2/internal/browser/browsertest"
@@ -762,6 +764,88 @@ func TestBrowserActionWaitForDownloadCapturesNewAndDegradesOnTimeout(t *testing.
 		t.Fatalf("unexpected timeoutBody: %+v", timeoutBody)
 	}
 
+	// 3.5. [M1] Download that was already in_progress before the action and finishes after the action MUST NOT be reported as new_downloads.
+	var preInProgPolls atomic.Int32
+	f.host.OnDownloadsStatus = func(call int) (browser.HostDownloadsList, error) {
+		if preInProgPolls.Add(1) == 1 {
+			return browser.HostDownloadsList{
+				Downloads:       []browser.HostDownload{{ID: "dl-old-done", Filename: "old.csv", Size: 10}},
+				InProgress:      []browser.HostInProgressDownload{{ID: "dl-pre-live", Filename: "preexisting.zip", State: "in_progress"}},
+				InProgressCount: 1,
+			}, nil
+		}
+		// Pre-existing in-progress download completes after the action, with no brand-new download triggered.
+		return browser.HostDownloadsList{
+			Downloads: []browser.HostDownload{
+				{ID: "dl-old-done", Filename: "old.csv", Size: 10},
+				{ID: "dl-pre-live", Filename: "preexisting.zip", Size: 4096},
+			},
+		}, nil
+	}
+	preInProgOnly := f.call(t, "browser_action", map[string]any{
+		"grant_id":          f.grantID,
+		"tab_id":            tabID,
+		"kind":              "click",
+		"ref":               "e-noop",
+		"wait_for_download": 120,
+	})
+	f.host.OnDownloadsStatus = nil
+	if preInProgOnly.IsError {
+		t.Fatalf("pre-existing in-progress completion must not fail action: %+v", preInProgOnly)
+	}
+	if strings.Contains(preInProgOnly.Text, "dl-pre-live") {
+		t.Fatalf("pre-existing in-progress download was misreported as new: %s", preInProgOnly.Text)
+	}
+	var preInProgBody struct {
+		OK                   bool                   `json:"ok"`
+		DownloadWaitTimedOut bool                   `json:"download_wait_timed_out"`
+		NewDownloads         []browser.HostDownload `json:"new_downloads"`
+	}
+	if err := json.Unmarshal([]byte(preInProgOnly.Text), &preInProgBody); err != nil {
+		t.Fatal(err)
+	}
+	if !preInProgBody.OK || !preInProgBody.DownloadWaitTimedOut || len(preInProgBody.NewDownloads) != 0 {
+		t.Fatalf("expected timeout with empty new_downloads when only pre-existing in-progress finishes, got %+v", preInProgBody)
+	}
+
+	// When both the pre-existing in-progress download and a genuinely new download finish, only the genuinely new one is returned.
+	preInProgPolls.Store(0)
+	f.host.OnDownloadsStatus = func(call int) (browser.HostDownloadsList, error) {
+		if preInProgPolls.Add(1) == 1 {
+			return browser.HostDownloadsList{
+				InProgress:      []browser.HostInProgressDownload{{ID: "dl-pre-live", Filename: "preexisting.zip", State: "in_progress"}},
+				InProgressCount: 1,
+			}, nil
+		}
+		return browser.HostDownloadsList{
+			Downloads: []browser.HostDownload{
+				{ID: "dl-pre-live", Filename: "preexisting.zip", Size: 4096},
+				{ID: "dl-brand-new", Filename: "fresh.csv", Size: 256},
+			},
+		}, nil
+	}
+	mixedDL := f.call(t, "browser_action", map[string]any{
+		"grant_id":          f.grantID,
+		"tab_id":            tabID,
+		"kind":              "click",
+		"ref":               "e-export",
+		"wait_for_download": 1000,
+	})
+	f.host.OnDownloadsStatus = nil
+	if mixedDL.IsError || strings.Contains(mixedDL.Text, "dl-pre-live") {
+		t.Fatalf("mixed download response should exclude dl-pre-live: %+v", mixedDL)
+	}
+	var mixedBody struct {
+		DownloadID   string                 `json:"download_id"`
+		NewDownloads []browser.HostDownload `json:"new_downloads"`
+	}
+	if err := json.Unmarshal([]byte(mixedDL.Text), &mixedBody); err != nil {
+		t.Fatal(err)
+	}
+	if mixedBody.DownloadID != "dl-brand-new" || len(mixedBody.NewDownloads) != 1 || mixedBody.NewDownloads[0].ID != "dl-brand-new" {
+		t.Fatalf("unexpected mixedBody: %+v", mixedBody)
+	}
+
 	// 4. Grant with interact only (no snapshot/files): main action succeeds while snapshot_after, frame_after, and wait_for_download each degrade with browser_capability_denied.
 	interactResp, interactGrantPayload := f.do(t, http.MethodPost, "/api/v1/tasks/"+f.task.ID+"/browser-grants", map[string]any{
 		"profile_id":   f.profileID,
@@ -788,6 +872,7 @@ func TestBrowserActionWaitForDownloadCapturesNewAndDegradesOnTimeout(t *testing.
 		t.Fatal(err)
 	}
 	if capBody["ok"] != true ||
+		capBody["download_wait_timed_out"] != false ||
 		capBody["download_wait_error"] != "browser_capability_denied" ||
 		capBody["snapshot_after_error"] != "browser_capability_denied" ||
 		capBody["frame_after_error"] != "browser_capability_denied" {
@@ -864,67 +949,269 @@ func TestBrowserMCPBackwardCompatibilityAndToolDescriptions(t *testing.T) {
 
 func TestBrowserWaitForAndDownloadRespectContextCancellation(t *testing.T) {
 	f, tabID := newFullCapBrowserMCPFixture(t, "https://example.test/cancel", "Cancel")
-	f.host.SnapshotText = "Never Matches"
 
-	// 1. wait_for stops promptly when request context is cancelled.
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-	defer cancel()
-	reqBody, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{
-			"name": "browser_navigate",
-			"arguments": map[string]any{
-				"grant_id": f.grantID, "tab_id": tabID, "url": "https://example.test/cancel2",
-				"wait_for": map[string]any{"text": "WillNeverAppear", "timeout_ms": 15000},
-			},
-		},
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, browserMCPURL(f.browserAPIFixture), bytes.NewReader(reqBody))
-	if err != nil {
-		t.Fatal(err)
+	// [S1] Invoke the server handler directly with a cancellable server context
+	// (no HTTP client timeout masking) and verify polling stops immediately after cancel.
+	runDirectMCP := func(ctx context.Context, tool string, args map[string]any) <-chan *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": tool, "arguments": args},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/agent/browser/mcp", bytes.NewReader(raw)).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+f.token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			f.server.Config.Handler.ServeHTTP(rec, req)
+			done <- rec
+		}()
+		return done
 	}
-	req.Header.Set("Authorization", "Bearer "+f.token)
-	req.Header.Set("Content-Type", "application/json")
+
+	// 1. wait_for stops polling immediately when server ctx is cancelled.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	var snapPolls atomic.Int32
+	f.host.OnSnapshot = func(call int, tab browser.HostTab) (browser.HostSnapshot, error) {
+		if snapPolls.Add(1) == 2 {
+			cancel1()
+		}
+		return browser.HostSnapshot{URL: tab.URL, Text: "Never Matches"}, nil
+	}
 	start := time.Now()
-	resp, reqErr := http.DefaultClient.Do(req)
-	if resp != nil {
-		resp.Body.Close()
-	}
-	if reqErr == nil {
-		t.Fatal("expected cancelled wait_for request to return context error")
+	done1 := runDirectMCP(ctx1, "browser_navigate", map[string]any{
+		"grant_id": f.grantID, "tab_id": tabID, "url": "https://example.test/cancel2",
+		"wait_for": map[string]any{"text": "WillNeverAppear", "timeout_ms": 15000},
+	})
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait_for handler did not return promptly after server ctx cancel")
 	}
 	if elapsed := time.Since(start); elapsed >= 2*time.Second {
-		t.Fatalf("wait_for did not respect ctx.Done(): %v", elapsed)
+		t.Fatalf("wait_for did not respect server ctx.Done(): %v", elapsed)
+	}
+	pollsAtReturn := snapPolls.Load()
+	time.Sleep(150 * time.Millisecond)
+	if after := snapPolls.Load(); after != pollsAtReturn {
+		t.Fatalf("wait_for continued polling after cancel: atReturn=%d after=%d", pollsAtReturn, after)
+	}
+	f.host.OnSnapshot = nil
+
+	// 2. wait_for_download stops polling immediately when server ctx is cancelled.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	var dlPolls atomic.Int32
+	f.host.OnDownloadsStatus = func(call int) (browser.HostDownloadsList, error) {
+		// Call 1 = pre-action baseline; Call 2 = first post-action poll -> cancel server ctx.
+		if dlPolls.Add(1) == 2 {
+			cancel2()
+		}
+		return browser.HostDownloadsList{}, nil
+	}
+	start = time.Now()
+	done2 := runDirectMCP(ctx2, "browser_action", map[string]any{
+		"grant_id": f.grantID, "tab_id": tabID, "kind": "click", "ref": "e1",
+		"wait_for_download": 15000,
+	})
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait_for_download handler did not return promptly after server ctx cancel")
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("wait_for_download did not respect server ctx.Done(): %v", elapsed)
+	}
+	dlPollsAtReturn := dlPolls.Load()
+	time.Sleep(150 * time.Millisecond)
+	if after := dlPolls.Load(); after != dlPollsAtReturn {
+		t.Fatalf("wait_for_download continued polling after cancel: atReturn=%d after=%d", dlPollsAtReturn, after)
+	}
+	f.host.OnDownloadsStatus = nil
+}
+
+func TestBrowserActionWaitForDownloadFilenameSanitization(t *testing.T) {
+	f, tabID := newFullCapBrowserMCPFixture(t, "https://example.test/files", "Files")
+	longASCII := strings.Repeat("a", 300) + ".csv"
+	longUTF8 := strings.Repeat("报告", 100) + ".pdf"
+
+	cases := []struct {
+		name      string
+		raw       string
+		wantExact string
+		checkLong bool
+	}{
+		{name: "unix trailing slash", raw: "/home/alice/", wantExact: "download.bin"},
+		{name: "windows trailing backslash", raw: `C:\Users\alice\`, wantExact: "download.bin"},
+		{name: "windows path", raw: `C:\Users\alice\Downloads\report.csv`, wantExact: "report.csv"},
+		{name: "control chars", raw: "line1\r\nline2\x00\x1f\x7f.txt", wantExact: "line1line2.txt"},
+		{name: "overlong ascii", raw: longASCII, checkLong: true},
+		{name: "overlong utf8", raw: longUTF8, checkLong: true},
 	}
 
-	// 2. wait_for_download stops promptly when request context is cancelled.
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 120*time.Millisecond)
-	defer cancel2()
-	dlBody, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-		"params": map[string]any{
-			"name": "browser_action",
-			"arguments": map[string]any{
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls atomic.Int32
+			dlID := "dl-san-" + string(rune('a'+idx))
+			f.host.OnDownloadsStatus = func(call int) (browser.HostDownloadsList, error) {
+				if polls.Add(1) == 1 {
+					return browser.HostDownloadsList{}, nil
+				}
+				return browser.HostDownloadsList{
+					Downloads: []browser.HostDownload{{ID: dlID, Filename: tc.raw, Size: 128}},
+				}, nil
+			}
+			res := f.call(t, "browser_action", map[string]any{
 				"grant_id": f.grantID, "tab_id": tabID, "kind": "click", "ref": "e1",
-				"wait_for_download": 15000,
-			},
-		},
+				"wait_for_download": 1000,
+			})
+			f.host.OnDownloadsStatus = nil
+			if res.IsError {
+				t.Fatalf("action failed: %+v", res)
+			}
+			var body struct {
+				NewDownloads []browser.HostDownload `json:"new_downloads"`
+			}
+			if err := json.Unmarshal([]byte(res.Text), &body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.NewDownloads) != 1 {
+				t.Fatalf("expected 1 download, got %+v", body)
+			}
+			got := body.NewDownloads[0].Filename
+			if strings.ContainsAny(got, "/\\\r\n\x00\x1f\x7f") {
+				t.Fatalf("filename retained unsafe path/control chars: %q", got)
+			}
+			if tc.wantExact != "" && got != tc.wantExact {
+				t.Fatalf("got %q, want %q", got, tc.wantExact)
+			}
+			if tc.checkLong {
+				if len(got) == 0 || len(got) > browser.MaxFilenameBytes || !utf8.ValidString(got) {
+					t.Fatalf("overlong filename not safely bounded: len=%d validUTF8=%v got=%q", len(got), utf8.ValidString(got), got)
+				}
+			}
+		})
+	}
+}
+
+func TestBrowserMCPErrorCodeAllowlistBlocksUnknownUpstreamCodes(t *testing.T) {
+	f, tabID := newFullCapBrowserMCPFixture(t, "https://example.test/err", "Err")
+	const secretCode = "upstream:/home/alice/secret_profile_dir"
+	const secretMsg = "raw host path /home/alice/secret_profile_dir failed"
+
+	var logs bytes.Buffer
+	prevLog := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(prevLog)
+
+	// 1. Unknown/path-bearing upstream error code in snapshot_after & frame_after falls back to fixed code and never leaks.
+	f.host.FailSnapshot = &browser.Error{Code: secretCode, Message: secretMsg, Status: http.StatusBadGateway}
+	f.host.FailFrame = &browser.Error{Code: secretCode, Message: secretMsg, Status: http.StatusBadGateway}
+	nav := f.call(t, "browser_navigate", map[string]any{
+		"grant_id": f.grantID, "tab_id": tabID, "url": "https://example.test/err2",
+		"snapshot_after": true, "frame_after": true,
 	})
-	req2, err := http.NewRequestWithContext(ctx2, http.MethodPost, browserMCPURL(f.browserAPIFixture), bytes.NewReader(dlBody))
-	if err != nil {
+	f.host.FailSnapshot = nil
+	f.host.FailFrame = nil
+	if nav.IsError {
+		t.Fatalf("navigate should succeed with degraded errors: %+v", nav)
+	}
+	if strings.Contains(nav.Text, "/home/alice") || strings.Contains(nav.Text, "upstream:") ||
+		strings.Contains(logs.String(), "/home/alice") || strings.Contains(logs.String(), "upstream:") {
+		t.Fatalf("unknown upstream error leaked into response or logs: resp=%s logs=%s", nav.Text, logs.String())
+	}
+	var navBody map[string]any
+	if err := json.Unmarshal([]byte(nav.Text), &navBody); err != nil {
 		t.Fatal(err)
 	}
-	req2.Header.Set("Authorization", "Bearer "+f.token)
-	req2.Header.Set("Content-Type", "application/json")
-	start = time.Now()
-	resp2, reqErr2 := http.DefaultClient.Do(req2)
-	if resp2 != nil {
-		resp2.Body.Close()
+	if navBody["snapshot_after_error"] != "browser_operation_failed" || navBody["frame_after_error"] != "browser_operation_failed" {
+		t.Fatalf("expected fallback browser_operation_failed, got %+v", navBody)
 	}
-	if reqErr2 == nil {
-		t.Fatal("expected cancelled wait_for_download request to return context error")
+
+	// 2. Unknown upstream error code in batch fail-fast also falls back cleanly.
+	f.host.FailAction = &browser.Error{Code: secretCode, Message: secretMsg, Status: http.StatusBadGateway}
+	batchFail := f.call(t, "browser_action", map[string]any{
+		"grant_id": f.grantID, "tab_id": tabID,
+		"actions":  []map[string]any{{"kind": "click", "ref": "e1"}},
+	})
+	f.host.FailAction = nil
+	if !batchFail.IsError {
+		t.Fatalf("expected batch failure: %+v", batchFail)
 	}
-	if elapsed := time.Since(start); elapsed >= 2*time.Second {
-		t.Fatalf("wait_for_download did not respect ctx.Done(): %v", elapsed)
+	if strings.Contains(batchFail.Text, "/home/alice") || strings.Contains(logs.String(), "/home/alice") {
+		t.Fatalf("unknown upstream error leaked in batch failure: resp=%s logs=%s", batchFail.Text, logs.String())
+	}
+	var batchBody map[string]any
+	if err := json.Unmarshal([]byte(batchFail.Text), &batchBody); err != nil {
+		t.Fatal(err)
+	}
+	if batchBody["error"] != "browser_operation_failed" || batchBody["message"] != "browser operation failed" {
+		t.Fatalf("expected fallback error/message in batch failure, got %+v", batchBody)
+	}
+}
+
+func TestBrowserWaitForTerminalErrorsStopImmediatelyWithoutTimeout(t *testing.T) {
+	f, tabID := newFullCapBrowserMCPFixture(t, "https://example.test/term", "Term")
+
+	for _, code := range []string{"browser_tab_forbidden", "browser_session_closed", "browser_profile_in_use"} {
+		t.Run("navigate_"+code, func(t *testing.T) {
+			var polls atomic.Int32
+			f.host.OnSnapshot = func(call int, tab browser.HostTab) (browser.HostSnapshot, error) {
+				if polls.Add(1) == 1 {
+					return browser.HostSnapshot{URL: tab.URL, Text: "Loading..."}, nil
+				}
+				return browser.HostSnapshot{}, &browser.Error{Code: code, Message: "terminal", Status: http.StatusConflict}
+			}
+			start := time.Now()
+			res := f.call(t, "browser_navigate", map[string]any{
+				"grant_id": f.grantID, "tab_id": tabID, "url": "https://example.test/term2",
+				"wait_for": map[string]any{"text": "Ready", "timeout_ms": 15000},
+			})
+			elapsed := time.Since(start)
+			f.host.OnSnapshot = nil
+			if res.IsError {
+				t.Fatalf("main navigate must not be marked failed on wait_for terminal error: %+v", res)
+			}
+			if elapsed >= 2*time.Second || polls.Load() != 2 {
+				t.Fatalf("wait_for did not stop immediately on %s: elapsed=%v polls=%d", code, elapsed, polls.Load())
+			}
+			var body map[string]any
+			if err := json.Unmarshal([]byte(res.Text), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["ok"] != true || body["wait_timed_out"] != false || body["wait_error"] != code || body["wait_error_message"] == "" {
+				t.Fatalf("unexpected terminal wait_for body for %s: %+v", code, body)
+			}
+		})
+	}
+
+	// Also verify terminal error stops wait_for_download immediately without reporting download_wait_timed_out: true.
+	var dlPolls atomic.Int32
+	f.host.OnDownloadsStatus = func(call int) (browser.HostDownloadsList, error) {
+		if dlPolls.Add(1) == 1 {
+			return browser.HostDownloadsList{}, nil
+		}
+		return browser.HostDownloadsList{}, &browser.Error{Code: "browser_session_closed", Message: "closed", Status: http.StatusConflict}
+	}
+	start := time.Now()
+	dlRes := f.call(t, "browser_action", map[string]any{
+		"grant_id": f.grantID, "tab_id": tabID, "kind": "click", "ref": "e1",
+		"wait_for_download": 15000,
+	})
+	elapsed := time.Since(start)
+	f.host.OnDownloadsStatus = nil
+	if dlRes.IsError {
+		t.Fatalf("main action must not fail on wait_for_download terminal error: %+v", dlRes)
+	}
+	if elapsed >= 2*time.Second || dlPolls.Load() != 2 {
+		t.Fatalf("wait_for_download did not stop immediately: elapsed=%v polls=%d", elapsed, dlPolls.Load())
+	}
+	var dlBody map[string]any
+	if err := json.Unmarshal([]byte(dlRes.Text), &dlBody); err != nil {
+		t.Fatal(err)
+	}
+	if dlBody["ok"] != true || dlBody["download_wait_timed_out"] != false || dlBody["download_wait_error"] != "browser_session_closed" {
+		t.Fatalf("unexpected terminal download wait body: %+v", dlBody)
 	}
 }
