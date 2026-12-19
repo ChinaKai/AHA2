@@ -1413,6 +1413,7 @@ test("built web contains responsive application", async () => {
   assert.match(hardwarePanel, /sendHardware/);
   assert.doesNotMatch(hardwarePanel, /hardware-save-top/);
   assert.match(hardwarePanel, /hardware-config-collapse/);
+  assert.match(hardwarePanel, /hardware-config-toggle/);
   assert.match(hardwarePanel, /configCollapsed/);
   assert.match(hardwarePanel, /renderHardwareGroupSwitcher/);
   assert.match(hardwarePanel, /hardware-title-group-trigger/);
@@ -1425,7 +1426,8 @@ test("built web contains responsive application", async () => {
   assert.match(css, /\.hardware-title-group-menu/);
   assert.match(css, /\.hardware-resource-dialog \[hidden\] \{ display: none !important; \}/);
   assert.match(css, /\.task-tool-pin\.active/);
-  assert.match(css, /\.hardware-tool\.config-collapsed \{[^}]*grid-template-columns:\s*42px minmax\(0,1fr\)/);
+  assert.match(css, /\.hardware-tool\.config-collapsed \{[^}]*grid-template-columns:\s*minmax\(0,1fr\)/);
+  assert.doesNotMatch(css, /\.hardware-tool\.config-collapsed \{[^}]*42px/);
   assert.match(hardwarePanel, /data-hardware-resource-toggle/);
   assert.match(hardwarePanel, /data-hardware-resource-select/);
   assert.match(hardwarePanel, /hardware-toggle/);
@@ -1910,14 +1912,14 @@ test("hardware tool renders the active hardware group switcher in its console to
   };
   const html = renderTaskToolPanel("hardware", detail, "main", "", "split", "", true);
   assert.doesNotMatch(html, /task-tool-panel-head|id="close-task-tool"|id="toggle-task-tool-mode"/);
-  assert.match(html, /class="hardware-console-toolbar">\s*<div class="hardware-title-group-switcher">/);
+  assert.match(html, /class="hardware-console-toolbar">\s*<button type="button" id="hardware-config-toggle" class="icon-button hardware-config-toggle" title="连接配置" aria-label="连接配置" aria-expanded="false" aria-controls="hardware-config">[\s\S]*?<\/button>\s*<div class="hardware-title-group-switcher">/);
   assert.match(html, /id="hardware-title-group-trigger"[^>]*><span>主控板<\/span>/);
   assert.match(html, /data-hardware-title-group="board-a" class="active">主控板<\/button>/);
   assert.match(html, /data-hardware-title-group="board-b" class="">继电器板<\/button>/);
   const buttons = renderTaskToolButtons("hardware", {pinned: true});
   assert.match(buttons, /id="pin-task-tool"[^>]*data-task-tool-pin="hardware"[^>]*class="icon-button task-tool-pin task-tool-inline-pin active"[^>]*aria-pressed="true"/);
   assert.match(html, /class="hardware-tool config-collapsed"/);
-  assert.doesNotMatch(html, /<details class="hardware-config" open>/);
+  assert.doesNotMatch(html, /<details[^>]*class="hardware-config"[^>]*open>/);
   assert.equal(normalizePinnedTaskTool("hardware"), "hardware");
   assert.equal(normalizePinnedTaskTool("invalid"), "");
 
@@ -1927,7 +1929,8 @@ test("hardware tool renders the active hardware group switcher in its console to
     memory: {},
   }, "main", "", "split");
   assert.doesNotMatch(emptyHTML, /class="hardware-tool config-collapsed"/);
-  assert.match(emptyHTML, /<details class="hardware-config" open>/);
+  assert.match(emptyHTML, /<details id="hardware-config" class="hardware-config" open>/);
+  assert.match(emptyHTML, /id="hardware-config-toggle" class="icon-button hardware-config-toggle active"[^>]*aria-expanded="true"/);
 });
 
 test("knowledge workspace opens in reading mode with four equal top-level sections", async () => {

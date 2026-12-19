@@ -3440,6 +3440,7 @@ const legacyEnglish: Record<string, string> = {
   "未连接主渠道": "No primary channel connected",
   "先在上方选择已登记的私聊或群聊。每个 Task 只能连接一个主渠道。": "Select a registered direct or group chat above. Each Task can connect one primary channel.",
   "连接配置": "Connection configuration",
+  "返回终端": "Back to terminal",
   "系统硬件资源": "System hardware resources",
   "开启后仅供当前任务使用": "When enabled, used only by the current Task",
   "未连接": "Disconnected",

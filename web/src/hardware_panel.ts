@@ -335,8 +335,8 @@ export function renderHardwarePanel(detail: TaskDetail): string {
   const serialSelected = state.transport === "serial";
   const sendEncoding = serialSelected ? state.sendEncoding : "text";
   return `<div id="hardware-tool" class="hardware-tool ${state.configCollapsed ? "config-collapsed" : ""}" data-task-id="${escapeHTML(detail.task.id)}">
-    <details class="hardware-config" ${state.configCollapsed ? "" : "open"}>
-      <summary>${icon("hardware")}<span class="hardware-config-open-label">连接配置</span><span class="hardware-config-back-label">返回终端</span></summary>
+    <details id="hardware-config" class="hardware-config" ${state.configCollapsed ? "" : "open"}>
+      <summary>${icon("chevron-left")}<span class="hardware-config-back-label">返回终端</span></summary>
       <div class="hardware-config-body">
         <div class="hardware-group-row">
           <select id="hardware-group-select" aria-label="已启用硬件" ${state.groups.length === 1 && !remoteReadOnly && state.resources.some(resource => resource.id === (group?.resource_id || group?.id)) ? "hidden" : ""}>${groupOptions(state) || '<option value="">当前任务未启用硬件</option>'}</select>
@@ -351,6 +351,7 @@ export function renderHardwarePanel(detail: TaskDetail): string {
     </details>
     <section class="hardware-console">
       <header class="hardware-console-toolbar">
+        <button type="button" id="hardware-config-toggle" class="icon-button hardware-config-toggle${state.configCollapsed ? "" : " active"}" title="连接配置" aria-label="连接配置" aria-expanded="${state.configCollapsed ? "false" : "true"}" aria-controls="hardware-config">${icon("hardware")}</button>
         ${renderHardwareGroupSwitcher(detail)}
         <span class="hardware-transport-label">${serialSelected ? "串口" : "网络"}</span>
         <span id="hardware-status" class="hardware-status ${statusClass(stream.status)}">${statusText(stream.status)}</span>
@@ -393,17 +394,32 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   const generation = ++pollGeneration;
   syncTitleGroupSwitcher(state);
   const config = root.querySelector<HTMLDetailsElement>(".hardware-config");
+  const configToggle = root.querySelector<HTMLButtonElement>("#hardware-config-toggle");
   const commandInput = root.querySelector<HTMLTextAreaElement>("#hardware-send-form textarea");
-  config?.addEventListener("toggle", () => {
-    state.configCollapsed = !config.open;
-    root.classList.toggle("config-collapsed", state.configCollapsed);
+  const syncConfigState = (collapsed: boolean) => {
+    state.configCollapsed = collapsed;
+    if (config && config.open === collapsed) config.open = !collapsed;
+    root.classList.toggle("config-collapsed", collapsed);
+    if (configToggle) {
+      configToggle.classList.toggle("active", !collapsed);
+      configToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    }
+    if (!collapsed) cleanupGroupMenuPortal?.();
     if (commandInput) resizeGrowingTextarea(commandInput);
+  };
+  config?.addEventListener("toggle", () => {
+    const collapsed = !config.open;
+    syncConfigState(collapsed);
+    if (collapsed && (!document.activeElement || config.contains(document.activeElement))) {
+      configToggle?.focus();
+    }
+  });
+  configToggle?.addEventListener("click", () => {
+    syncConfigState(!state.configCollapsed);
   });
   root.querySelector("#hardware-config-collapse")?.addEventListener("click", () => {
-    state.configCollapsed = true;
-    if (config) config.open = false;
-    root.classList.add("config-collapsed");
-    config?.querySelector("summary")?.focus();
+    syncConfigState(true);
+    configToggle?.focus();
   });
 
   const rerender = () => {

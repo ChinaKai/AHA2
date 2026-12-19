@@ -51,7 +51,7 @@ test("hardware group switcher and context agent scope are preserved inside their
     turns: [],
   };
   const hardwareHTML = taskTools.renderTaskToolPanel("hardware", detail, "main", "", "split");
-  assert.match(hardwareHTML, /class="hardware-console-toolbar">[\s\S]*id="hardware-title-group-trigger"[^>]*><span>主控板<\/span>/);
+  assert.match(hardwareHTML, /class="hardware-console-toolbar">\s*<button type="button" id="hardware-config-toggle" class="icon-button hardware-config-toggle" title="连接配置" aria-label="连接配置" aria-expanded="false" aria-controls="hardware-config">[\s\S]*?<\/button>\s*<div class="hardware-title-group-switcher">[\s\S]*id="hardware-title-group-trigger"[^>]*><span>主控板<\/span>/);
   assert.match(hardwareHTML, /data-hardware-title-group="hw-2"/);
 
   const contextHTML = taskTools.renderTaskToolPanel("context", detail, "worker-a", '<div class="ctx-view">ctx</div>', "split");
@@ -322,6 +322,179 @@ test("hardware group switcher menu portals to document.body above terminal layer
     hw.stopHardwarePanel();
     assert.equal(body.querySelectorAll(".hardware-title-group-menu-portal").length, 0);
     assert.equal(menu.hidden, true);
+  } finally {
+    hw.stopHardwarePanel();
+    await new Promise(resolve => setImmediate(resolve));
+    api.hardwareTerminal = origTerminal;
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});
+
+test("hardware panel CSS eliminates wide-screen row override, removes 42px collapsed rail, and keeps config overlay above xterm", () => {
+  const baseConsoleIdx = cssSource.search(/\.hardware-console\s*\{[^}]*grid-row:\s*1;/);
+  const wideContainerIdx = cssSource.indexOf("@container hardware-area (min-width: 760px)");
+  assert.ok(baseConsoleIdx >= 0, "base .hardware-console rule must place console on grid-row: 1");
+  assert.ok(wideContainerIdx > baseConsoleIdx, "@container hardware-area (min-width: 760px) must appear after base .hardware-console rule");
+  assert.doesNotMatch(cssSource, /\.hardware-console\s*\{[^}]*grid-row:\s*2;/, ".hardware-console must not declare grid-row: 2");
+  assert.match(cssSource, /\.hardware-config:not\(\[open\]\)\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(cssSource, /\.hardware-config\[open\]\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;[^}]*z-index:\s*4;/);
+  const wideBlock = cssSource.slice(wideContainerIdx, cssSource.indexOf("}\n", cssSource.indexOf("#hardware-config-collapse", wideContainerIdx)) + 1);
+  assert.match(wideBlock, /\.hardware-tool\.config-collapsed\s*\{[^}]*grid-template-columns:\s*minmax\(0,1fr\);/);
+  assert.doesNotMatch(wideBlock, /42px/);
+  assert.match(wideBlock, /\.hardware-tool \.hardware-config\[open\] \+ \.hardware-console\s*\{[^}]*grid-column:\s*2;[^}]*grid-row:\s*1;[^}]*visibility:\s*visible;/);
+});
+
+test("hardware toolbar config toggle stays synchronized with collapse button and details toggle events", async () => {
+  const hwURL = pathToFileURL(resolve(root, "build/hardware_panel.js"));
+  const hw = await import(hwURL);
+  const hwSource = await readFile(hwURL, "utf8");
+  const {api} = await import(new URL(hwSource.match(/from "(\.\/api\.js[^"]*)"/)[1], hwURL));
+
+  const originals = Object.fromEntries(["window", "document", "Node", "HTMLElement", "Element"].map(key => [key, globalThis[key]]));
+  const origTerminal = api.hardwareTerminal;
+  const timers = new Map();
+  let timerID = 0;
+
+  class FakeEl {
+    constructor(id = "", classes = []) {
+      this.id = id;
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.classes = new Set(classes);
+      this.classList = {
+        add: (...names) => names.forEach(name => this.classes.add(name)),
+        remove: (...names) => names.forEach(name => this.classes.delete(name)),
+        contains: name => this.classes.has(name),
+        toggle: (name, force) => {
+          const next = force === undefined ? !this.classes.has(name) : Boolean(force);
+          if (next) this.classes.add(name); else this.classes.delete(name);
+          return next;
+        },
+      };
+      this.children = [];
+      this.parentElement = null;
+      this.isConnected = true;
+      this.open = false;
+      this.hidden = false;
+      this.onclick = null;
+    }
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    addEventListener(name, fn) {
+      if (!this.listeners.has(name)) this.listeners.set(name, new Set());
+      this.listeners.get(name).add(fn);
+    }
+    removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
+    fire(name, event = {}) {
+      const payload = {preventDefault() {}, stopPropagation() {}, target: this, currentTarget: this, ...event};
+      if (name === "click" && typeof this.onclick === "function") this.onclick(payload);
+      for (const fn of [...(this.listeners.get(name) || [])]) fn(payload);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    focus() { globalThis.document.activeElement = this; }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      const results = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if ((sel.startsWith("#") && child.id === sel.slice(1)) || (sel.startsWith(".") && child.classes.has(sel.slice(1)))) {
+            results.push(child);
+          }
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
+    }
+  }
+
+  const doc = new FakeEl("doc");
+  const body = new FakeEl("body");
+  doc.appendChild(body);
+  doc.body = body;
+  doc.activeElement = null;
+  const hardwareRoot = new FakeEl("hardware-tool", ["hardware-tool", "config-collapsed"]);
+  const config = new FakeEl("hardware-config", ["hardware-config"]);
+  const collapseBtn = new FakeEl("hardware-config-collapse", ["icon-button"]);
+  const toggleBtn = new FakeEl("hardware-config-toggle", ["icon-button", "hardware-config-toggle"]);
+  toggleBtn.setAttribute("aria-expanded", "false");
+  config.appendChild(collapseBtn);
+  hardwareRoot.appendChild(config);
+  hardwareRoot.appendChild(toggleBtn);
+  body.appendChild(hardwareRoot);
+
+  const detail = {
+    task: {id: "task-hw-config-sync", status: "active", read_only: false},
+    hardware: [{id: "hw-1", task_id: "task-hw-config-sync", position: 0, description: "Board", mode: "serial", serial: {device: "/dev/ttyUSB0"}, network: {}, access: "read_write"}],
+    hardware_resources: [],
+  };
+
+  globalThis.Node = FakeEl;
+  globalThis.HTMLElement = FakeEl;
+  globalThis.Element = FakeEl;
+  globalThis.document = doc;
+  globalThis.window = {
+    setTimeout(fn) { const id = ++timerID; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  api.hardwareTerminal = async () => ({status: {connected: false}, stream: {items: [], latest_sequence: 0}});
+
+  try {
+    hw.bindHardwarePanel(detail, () => {});
+
+    // Clicking toolbar toggle opens config and highlights the button.
+    toggleBtn.fire("click");
+    assert.equal(config.open, true);
+    assert.equal(hardwareRoot.classList.contains("config-collapsed"), false);
+    assert.equal(toggleBtn.classList.contains("active"), true);
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
+
+    // Clicking collapse button inside config collapses it and returns focus to toolbar toggle.
+    collapseBtn.fire("click");
+    assert.equal(config.open, false);
+    assert.equal(hardwareRoot.classList.contains("config-collapsed"), true);
+    assert.equal(toggleBtn.classList.contains("active"), false);
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(doc.activeElement, toggleBtn);
+
+    // Clicking toolbar toggle opens again, and clicking it a second time collapses.
+    toggleBtn.fire("click");
+    assert.equal(config.open, true);
+    toggleBtn.fire("click");
+    assert.equal(config.open, false);
+    assert.equal(hardwareRoot.classList.contains("config-collapsed"), true);
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+
+    // Native <details> toggle (e.g. clicking narrow-screen <summary>返回终端</summary> or setting details.open) stays in sync.
+    config.open = true;
+    config.fire("toggle");
+    assert.equal(hardwareRoot.classList.contains("config-collapsed"), false);
+    assert.equal(toggleBtn.classList.contains("active"), true);
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
+
+    doc.activeElement = config;
+    config.open = false;
+    config.fire("toggle");
+    assert.equal(hardwareRoot.classList.contains("config-collapsed"), true);
+    assert.equal(toggleBtn.classList.contains("active"), false);
+    assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(doc.activeElement, toggleBtn);
   } finally {
     hw.stopHardwarePanel();
     await new Promise(resolve => setImmediate(resolve));

@@ -307,7 +307,7 @@ async function testPanels(page, viewport) {
       await fitsInside(command, body);
       await fitsInside(hardware.locator('#hardware-send-form button[type="submit"]'), body);
       await fitsInside(hardware.locator("#hardware-disconnect"), body);
-      await config.locator("summary").click();
+      await hardware.locator("#hardware-config-toggle").click();
       await page.locator("#hardware-tool:not(.config-collapsed) .hardware-config[open]").waitFor();
       await fitsWidth(config);
       assert.equal(await config.getByText(board.description, {exact: true}).filter({visible: true}).count(), 1);
@@ -316,6 +316,7 @@ async function testPanels(page, viewport) {
       await fitsInside(config.locator("#hardware-manage-resources"), body);
       assert.equal(await console.isVisible(), false);
       await config.locator("summary").click();
+      await page.locator("#hardware-tool.config-collapsed").waitFor();
     } else if (tool === "mail") {
       const mail = panel.locator(".task-mail-panel");
       const empty = mail.locator(".task-mail-empty");
