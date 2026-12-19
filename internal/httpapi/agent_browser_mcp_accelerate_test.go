@@ -1149,12 +1149,49 @@ func TestBrowserMCPErrorCodeAllowlistBlocksUnknownUpstreamCodes(t *testing.T) {
 	if batchBody["error"] != "browser_operation_failed" || batchBody["message"] != "browser operation failed" {
 		t.Fatalf("expected fallback error/message in batch failure, got %+v", batchBody)
 	}
+
+	// 3. [M4] Legitimate browser.Error codes (including task_read_only, browser_login_in_use, browser_login_expired) pass through intact.
+	for _, allowed := range []struct {
+		code string
+		msg  string
+	}{
+		{code: "task_read_only", msg: "只读任务不能打开共享浏览器"},
+		{code: "browser_login_in_use", msg: "该 Profile 正在登录中"},
+		{code: "browser_login_expired", msg: "登录窗口已过期"},
+	} {
+		gotCode, gotMsg := browserMCPErrorCode(&browser.Error{Code: allowed.code, Message: allowed.msg, Status: http.StatusForbidden})
+		if gotCode != allowed.code || gotMsg != allowed.msg {
+			t.Fatalf("browserMCPErrorCode(%s) = (%q, %q), want (%q, %q)", allowed.code, gotCode, gotMsg, allowed.code, allowed.msg)
+		}
+		f.host.FailSnapshot = &browser.Error{Code: allowed.code, Message: allowed.msg, Status: http.StatusForbidden}
+		navAllowed := f.call(t, "browser_navigate", map[string]any{
+			"grant_id": f.grantID, "tab_id": tabID, "url": "https://example.test/err-allowed",
+			"snapshot_after": true,
+		})
+		f.host.FailSnapshot = nil
+		if navAllowed.IsError {
+			t.Fatalf("navigate with %s snapshot_after error must keep main action ok: %+v", allowed.code, navAllowed)
+		}
+		var allowedBody map[string]any
+		if err := json.Unmarshal([]byte(navAllowed.Text), &allowedBody); err != nil {
+			t.Fatal(err)
+		}
+		if allowedBody["snapshot_after_error"] != allowed.code {
+			t.Fatalf("snapshot_after_error = %v, want %q (body=%s)", allowedBody["snapshot_after_error"], allowed.code, navAllowed.Text)
+		}
+	}
 }
 
 func TestBrowserWaitForTerminalErrorsStopImmediatelyWithoutTimeout(t *testing.T) {
 	f, tabID := newFullCapBrowserMCPFixture(t, "https://example.test/term", "Term")
 
-	for _, code := range []string{"browser_tab_forbidden", "browser_session_closed", "browser_profile_in_use"} {
+	for _, code := range []string{
+		"browser_tab_forbidden",
+		"browser_session_closed",
+		"browser_profile_in_use",
+		"browser_profile_locked",
+		"browser_window_closed",
+	} {
 		t.Run("navigate_"+code, func(t *testing.T) {
 			var polls atomic.Int32
 			f.host.OnSnapshot = func(call int, tab browser.HostTab) (browser.HostSnapshot, error) {
@@ -1185,6 +1222,38 @@ func TestBrowserWaitForTerminalErrorsStopImmediatelyWithoutTimeout(t *testing.T)
 			}
 		})
 	}
+
+	// [S3] When wait_for hits a terminal error after an earlier skeleton snapshot, snapshot_after: true
+	// MUST NOT return the stale pre-error skeleton as a successful snapshot.
+	t.Run("terminal_error_does_not_reuse_stale_skeleton_snapshot", func(t *testing.T) {
+		var polls atomic.Int32
+		f.host.OnSnapshot = func(call int, tab browser.HostTab) (browser.HostSnapshot, error) {
+			if polls.Add(1) == 1 {
+				return browser.HostSnapshot{URL: tab.URL, Text: "Stale Skeleton Screen"}, nil
+			}
+			return browser.HostSnapshot{}, &browser.Error{Code: "browser_session_closed", Message: "session closed", Status: http.StatusConflict}
+		}
+		res := f.call(t, "browser_navigate", map[string]any{
+			"grant_id": f.grantID, "tab_id": tabID, "url": "https://example.test/term-snap",
+			"wait_for":       map[string]any{"text": "Ready", "timeout_ms": 15000},
+			"snapshot_after": true,
+		})
+		f.host.OnSnapshot = nil
+		if res.IsError {
+			t.Fatalf("main navigate must still succeed: %+v", res)
+		}
+		if strings.Contains(res.Text, "Stale Skeleton Screen") {
+			t.Fatalf("stale skeleton snapshot leaked after terminal wait error: %s", res.Text)
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(res.Text), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["ok"] != true || body["wait_timed_out"] != false || body["wait_error"] != "browser_session_closed" ||
+			body["snapshot"] != nil || body["snapshot_after_error"] != "browser_session_closed" {
+			t.Fatalf("expected degraded snapshot_after_error without stale snapshot, got %+v", body)
+		}
+	})
 
 	// Also verify terminal error stops wait_for_download immediately without reporting download_wait_timed_out: true.
 	var dlPolls atomic.Int32

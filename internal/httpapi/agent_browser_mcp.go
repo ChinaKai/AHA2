@@ -573,6 +573,7 @@ func safeBrowserMCPErrorCode(raw string) (string, bool) {
 		"browser_host_starting", "browser_host_timeout", "browser_host_unauthorized",
 		"browser_host_unavailable", "browser_kind_mismatch", "browser_kind_unsupported",
 		"browser_launch_failed", "browser_lease_hold_failed", "browser_lease_hold_release_failed",
+		"browser_login_expired", "browser_login_in_use",
 		"browser_navigation_failed", "browser_no_current_page", "browser_operation_busy",
 		"browser_operation_failed", "browser_profile_host_mismatch", "browser_profile_in_use",
 		"browser_profile_invalid", "browser_profile_locked", "browser_profile_not_found",
@@ -584,7 +585,8 @@ func safeBrowserMCPErrorCode(raw string) (string, bool) {
 		"browser_unavailable", "browser_upload_failed", "browser_upload_file_unavailable",
 		"browser_upload_invalid", "browser_upload_path_invalid", "browser_upload_too_large",
 		"browser_upload_transfer_interrupted", "browser_upload_workspace_unsupported",
-		"browser_url_invalid", "browser_window_closed", "browser_window_unsupported":
+		"browser_url_invalid", "browser_window_closed", "browser_window_unsupported",
+		"task_read_only":
 		return strings.TrimSpace(raw), true
 	default:
 		return "browser_operation_failed", false
