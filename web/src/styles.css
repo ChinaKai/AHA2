@@ -1165,8 +1165,6 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
 .desktop-browser-toolbar button { flex: 0 0 auto; height: 30px; min-height: 30px; padding: 0 8px; font-size: 12px; white-space: nowrap; }
 .desktop-browser-toolbar .icon-button { width: 30px; min-width: 30px; padding: 0; }
 .desktop-browser-toolbar .desktop-browser-control { font-weight: 650; }
-.desktop-browser-window-choice { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; line-height: 1.45; }
-.desktop-browser-window-choice input { flex: 0 0 auto; width: 15px; height: 15px; margin: 0; }
 .desktop-browser-bookmarkbar[hidden] { display: none; }
 .desktop-browser-status { flex: 0 0 auto; margin: 0; padding: 6px 8px; border-radius: 5px; background: var(--surface-soft); color: var(--color-text-muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .desktop-browser-status[data-tone="ok"] { background: var(--color-success-soft); color: var(--color-success-ink); }

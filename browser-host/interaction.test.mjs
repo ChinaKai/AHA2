@@ -127,7 +127,7 @@ async function startHost({elements = [], cookieList = [], downloadBody = "downlo
     await host.shutdown();
     await new Promise(resolve => host.server.close(resolve));
   };
-  return {root, calls, listeners, downloadBody, page, fixtureElements, chooser, call, raw, close};
+  return {root, host, calls, listeners, downloadBody, page, fixtureElements, chooser, call, raw, close};
 }
 
 async function openSession(host, fence = "") {
@@ -417,6 +417,89 @@ test("cookie export is scoped and cookie import never echoes values", async () =
     assert.equal(result.status, 400);
     assert.equal(result.body.error.code, "browser_cookie_invalid");
     assert.doesNotMatch(JSON.stringify(result.body), /bad-secret/);
+  } finally {
+    await host.close();
+  }
+});
+
+test("shared window scope permits bookmarks and cookies via parent context while enforcing grant fence", async () => {
+  const {mkdir, writeFile} = await import("node:fs/promises");
+  const cookies = [
+    {name: "sid", value: "shared-secret", domain: ".example.com", path: "/", expires: -1, httpOnly: true, secure: true, sameSite: "Lax"},
+  ];
+  const host = await startHost({cookieList: cookies});
+  try {
+    const opened = await host.call("POST", "/v1/profiles/browser_profile_1/session", {browser_kind: "edge"});
+    assert.equal(opened.status, 200);
+    const parent = host.host.state.get("browser_profile_1");
+    const grantID = "browser_grant_shared_1";
+    const scopedSessionID = `${parent.id}#${grantID}`;
+    parent.fence = "shared";
+    parent.windows.set(scopedSessionID, {
+      id: scopedSessionID,
+      profileID: "browser_profile_1",
+      grant: grantID,
+      task: "task_1",
+      displayMode: parent.displayMode,
+      activeTabId: "",
+      activationSeq: 0,
+      tabs: new Map(),
+      gate: parent.gate,
+      inputSlot: parent.inputSlot,
+      fence: grantID,
+      downloads: {close: async () => {}},
+      window: {windowId: 2, owns: async () => true, close: async () => {}},
+      context: {windowId: 2, owns: async () => true, close: async () => {}},
+    });
+    const defaultDir = join(host.root, "browser_profile_1", "Default");
+    await mkdir(defaultDir, {recursive: true});
+    await writeFile(join(defaultDir, "Bookmarks"), JSON.stringify({
+      roots: {bookmark_bar: {name: "Bar", children: [{type: "url", name: "Docs", url: "https://docs.example/"}]}},
+    }));
+
+    // Unscoped requests against parent.fence === "shared" must still fail closed.
+    let result = await host.call("GET", "/v1/profiles/browser_profile_1/bookmarks");
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, "browser_fence_stale");
+    result = await host.call("GET", "/v1/profiles/browser_profile_1/cookies?domain=example.com");
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, "browser_fence_stale");
+
+    // Scoped shared-window session reads bookmarks and exports/imports cookies via parent BrowserContext.
+    const qs = `session_id=${encodeURIComponent(scopedSessionID)}`;
+    result = await host.call("GET", `/v1/profiles/browser_profile_1/bookmarks?${qs}`);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.bookmarks.length, 1);
+    assert.equal(result.body.bookmarks[0].url, "https://docs.example/");
+
+    result = await host.call("GET", `/v1/profiles/browser_profile_1/cookies?${qs}&domain=example.com`);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.cookies.length, 1);
+    assert.equal(result.body.cookies[0].name, "sid");
+
+    const staleImport = await host.call("POST", "/v1/profiles/browser_profile_1/cookies", {
+      session_id: scopedSessionID,
+      fence: futureFence("browser_grant_other"),
+      cookies: [{name: "k", value: "v", domain: "example.com", path: "/", expires: -1, http_only: false, secure: false, same_site: "Lax"}],
+    });
+    assert.equal(staleImport.status, 409);
+    assert.equal(staleImport.body.error.code, "browser_fence_stale");
+
+    const okImport = await host.call("POST", "/v1/profiles/browser_profile_1/cookies", {
+      session_id: scopedSessionID,
+      fence: futureFence(grantID),
+      cookies: [{name: "k", value: "v", domain: "example.com", path: "/", expires: -1, http_only: false, secure: false, same_site: "Lax"}],
+    });
+    assert.equal(okImport.status, 200);
+    assert.equal(okImport.body.count, 1);
+    assert.equal(host.calls.addedCookies.length, 1);
+
+    // Retired window scope fails closed for bookmarks and cookies.
+    parent.windows.get(scopedSessionID).retired = true;
+    result = await host.call("GET", `/v1/profiles/browser_profile_1/bookmarks?${qs}`);
+    assert.equal(result.status, 409);
+    result = await host.call("GET", `/v1/profiles/browser_profile_1/cookies?${qs}&domain=example.com`);
+    assert.equal(result.status, 409);
   } finally {
     await host.close();
   }

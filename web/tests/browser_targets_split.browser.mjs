@@ -34,6 +34,7 @@ const bootstrap = `
 import {renderDesktopPanel, bindDesktopPanel, stopDesktopPanel} from "/desktop_panel.js";
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 window.__granted = null;
+window.__supportsWindows = true;
 window.__frames = 0;
 window.__opens = [];
 window.__openDelay = 0;
@@ -44,7 +45,7 @@ const HOST = ${JSON.stringify(host)};
 const profiles = [{id: "browser_profile_1", name: "工作浏览器", browser_kind: "edge", host_id: "local",
   state: "ready", host_available: true, created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)},
   session: GRANT.session}];
-const browserState = () => ({task_id: "task-1", supports_windows: true, profiles, grants: window.__granted ? [window.__granted] : [],
+const browserState = () => ({task_id: "task-1", supports_windows: window.__supportsWindows, profiles, grants: window.__granted ? [window.__granted] : [],
   tabs: window.__granted ? [TAB] : [], host: HOST});
 window.fetch = async (input, init = {}) => {
   const url = new URL(typeof input === "string" ? input : input.url, location.origin);
@@ -150,8 +151,9 @@ try {
     assert.equal(await popover.locator(forbidden).count(), 0, `popover must not contain ${forbidden}`);
   }
 
-  assert.equal(await page.isChecked("#desktop-browser-window"), false);
-  // Attach closes the popover and hands the main panel to the browser.
+  // Window sharing is default when supported and is not exposed as a manual checkbox.
+  assert.equal(await page.locator("#desktop-browser-window").count(), 0);
+  // Attach closes the popover, requests shared_window: true with cookies, and shows bookmarks.
   await page.click("#desktop-browser-attach");
   await waitFor(page, () => document.querySelector("#desktop-targets-popover").hidden);
   await page.waitForSelector("#desktop-browser-tabs");
@@ -159,7 +161,8 @@ try {
   assert.equal(await page.locator("#desktop-browser-control").isVisible(), true);
   assert.equal(await page.locator("#desktop-browser-tabs [data-browser-tab]").count(), 1);
   assert.equal(await page.locator("#desktop-browser-bookmarkbar").isVisible(), true);
-  assert.equal(await page.evaluate(() => window.__request.shared_window), undefined);
+  assert.equal(await page.evaluate(() => window.__request.shared_window), true);
+  assert.equal(await page.evaluate(() => window.__request.capabilities.includes("cookies")), true);
   assert.equal(await page.locator(".desktop-browser-preview").isVisible(), true);
   assert.equal(await page.locator("#desktop-stop").isEnabled(), true);
 
@@ -184,21 +187,26 @@ try {
   // Reopening the picker still shows only the compact form.
   await page.click('[data-desktop-popover="targets"]');
   assert.equal(await page.locator("#desktop-browser-attach").count(), 1);
+  assert.equal(await page.locator("#desktop-browser-window").count(), 0);
   assert.equal(await popover.locator("#desktop-browser-frame").count(), 0);
   assert.equal(await popover.locator("#desktop-browser-bookmarks").count(), 0);
 
-  await page.check("#desktop-browser-window");
-  assert.match(await page.innerText("#desktop-browser-status"), /共用登录状态.*退出账号/);
+  // When host does not support shared windows, attach falls back to exclusive mode cleanly.
+  await page.evaluate(() => { window.__supportsWindows = false; });
+  await page.click("#desktop-browser-refresh");
+  await waitFor(page, () => /全部页面/.test(document.querySelector("#desktop-browser-status")?.textContent || ""));
   await page.click("#desktop-browser-attach");
-  await waitFor(page, () => window.__granted?.shared_window === true);
-  assert.equal(await page.evaluate(() => window.__request.capabilities.includes("cookies")), false);
+  await waitFor(page, () => window.__granted !== null);
+  assert.equal(await page.evaluate(() => window.__request.shared_window), undefined);
+  assert.equal(await page.evaluate(() => window.__request.capabilities.includes("cookies")), true);
   await page.waitForSelector("#desktop-browser-tabs");
-  assert.equal(await page.locator("#desktop-browser-bookmarkbar").isVisible(), false);
+  assert.equal(await page.locator("#desktop-browser-bookmarkbar").isVisible(), true);
   await page.click("#desktop-stop");
   await waitFor(page, () => window.__granted === null);
+  await page.evaluate(() => { window.__supportsWindows = true; });
   await page.click('[data-desktop-popover="targets"]');
-  await page.waitForSelector("#desktop-browser-window");
-  assert.equal(await page.isChecked("#desktop-browser-window"), false);
+  await page.click("#desktop-browser-refresh");
+  await waitFor(page, () => /独立窗口/.test(document.querySelector("#desktop-browser-status")?.textContent || ""));
 
   // Accepted stop survives a mode switch: start a delayed open, click the
   // header stop while it is in flight, then leave browser mode. The pending

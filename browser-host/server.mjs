@@ -967,7 +967,7 @@ export function createHostServer(options) {
       return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
     }
     if (session.fence === "shared" || session.switching || session.retired || (session.expiry && session.expiry <= Date.now()) ||
-        (session.window && !["tabs", "downloads"].includes(parts[3]))) {
+        (session.window && !["tabs", "downloads", "bookmarks", "cookies"].includes(parts[3]))) {
       return fenceFailure(response, "browser_fence_stale");
     }
 
@@ -1028,6 +1028,9 @@ export function createHostServer(options) {
 
     // /v1/profiles/{id}/cookies
     if (parts[3] === "cookies" && parts.length === 4) {
+      // Shared windows share the persistent profile's BrowserContext cookies
+      // while still enforcing per-grant fence/session boundaries on `session`.
+      const cookieContext = parent.context;
       if (request.method === "GET") {
         const targetURL = validateURL(url.searchParams.get("url") || "");
         const rawDomain = String(url.searchParams.get("domain") || "").trim();
@@ -1043,8 +1046,8 @@ export function createHostServer(options) {
         let cookies;
         try {
           const raw = targetURL
-            ? await session.context.cookies([targetURL])
-            : await session.context.cookies();
+            ? await cookieContext.cookies([targetURL])
+            : await cookieContext.cookies();
           cookies = (Array.isArray(raw) ? raw : []).map(exportCookie);
         } catch {
           return json(response, 502, fail(502, "browser_cookie_export_failed", "读取 Cookie 失败").body);
@@ -1068,9 +1071,10 @@ export function createHostServer(options) {
           return json(response, 400, fail(400, "browser_cookie_invalid", "invalid cookie body").body);
         }
         return runMutation(response, session, body.fence, beforeMutation, failLeaseHold, async () => {
+          if (session.window && session.retired) return fenceFailure(response, "browser_fence_stale");
           try {
-            if (typeof session.context.addCookies !== "function") throw new Error("cookies unavailable");
-            await session.context.addCookies(cookies.map(toPlaywrightCookie));
+            if (typeof cookieContext.addCookies !== "function") throw new Error("cookies unavailable");
+            await cookieContext.addCookies(cookies.map(toPlaywrightCookie));
             return json(response, 200, {count: cookies.length});
           } catch {
             // Never include a cookie value in the response or a log line.

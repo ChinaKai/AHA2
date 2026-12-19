@@ -55,7 +55,6 @@ interface PanelState {
   bookmarkBarHiddenFolders: string[];
   inUseProfileID: string;
   supportsWindows: boolean;
-  sharedWindow: boolean;
   urlDraft: string;
   error: string;
   frameError: string;
@@ -334,10 +333,10 @@ function profileOptions(profiles: BrowserProfile[], selectedID: string): string 
 const windowText = (zh: string, en: string) => currentLocale() === "en-US" ? en : zh;
 
 export function browserGrantRequest(profileID: string, sharedWindow = false) {
-  const capabilities = ["open_tab", "navigate", "snapshot", "interact", "files"];
+  const capabilities = ["open_tab", "navigate", "snapshot", "interact", "files", "cookies"];
   return sharedWindow
     ? {profile_id: profileID, shared_window: true, capabilities}
-    : {profile_id: profileID, capabilities: [...capabilities, "cookies"]};
+    : {profile_id: profileID, capabilities};
 }
 
 function statusText(state: PanelState, session: BrowserSession | null): string {
@@ -363,9 +362,8 @@ function statusText(state: PanelState, session: BrowserSession | null): string {
     return "该浏览器正由其他 Task 使用；请在对应 Task 关闭共享后再开启。";
   }
   if (!state.supportsWindows) return "选择 Profile 后打开共享开关；开启后当前 Task 可操作这个浏览器的全部页面。";
-  if (state.sharedWindow) return windowText("AHA 只控制本任务的窗口。各窗口共用登录状态，退出账号会影响其他窗口。", "AHA controls only this task’s window. Windows share sign-in state, so signing out affects other windows.");
-  if (selected?.shared_windows) return windowText("已有任务分窗使用此 Profile。勾选分窗共享可加入，独占需等所有任务退出。", "Other tasks are using separate windows. Select window sharing to join, or wait for all tasks to leave for exclusive access.");
-  return windowText("默认独占。当前任务可查看和操作此 Profile 的全部页面，包括你打开的页面。", "Exclusive by default. This task can view and control all pages in this profile, including yours.");
+  if (selected?.shared_windows) return windowText("已有其他任务分窗使用此 Profile；开启后将为本任务打开独立窗口，共用登录状态。", "Other tasks are using separate windows in this profile; sharing opens an isolated window for this task with shared sign-in state.");
+  return windowText("开启后将为本任务打开独立窗口，仅控制本任务窗口的标签页并共用此 Profile 的登录状态。", "Sharing opens an isolated window for this task’s tabs while sharing this profile’s sign-in state.");
 }
 
 function statusTone(state: PanelState, session: BrowserSession | null): "ok" | "warning" | "error" | "muted" {
@@ -583,7 +581,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const state: PanelState = {
     profiles: [], host: null, grant: null, tabs: [], bookmarks: [], profileID: "", selectedTabID: "",
     loading: true, binding: false, bookmarksLoading: false, bookmarksLoaded: false, bookmarksError: "",
-    bookmarksMenu: "", bookmarksMenuFolder: "", bookmarkBarHiddenFolders: [], inUseProfileID: "", supportsWindows: false, sharedWindow: false, urlDraft: "", error: "",
+    bookmarksMenu: "", bookmarksMenuFolder: "", bookmarkBarHiddenFolders: [], inUseProfileID: "", supportsWindows: false, urlDraft: "", error: "",
     frameError: "", frameLive: false, startPageGrantID: "", tabsError: "",
     controlMode: false, controlNotice: "", frameViewportWidth: 0, frameViewportHeight: 0,
   };
@@ -1002,7 +1000,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const invalidateStateSync = (): void => { stateSyncEpoch++; };
 
   const frameStatusText = (): string => {
-    if (!state.grant) return windowText("先选择 Profile 和共享方式，再开启浏览器共享", "Choose a profile and sharing mode to start sharing.");
+    if (!state.grant) return windowText("先选择 Profile，再开启浏览器共享", "Choose a profile to start sharing.");
     if (state.binding) return "正在处理浏览器操作…";
     if (state.host && !state.host.available) return "浏览器宿主不可用，无法获取画面";
     if (state.frameError) return `画面暂不可用：${state.frameError}`;
@@ -1083,14 +1081,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (!node) return;
     node.querySelector("#desktop-browser-profile")?.addEventListener("change", event => {
       state.profileID = (event.target as HTMLSelectElement).value;
-      state.sharedWindow = false;
       state.error = "";
       state.inUseProfileID = state.profiles.find(p => p.id === state.profileID)?.lease_task_id ? state.profileID : "";
-      paint();
-    });
-    node.querySelector("#desktop-browser-window")?.addEventListener("change", event => {
-      state.sharedWindow = (event.target as HTMLInputElement).checked;
-      state.error = "";
       paint();
     });
     node.querySelector("#desktop-browser-refresh")?.addEventListener("click", () => {
@@ -1500,14 +1492,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const hostDown = Boolean(state.host && !state.host.available);
     const heldByOther = !state.grant && Boolean(state.inUseProfileID) && state.inUseProfileID === state.profileID;
     const sharedOnly = Boolean(state.profiles.find(p => p.id === state.profileID)?.shared_windows);
-    const windowChoice = state.supportsWindows && !state.grant && !noProfiles
-      ? `<label class="desktop-browser-window-choice"><input type="checkbox" id="desktop-browser-window" ${state.sharedWindow ? "checked" : ""} ${busy || heldByOther ? "disabled" : ""}>${windowText("分窗共享，同一 Profile 可供多个任务使用", "Share this profile across separate task windows")}</label>`
-      : "";
-    // One Owner-facing switch. On creates the continuous grant; off releases
-    // it. There is no expiry, renewal or transfer control to show.
+    // One Owner-facing switch. On creates the continuous grant (defaulting to
+    // shared_window when supported); off releases it.
     const primary = state.grant
       ? `<button type="button" id="desktop-browser-release" class="primary desktop-browser-control" ${busy ? "disabled" : ""}>关闭共享浏览器</button>`
-      : `<button type="button" id="desktop-browser-attach" class="primary desktop-browser-control" ${busy || noProfiles || hostDown || heldByOther || (sharedOnly && !state.sharedWindow) ? "disabled" : ""}>${icon("link")}<span>共享浏览器</span></button>`;
+      : `<button type="button" id="desktop-browser-attach" class="primary desktop-browser-control" ${busy || noProfiles || hostDown || heldByOther || (sharedOnly && !state.supportsWindows) ? "disabled" : ""}>${icon("link")}<span>共享浏览器</span></button>`;
     // This popover is only a target picker. No preview, tab strip, address bar
     // or bookmark bar may be rendered here.
     return `
@@ -1516,7 +1505,6 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         <button type="button" id="desktop-browser-refresh" class="icon-button" title="刷新浏览器状态" aria-label="刷新浏览器状态" ${busy ? "disabled" : ""}>${icon("refresh")}</button>
         ${primary}
       </div>
-      ${windowChoice}
       <p id="desktop-browser-status" class="desktop-browser-status" data-tone="${statusTone(state, session)}" role="status">${escapeHTML(statusText(state, session))}</p>`;
   };
 
@@ -1575,7 +1563,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         <input id="desktop-browser-url" type="text" inputmode="url" placeholder="输入网址或搜索" aria-label="地址与搜索" value="${escapeHTML(state.urlDraft)}" ${busy ? "disabled" : ""} autocomplete="off" spellcheck="false">
         <button type="submit" ${busy ? "disabled" : ""}>打开</button>
       </form>
-      <div class="desktop-browser-bookmarkbar" id="desktop-browser-bookmarkbar" ${state.grant.shared_window ? "hidden" : ""}>
+      <div class="desktop-browser-bookmarkbar" id="desktop-browser-bookmarkbar">
         <div class="desktop-browser-bookmark-items" id="desktop-browser-bookmarks">${bookmarkBarHTML(state.bookmarks, state.bookmarksLoading, state.bookmarksError)}</div>
         <button type="button" id="desktop-browser-bookmarks-more" class="icon-button desktop-browser-bookmarks-more" title="更多收藏" aria-label="更多收藏" aria-expanded="${menuOpen}" hidden>${icon("chevron-down")}</button>
         ${bookmarkMenuHTML(state)}
@@ -1981,12 +1969,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const beforeControl = state.controlMode;
 
     state.supportsWindows = data.supports_windows === true;
-    if (!state.supportsWindows) state.sharedWindow = false;
     state.profiles = data.profiles || [];
     state.host = data.host || null;
     const active = (data.grants || []).find(grant => grant.status === "active") || null;
     state.grant = active;
-    if (active || beforeGrant) state.sharedWindow = !!active?.shared_window;
     // The server supplies only pages in this grant's scope.
     state.tabsError = active ? (data.tabs_error || "") : "";
     if (!active || active.id !== beforeGrant || !state.tabsError) {
@@ -2007,7 +1993,6 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     if (!state.profiles.some(item => item.id === state.profileID)) {
       state.profileID = active?.profile_id || state.profiles[0]?.id || "";
-      if (!active) state.sharedWindow = false;
     }
     if (!active) {
       const profile = state.profiles.find(item => item.id === state.profileID);
@@ -2113,7 +2098,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // A transient read failure must not blank the current tab or preview;
       // the next tick retries.
     }
-    if (state.grant && !state.grant.shared_window && !state.bookmarksLoaded && !state.bookmarksLoading) void loadBookmarks(state.grant);
+    if (state.grant && !state.bookmarksLoaded && !state.bookmarksLoading) void loadBookmarks(state.grant);
     ensureStartPage();
   };
 
@@ -2178,7 +2163,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     // follow-up reads below can run for them.
     paint();
     startStream();
-    if (state.grant && !state.grant.shared_window && !state.bookmarksLoaded && !state.bookmarksLoading) void loadBookmarks(state.grant);
+    if (state.grant && !state.bookmarksLoaded && !state.bookmarksLoading) void loadBookmarks(state.grant);
     ensureStartPage();
   };
 
@@ -2295,7 +2280,6 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     try {
       await api.releaseTaskBrowserGrant(grantID);
       if (state.grant?.id === grantID) state.grant = null;
-      state.sharedWindow = false;
       state.tabs = [];
       state.tabsError = "";
       state.bookmarks = [];
@@ -2402,7 +2386,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     state.error = "";
     paint();
     try {
-      const result = await api.createTaskBrowserGrant(taskID, browserGrantRequest(state.profileID, state.sharedWindow));
+      const result = await api.createTaskBrowserGrant(taskID, browserGrantRequest(state.profileID, state.supportsWindows));
       state.inUseProfileID = "";
       state.grant = result.grant;
       state.profileID = result.grant.profile_id;

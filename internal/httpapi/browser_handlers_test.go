@@ -773,14 +773,21 @@ func TestHeadlessLoginIsOwnerOnly(t *testing.T) {
 }
 
 func TestBrowserWindowOwnerOptInAndAgentIsolation(t *testing.T) {
-	f := newBrowserAPIFixture(t, browsertest.New())
+	host := browsertest.New()
+	host.BookmarkList = []browser.HostBookmark{{Title: "Home", URL: "https://home.example/", Folder: "Bar"}}
+	host.CookieList = []browser.HostCookie{{Name: "session", Value: "abc", Domain: "example.com", Path: "/"}}
+	f := newBrowserAPIFixture(t, host)
 	other := createHardwareAPITask(t, f.store)
 	_, payload := f.do(t, "POST", "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Local"})
 	profile := payload["profile"].(map[string]any)["id"].(string)
 	type client struct{ grant, tab string }
 	makeWindow := func(id string) client {
 		t.Helper()
-		response, result := f.do(t, "POST", "/api/v1/tasks/"+id+"/browser-sessions", map[string]any{"profile_id": profile, "shared_window": true})
+		response, result := f.do(t, "POST", "/api/v1/tasks/"+id+"/browser-sessions", map[string]any{
+			"profile_id":    profile,
+			"shared_window": true,
+			"capabilities":  []string{"open_tab", "navigate", "snapshot", "interact", "files", "cookies"},
+		})
 		if response.StatusCode != 201 {
 			t.Fatalf("grant: %d %#v", response.StatusCode, result)
 		}
@@ -801,6 +808,25 @@ func TestBrowserWindowOwnerOptInAndAgentIsolation(t *testing.T) {
 	data, _ := json.Marshal(body)
 	if resp.StatusCode != 200 || !bytes.Contains(data, []byte(a.tab)) || bytes.Contains(data, []byte(b.tab)) || bytes.Contains(data, []byte(other.ID)) {
 		t.Fatal("agent browser view ownership")
+	}
+	// Shared window grants allow Owner/Agent bookmarks and Agent cookie export/import.
+	resp, body = f.do(t, "GET", "/api/v1/browser-grants/"+a.grant+"/bookmarks", nil)
+	if resp.StatusCode != 200 || len(body["bookmarks"].([]any)) != 1 {
+		t.Fatalf("owner shared-window bookmarks: %d %#v", resp.StatusCode, body)
+	}
+	resp, body = f.agentDo(t, "GET", "/api/v1/agent/browser/grants/"+a.grant+"/bookmarks", actor, nil)
+	if resp.StatusCode != 200 || len(body["bookmarks"].([]any)) != 1 {
+		t.Fatalf("agent shared-window bookmarks: %d %#v", resp.StatusCode, body)
+	}
+	resp, body = f.agentDo(t, "GET", "/api/v1/agent/browser/grants/"+a.grant+"/cookies?domain=example.com", actor, nil)
+	if resp.StatusCode != 200 || len(body["cookies"].([]any)) != 1 {
+		t.Fatalf("agent shared-window export cookies: %d %#v", resp.StatusCode, body)
+	}
+	resp, body = f.agentDo(t, "POST", "/api/v1/agent/browser/grants/"+a.grant+"/cookies", actor, map[string]any{
+		"cookies": []map[string]any{{"name": "k", "value": "v", "domain": "example.com", "path": "/", "expires": -1}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("agent shared-window import cookies: %d %#v", resp.StatusCode, body)
 	}
 	for _, scope := range []string{a.grant, b.grant} {
 		resp, _ := f.agentDo(t, "GET", "/api/v1/agent/browser/grants/"+scope+"/tabs/"+b.tab+"/snapshot", actor, nil)

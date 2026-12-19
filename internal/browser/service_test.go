@@ -2000,8 +2000,46 @@ func TestBrowserWindowExpiryTaskEndAndLegacyMode(t *testing.T) {
 	if _, err = f.service.RevokeGrant(ctx, "owner", first.ID); err != nil {
 		t.Fatal(err)
 	}
-	_, err = f.service.CreateGrantWithWindow(ctx, "owner", f.task.ID, p.ID, []string{"cookies"}, 0, true)
-	requireCode(t, err, "browser_capability_denied")
+	// Shared window grants allow bookmarks and cookies while preserving tab isolation.
+	f.host.BookmarkList = []browser.HostBookmark{{Title: "Docs", URL: "https://docs.example/", Folder: "Bar"}}
+	f.host.CookieList = []browser.HostCookie{{Name: "sid", Value: "tok", Domain: "example.com", Path: "/"}}
+	fullCaps := []string{"open_tab", "navigate", "snapshot", "interact", "files", "cookies"}
+	sharedGrant, err := f.service.CreateGrantWithWindow(ctx, "owner", f.task.ID, p.ID, fullCaps, 0, true)
+	if err != nil {
+		t.Fatalf("shared window with cookies: %v", err)
+	}
+	bookmarks, err := f.service.Bookmarks(ctx, "owner", sharedGrant.ID)
+	if err != nil || len(bookmarks) != 1 || bookmarks[0].URL != "https://docs.example/" {
+		t.Fatalf("shared window bookmarks=%#v err=%v", bookmarks, err)
+	}
+	exported, _, err := f.service.ExportCookies(ctx, "agent", sharedGrant.ID, "https://example.com/", "")
+	if err != nil || len(exported) != 1 || exported[0].Name != "sid" {
+		t.Fatalf("shared window export cookies=%#v err=%v", exported, err)
+	}
+	imported, err := f.service.ImportCookies(ctx, "agent", sharedGrant.ID, []browser.HostCookie{{
+		Name: "imported", Value: "val", Domain: "example.com", Path: "/", Expires: -1,
+	}})
+	if err != nil || imported != 1 {
+		t.Fatalf("shared window import cookies=%d err=%v", imported, err)
+	}
+	// Tab isolation still holds across two tasks sharing the same profile.
+	other := createTask(t, f.store)
+	otherGrant, err := f.service.CreateGrantWithWindow(ctx, "owner", other.ID, p.ID, fullCaps, 0, true)
+	if err != nil {
+		t.Fatalf("second shared window: %v", err)
+	}
+	otherTab, err := f.service.OpenTab(ctx, "agent", otherGrant.ID, "https://other.example/")
+	if err != nil {
+		t.Fatalf("open other tab: %v", err)
+	}
+	_, err = f.service.SnapshotTab(ctx, "agent", sharedGrant.ID, otherTab.ID)
+	requireCode(t, err, "browser_tab_forbidden")
+	if _, err = f.service.RevokeGrant(ctx, "owner", otherGrant.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.service.RevokeGrant(ctx, "owner", sharedGrant.ID); err != nil {
+		t.Fatal(err)
+	}
 	g, err := create(time.Minute)
 	if err != nil {
 		t.Fatal(err)

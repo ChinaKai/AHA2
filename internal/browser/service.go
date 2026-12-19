@@ -706,9 +706,6 @@ func (s *Service) CreateGrantWithWindow(ctx context.Context, actor, taskID, prof
 	if shared && task.Status.Terminal() {
 		return GrantView{}, conflict("browser_task_ended", "已结束的任务不能开启分窗共享")
 	}
-	if shared && slices.ContainsFunc(capabilities, func(value string) bool { return strings.TrimSpace(value) == domain.BrowserCapabilityCookies }) {
-		return GrantView{}, badRequest("browser_capability_denied", "分窗共享不支持导入导出 Cookie")
-	}
 	caps, err := normalizeCapabilities(capabilities)
 	if err != nil {
 		return GrantView{}, err
@@ -1234,9 +1231,6 @@ func (s *Service) authorize(ctx context.Context, grantID, capability, tabID stri
 		if err != nil || task.Status.Terminal() {
 			return domain.BrowserTaskGrant{}, nil, forbidden("browser_grant_revoked", "任务已结束")
 		}
-		if capability == domain.BrowserCapabilityCookies {
-			return domain.BrowserTaskGrant{}, nil, forbidden("browser_capability_denied", "分窗共享不支持 Cookie 管理")
-		}
 	}
 	if !grant.Has(capability) {
 		return domain.BrowserTaskGrant{}, nil, forbidden("browser_capability_denied",
@@ -1708,9 +1702,9 @@ func (s *Service) ActivateTab(ctx context.Context, actor, grantID, tabID string)
 	return *tab, nil
 }
 
-// Bookmarks reads the exclusively controlled Profile's Edge bookmarks. The host
-// returns only titles, URLs and folder names; no local path, cookie or password
-// can cross this boundary.
+// Bookmarks reads the authorized Profile's Edge bookmarks. The host returns
+// only titles, URLs and folder names; no local path, cookie or password can
+// cross this boundary.
 func (s *Service) Bookmarks(ctx context.Context, actor, grantID string) ([]HostBookmark, error) {
 	grant, _, err := s.authorize(ctx, grantID, domain.BrowserCapabilitySnapshot, "")
 	if err != nil {
@@ -1719,9 +1713,6 @@ func (s *Service) Bookmarks(ctx context.Context, actor, grantID string) ([]HostB
 	session, err := s.sessionForGrant(ctx, grant)
 	if err != nil {
 		return nil, err
-	}
-	if grant.SharedWindow {
-		return nil, forbidden("browser_capability_denied", "分窗共享不读取整个 Profile 的收藏夹")
 	}
 	bookmarks, err := s.host.Bookmarks(ctx, grant.ProfileID, session.HostSessionID)
 	if err != nil {

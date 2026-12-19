@@ -443,12 +443,172 @@ test("scroll steps stay inside the host's per-action budget without dropping dis
   assert.equal(panel.browserScrollStep(12.9), 12);
 });
 
-test("the owner must opt into window sharing on each grant", () => {
+test("browser grant request includes cookies in both shared-window and exclusive modes", () => {
+  const fullCaps = ["open_tab", "navigate", "snapshot", "interact", "files", "cookies"];
   assert.deepEqual(panel.browserGrantRequest("work"), {
-    profile_id: "work", capabilities: ["open_tab", "navigate", "snapshot", "interact", "files", "cookies"],
+    profile_id: "work", capabilities: fullCaps,
   });
   assert.deepEqual(panel.browserGrantRequest("work", true), {
-    profile_id: "work", shared_window: true, capabilities: ["open_tab", "navigate", "snapshot", "interact", "files"],
+    profile_id: "work", shared_window: true, capabilities: fullCaps,
   });
   assert.equal(panel.browserGrantRequest("work", false).shared_window, undefined);
+});
+
+test("browser task panel hides the window checkbox, defaults to shared_window when supported, and loads bookmarks in shared_window mode", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const panelSource = await readFile(moduleURL, "utf8");
+  const apiURL = new URL(panelSource.match(/from "(\.\/api\.js[^"]*)"/)[1], moduleURL);
+  const {api} = await import(apiURL);
+  const originals = Object.fromEntries(["window", "document", "HTMLElement", "Element", "URL", "requestAnimationFrame"]
+    .map(key => [key, globalThis[key]]));
+  const origTaskBrowser = api.taskBrowser;
+  const origCreateGrant = api.createTaskBrowserGrant;
+  const origFrame = api.browserTabFrame;
+  const origBookmarks = api.taskBrowserBookmarks;
+
+  const timers = new Map();
+  let timerID = 0;
+  class FakeNode {
+    constructor(id = "") {
+      this.id = id;
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.hidden = false;
+      this.disabled = false;
+      this.textContent = "";
+      this.isConnected = true;
+      this.children = new Map();
+    }
+    set innerHTML(html) {
+      this._html = html;
+      this.children.clear();
+      for (const id of ["desktop-browser-attach", "desktop-browser-profile", "desktop-browser-window",
+        "desktop-browser-bookmarkbar", "desktop-browser-bookmarks", "desktop-browser-frame",
+        "desktop-browser-frame-empty", "desktop-browser-frame-empty-text", "desktop-browser-frame-activate",
+        "desktop-browser-frame-status", "desktop-browser-control-status", "desktop-browser-control-hint",
+        "desktop-browser-control-toggle", "desktop-browser-keyboard"]) {
+        if (html.includes(`id="${id}"`)) this.children.set(`#${id}`, new FakeNode(id));
+      }
+    }
+    get innerHTML() { return this._html || ""; }
+    addEventListener(name, fn) {
+      if (!this.listeners.has(name)) this.listeners.set(name, new Set());
+      this.listeners.get(name).add(fn);
+    }
+    removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
+    fire(name, event = {}) {
+      for (const fn of [...(this.listeners.get(name) || [])]) fn({preventDefault() {}, stopPropagation() {}, target: this, ...event});
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    closest(sel) { return sel === "#desktop-tool" ? this : null; }
+    querySelector(sel) { return this.children.get(sel) || null; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return {left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300}; }
+  }
+
+  const doc = new FakeNode("doc");
+  doc.visibilityState = "visible";
+  doc.activeElement = null;
+  globalThis.document = doc;
+  globalThis.HTMLElement = FakeNode;
+  globalThis.Element = FakeNode;
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.URL = Object.assign(URL, {createObjectURL: () => "blob:ok", revokeObjectURL: () => {}});
+  globalThis.window = {
+    setTimeout(fn) { const id = ++timerID; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({matches: false}),
+  };
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+
+  let supportsWindows = true;
+  let activeGrant = null;
+  const grantRequests = [];
+  const bookmarkCalls = [];
+  api.taskBrowser = async () => ({
+    browser: {
+      supports_windows: supportsWindows,
+      profiles: [{id: "p1", name: "Edge", browser_kind: "edge", state: "ready"}],
+      host: {available: true, browsers: ["edge"], edge_available: true},
+      grants: activeGrant ? [activeGrant] : [],
+      tabs: activeGrant ? [{id: "tab-1", url: "https://aha2.invalid/browser-newtab", title: "新标签页", origin: "agent", active: true}] : [],
+    },
+  });
+  api.createTaskBrowserGrant = async (_taskID, payload) => {
+    grantRequests.push(payload);
+    activeGrant = {
+      id: "browser_grant_sw", task_id: "t1", profile_id: payload.profile_id,
+      shared_window: Boolean(payload.shared_window), status: "active",
+      capabilities: payload.capabilities, session: {state: "ready"},
+    };
+    return {grant: activeGrant, session: activeGrant.session};
+  };
+  api.taskBrowserBookmarks = async grantID => {
+    bookmarkCalls.push(grantID);
+    return {bookmarks: [{title: "Docs", url: "https://docs.example/", folder: ""}]};
+  };
+  api.browserTabFrame = async () => ({
+    blob: new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], {type: "image/jpeg"}),
+    viewportWidth: 1280, viewportHeight: 800,
+  });
+
+  try {
+    // 1. supports_windows=true: no checkbox, attach defaults to shared_window:true with cookies, bookmark bar visible and loaded.
+    const container1 = new FakeNode("desktop-browser-control");
+    const selector1 = new FakeNode("desktop-browser-target");
+    const h1 = panel.mountBrowserTaskPanel({
+      container: container1, selector: selector1, taskID: "t1", notify: () => {}, onChange: () => {},
+    });
+    try {
+      await flush();
+      assert.equal(selector1.querySelector("#desktop-browser-window"), null, "shared-window checkbox must not be rendered");
+      assert.doesNotMatch(selector1.innerHTML, /desktop-browser-window-choice/);
+      selector1.querySelector("#desktop-browser-attach").fire("click");
+      await flush();
+      assert.deepEqual(grantRequests[0], {
+        profile_id: "p1",
+        shared_window: true,
+        capabilities: ["open_tab", "navigate", "snapshot", "interact", "files", "cookies"],
+      });
+      assert.deepEqual(bookmarkCalls, ["browser_grant_sw"]);
+      assert.match(container1.innerHTML, /id="desktop-browser-bookmarkbar">/);
+      assert.doesNotMatch(container1.innerHTML, /id="desktop-browser-bookmarkbar"\s+hidden/);
+    } finally { h1.dispose(); }
+
+    // 2. supports_windows=false: attach smoothly falls back to exclusive mode without shared_window.
+    supportsWindows = false;
+    activeGrant = null;
+    const container2 = new FakeNode("desktop-browser-control");
+    const selector2 = new FakeNode("desktop-browser-target");
+    const h2 = panel.mountBrowserTaskPanel({
+      container: container2, selector: selector2, taskID: "t1", notify: () => {}, onChange: () => {},
+    });
+    try {
+      await flush();
+      assert.equal(selector2.querySelector("#desktop-browser-window"), null);
+      selector2.querySelector("#desktop-browser-attach").fire("click");
+      await flush();
+      assert.deepEqual(grantRequests[1], {
+        profile_id: "p1",
+        capabilities: ["open_tab", "navigate", "snapshot", "interact", "files", "cookies"],
+      });
+      assert.equal(grantRequests[1].shared_window, undefined);
+    } finally { h2.dispose(); }
+  } finally {
+    api.taskBrowser = origTaskBrowser;
+    api.createTaskBrowserGrant = origCreateGrant;
+    api.browserTabFrame = origFrame;
+    api.taskBrowserBookmarks = origBookmarks;
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
 });
