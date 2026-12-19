@@ -163,6 +163,217 @@ test("several focused pages still fall back to the single active page", () => {
   assert.equal(panel.browserFollowTabID([{id: "a", focused: true}, {id: "b", focused: true}], "b"), "b");
 });
 
+test("initial selection with multiple focused/active tabs prefers real business pages over browser-newtab", () => {
+  const startURL = "https://aha2.invalid/browser-newtab";
+  // Exact task_pet reproduction: [0] start page, [1] real page, [2] start page, all active & focused.
+  assert.equal(panel.browserFollowTabID([
+    {id: "t0", url: startURL, active: true, focused: true},
+    {id: "t1", url: "https://app.example.com/dashboard", active: true, focused: true},
+    {id: "t2", url: startURL, active: true, focused: true},
+  ], ""), "t1");
+  // If all tabs are start pages, pick the latest (last) one instead of stale tabs[0].
+  assert.equal(panel.browserFollowTabID([
+    {id: "t0", url: startURL, active: true, focused: true},
+    {id: "t1", url: startURL, active: true, focused: true},
+    {id: "t2", url: startURL, active: true, focused: true},
+  ], ""), "t2");
+  // Multiple active (no focused) tabs also prefer non-start-page business tabs.
+  assert.equal(panel.browserFollowTabID([
+    {id: "t0", url: startURL, active: true, focused: false},
+    {id: "t1", url: "https://docs.example.com/spec", active: true, focused: false},
+  ], ""), "t1");
+  // Multiple focused real pages keep deterministic first-business-page fallback when no selection exists yet.
+  assert.equal(panel.browserFollowTabID([
+    {id: "t0", url: "https://a.example.com", active: true, focused: true},
+    {id: "t1", url: "https://b.example.com", active: true, focused: true},
+  ], ""), "t0");
+});
+
+test("browser task panel auto-activates once on 409/502 frame errors, recovers on manual retry, and pauses cleanly", async () => {
+  const {readFile} = await import("node:fs/promises");
+  const panelSource = await readFile(moduleURL, "utf8");
+  const apiURL = new URL(panelSource.match(/from "(\.\/api\.js[^"]*)"/)[1], moduleURL);
+  const {api} = await import(apiURL);
+  const originals = Object.fromEntries(["window", "document", "HTMLElement", "Element", "URL", "requestAnimationFrame"]
+    .map(key => [key, globalThis[key]]));
+  const origTaskBrowser = api.taskBrowser;
+  const origFrame = api.browserTabFrame;
+  const origActivate = api.activateTaskBrowserTab;
+  const origBookmarks = api.taskBrowserBookmarks;
+
+  const timers = new Map();
+  let timerID = 0;
+  let blobSeq = 0;
+  class FakeNode {
+    constructor(id = "") {
+      this.id = id;
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this.hidden = false;
+      this.disabled = false;
+      this.textContent = "";
+      this.isConnected = true;
+      this.children = new Map();
+    }
+    set innerHTML(html) {
+      this._html = html;
+      this.children.clear();
+      for (const id of ["desktop-browser-frame", "desktop-browser-frame-empty", "desktop-browser-frame-empty-text",
+        "desktop-browser-frame-activate", "desktop-browser-frame-status", "desktop-browser-control-status",
+        "desktop-browser-control-hint", "desktop-browser-control-toggle", "desktop-browser-keyboard"]) {
+        if (html.includes(`id="${id}"`)) this.children.set(`#${id}`, new FakeNode(id));
+      }
+    }
+    get innerHTML() { return this._html || ""; }
+    addEventListener(name, fn) {
+      if (!this.listeners.has(name)) this.listeners.set(name, new Set());
+      this.listeners.get(name).add(fn);
+    }
+    removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
+    fire(name, event = {}) {
+      for (const fn of [...(this.listeners.get(name) || [])]) fn({preventDefault() {}, stopPropagation() {}, target: this, ...event});
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    closest(sel) { return sel === "#desktop-tool" ? this : null; }
+    querySelector(sel) {
+      if (this.children.has(sel)) return this.children.get(sel);
+      for (const child of this.children.values()) {
+        const nested = child.querySelector(sel);
+        if (nested) return nested;
+      }
+      return null;
+    }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return {left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300}; }
+  }
+
+  const doc = new FakeNode("doc");
+  doc.visibilityState = "visible";
+  doc.activeElement = null;
+  globalThis.document = doc;
+  globalThis.HTMLElement = FakeNode;
+  globalThis.Element = FakeNode;
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.URL = Object.assign(URL, {
+    createObjectURL: () => `blob:test-${++blobSeq}`,
+    revokeObjectURL: () => {},
+  });
+  globalThis.window = {
+    setTimeout(fn) { const id = ++timerID; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({matches: false}),
+  };
+
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+  const tickTimers = () => {
+    const callbacks = [...timers.values()];
+    timers.clear();
+    callbacks.forEach(fn => fn());
+  };
+
+  const grant = {id: "browser_grant_1", task_id: "t1", profile_id: "p1", status: "active", capabilities: ["snapshot", "interact"], session: {state: "ready"}};
+  const tabs = [
+    {id: "tab-0", url: "https://aha2.invalid/browser-newtab", title: "新标签页", origin: "owner", active: true, focused: true},
+    {id: "tab-1", url: "https://work.example/app", title: "业务页", origin: "owner", active: true, focused: true},
+  ];
+  let failCode = "browser_tab_not_active";
+  let failStatus = 409;
+  let frameCalls = [];
+  let activateCalls = [];
+  api.taskBrowser = async () => ({
+    browser: {
+      profiles: [{id: "p1", name: "Edge", browser_kind: "edge", state: "ready"}],
+      host: {available: true, browsers: ["edge"], edge_available: true},
+      grants: [grant],
+      tabs,
+    },
+  });
+  api.taskBrowserBookmarks = async () => ({bookmarks: []});
+  api.activateTaskBrowserTab = async (grantID, tabID) => {
+    activateCalls.push({grantID, tabID});
+    if (failCode === "browser_tab_not_active") {
+      failCode = "";
+      failStatus = 200;
+    }
+    return {tab: tabs.find(item => item.id === tabID)};
+  };
+  api.browserTabFrame = async (grantID, tabID) => {
+    frameCalls.push({grantID, tabID});
+    if (failCode) {
+      throw Object.assign(new Error(failCode), {status: failStatus, code: failCode});
+    }
+    return {blob: new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], {type: "image/jpeg"}), viewportWidth: 1280, viewportHeight: 800};
+  };
+
+  const container = new FakeNode("desktop-browser-control");
+  const handle = panel.mountBrowserTaskPanel({
+    container,
+    taskID: "t1",
+    notify: () => {},
+    onChange: () => {},
+  });
+  try {
+    await flush();
+    // Initial selection picked tab-1 (business page), first frame hit 409 browser_tab_not_active,
+    // auto-activate fired once for tab-1, and immediate retry succeeded.
+    tickTimers();
+    await flush();
+    tickTimers();
+    await flush();
+    assert.equal(frameCalls[0].tabID, "tab-1");
+    assert.deepEqual(activateCalls, [{grantID: "browser_grant_1", tabID: "tab-1"}]);
+    assert.ok(frameCalls.length >= 2);
+    assert.equal(container.querySelector("#desktop-browser-frame").hidden, false);
+
+    // Pausing stops background /frame polling while preserving selected tab; resuming restarts it.
+    handle.pause();
+    const callsWhilePaused = frameCalls.length;
+    tickTimers();
+    await flush();
+    assert.equal(frameCalls.length, callsWhilePaused, "paused browser panel must not poll /frame");
+
+    // Resuming and hitting persistent 502 browser_frame_failed exposes the manual recovery button without looping activate.
+    failCode = "browser_frame_failed";
+    failStatus = 502;
+    handle.resume();
+    await flush();
+    tickTimers();
+    await flush();
+    const activatesBeforeRetry = activateCalls.length;
+    tickTimers();
+    await flush();
+    assert.equal(activateCalls.length, activatesBeforeRetry, "auto-activation must not loop for the same stream key");
+    assert.equal(container.querySelector("#desktop-browser-frame-activate").hidden, false);
+
+    // Clicking manual recovery button triggers activate again and recovers once frame succeeds.
+    failCode = "";
+    failStatus = 200;
+    container.querySelector("#desktop-browser-frame-activate").fire("click");
+    await flush();
+    tickTimers();
+    await flush();
+    assert.equal(activateCalls.length, activatesBeforeRetry + 1);
+    assert.equal(container.querySelector("#desktop-browser-frame").hidden, false);
+  } finally {
+    handle.dispose();
+    api.taskBrowser = origTaskBrowser;
+    api.browserTabFrame = origFrame;
+    api.activateTaskBrowserTab = origActivate;
+    api.taskBrowserBookmarks = origBookmarks;
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});
+
 test("clicks map through the letterboxed image and the frame's CSS viewport", () => {
   // A 1280x800 page shown in a 640x480 stage: scale .5, content 640x400,
   // letterboxed 40px at the top and bottom.

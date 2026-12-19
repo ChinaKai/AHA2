@@ -3,6 +3,7 @@ import {layoutPixels, layoutRect, uiScale} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
+import {hasActiveBrowserTarget, hasActiveDesktopTarget, type SharedControlProbe} from "./shared_control_state.js";
 import type {TaskDetail} from "./types.js";
 
 type Notice = (type: "error" | "notice", message: string) => void;
@@ -56,6 +57,11 @@ interface PanelState {
   targets: Targets | null; desktopID: string; monitorID: string; targetKind: TargetSelection["kind"];
   popover: "" | "targets" | "operations" | "keys";
   browserMode: boolean;
+  modeManual: boolean;
+  browserActive: boolean;
+  browserKnown: boolean;
+  probeDesktopActive: boolean;
+  probeDesktopKnown: boolean;
 }
 interface Gesture { x: number; y: number; button: string; pointerID: number; observationID: string }
 type TouchGestureMode = "pending" | "pinch" | "scroll";
@@ -110,6 +116,8 @@ interface PointerDrag {
 // import the chunk statically.
 interface BrowserPanelHandle {
   dispose: () => void;
+  pause: () => void;
+  resume: () => void;
   release: () => boolean;
   granted: () => boolean;
 }
@@ -133,6 +141,7 @@ interface Binding {
   previewWidth: number; previewHeight: number;
   removePopover: () => void;
   browserHandle: BrowserPanelHandle | null;
+  browserProbe: AbortController | null;
   onSharedControlChange?: SharedControlChange;
   listeners: Array<() => void>;
 }
@@ -319,7 +328,8 @@ function stateFor(detail: TaskDetail): PanelState {
       mouseOpacity: defaultMouseOpacity,
       pointerX: -1, pointerY: -1, pointerVisible: false,
       targets: null, desktopID: "", monitorID: "", targetKind: "new-desktop", popover: "",
-      browserMode: false,
+      browserMode: false, modeManual: false, browserActive: false, browserKnown: false,
+      probeDesktopActive: false, probeDesktopKnown: false,
     };
     states.set(state.taskID, state);
   }
@@ -407,8 +417,14 @@ export function desktopMonitorLabel(monitor: Pick<Monitor, "name" | "width" | "h
   return `${label}${primary} · ${monitor.width} × ${monitor.height}`;
 }
 
-function renderDesktopHeaderControls(): string {
+function renderDesktopHeaderControls(state: PanelState): string {
+  const desktopActive = state.status ? hasActiveDesktopTarget(state.status) : state.probeDesktopActive;
+  const browserActive = state.browserActive;
   return `<div class="desktop-header-controls" role="group" aria-label="共享控制操作">
+    <div class="desktop-surface-switch" role="group" aria-label="${tr("切换共享视图")}">
+      <button type="button" data-desktop-surface="display" class="${desktopActive ? "active-target" : ""}" aria-pressed="${!state.browserMode}" title="${tr("桌面/窗口")}"><span class="desktop-surface-dot" aria-hidden="true"${desktopActive ? "" : " hidden"}></span><span>${tr("桌面/窗口")}</span></button>
+      <button type="button" data-desktop-surface="browser" class="${browserActive ? "active-target" : ""}" aria-pressed="${state.browserMode}" title="${tr("共享浏览器")}"><span class="desktop-surface-dot" aria-hidden="true"${browserActive ? "" : " hidden"}></span><span>${tr("共享浏览器")}</span></button>
+    </div>
     <button type="button" data-desktop-popover="targets" title="${tr("共享目标")}" aria-expanded="false" aria-controls="desktop-targets-popover">${icon("monitor")}<span>${tr("共享目标")}</span></button>
     <button type="button" id="desktop-focus" title="${tr("恢复焦点")}" aria-label="${tr("恢复焦点")}" disabled>${icon("pointer")}<span>${tr("恢复焦点")}</span></button>
     <button type="button" data-desktop-popover="operations" title="${tr("操作与状态")}" aria-expanded="false" aria-controls="desktop-operations-popover">${icon("menu")}<span>${tr("操作与状态")}</span></button>
@@ -423,7 +439,7 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
   }
   return `<section id="desktop-tool" class="desktop-tool" data-task-id="${escapeHTML(state.taskID)}" data-read-only="false">
     ${header || `<header class="task-tool-panel-head desktop-task-header"><h3>共享控制</h3></header>`}
-    ${renderDesktopHeaderControls()}
+    ${renderDesktopHeaderControls(state)}
     <section id="desktop-picture-controls" class="desktop-picture-bar" role="group" aria-label="画质与缩放" ${state.status?.session && !expired(state.status.session) && !state.browserMode ? "" : "hidden"}>
       <div class="desktop-controller" role="group" aria-label="画面质量">
         <button type="button" data-desktop-video="auto" title="自动调整画质">自动</button>
@@ -470,7 +486,7 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
         <div id="desktop-empty-stage" class="desktop-empty-stage">
           <span class="desktop-empty-icon" aria-hidden="true">${icon("monitor")}</span>
           <p id="desktop-capture-status" class="desktop-empty desktop-capture-notice" role="status">${tr("当前任务尚无共享目标")}</p>
-          <p class="desktop-empty-hint">${tr("仅在需要让 Agent 观察或操作浏览器/桌面时开启；切换到未共享的任务时会自动收起本面板。")}</p>
+          <p class="desktop-empty-hint">${tr("仅在需要让 Agent 观察或操作浏览器/桌面时开启。")}</p>
           <button type="button" id="desktop-empty-target" class="desktop-empty-target primary">${icon("browser")}${tr("选择共享目标")}</button>
         </div>
       </div>
@@ -746,6 +762,17 @@ function updateDOM(binding: Binding): void {
   const browserControl = root.querySelector<HTMLElement>("#desktop-browser-control");
   if (browserControl) browserControl.hidden = !state.browserMode;
   const browserGranted = state.browserMode && browserTarget?.dataset.granted === "true";
+  const desktopActive = state.status ? hasActiveDesktopTarget(state.status) : state.probeDesktopActive;
+  const browserActive = state.browserActive || browserGranted;
+  root.querySelectorAll<HTMLButtonElement>("[data-desktop-surface]").forEach(button => {
+    const surface = button.dataset.desktopSurface;
+    const pressed = surface === "browser" ? state.browserMode : !state.browserMode;
+    const activeTarget = surface === "browser" ? browserActive : desktopActive;
+    button.setAttribute("aria-pressed", String(pressed));
+    button.classList.toggle("active-target", activeTarget);
+    const dot = button.querySelector<HTMLElement>(".desktop-surface-dot");
+    if (dot) dot.hidden = !activeTarget;
+  });
   if (state.browserMode) {
     text("#desktop-title", "内置浏览器");
     text("#desktop-process", browserTarget?.dataset.profile || "");
@@ -1169,7 +1196,7 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
 function ensureStream(binding: Binding): boolean {
   const state = binding.state;
   const session = state.status?.session;
-  if (!foreground(state) || !state.status?.stream_supported || !session || session.switching || state.denied || expired(session) || document.hidden
+  if (state.browserMode || !foreground(state) || !state.status?.stream_supported || !session || session.switching || state.denied || expired(session) || document.hidden
     || typeof WebSocket === "undefined") {
     if (binding.socket) closeStream(binding);
     return false;
@@ -1289,7 +1316,18 @@ function fail(binding: Binding, error: unknown, announce = false): void {
 
 function schedule(binding: Binding): void {
   window.clearTimeout(binding.timer);
+  binding.timer = 0;
   if (!current(binding) || binding.state.remote || binding.state.denied || document.hidden) return;
+  if (binding.state.browserMode) {
+    // Pause desktop frame/stream polling while the browser view is shown.
+    // Only keep a low-frequency status check when a desktop session is live.
+    if (!foreground(binding.state)) return;
+    binding.timer = window.setTimeout(() => {
+      if (!current(binding)) { if (active === binding) stopDesktopPanel(); return; }
+      void poll(binding);
+    }, 10000);
+    return;
+  }
   binding.timer = window.setTimeout(() => {
     if (!current(binding)) { if (active === binding) stopDesktopPanel(); return; }
     void poll(binding);
@@ -1321,11 +1359,16 @@ async function poll(binding: Binding, windows = false): Promise<void> {
       if (!valid()) return;
       binding.lastStatusAt = Date.now();
       setStatus(binding, response.status);
+      maybeAutoSelectSharedSurface(binding);
     } else if (state.status?.session) {
       notifyDesktopSharedControl(binding);
     }
     state.denied = false;
     state.error = state.actionError;
+    if (state.browserMode) {
+      if (binding.socket) closeStream(binding);
+      return;
+    }
     if ((state.status?.supported || state.status?.foreground_supported) && (binding.refreshWindows || !state.windowsLoaded)) {
       binding.refreshWindows = false;
       state.windowsLoaded = true;
@@ -2027,6 +2070,98 @@ function shareTarget(binding: Binding, createDesktop = false): void {
   }, session ? "正在切换共享目标..." : "正在共享目标...");
 }
 
+function maybeAutoSelectSharedSurface(binding: Binding): void {
+  const {state} = binding;
+  if (!current(binding) || state.remote || state.modeManual || state.browserMode || state.popover === "targets") return;
+  const desktopKnown = Boolean(state.status) || state.probeDesktopKnown;
+  if (!desktopKnown || !state.browserKnown) return;
+  const desktopActive = state.status ? hasActiveDesktopTarget(state.status) : state.probeDesktopActive;
+  if (!desktopActive && state.browserActive) {
+    setBrowserMode(binding, true, false);
+  }
+}
+
+function applySharedControlProbe(binding: Binding, probe?: SharedControlProbe | null): void {
+  if (!probe || !current(binding) || binding.state.remote) return;
+  const {state} = binding;
+  if ("desktop" in probe && probe.desktop !== undefined) {
+    state.probeDesktopKnown = true;
+    state.probeDesktopActive = hasActiveDesktopTarget(probe.desktop);
+  }
+  if ("browser" in probe && probe.browser !== undefined) {
+    state.browserKnown = true;
+    state.browserActive = hasActiveBrowserTarget(probe.browser);
+  }
+  maybeAutoSelectSharedSurface(binding);
+  updateDOM(binding);
+}
+
+function probeBrowserSharedControl(binding: Binding): void {
+  if (!current(binding) || binding.state.remote || binding.browserProbe) return;
+  const controller = new AbortController();
+  binding.browserProbe = controller;
+  void api.taskBrowser(binding.state.taskID, controller.signal).then(result => {
+    if (binding.browserProbe === controller) binding.browserProbe = null;
+    if (!current(binding) || controller.signal.aborted) return;
+    const browser = result?.browser || null;
+    binding.state.browserKnown = true;
+    binding.state.browserActive = hasActiveBrowserTarget(browser);
+    binding.onSharedControlChange?.({browser});
+    maybeAutoSelectSharedSurface(binding);
+    updateDOM(binding);
+  }).catch(() => {
+    if (binding.browserProbe === controller) binding.browserProbe = null;
+  });
+}
+
+function setBrowserMode(binding: Binding, nextBrowserMode: boolean, manual = true): void {
+  if (!current(binding) || binding.state.remote) return;
+  const {state} = binding;
+  if (manual) state.modeManual = true;
+  const changed = state.browserMode !== nextBrowserMode;
+  state.browserMode = nextBrowserMode;
+  if (nextBrowserMode) {
+    window.clearTimeout(binding.timer);
+    binding.timer = 0;
+    binding.read?.abort();
+    binding.read = null;
+    state.loading = false;
+    cancelGesture(binding);
+    cancelTouchGesture(binding);
+    if (binding.socket) closeStream(binding);
+    if (binding.browserHandle) binding.browserHandle.resume();
+    else mountBrowserTaskPanel(binding);
+    if (changed && state.popover === "operations") setPopover(binding, "");
+    updateDOM(binding);
+    schedule(binding);
+  } else {
+    binding.browserHandle?.pause();
+    if (changed) {
+      binding.retries = 0;
+      binding.retryAt = 0;
+    }
+    updateDOM(binding);
+    if (changed) void poll(binding, !state.windowsLoaded);
+  }
+}
+
+export function syncDesktopPanelSharedControl(taskID: string, probe: SharedControlProbe): void {
+  const state = states.get(taskID);
+  if (state && !state.remote) {
+    if ("desktop" in probe && probe.desktop !== undefined) {
+      state.probeDesktopKnown = true;
+      state.probeDesktopActive = hasActiveDesktopTarget(probe.desktop);
+    }
+    if ("browser" in probe && probe.browser !== undefined) {
+      state.browserKnown = true;
+      state.browserActive = hasActiveBrowserTarget(probe.browser);
+    }
+  }
+  if (active && current(active) && active.state.taskID === taskID) {
+    applySharedControlProbe(active, probe);
+  }
+}
+
 // The Task browser controls live in a lazy chunk; loading them only when the
 // Owner switches the shared-control mode keeps the first-screen bundle flat.
 // The returned dispose stops the frame polling and revokes its object URLs.
@@ -2036,8 +2171,11 @@ function mountBrowserTaskPanel(binding: Binding): void {
   if (!selector || !container || binding.browserHandle) return;
   selector.dataset.mounted = "true";
   let cancelled = false;
+  let paused = false;
   binding.browserHandle = {
     dispose: () => { cancelled = true; },
+    pause: () => { paused = true; },
+    resume: () => { paused = false; },
     release: () => false,
     granted: () => false,
   };
@@ -2053,9 +2191,15 @@ function mountBrowserTaskPanel(binding: Binding): void {
       // and let the main panel own the tab strip, address bar and preview.
       onGranted: () => setPopover(binding, ""),
       onOpenTargets: () => setPopover(binding, "targets"),
-      onStateChange: browser => binding.onSharedControlChange?.({browser}),
+      onStateChange: browser => {
+        binding.state.browserKnown = true;
+        binding.state.browserActive = hasActiveBrowserTarget(browser);
+        updateDOM(binding);
+        binding.onSharedControlChange?.({browser});
+      },
     });
     if (cancelled) { handle.dispose(); return; }
+    if (paused) handle.pause();
     binding.browserHandle = {
       dispose: () => {
         handle.dispose();
@@ -2065,6 +2209,8 @@ function mountBrowserTaskPanel(binding: Binding): void {
         delete selector.dataset.profile;
         updateDOM(binding);
       },
+      pause: handle.pause,
+      resume: handle.resume,
       release: handle.release,
       granted: handle.granted,
     };
@@ -2089,10 +2235,16 @@ function disposeBrowserPanel(binding: Binding): void {
   }
 }
 
-export function bindDesktopPanel(detail: TaskDetail, notify: Notice, onSharedControlChange?: SharedControlChange): void {
+export function bindDesktopPanel(
+  detail: TaskDetail,
+  notify: Notice,
+  onSharedControlChange?: SharedControlChange,
+  initialProbe?: SharedControlProbe | null,
+): void {
   const root = document.querySelector<HTMLElement>("#desktop-tool");
   if (active?.root === root && active.state.taskID === detail.task.id && active.state.remote === Boolean(detail.task.read_only)) {
     if (onSharedControlChange) active.onSharedControlChange = onSharedControlChange;
+    if (initialProbe) applySharedControlProbe(active, initialProbe);
     return;
   }
   stopDesktopPanel();
@@ -2109,7 +2261,8 @@ export function bindDesktopPanel(detail: TaskDetail, notify: Notice, onSharedCon
     viewID: randomID(), socket: null, socketKey: "", socketGeneration: 0, socketReady: false, socketTimer: 0,
     retries: 0, retryAt: 0, retryKey: "", decoding: false, decoder: null, decodeTimer: 0, blobURLs: new Set(),
     imageURL: "", lastFrameAt: 0, lastStatusAt: 0, decodePending: 0, pendingText: null, removeLayout: () => {},
-    previewWidth: 0, previewHeight: 0, removePopover: () => {}, browserHandle: null, onSharedControlChange, listeners: []};
+    previewWidth: 0, previewHeight: 0, removePopover: () => {}, browserHandle: null, browserProbe: null,
+    onSharedControlChange, listeners: []};
   active = binding;
   root.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement>(
     ".desktop-picture-bar button, .desktop-picture-bar input, .desktop-input-bar button, .desktop-input-bar textarea, .desktop-mouse button, .desktop-mouse input",
@@ -2120,11 +2273,11 @@ export function bindDesktopPanel(detail: TaskDetail, notify: Notice, onSharedCon
   }
   root.querySelectorAll<HTMLButtonElement>("[data-desktop-popover]").forEach(button => { button.disabled = false; });
   bindPopovers(binding);
+  root.querySelectorAll<HTMLButtonElement>("[data-desktop-surface]").forEach(button => listen(binding, button, "click", () => {
+    setBrowserMode(binding, button.dataset.desktopSurface === "browser", true);
+  }));
   listen(binding, root.querySelector("#desktop-control-mode"), "change", event => {
-    state.browserMode = (event.target as HTMLSelectElement).value === "browser";
-    if (state.browserMode) mountBrowserTaskPanel(binding);
-    else disposeBrowserPanel(binding);
-    updateDOM(binding);
+    setBrowserMode(binding, (event.target as HTMLSelectElement).value === "browser", true);
   });
   const layout = () => {
     if (state.popover === "keys" && !root.querySelector("#desktop-more-keys")?.getClientRects().length) setPopover(binding, "");
@@ -2443,18 +2596,26 @@ export function bindDesktopPanel(detail: TaskDetail, notify: Notice, onSharedCon
       state.observedAt = 0;
       updateDOM(binding);
     }
-    if (!document.hidden && current(binding)) void poll(binding);
+    if (!document.hidden && current(binding)) {
+      if (!state.browserMode || foreground(state)) void poll(binding);
+    }
   };
   listen(binding, document, "visibilitychange", visibility);
+  if (initialProbe) applySharedControlProbe(binding, initialProbe);
   if (state.browserMode) mountBrowserTaskPanel(binding);
   updateDOM(binding);
-  void poll(binding, true);
+  if (!state.browserMode || !state.status) void poll(binding, !state.browserMode);
+  if (!state.browserMode && (!initialProbe || initialProbe.browser === undefined)) {
+    probeBrowserSharedControl(binding);
+  }
 }
 
 export function stopDesktopPanel(): void {
   const binding = active;
   active = null;
   if (!binding) return;
+  binding.browserProbe?.abort();
+  binding.browserProbe = null;
   disposeBrowserPanel(binding);
   for (const remove of binding.listeners.splice(0)) remove();
   window.clearTimeout(binding.timer);
@@ -2482,11 +2643,17 @@ export function stopDesktopPanel(): void {
   binding.state.busy = "";
 }
 
-export function refreshDesktopPanel(detail: TaskDetail, notify: Notice, onSharedControlChange?: SharedControlChange): boolean {
+export function refreshDesktopPanel(
+  detail: TaskDetail,
+  notify: Notice,
+  onSharedControlChange?: SharedControlChange,
+  initialProbe?: SharedControlProbe | null,
+): boolean {
   const root = document.querySelector<HTMLElement>("#desktop-tool");
   if (!root || root.dataset.taskId !== detail.task.id) return false;
   if (active?.root === root && active.state.remote === Boolean(detail.task.read_only)) {
     if (onSharedControlChange) active.onSharedControlChange = onSharedControlChange;
+    if (initialProbe) applySharedControlProbe(active, initialProbe);
     return false;
   }
   if (!root.parentElement) return false;
@@ -2498,6 +2665,6 @@ export function refreshDesktopPanel(detail: TaskDetail, notify: Notice, onShared
   const next = container.firstElementChild!;
   root.replaceWith(next);
   if (header) next.querySelector(".desktop-task-header")?.replaceWith(header);
-  bindDesktopPanel(detail, notify, onSharedControlChange);
+  bindDesktopPanel(detail, notify, onSharedControlChange, initialProbe);
   return true;
 }

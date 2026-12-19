@@ -1142,8 +1142,8 @@ class APIClient {
     return this.request("/api/v1/browser/host", {signal: AbortSignal.timeout(timeoutMs)});
   }
 
-  taskBrowser(taskID: string): Promise<{browser: TaskBrowserState}> {
-    return this.request(`/api/v1/tasks/${encodeURIComponent(taskID)}/browser`);
+  taskBrowser(taskID: string, signal?: AbortSignal): Promise<{browser: TaskBrowserState}> {
+    return this.request(`/api/v1/tasks/${encodeURIComponent(taskID)}/browser`, signal ? {signal} : {});
   }
 
   // Read-only preview frame. The endpoint returns image/jpeg and is never

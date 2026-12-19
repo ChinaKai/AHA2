@@ -9,7 +9,7 @@ import {constants as fsConstants, promises as fs} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {createProfileLocks, profileDir, safeProfileID} from "./lock.mjs";
 import {createTaskWindow} from "./windows.mjs";
-import {navigatePage, openTabPage} from "./tabs.mjs";
+import {navigatePage, openTabPage, START_PAGE_URL} from "./tabs.mjs";
 import {
   captureElements, performAction, performUpload, normalizeAction, MAX_UPLOAD_BODY_BYTES,
 } from "./interact.mjs";
@@ -108,15 +108,67 @@ function newTabID() {
   return `host-tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function markTabActive(session, tab) {
+  if (!session || !tab) return;
+  session.activationSeq = (session.activationSeq || 0) + 1;
+  tab.lastActivatedAt = Date.now();
+  tab.activationSeq = session.activationSeq;
+  session.activeTabId = tab.id;
+}
+
+function refreshActiveTabAfterClose(session, closedTabID) {
+  if (!session || session.activeTabId !== closedTabID) return;
+  let best = null;
+  for (const candidate of session.tabs.values()) {
+    if ((candidate.activationSeq || 0) > (best?.activationSeq || 0)) best = candidate;
+  }
+  session.activeTabId = best ? best.id : "";
+}
+
+function isTabPageLive(tab) {
+  if (!tab || !tab.page) return false;
+  try {
+    return typeof tab.page.isClosed === "function" ? !tab.page.isClosed() : true;
+  } catch {
+    return false;
+  }
+}
+
+function isStartPageURL(url) {
+  return String(url || "").trim().replace(/\/+$/, "") === START_PAGE_URL;
+}
+
+function pickPreferredEntry(session, entries) {
+  if (!entries.length) return null;
+  if (session.activeTabId) {
+    const tracked = entries.find(entry => entry.tab.id === session.activeTabId);
+    if (tracked) return tracked;
+  }
+  let latestTracked = null;
+  for (const entry of entries) {
+    if ((entry.tab.activationSeq || 0) > (latestTracked?.tab.activationSeq || 0)) {
+      latestTracked = entry;
+    }
+  }
+  if (latestTracked) return latestTracked;
+  const nonStart = entries.filter(entry => !isStartPageURL(entry.info.url));
+  if (nonStart.length) return nonStart[nonStart.length - 1];
+  return entries[entries.length - 1];
+}
+
 // Owner-opened pages live only in the Playwright context. Give every page a
 // stable host tab id the first time it is seen so AHA can bind and address it
 // without ever receiving a CDP endpoint or a profile path.
-function attachPage(session, page, id = "") {
+function attachPage(session, page, id = "", options = {}) {
   for (const tab of session.tabs.values()) {
-    if (tab.page === page) return tab;
+    if (tab.page === page) {
+      if (options.activate) markTabActive(session, tab);
+      return tab;
+    }
   }
   const tab = {
     id: id || newTabID(), page, url: "", title: "", frame: null, framePending: null,
+    lastActivatedAt: 0, activationSeq: 0,
     // Structured-snapshot refs carry this generation; navigation and a newer
     // snapshot invalidate every earlier ref.
     refGeneration: 0, refsAt: 0,
@@ -127,10 +179,14 @@ function attachPage(session, page, id = "") {
     // A page that is already gone is listed only if its URL can still be read.
   }
   session.tabs.set(tab.id, tab);
+  if (options.activate) markTabActive(session, tab);
   try {
     page.on("close", () => {
       const current = session.tabs.get(tab.id);
-      if (current && current.page === page) session.tabs.delete(tab.id);
+      if (current && current.page === page) {
+        session.tabs.delete(tab.id);
+        refreshActiveTabAfterClose(session, tab.id);
+      }
     });
   } catch {
     // A page that cannot accept listeners is still addressable until it closes.
@@ -218,13 +274,35 @@ async function listSessionPages(session) {
       const index = next++;
       if (index >= tabs.length) return;
       if (!session.window || await session.window.owns(tabs[index].page)) {
-        result[index] = await describePage(tabs[index]);
+        const info = await describePage(tabs[index]);
+        if (info) result[index] = {tab: tabs[index], info};
       }
     }
   };
   const workers = Math.min(8, Math.max(1, tabs.length));
   await Promise.all(Array.from({length: workers}, worker));
-  return result.filter(Boolean);
+  const entries = result.filter(Boolean);
+  // In headless/background Chromium, every tab can simultaneously report
+  // visible/focused. Narrow ambiguous multi-focused (and headless multi-active)
+  // results to the tracked foreground tab so clients do not fall back to a
+  // backgrounded tabs[0] page whose compositor is throttled.
+  const focusedEntries = entries.filter(entry => entry.info.focused);
+  if (focusedEntries.length > 1) {
+    const winner = pickPreferredEntry(session, focusedEntries);
+    for (const entry of focusedEntries) {
+      entry.info.focused = entry === winner;
+      if (session.displayMode === "headless") entry.info.active = entry === winner;
+    }
+  } else if (session.displayMode === "headless" && focusedEntries.length === 0) {
+    const activeEntries = entries.filter(entry => entry.info.active);
+    if (activeEntries.length > 1) {
+      const winner = pickPreferredEntry(session, activeEntries);
+      for (const entry of activeEntries) {
+        entry.info.active = entry === winner;
+      }
+    }
+  }
+  return entries.map(entry => entry.info);
 }
 
 const FENCE_WAIT_TIMEOUT_MS = 5000;
@@ -623,12 +701,13 @@ export function createHostServer(options) {
       session.fence = "shared";
       scope = {
         id, profileID: session.profileID, grant: grant_id, task: task_id,
+        displayMode: session.displayMode, activeTabId: "", activationSeq: 0,
         tabs: new Map(), gate: createSessionGate(), inputSlot: session.inputSlot, fence: grant_id,
         downloads: createDownloadStore(root, session.profileID, session.id + "-" + grant_id),
       };
       const empty = () => void session.windowOps.run(() => dropWindow(session, scope)).catch(() => {});
       try {
-        scope.window = await createTaskWindow(session.context, page => attachPage(scope, page), empty);
+        scope.window = await createTaskWindow(session.context, page => attachPage(scope, page, "", {activate: true}), empty);
         if (session.state !== "ready") throw new Error("session closed");
         scope.context = scope.window;
         session.windows.set(id, scope);
@@ -778,6 +857,8 @@ export function createHostServer(options) {
             state: "ready",
             context,
             tabs: new Map(),
+            activeTabId: "",
+            activationSeq: 0,
             windows: new Map(),
             windowOps: createSerialSlot(),
             downloads: createDownloadStore(root, profileID, sessionID,
@@ -796,7 +877,7 @@ export function createHostServer(options) {
             // Older test doubles may not implement pages(); tab open still works.
           }
           try {
-            context.on("page", page => attachPage(session, page));
+            context.on("page", page => attachPage(session, page, "", {activate: true}));
           } catch {
             // Listener support is optional for injected fakes.
           }
@@ -1016,7 +1097,7 @@ export function createHostServer(options) {
           try {
             const id = newTabID();
             const opened = await openTabPage(session.context, target, id);
-            const tab = attachPage(session, opened.page, id);
+            const tab = attachPage(session, opened.page, id, {activate: true});
             tab.url = opened.url;
             tab.title = opened.title;
             return json(response, 201, tabPayload(tab));
@@ -1042,6 +1123,7 @@ export function createHostServer(options) {
           if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           await tab.page.close().catch(() => {});
           session.tabs.delete(tab.id);
+          refreshActiveTabAfterClose(session, tab.id);
           return json(response, 200, {ok: true});
         });
       }
@@ -1072,6 +1154,7 @@ export function createHostServer(options) {
           if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           try {
             await tab.page.bringToFront();
+            markTabActive(session, tab);
             return json(response, 200, tabPayload(tab));
           } catch (error) {
             console.error(`tab activate failed profile=${profileID} diagnostic=${diagnostics(error, root, "")}`);
@@ -1089,6 +1172,13 @@ export function createHostServer(options) {
         }
         try {
           if (!tab.framePending) {
+            if (session.displayMode === "headless" && session.activeTabId && session.activeTabId !== tab.id) {
+              const activeTab = session.tabs.get(session.activeTabId);
+              if (isTabPageLive(activeTab)) {
+                return json(response, 409, fail(409, "browser_tab_not_active",
+                  "页面在后台，请切换到该标签页后重试").body);
+              }
+            }
             const visibility = await settleWithin(
               () => tab.page.evaluate(() => document.visibilityState), PAGE_METADATA_TIMEOUT_MS, "",
             );
@@ -1144,6 +1234,12 @@ export function createHostServer(options) {
           return sendFrame(response, buffer, false, viewport);
         } catch (error) {
           console.error(`tab frame failed profile=${profileID} diagnostic=${diagnostics(error, root, "")}`);
+          const timedOut = error && (error.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(String(error.message || "")));
+          const liveTabs = [...session.tabs.values()].filter(isTabPageLive);
+          if (timedOut && liveTabs.length > 1 && session.activeTabId !== tab.id) {
+            return json(response, 409, fail(409, "browser_tab_not_active",
+              "页面在后台或暂未前置，请切换到该标签页后重试").body);
+          }
           return json(response, 502, fail(502, "browser_frame_failed", "读取页面画面失败").body);
         }
       }
@@ -1193,6 +1289,7 @@ export function createHostServer(options) {
             if (fenceCode) return fenceFailure(response, fenceCode);
             try {
               const result = await performAction(tab.page, tab, action);
+              markTabActive(session, tab);
               tab.frame = null;
               return json(response, 200, {action: result});
             } catch (error) {

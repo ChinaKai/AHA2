@@ -35,48 +35,13 @@ const tools: Array<{id: TaskTool; label: string; iconName: string; group: "colla
   {id: "memory", label: "Task Memory", iconName: "knowledge", group: "inspect"},
 ];
 
-export interface SharedControlProbe {
-  desktop?: {session?: {id?: string; expires_at?: string} | null} | null;
-  browser?: {
-    grants?: Array<{status?: string; expires_at?: string; session?: {state?: string} | null}>;
-    session?: {state?: string} | null;
-  } | null;
-}
-
-function isActiveBrowserSessionState(state?: string): boolean {
-  return Boolean(state && state !== "closed" && state !== "error");
-}
-
-function isExpiredSharedControlTime(expiresAt: string | undefined, now: number): boolean {
-  if (!expiresAt) return false;
-  const parsed = Date.parse(expiresAt);
-  if (!Number.isFinite(parsed)) return false;
-  // Go zero time.Time (e.g. "0001-01-01T00:00:00Z", or year <= 1 with tz offset) means no expiry.
-  if (new Date(parsed).getUTCFullYear() <= 1) return false;
-  return parsed <= now;
-}
-
-export function hasActiveSharedControlTarget(probe?: SharedControlProbe | null, now = Date.now()): boolean {
-  const session = probe?.desktop?.session;
-  if (session?.id && !isExpiredSharedControlTime(session.expires_at, now)) return true;
-  const browser = probe?.browser;
-  if (isActiveBrowserSessionState(browser?.session?.state)) return true;
-  if ((browser?.grants || []).some(grant => {
-    if (grant.status !== "active") return false;
-    if (isExpiredSharedControlTime(grant.expires_at, now)) return false;
-    return !grant.session || isActiveBrowserSessionState(grant.session.state);
-  })) return true;
-  return false;
-}
-
-export function shouldAutoCollapseSharedControl(
-  detail: Pick<TaskDetail, "task">,
-  probe?: SharedControlProbe | null,
-  now = Date.now(),
-): boolean {
-  if (detail.task.read_only || detail.task.status === "draft") return true;
-  return !hasActiveSharedControlTarget(probe, now);
-}
+export {
+  hasActiveBrowserTarget,
+  hasActiveDesktopTarget,
+  hasActiveSharedControlTarget,
+  resolveInitialSharedControlMode,
+  type SharedControlProbe,
+} from "./shared_control_state.js";
 
 function escapeHTML(value: unknown): string {
   return String(value ?? "")

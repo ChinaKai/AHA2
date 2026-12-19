@@ -35,7 +35,7 @@ import {renderComposerAgentOptions, renderComposerTools, renderConversationFilte
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
-import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldAutoCollapseSharedControl, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
+import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
 import type {SharedControlProbe, TaskTool, TaskToolMode} from "./task_tools.js";
 import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
@@ -3548,6 +3548,7 @@ function showTaskLoading(task: Task): void {
 }
 
 let taskSharedControlProbe: SharedControlProbe = {desktop: null, browser: null};
+let taskSharedControlProbed = false;
 let taskSharedControlProbeVersion = 0;
 let taskDesktopStateSeq = 0;
 let taskBrowserStateSeq = 0;
@@ -3555,6 +3556,7 @@ let taskBrowserStateSeq = 0;
 function resetTaskSharedControlState(): void {
   state.taskSharedControlActive = false;
   taskSharedControlProbe = {desktop: null, browser: null};
+  taskSharedControlProbed = false;
   taskSharedControlProbeVersion++;
   taskDesktopStateSeq++;
   taskBrowserStateSeq++;
@@ -3589,12 +3591,13 @@ function applyTaskSharedControlUpdate(taskID: string, patch: Partial<SharedContr
   syncTaskSharedControlIndicator(active);
 }
 
-async function probeTaskSharedControl(detail: TaskDetail, version: number, reopenPinned = false): Promise<void> {
+async function probeTaskSharedControl(detail: TaskDetail, version: number): Promise<void> {
   const taskID = detail.task.id;
   if (detail.task.read_only || detail.task.status === "draft") {
     if (version === taskOpenVersion && state.selectedTask?.task.id === taskID) {
       state.taskSharedControlActive = false;
       taskSharedControlProbe = {desktop: null, browser: null};
+      taskSharedControlProbed = true;
       syncTaskSharedControlIndicator(false);
     }
     return;
@@ -3617,12 +3620,12 @@ async function probeTaskSharedControl(detail: TaskDetail, version: number, reope
       : taskSharedControlProbe.browser,
   };
   taskSharedControlProbe = nextProbe;
+  taskSharedControlProbed = true;
   const active = hasActiveSharedControlTarget(nextProbe);
   state.taskSharedControlActive = active;
   syncTaskSharedControlIndicator(active);
-  if (reopenPinned && state.taskTool === "" && state.taskToolPinned === "browser" && !shouldAutoCollapseSharedControl(detail, nextProbe)) {
-    state.taskTool = "browser";
-    render();
+  if (state.taskTool === "browser") {
+    desktopTaskPage.loaded()?.syncDesktopPanelSharedControl(taskID, nextProbe);
   }
 }
 
@@ -3631,7 +3634,6 @@ async function openTask(taskID: string): Promise<void> {
   cancelSecondaryPrefetch();
   secondaryPrefetchDone = true;
   const openStartedAt = performance.now();
-  const previousTaskID = state.selectedTask?.task.id || "";
   const version = ++taskOpenVersion;
   openingTaskID = taskID;
   const summary = taskListItems().find(task => task.id === taskID) || state.tasks.find(task => task.id === taskID);
@@ -3664,16 +3666,10 @@ async function openTask(taskID: string): Promise<void> {
     state.taskConversationLatest = page?.conversation.latest_sequence || 0;
     state.taskEventCursor = detail.event_cursor || 0;
     state.taskContext = null;
-    // The channel page is always a valid destination: channel-hosted and
-    // read-only Tasks render approvals only, so a pinned channel stays open.
-    // An empty Shared Control panel must not stay pinned across task switches:
-    // collapse immediately on switch and reopen only if the target task has an
-    // active shared desktop or browser target.
-    const switchingTasks = Boolean(previousTaskID && previousTaskID !== taskID);
-    const shouldProbeSharedControl = state.taskToolPinned === "browser"
-      && (switchingTasks || detail.task.read_only || detail.task.status === "draft");
+    // Every pinned tool panel stays open across task switches, including
+    // Shared Control: read-only, draft, and unshared tasks render their own
+    // empty/read-only state instead of collapsing the pinned panel.
     state.taskTool = state.taskToolPinned;
-    if (shouldProbeSharedControl) state.taskTool = "";
     state.taskDetailLoading = false;
     commandPalette.rememberTask(taskID);
     requestConversationBottom();
@@ -3681,7 +3677,7 @@ async function openTask(taskID: string): Promise<void> {
     else openEvents(taskID, state.taskEventCursor);
     render();
     if (!detail.task.read_only && detail.task.status !== "draft") {
-      void probeTaskSharedControl(detail, version, shouldProbeSharedControl);
+      void probeTaskSharedControl(detail, version);
     }
     // The band rides on state.tasks; switching Tasks must not leave it showing
     // the snapshot from before the switch.
@@ -7339,7 +7335,12 @@ function updateTaskLiveRegions(): void {
       if (state.selectedTask?.task.id === detail.task.id) syncTaskHardwareIndicator(detail);
     });
   } else if (toolBody && state.taskTool === "browser") {
-    desktopTaskPage.loaded()?.refreshDesktopPanel(detail, setMessage, update => applyTaskSharedControlUpdate(detail.task.id, update));
+    desktopTaskPage.loaded()?.refreshDesktopPanel(
+      detail,
+      setMessage,
+      update => applyTaskSharedControlUpdate(detail.task.id, update),
+      taskSharedControlProbed ? taskSharedControlProbe : undefined,
+    );
   } else if (toolBody && state.taskTool) {
     replaceRegionHTML(toolBody, renderTaskToolContent(state.taskTool, detail, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(detail)));
     bindSessionActions();
@@ -9043,7 +9044,12 @@ function bindTaskToolsAndPanels(): void {
   }
   if (state.taskTool === "browser" && state.selectedTask) {
     const taskID = state.selectedTask.task.id;
-    desktopTaskPage.loaded()?.bindDesktopPanel(state.selectedTask, setMessage, update => applyTaskSharedControlUpdate(taskID, update));
+    desktopTaskPage.loaded()?.bindDesktopPanel(
+      state.selectedTask,
+      setMessage,
+      update => applyTaskSharedControlUpdate(taskID, update),
+      taskSharedControlProbed ? taskSharedControlProbe : undefined,
+    );
   }
   if (state.taskTool === "channel" && state.selectedTask) bindTaskChannelPanel();
   if (state.view === "knowledge" && !state.selectedProject && !state.selectedTask) {
@@ -9541,7 +9547,7 @@ function openEvents(taskID: string, after = 0): void {
       if (eventType.startsWith("mail_")) mailRefreshRequested = true;
       if (eventType === "channel_routes_changed" && !(sequence && sequence <= state.taskEventCursor)) refreshTaskChannelRoutes(taskID);
       if ((eventType.startsWith("desktop_") || eventType.startsWith("browser_")) && !(sequence && sequence <= state.taskEventCursor) && state.selectedTask) {
-        void probeTaskSharedControl(state.selectedTask, taskOpenVersion, false);
+        void probeTaskSharedControl(state.selectedTask, taskOpenVersion);
       }
       if (sequence && sequence <= state.taskEventCursor) return;
       state.taskEventCursor = Math.max(state.taskEventCursor, sequence);

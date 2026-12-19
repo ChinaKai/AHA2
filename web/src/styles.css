@@ -869,11 +869,18 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
 .desktop-tool { container: shared-desktop / inline-size; position: relative; display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; color: var(--ink); background: var(--surface); font-size: 12px; letter-spacing: 0; }
 .desktop-task-panel { display: block; }
 .desktop-task-header { flex: 0 0 52px; min-height: 52px; padding-inline: 10px; }
-.desktop-header-controls { display: flex; flex: 0 0 38px; align-items: center; gap: 4px; min-width: 0; padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.desktop-header-controls { display: flex; flex: 0 0 38px; align-items: center; gap: 4px; min-width: 0; padding: 4px 8px; overflow-x: auto; scrollbar-width: none; border-bottom: 1px solid var(--line); background: var(--surface); }
+.desktop-header-controls::-webkit-scrollbar { display: none; }
 .desktop-header-controls button { gap: 4px; min-height: 28px; min-width: 0; padding: 0 6px; font-size: 11px; white-space: nowrap; }
 .desktop-header-controls .icon { flex: none; width: 13px; height: 13px; }
+.desktop-surface-switch { display: inline-flex; flex: 0 0 auto; align-items: center; overflow: hidden; margin-right: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--color-surface-muted); }
+.desktop-surface-switch button { display: inline-flex; align-items: center; gap: 4px; min-height: 26px; padding: 0 7px; border: 0; border-radius: 0; background: transparent; color: var(--muted); font-size: 11px; font-weight: 500; }
+.desktop-surface-switch button + button { border-left: 1px solid var(--line); }
+.desktop-surface-switch button[aria-pressed="true"] { border-color: transparent; background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: inset 0 -2px 0 var(--blue); }
+.desktop-surface-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+.desktop-surface-dot[hidden] { display: none; }
 .desktop-task-header .icon-button { width: 28px; min-width: 28px; }
-.desktop-header-controls button[aria-pressed="true"] { border-color: var(--green); color: var(--green); background: #edf8f0; }
+.desktop-header-controls > button[aria-pressed="true"] { border-color: var(--green); color: var(--green); background: #edf8f0; }
 .desktop-header-controls button[aria-expanded="true"] { border-color: var(--blue); color: var(--blue); background: #edf3ff; }
 #task-tool-panel-body.desktop-body { position: relative; display: flex; flex: 1 1 0; height: auto; overflow: hidden; }
 .desktop-popover { position: absolute; top: 4px; left: 8px; z-index: 8; display: grid; gap: 10px; width: min(380px, calc(100% - 16px)); max-height: calc(100% - 8px); overflow: auto; overscroll-behavior: contain; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-popover); background: var(--color-surface); box-shadow: var(--shadow-popover); }
@@ -1043,10 +1050,14 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
   .desktop-key-options.open { display: flex; position: absolute; bottom: 44px; left: 8px; z-index: 9; flex-wrap: wrap; width: max-content; max-width: calc(100% - 16px); max-height: calc(100% - 100px); overflow: auto; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); box-shadow: 0 5px 18px rgb(0 0 0 / 14%); }
   .desktop-picture-bar #desktop-video-metrics { display: none; }
 }
+@container shared-desktop (max-width: 480px) {
+  .desktop-header-controls > button span { display: none; }
+}
 @container shared-desktop (max-width: 360px) {
   .desktop-picture-bar, .desktop-input-bar { padding-left: 4px; padding-right: 4px; gap: 4px; }
   .desktop-header-controls { gap: 3px; padding-inline: 4px; }
   .desktop-header-controls button { padding-inline: 4px; font-size: 10px; }
+  .desktop-surface-switch button { padding: 0 5px; font-size: 10px; }
   #desktop-fullscreen span { display: none; }
   .desktop-picture-bar .desktop-view-controls { gap: 2px; }
   .desktop-picture-bar .desktop-view-controls input[type="range"] { width: 44px; }
@@ -1229,8 +1240,11 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
 .desktop-browser-frame-stage { position: relative; flex: 1 1 0; min-height: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; background: #0f172a; }
 .desktop-browser-frame-stage img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; }
 .desktop-browser-frame-stage img[hidden] { display: none; }
-.desktop-browser-frame-empty { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 12px; color: #cbd5e1; font-size: 12px; line-height: 1.5; text-align: center; }
+.desktop-browser-frame-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; margin: 0; padding: 12px; color: #cbd5e1; font-size: 12px; line-height: 1.5; text-align: center; }
 .desktop-browser-frame-empty[hidden] { display: none; }
+.desktop-browser-frame-retry { min-height: 28px; padding: 3px 10px; border: 1px solid rgb(148 163 184 / 45%); border-radius: 6px; background: rgb(30 41 59 / 90%); color: #f8fafc; font-size: 12px; font-weight: 500; cursor: pointer; }
+.desktop-browser-frame-retry:hover { border-color: #93c5fd; background: rgb(37 99 235 / 35%); }
+.desktop-browser-frame-retry[hidden] { display: none; }
 /* Owner control is an explicit mode: read-only is the default, and the mode
    never changes by accident (tab/lease/host changes drop it back to read-only). */
 .desktop-browser-controlbar { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }

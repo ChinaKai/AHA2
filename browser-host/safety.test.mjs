@@ -7,7 +7,7 @@ import {createHostServer} from "./server.mjs";
 
 const futureFence = id => `${id}@${Date.now() + 60_000}`;
 
-async function startHost({launchFailure = false, tabGoto = null, pageClose = null, screenshotFailure = false, initialURL = "https://example.com/final", initialURLs = null, pageStates = null, beforeMutation = null, fenceWaitTimeoutMs, beforeBookmarkOpen = null, failLeaseHold = false} = {}) {
+async function startHost({launchFailure = false, tabGoto = null, pageClose = null, screenshotFailure = false, screenshotBehavior = null, displayAvailable = true, initialURL = "https://example.com/final", initialURLs = null, pageStates = null, beforeMutation = null, fenceWaitTimeoutMs, beforeBookmarkOpen = null, failLeaseHold = false} = {}) {
   const root = await mkdtemp(join(tmpdir(), "aha2-browser-host-"));
   let screenshots = 0;
   let shutdownCalls = 0;
@@ -38,9 +38,11 @@ async function startHost({launchFailure = false, tabGoto = null, pageClose = nul
         }
         return visible ? "visible" : "hidden";
       },
-      isClosed: () => false,
+      isClosed: () => page.closed > 0,
       on: () => {},
+      route: async () => {},
       screenshot: async () => {
+        if (screenshotBehavior) return screenshotBehavior(page);
         if (screenshotFailure) throw new Error(`screenshot failed under ${root}`);
         screenshots++;
         return Buffer.from([0xff, 0xd8, 0xff, 0x01, 0x02, 0xff, 0xd9]);
@@ -60,7 +62,7 @@ async function startHost({launchFailure = false, tabGoto = null, pageClose = nul
     close: async () => {},
     pages: () => initialPages,
     newPage: async () => {
-      lastPage = makePage("about:blank");
+      lastPage = makePage("about:blank", true, Boolean(pageStates?.every(state => state.focused)));
       initialPages.push(lastPage);
       return lastPage;
     },
@@ -73,7 +75,7 @@ async function startHost({launchFailure = false, tabGoto = null, pageClose = nul
   };
   const host = createHostServer({
     root, token: "test-token", hostID: "test-host", chromium,
-    displayAvailable: () => true,
+    displayAvailable: () => displayAvailable,
     browserExecutable: kind => kind === "edge" ? "C:\\Program Files\\msedge.exe" : "",
     onShutdown: () => { shutdownCalls++; },
     beforeMutation,
@@ -358,6 +360,84 @@ test("an inactive tab reports a conflict before taking a screenshot", async () =
     assert.equal(JSON.parse(frame.body.toString("utf8")).error.code, "browser_tab_not_active");
     assert.equal(host.screenshots(), 0);
     assert.equal(host.page().broughtToFront, undefined);
+  } finally {
+    await host.close();
+  }
+});
+
+test("headless multi-tab session disambiguates all-focused tabs and rejects background tab frames with 409", async () => {
+  const host = await startHost({
+    displayAvailable: false,
+    pageStates: [
+      {url: "https://aha2.invalid/browser-newtab", visible: true, focused: true},
+      {url: "https://work.example.com/app", visible: true, focused: true},
+      {url: "https://aha2.invalid/browser-newtab", visible: true, focused: true},
+    ],
+  });
+  try {
+    const opened = await host.call("POST", "/v1/profiles/browser_profile_1/session", {browser_kind: "edge"});
+    assert.equal(opened.status, 200);
+    assert.equal(opened.body.session.display_mode, "headless");
+
+    // Before any explicit open/activate, multiple focused tabs narrow to the real business page (not start page [0]).
+    let listed = await host.call("GET", "/v1/profiles/browser_profile_1/tabs");
+    assert.equal(listed.status, 200);
+    const focusedInitial = listed.body.tabs.filter(tab => tab.focused);
+    assert.equal(focusedInitial.length, 1);
+    assert.equal(focusedInitial[0].url, "https://work.example.com/app");
+    assert.equal(listed.body.tabs.filter(tab => tab.active).length, 1);
+
+    // Opening a new tab tracks it as activeTabId; older tabs return 409 browser_tab_not_active immediately without screenshot.
+    const created = await host.call("POST", "/v1/profiles/browser_profile_1/tabs", {url: "https://work.example.com/new"});
+    assert.equal(created.status, 201);
+    const newID = created.body.tab.id;
+    listed = await host.call("GET", "/v1/profiles/browser_profile_1/tabs");
+    assert.deepEqual(listed.body.tabs.filter(tab => tab.focused).map(tab => tab.id), [newID]);
+
+    const tab0 = listed.body.tabs[0];
+    const inactiveFrame = await host.raw("GET", `/v1/profiles/browser_profile_1/tabs/${tab0.id}/frame`);
+    assert.equal(inactiveFrame.status, 409);
+    assert.equal(JSON.parse(inactiveFrame.body.toString("utf8")).error.code, "browser_tab_not_active");
+    assert.equal(host.screenshots(), 0);
+
+    const activeFrame = await host.raw("GET", `/v1/profiles/browser_profile_1/tabs/${newID}/frame`);
+    assert.equal(activeFrame.status, 200);
+    assert.equal(host.screenshots(), 1);
+
+    // Activating tab0 updates activeTabId and makes its frame immediately capturable.
+    assert.equal((await host.call("POST", `/v1/profiles/browser_profile_1/tabs/${tab0.id}/activate`, {})).status, 200);
+    listed = await host.call("GET", "/v1/profiles/browser_profile_1/tabs");
+    assert.deepEqual(listed.body.tabs.filter(tab => tab.focused).map(tab => tab.id), [tab0.id]);
+    const promotedFrame = await host.raw("GET", `/v1/profiles/browser_profile_1/tabs/${tab0.id}/frame`);
+    assert.equal(promotedFrame.status, 200);
+    assert.equal(host.screenshots(), 2);
+  } finally {
+    await host.close();
+  }
+});
+
+test("screenshot timeout on an unactivated multi-tab page returns 409 browser_tab_not_active instead of 502", async () => {
+  const host = await startHost({
+    pageStates: [
+      {url: "https://aha2.invalid/browser-newtab", visible: true, focused: true},
+      {url: "https://work.example.com/app", visible: true, focused: true},
+    ],
+    screenshotBehavior: page => {
+      if (page.url() === "https://aha2.invalid/browser-newtab") {
+        const err = new Error("page.screenshot: Timeout 5000ms exceeded.");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      return Buffer.from([0xff, 0xd8, 0xff, 0x01, 0x02, 0xff, 0xd9]);
+    },
+  });
+  try {
+    assert.equal((await host.call("POST", "/v1/profiles/browser_profile_1/session", {browser_kind: "edge"})).status, 200);
+    const listed = await host.call("GET", "/v1/profiles/browser_profile_1/tabs");
+    const startTab = listed.body.tabs.find(tab => tab.url === "https://aha2.invalid/browser-newtab");
+    const frame = await host.raw("GET", `/v1/profiles/browser_profile_1/tabs/${startTab.id}/frame`);
+    assert.equal(frame.status, 409);
+    assert.equal(JSON.parse(frame.body.toString("utf8")).error.code, "browser_tab_not_active");
   } finally {
     await host.close();
   }

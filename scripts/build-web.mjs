@@ -41,7 +41,7 @@ try {
   throw new Error("esbuild is not installed; run `npm ci` in web/ before building");
 }
 
-const moduleNames = ["api", "i18n", "icons", "types", "date_time", "lazy_page", "pet_bubble", "pet_character", "pet_navigation", "pet_inspection_settings", "pet_approvals", "pet_workbench", "pet_desk", "pet_lifecycle", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "hardware_terminal", "hardware_panel", "hardware_resources", "browser_kinds", "browser_login", "browser_resources", "browser_task_panel", "mail_cards", "mail_editor", "mail_resources", "mail_task", "task_channel_panel", "task_channel_handoff", "resources", "desktop_panel", "task_tools", "mcp_page", "markdown", "conversation_ui", "ui_helpers", "model_health", "model_add", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "skill_groups", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "model_source_picker", "channels", "assistant", "backends", "onboarding", "onboarding_spotlight", "pet_first_wake", "project_list", "workspace_viewer", "workspace_terminal", "terminal_assets", "command_palette", "main"];
+const moduleNames = ["api", "i18n", "icons", "types", "date_time", "lazy_page", "pet_bubble", "pet_character", "pet_navigation", "pet_inspection_settings", "pet_approvals", "pet_workbench", "pet_desk", "pet_lifecycle", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "hardware_terminal", "hardware_panel", "hardware_resources", "browser_kinds", "browser_login", "browser_resources", "browser_task_panel", "mail_cards", "mail_editor", "mail_resources", "mail_task", "task_channel_panel", "task_channel_handoff", "resources", "shared_control_state", "desktop_panel", "task_tools", "mcp_page", "markdown", "conversation_ui", "ui_helpers", "model_health", "model_add", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "skill_groups", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "model_source_picker", "channels", "assistant", "backends", "onboarding", "onboarding_spotlight", "pet_first_wake", "project_list", "workspace_viewer", "workspace_terminal", "terminal_assets", "command_palette", "main"];
 
 async function writeAssets(target) {
   await mkdir(resolve(target, "vendor"), {recursive: true});
@@ -111,7 +111,7 @@ async function buildModules() {
     "conversation_ui.js": ["i18n", "icons", "mail_cards", "markdown", "task_agents", "ui_helpers"],
     "task_composer.js": ["icons", "i18n"],
     "task_attachment_drop.js": ["i18n"],
-    "task_tools.js": ["i18n", "icons", "hardware_panel", "task_agents"],
+    "task_tools.js": ["i18n", "icons", "hardware_panel", "shared_control_state", "task_agents"],
     "hardware_panel.js": ["api", "icons", "hardware_terminal", "terminal_assets"],
     "hardware_resources.js": ["api", "icons", "i18n"],
     "browser_resources.js": ["api", "icons", "browser_kinds", "browser_login"],
@@ -124,7 +124,7 @@ async function buildModules() {
     "task_channel_handoff.js": ["api", "i18n"],
     "resources.js": ["icons", "hardware_resources", "mail_resources", "browser_resources"],
     "mcp_page.js": ["api", "i18n", "icons"],
-    "desktop_panel.js": ["api", "i18n", "icons", "browser_task_panel"],
+    "desktop_panel.js": ["api", "i18n", "icons", "browser_task_panel", "shared_control_state"],
     "prompt_admin.js": ["api"],
     "proxy_settings.js": ["api", "icons"],
     "data_retention.js": ["i18n"],

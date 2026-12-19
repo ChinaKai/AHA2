@@ -27,6 +27,8 @@ export interface BrowserTaskPanelOptions {
 
 export interface BrowserTaskPanelHandle {
   dispose: () => void;
+  pause: () => void;
+  resume: () => void;
   // Returns true when a live grant existed and a release has started.
   release: () => boolean;
   granted: () => boolean;
@@ -443,6 +445,23 @@ export function bookmarkOverflowEntries(
   return {folders, urls: bookmarks.filter(isBookmarkBarLevel)};
 }
 
+function isBrowserStartPage(url?: string): boolean {
+  return String(url || "").trim().replace(/\/+$/, "") === BROWSER_START_PAGE_URL;
+}
+
+function pickFallbackBrowserTab(tabs: BrowserTab[], focused: BrowserTab[], active: BrowserTab[]): BrowserTab {
+  // In headless or background Chromium, every tab can simultaneously report
+  // visible/focused. Prefer a non-start-page business tab over an initial
+  // browser-newtab page; if all candidates are start pages, pick the latest one.
+  const candidates = focused.length > 1 ? focused : active.length > 1 ? active : null;
+  if (candidates) {
+    const nonStart = candidates.filter(tab => tab.url && !isBrowserStartPage(tab.url));
+    if (nonStart.length) return nonStart[0];
+    return candidates[candidates.length - 1];
+  }
+  return tabs[0];
+}
+
 // Pick the tab the preview should show. `active` only means "visible in its
 // own window", so a Profile with several Edge windows has several active pages
 // and cannot say which window the Owner is looking at. `focused` is the
@@ -450,7 +469,8 @@ export function bookmarkOverflowEntries(
 // otherwise exactly one active page wins, otherwise keep the current selection.
 // Several focused pages never outrank a single active page, because the extra
 // focus answers are stale or partial, while the single active page is the only
-// unambiguous window. A missing selection falls back to the first page.
+// unambiguous window. When no selection exists yet and multiple tabs claim
+// focus/visibility, prefer the latest non-start-page tab over tabs[0].
 export function browserFollowTabID(tabs: BrowserTab[], selectedID: string, followActive = true): string {
   if (!tabs.length) return "";
   const focused = tabs.filter(tab => tab.focused);
@@ -459,7 +479,7 @@ export function browserFollowTabID(tabs: BrowserTab[], selectedID: string, follo
     ? focused[0]
     : active.length === 1 ? active[0] : null;
   if (!tabs.some(tab => tab.id === selectedID)) {
-    return (target || tabs[0]).id;
+    return (target || pickFallbackBrowserTab(tabs, focused, active)).id;
   }
   if (followActive && target && target.id !== selectedID) return target.id;
   return selectedID;
@@ -569,6 +589,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   let disposed = false;
+  let paused = false;
   let bookmarkMenuReturnFocus: BookmarkMenuReturnFocus | null = null;
   let bookmarkHoverTimer = 0;
   const cancelBookmarkHoverClose = (): void => {
@@ -595,6 +616,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // A terminal frame answer (403/404/409/410) must not be retried on the timer;
   // only a tab/lease change or an explicit reload clears this key.
   let terminalStreamKey = "";
+  // Track one-shot automatic tab activation per grant:tab stream key so an
+  // initially backgrounded tab recovers automatically without looping.
+  let autoActivatedStreamKey = "";
+  let activatingTabKey = "";
+  let frameFailureCount = 0;
   let lastManualSelectAt = 0;
   let bookmarkRequest = 0;
   let releaseTimer = 0;
@@ -835,7 +861,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         // The host invalidated its cached frame; fetch the result at the live
         // rate instead of waiting out an unchanged-page backoff.
         frameDelay = BROWSER_FRAME_MIN_DELAY_MS;
-        if (!disposed && current() && state.grant && selectedTab() && !frameAbort
+        if (!disposed && !paused && current() && state.grant && selectedTab() && !frameAbort
           && terminalStreamKey !== streamKey()) schedule(0);
       }
     } catch (error) {
@@ -1017,7 +1043,19 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (empty) {
       const live = Boolean(image && frameURL);
       empty.hidden = live;
-      if (!live) empty.textContent = state.frameError ? "画面暂不可用" : frameStatusText();
+      if (!live) {
+        const label = empty.querySelector<HTMLElement>("#desktop-browser-frame-empty-text");
+        const message = state.frameError ? frameStatusText() : frameStatusText();
+        if (label) label.textContent = message;
+        else empty.textContent = state.frameError ? "画面暂不可用" : frameStatusText();
+      }
+      const activateBtn = empty.querySelector<HTMLButtonElement>("#desktop-browser-frame-activate");
+      if (activateBtn) {
+        const canRecover = !live && Boolean(state.frameError && state.grant && selectedTab()
+          && !(state.host && !state.host.available) && terminalStreamKey !== streamKey());
+        activateBtn.hidden = !canRecover;
+        activateBtn.disabled = activatingTabKey === streamKey();
+      }
     }
     // Every frame may change whether coordinate mapping is possible.
     paintControlBar();
@@ -1338,6 +1376,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     container.querySelector("#desktop-browser-retry")?.addEventListener("click", () => {
       if (!state.loading) void reload();
     });
+    container.querySelector("#desktop-browser-frame-activate")?.addEventListener("click", () => {
+      const grant = state.grant;
+      const tab = selectedTab();
+      if (grant && tab) void activateAndRetryFrame(grant.id, tab.id, true);
+    });
     container.querySelector("#desktop-browser-open-targets")?.addEventListener("click", () => {
       onOpenTargets?.();
     });
@@ -1374,12 +1417,29 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         state.selectedTabID = tabID;
         state.frameError = "";
         state.frameLive = false;
+        autoActivatedStreamKey = "";
+        frameFailureCount = 0;
         const tab = selectedTab();
         if (tab && document.activeElement?.id !== "desktop-browser-url") state.urlDraft = tab.url;
         paint();
         startStream();
         if (state.grant) {
-          void api.activateTaskBrowserTab(state.grant.id, tabID).catch(error => {
+          const grantID = state.grant.id;
+          const expectedKey = browserPreviewStreamKey(grantID, tabID);
+          autoActivatedStreamKey = expectedKey;
+          activatingTabKey = expectedKey;
+          void api.activateTaskBrowserTab(grantID, tabID).then(() => {
+            if (activatingTabKey === expectedKey) activatingTabKey = "";
+            if (!disposed && !paused && current() && streamKey() === expectedKey
+              && !state.frameLive && !frameAbort && terminalStreamKey !== expectedKey) {
+              state.frameError = "";
+              frameFailureCount = 0;
+              frameDelay = BROWSER_FRAME_MIN_DELAY_MS;
+              paintFrameStatus();
+              schedule(0);
+            }
+          }).catch(error => {
+            if (activatingTabKey === expectedKey) activatingTabKey = "";
             const details = errorDetails(error);
             state.error = details.message;
             paint();
@@ -1528,7 +1588,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       <figure class="desktop-browser-preview" data-control="${state.controlMode ? "on" : "off"}">
         <div id="desktop-browser-stage" class="desktop-browser-frame-stage">
           <img id="desktop-browser-frame" alt="${state.controlMode ? "内置浏览器画面，控制模式" : "内置浏览器只读画面"}" draggable="false" hidden>
-          <p id="desktop-browser-frame-empty" class="desktop-browser-frame-empty" role="status">${escapeHTML(frameStatusText())}</p>
+          <div id="desktop-browser-frame-empty" class="desktop-browser-frame-empty" role="status">
+            <span id="desktop-browser-frame-empty-text">${escapeHTML(frameStatusText())}</span>
+            <button type="button" id="desktop-browser-frame-activate" class="desktop-browser-frame-retry" hidden>${windowText("切换到该标签页 / 重试画面", "Switch to tab / Retry preview")}</button>
+          </div>
           ${state.controlMode ? '<textarea id="desktop-browser-input" class="desktop-browser-input" aria-label="页面键盘输入，按键将发送到当前页面" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>' : ""}
         </div>
         <figcaption class="desktop-browser-statusbar">
@@ -1695,14 +1758,49 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const schedule = (delay: number): void => {
     window.clearTimeout(frameTimer);
+    frameTimer = 0;
+    if (disposed || paused) return;
     // Clear the id when the timer fires: `frameTimer` then means "a frame is
     // pending", which lets the sync timer restart a loop that the host-down
     // early return left unscheduled.
     frameTimer = window.setTimeout(() => { frameTimer = 0; void tick(); }, delay);
   };
 
+  const activateAndRetryFrame = async (grantID: string, tabID: string, manual = false): Promise<void> => {
+    const key = browserPreviewStreamKey(grantID, tabID);
+    if (!key || disposed || paused || !current()) return;
+    if (activatingTabKey === key) return;
+    if (!manual && autoActivatedStreamKey === key) return;
+    autoActivatedStreamKey = key;
+    activatingTabKey = key;
+    window.clearTimeout(frameTimer);
+    frameTimer = 0;
+    paintFrameStatus();
+    try {
+      await api.activateTaskBrowserTab(grantID, tabID);
+      if (disposed || paused || !current() || streamKey() !== key) return;
+      frameFailureCount = 0;
+      state.frameError = "";
+      terminalStreamKey = "";
+      frameDelay = BROWSER_FRAME_MIN_DELAY_MS;
+      paintFrameStatus();
+      schedule(0);
+    } catch (error) {
+      if (disposed || paused || !current() || streamKey() !== key) return;
+      state.frameError = errorDetails(error).message || state.frameError || "切换标签页失败";
+      paintFrameStatus();
+      frameDelay = 2000;
+      schedule(frameDelay);
+    } finally {
+      if (activatingTabKey === key) {
+        activatingTabKey = "";
+        if (!disposed && current()) paintFrameStatus();
+      }
+    }
+  };
+
   const tick = async (): Promise<void> => {
-    if (disposed || !current()) return;
+    if (disposed || paused || !current()) return;
     // Hidden pages pause the stream; the visibility handler restarts it with a
     // fresh tab sync, so a stale screenshot is never left behind.
     if (document.visibilityState === "hidden") {
@@ -1724,16 +1822,19 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const controller = new AbortController();
     frameAbort = controller;
     const generation = streamGeneration;
+    const key = browserPreviewStreamKey(grant.id, tab.id);
+    let activating = false;
     try {
       const frame = await api.browserTabFrame(grant.id, tab.id, controller.signal);
       // The owner may have switched tabs or closed the panel while this frame
       // was in flight; a stale tab screenshot must never reach the new view.
-      if (disposed || generation !== streamGeneration) return;
+      if (disposed || paused || generation !== streamGeneration) return;
       const buffer = new Uint8Array(await frame.blob.arrayBuffer());
-      if (disposed || generation !== streamGeneration) return;
+      if (disposed || paused || generation !== streamGeneration) return;
       const nextSignature = browserFrameSignature(buffer);
       frameDelay = nextBrowserFrameDelay(frameSignature, nextSignature, frameDelay);
       frameSignature = nextSignature;
+      frameFailureCount = 0;
       state.frameLive = true;
       state.frameError = "";
       // The viewport belongs to this exact image. A frame without headers is
@@ -1755,9 +1856,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (previousURL) URL.revokeObjectURL(previousURL);
       paintFrameStatus();
     } catch (error) {
-      if (disposed || (error instanceof DOMException && error.name === "AbortError")) return;
+      if (disposed || paused || (error instanceof DOMException && error.name === "AbortError")) return;
       // A stale tab's 403/404/409 must not hide or stop the new tab's stream.
       if (generation !== streamGeneration) return;
+      const wasLive = state.frameLive;
       state.frameLive = false;
       state.frameError = error instanceof Error ? error.message : String(error);
       const status = (error as {status?: number}).status;
@@ -1771,9 +1873,14 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         return;
       }
       if (status === httpStatusConflict && code === browserTabNotActiveCode) {
-        // A frame can arrive before the activation request has brought a
-        // background tab to the foreground. Keep the stream retryable.
+        // A background tab cannot be captured until brought to front. Try a
+        // one-shot activation automatically before falling back to retry.
         paintFrameStatus();
+        if (autoActivatedStreamKey !== key && activatingTabKey !== key) {
+          activating = true;
+          void activateAndRetryFrame(grant.id, tab.id, false);
+          return;
+        }
         frameDelay = 2000;
         return;
       }
@@ -1798,20 +1905,31 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         void syncState();
         return;
       }
+      frameFailureCount++;
       paintFrameStatus();
+      // A 502/frame failure on an unactivated headless tab can also recover by
+      // bringing the tab to front once; guard with autoActivatedStreamKey.
+      if ((status === 502 || code === "browser_frame_failed" || (status !== undefined && status >= 500))
+        && autoActivatedStreamKey !== key && activatingTabKey !== key
+        && (!wasLive || frameFailureCount >= 2)) {
+        activating = true;
+        void activateAndRetryFrame(grant.id, tab.id, false);
+        return;
+      }
       frameDelay = 2000;
     } finally {
       if (frameAbort === controller) frameAbort = null;
       // A tab switch, panel close or visibility pause bumps the generation;
       // the stale loop must not schedule another frame.
-      if (!disposed && generation === streamGeneration) schedule(frameDelay);
+      if (!disposed && !paused && !activating && generation === streamGeneration) schedule(frameDelay);
     }
   };
 
   const startStream = (): void => {
     stopStream();
     terminalStreamKey = "";
-    if (disposed || !current() || !state.grant || !selectedTab() || (state.host && !state.host.available)) {
+    frameFailureCount = 0;
+    if (disposed || paused || !current() || !state.grant || !selectedTab() || (state.host && !state.host.available)) {
       paintFrameStatus();
       return;
     }
@@ -1911,12 +2029,16 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       state.frameError = "";
       state.frameLive = false;
       terminalStreamKey = "";
+      autoActivatedStreamKey = "";
+      frameFailureCount = 0;
     }
     if (active && active.id !== beforeGrant) {
       resetControlInput();
       state.controlNotice = "";
       state.frameViewportWidth = 0;
       state.frameViewportHeight = 0;
+      autoActivatedStreamKey = "";
+      frameFailureCount = 0;
     }
     // A revoked/expired/transferred lease or a dead host drops the mode back
     // to read-only immediately; pending input is cleared, never replayed.
@@ -1945,9 +2067,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const syncState = async (): Promise<void> => {
     // Opening/closing a tab already reloads through load(); a sync racing it
-    // would repaint a half-applied state. Hidden pages wait for the
-    // visibility handler instead of polling behind the Owner's back.
-    if (disposed || !current() || state.loading || state.binding || document.visibilityState === "hidden") return;
+    // would repaint a half-applied state. Hidden or paused panels wait until
+    // visible/resumed instead of polling behind the Owner's back.
+    if (disposed || paused || !current() || state.loading || state.binding || document.visibilityState === "hidden") return;
     const epoch = stateSyncEpoch;
     const request = ++stateSyncRequest;
     try {
@@ -1997,7 +2119,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const scheduleSync = (delay = BROWSER_STATE_SYNC_MS): void => {
     window.clearTimeout(syncTimer);
-    if (disposed) return;
+    syncTimer = 0;
+    if (disposed || paused) return;
     syncTimer = window.setTimeout(() => {
       syncTimer = 0;
       void syncState().finally(() => scheduleSync());
@@ -2060,6 +2183,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const reload = async (): Promise<void> => {
+    autoActivatedStreamKey = "";
+    frameFailureCount = 0;
     await load();
   };
 
@@ -2318,12 +2443,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       paintFrameStatus();
       return;
     }
+    if (paused) return;
     // Coming back must both re-read the tab strip (the Owner may have opened,
     // switched or closed pages meanwhile) and restart the frame stream. A
     // terminal 403/409 answer survives the pause: syncState() only restarts on
     // a new selection/lease, and this fallback must not clear its suppression.
     void syncState().finally(() => {
-      if (!disposed && !state.loading && !frameTimer && !frameAbort && terminalStreamKey !== streamKey()) startStream();
+      if (!disposed && !paused && !state.loading && !frameTimer && !frameAbort && terminalStreamKey !== streamKey()) startStream();
     });
   };
 
@@ -2367,6 +2493,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   return {
     dispose: () => {
       disposed = true;
+      paused = true;
       bookmarkRequest++;
       state.controlMode = false;
       resetControlInput();
@@ -2383,6 +2510,33 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       window.removeEventListener("resize", relayoutBookmarks);
       observer?.disconnect();
       stopStream();
+    },
+    pause: () => {
+      if (disposed || paused) return;
+      paused = true;
+      window.clearTimeout(syncTimer);
+      syncTimer = 0;
+      invalidateStateSync();
+      resetControlInput();
+      controlFocusWanted = false;
+      cancelBookmarkHoverClose();
+      stopStream();
+    },
+    resume: () => {
+      if (disposed || !paused) return;
+      paused = false;
+      paint();
+      scheduleSync();
+      if (state.grant && selectedTab() && !(state.host && !state.host.available) && terminalStreamKey !== streamKey()) {
+        startStream();
+      }
+      void syncState().finally(() => {
+        if (!disposed && !paused && !state.loading && !frameTimer && !frameAbort
+          && state.grant && selectedTab() && !(state.host && !state.host.available)
+          && terminalStreamKey !== streamKey()) {
+          startStream();
+        }
+      });
     },
     release: () => {
       if (!state.grant) return false;

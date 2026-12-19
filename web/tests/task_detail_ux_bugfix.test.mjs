@@ -28,11 +28,13 @@ const {
   turnTokenUsage,
 } = await import(fromBuild("task_agents"));
 const {
+  hasActiveBrowserTarget,
+  hasActiveDesktopTarget,
   hasActiveSharedControlTarget,
   isTaskHardwareActive,
   isTaskMailActive,
   renderTaskToolButtons,
-  shouldAutoCollapseSharedControl,
+  resolveInitialSharedControlMode,
   syncTaskToolConnected,
   syncTaskToolConnectedButton,
 } = await import(fromBuild("task_tools"));
@@ -268,14 +270,13 @@ test("Turn token usage is isolated from session context metrics and context tota
   assert.match(uncollectedHTML, /读取 1020\.0M · 写入 30\.1M/);
 });
 
-test("empty shared control panel auto-collapses across task switches unless target has an active session", () => {
+test("pinned shared control stays open across task switches and auto-detects active target mode", async () => {
   const now = Date.parse("2026-12-19T10:00:00Z");
   assert.equal(hasActiveSharedControlTarget(null, now), false);
-  assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {desktop: {session: null}, browser: {grants: [], session: null}}, now), true);
-  assert.equal(shouldAutoCollapseSharedControl({task: {...baseTask, read_only: true}}, {desktop: {session: {id: "s1"}}}, now), true);
-  assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {desktop: {session: {id: "s1", expires_at: "2026-12-19T09:00:00Z"}}}, now), true);
-  assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {desktop: {session: {id: "s1", expires_at: "2026-12-19T11:00:00Z"}}}, now), false);
-  assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {browser: {grants: [{status: "active"}]}}, now), false);
+  assert.equal(hasActiveDesktopTarget({session: null}, now), false);
+  assert.equal(hasActiveDesktopTarget({session: {id: "s1", expires_at: "2026-12-19T09:00:00Z"}}, now), false);
+  assert.equal(hasActiveDesktopTarget({session: {id: "s1", expires_at: "2026-12-19T11:00:00Z"}}, now), true);
+  assert.equal(hasActiveBrowserTarget({grants: [{status: "active"}]}, now), true);
   // S1: BrowserSession uses `state` (starting/ready/auth_required/busy vs closed/error), not `status`.
   assert.equal(hasActiveSharedControlTarget({browser: {session: {state: "ready"}}}, now), true);
   assert.equal(hasActiveSharedControlTarget({browser: {session: {state: "busy"}}}, now), true);
@@ -286,12 +287,39 @@ test("empty shared control panel auto-collapses across task switches unless targ
   assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "2026-12-19T09:00:00Z", session: {state: "ready"}}]}}, now), false);
   // Go zero time.Time (year <= 1) means "no expiry" and must not be treated as expired.
   assert.equal(hasActiveSharedControlTarget({desktop: {session: {id: "s1", expires_at: "0001-01-01T00:00:00Z"}}}, now), true);
-  assert.equal(shouldAutoCollapseSharedControl({task: baseTask}, {desktop: {session: {id: "s1", expires_at: "0001-01-01T00:00:00Z"}}}, now), false);
   assert.equal(hasActiveSharedControlTarget({desktop: {session: {id: "s1", expires_at: "0001-01-01T00:00:00+08:00"}}}, now), true);
   assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "0001-01-01T00:00:00Z", session: {state: "ready"}}]}}, now), true);
   assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "0001-01-01T08:00:00+08:00"}]}}, now), true);
   assert.equal(hasActiveSharedControlTarget({browser: {grants: [{status: "active", expires_at: "0000-01-01T00:00:00Z"}]}}, now), true);
   assert.equal(hasActiveSharedControlTarget({desktop: {session: {id: "s1", expires_at: "2026-12-19T10:00:00Z"}}}, now), false);
+
+  // Initial mode selection: only active browser -> "browser"; desktop active or both or neither -> "display".
+  assert.equal(resolveInitialSharedControlMode({desktop: {session: null}, browser: {grants: [{status: "active"}]}}, now), "browser");
+  assert.equal(resolveInitialSharedControlMode({desktop: {session: {id: "s1", expires_at: "2026-12-19T11:00:00Z"}}, browser: {grants: []}}, now), "display");
+  assert.equal(resolveInitialSharedControlMode({desktop: {session: {id: "s1", expires_at: "2026-12-19T11:00:00Z"}}, browser: {grants: [{status: "active"}]}}, now), "display");
+  assert.equal(resolveInitialSharedControlMode({desktop: {session: null}, browser: {grants: []}}, now), "display");
+
+  // Main task switch keeps state.taskTool === state.taskToolPinned for all tasks (no auto-collapse).
+  const mainSource = await readFile(resolve(root, "src", "main.ts"), "utf8");
+  assert.doesNotMatch(mainSource, /shouldAutoCollapseSharedControl|shouldProbeSharedControl/);
+  assert.match(mainSource, /state\.taskTool = state\.taskToolPinned;\s*state\.taskDetailLoading = false;/);
+  assert.match(mainSource, /syncDesktopPanelSharedControl\(taskID, nextProbe\)/);
+
+  // Empty-state and read-only panels stay intact without outdated auto-collapse copy.
+  const desktopEmptyHTML = renderDesktopPanel({task: baseTask, agents: [], turns: [], memory: {}});
+  assert.doesNotMatch(desktopEmptyHTML, /切换到未共享的任务时会自动收起本面板/);
+  assert.match(desktopEmptyHTML, /仅在需要让 Agent 观察或操作浏览器\/桌面时开启。/);
+  assert.match(desktopEmptyHTML, /data-desktop-surface="display"/);
+  assert.match(desktopEmptyHTML, /data-desktop-surface="browser"/);
+
+  const readOnlyHTML = renderDesktopPanel({task: {...baseTask, read_only: true}, agents: [], turns: [], memory: {}});
+  assert.match(readOnlyHTML, /data-read-only="true"[\s\S]*?只读/);
+  const draftHTML = renderDesktopPanel({task: {...baseTask, status: "draft"}, agents: [], turns: [], memory: {}});
+  assert.match(draftHTML, /id="desktop-empty-stage"[\s\S]*?当前任务尚无共享目标/);
+
+  const i18nSource = await readFile(resolve(root, "src", "i18n.ts"), "utf8");
+  assert.doesNotMatch(i18nSource, /切换到未共享的任务时会自动收起本面板/);
+  assert.match(i18nSource, /"桌面\/窗口": "Desktop \/ Window"/);
 });
 
 test("Turn/Round bar unifies 6 Chinese stages, deduplicates idle card when turn_duration exists, and exposes interrupt when running", () => {
@@ -588,7 +616,7 @@ test("top-bar hardware, mail, and shared-control status indicators use consisten
   const mainSource = await readFile(resolve(root, "src", "main.ts"), "utf8");
   assert.doesNotMatch(mainSource, /hardwareActive:\s*Boolean\(detail\.hardware\?\.length \|\| detail\.hardware_resources\?\.length\)/);
   assert.match(mainSource, /hardwareActive:\s*isTaskHardwareActive\(detail\.hardware\),\s*mailActive:\s*isTaskMailActive\(state\.taskMailOptions\),\s*browserActive:\s*state\.taskSharedControlActive/);
-  assert.match(mainSource, /if \(!detail\.task\.read_only && detail\.task\.status !== "draft"\) \{\s*void probeTaskSharedControl\(detail, version, shouldProbeSharedControl\);/);
+  assert.match(mainSource, /if \(!detail\.task\.read_only && detail\.task\.status !== "draft"\) \{\s*void probeTaskSharedControl\(detail, version\);/);
   assert.match(mainSource, /syncTaskHardwareIndicator\(detail\);/);
   assert.match(mainSource, /syncTaskSharedControlIndicator\(\);/);
 });

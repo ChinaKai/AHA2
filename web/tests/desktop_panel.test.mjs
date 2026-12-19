@@ -116,9 +116,19 @@ function harness(id, responder) {
     panel.owner = owner;
     panel.agent = agent;
     const keys = ["start", "run", "enter"].map(desktopKey => new Node({desktopKey}));
+    const surfaces = ["display", "browser"].map(desktopSurface => {
+      const button = new Node({desktopSurface});
+      const dot = new Node();
+      dot.hidden = true;
+      button.dot = dot;
+      button.querySelector = sel => sel === ".desktop-surface-dot" ? dot : null;
+      return button;
+    });
     panel.querySelectorAll = selector => selector === "[data-desktop-controller]" ? [owner, agent]
-      : selector === "[data-desktop-key]" ? keys : [];
+      : selector === "[data-desktop-key]" ? keys
+        : selector === "[data-desktop-surface]" ? surfaces : [];
     panel.keys = keys;
+    panel.surfaces = surfaces;
     return panel;
   };
   let panel = makeRoot(id);
@@ -210,7 +220,7 @@ test("unsupported, remote and unauthorized states do not grant controls", async 
   try {
     h.bind();
     await flush();
-    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls.filter(call => call.url.includes("/desktop")).length, 1);
     assert.equal(h.panel.querySelector("#desktop-status").textContent, "Windows only");
     assert.equal(h.panel.querySelector("#desktop-share").disabled, true);
   } finally { h.close(); }
@@ -419,7 +429,8 @@ test("late task responses are aborted and cannot overwrite another task", async 
     late.resolve({status: status(session())});
     await flush();
     assert.equal(h.panel.querySelector("#desktop-status").textContent, "new-task status");
-    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls.filter(call => call.url.includes("/desktop")).length, 2);
+    assert.ok(h.calls.filter(call => call.url.includes("/old-task/")).every(call => call.options.signal.aborted));
   } finally { h.close(); }
 });
 
@@ -1906,4 +1917,142 @@ test("desktop panel notifies shared-control status changes across poll and stop"
     await flush();
     assert.equal(hasActiveSharedControlTarget(updates.at(-1)), false);
   } finally { h.close(); }
+});
+
+test("shared control auto-selects browser mode when only browser is active, keeps desktop when active, and supports top switcher", async () => {
+  // 1. Only active browser grant -> automatically enters browser mode on init.
+  {
+    const h = harness("auto-browser-only", ({url}) => {
+      if (url.endsWith("/browser")) {
+        return {browser: {grants: [{id: "browser_grant_1", status: "active", session: {state: "ready"}}], profiles: [], tabs: []}};
+      }
+      if (url.endsWith("/windows")) return {windows: []};
+      return {status: status(null)};
+    });
+    try {
+      h.bind();
+      await flush();
+      await flush();
+      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "browser");
+      assert.equal(h.panel.querySelector("#desktop-browser-control").hidden, false);
+      assert.equal(h.panel.surfaces[0].getAttribute("aria-pressed"), "false");
+      assert.equal(h.panel.surfaces[0].dot.hidden, true);
+      assert.equal(h.panel.surfaces[1].getAttribute("aria-pressed"), "true");
+      assert.equal(h.panel.surfaces[1].dot.hidden, false);
+    } finally { h.close(); }
+  }
+
+  // 2. Only active desktop session -> stays in desktop mode with desktop dot lit.
+  {
+    const h = harness("auto-desktop-only", ({url}) => {
+      if (url.endsWith("/browser")) return {browser: {grants: [], profiles: [], tabs: []}};
+      if (url.endsWith("/windows")) return {windows: [sharedWindow]};
+      if (url.includes("/observation?")) return {observation: observation()};
+      return {status: status(session({task_id: "auto-desktop-only"}))};
+    });
+    try {
+      h.bind();
+      await flush();
+      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "display");
+      assert.equal(h.panel.surfaces[0].getAttribute("aria-pressed"), "true");
+      assert.equal(h.panel.surfaces[0].dot.hidden, false);
+      assert.equal(h.panel.surfaces[1].getAttribute("aria-pressed"), "false");
+      assert.equal(h.panel.surfaces[1].dot.hidden, true);
+    } finally { h.close(); }
+  }
+
+  // 3. Both desktop and browser active -> starts on desktop, both dots lit, top switcher toggles cleanly and stays in sync with select.
+  {
+    const h = harness("auto-both-active", ({url}) => {
+      if (url.endsWith("/browser")) {
+        return {browser: {grants: [{id: "browser_grant_2", status: "active", session: {state: "ready"}}], profiles: [], tabs: []}};
+      }
+      if (url.endsWith("/windows")) return {windows: [sharedWindow]};
+      if (url.includes("/observation?")) return {observation: observation()};
+      return {status: status(session({task_id: "auto-both-active"}))};
+    });
+    try {
+      h.bind();
+      await flush();
+      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "display");
+      assert.equal(h.panel.surfaces[0].dot.hidden, false);
+      assert.equal(h.panel.surfaces[1].dot.hidden, false);
+
+      h.panel.surfaces[1].fire("click");
+      await flush();
+      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "browser");
+      assert.equal(h.panel.surfaces[1].getAttribute("aria-pressed"), "true");
+      assert.equal(h.panel.surfaces[0].getAttribute("aria-pressed"), "false");
+
+      h.panel.surfaces[0].fire("click");
+      await flush();
+      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "display");
+      assert.equal(h.panel.surfaces[0].getAttribute("aria-pressed"), "true");
+      assert.equal(h.panel.surfaces[1].getAttribute("aria-pressed"), "false");
+    } finally { h.close(); }
+  }
+});
+
+test("switching to browser mode closes desktop WebSocket stream and pauses /observation polling until returning to desktop mode", async () => {
+  // 1. WebSocket stream path
+  {
+    const fixture = socketHarness("pause-stream-on-browser");
+    const {h} = fixture;
+    try {
+      h.bind();
+      await flush();
+      const firstSocket = fixture.ready();
+      assert.equal(firstSocket.readyState, 1);
+      assert.equal(fixture.sockets.length, 1);
+
+      // Switch to browser mode: closes WebSocket and never opens a new one or polls /observation.
+      h.panel.surfaces[1].fire("click");
+      await flush();
+      assert.equal(firstSocket.readyState, 3, "desktop WebSocket must close when entering browser mode");
+      const obsBefore = h.calls.filter(call => call.url.includes("/observation?")).length;
+      h.tick();
+      await flush();
+      h.tick();
+      await flush();
+      assert.equal(fixture.sockets.length, 1, "must not open desktop WebSocket while in browser mode");
+      assert.equal(h.calls.filter(call => call.url.includes("/observation?")).length, obsBefore,
+        "must not fetch desktop /observation while in browser mode");
+
+      // Switch back to desktop mode: immediately resumes WebSocket stream.
+      h.panel.surfaces[0].fire("click");
+      await flush();
+      assert.equal(fixture.sockets.length, 2, "switching back to desktop mode must reconnect WebSocket stream");
+    } finally { fixture.close(); }
+  }
+
+  // 2. HTTP /observation polling path (stream_supported: false)
+  {
+    const h = harness("pause-http-obs-on-browser", ({url}) => {
+      if (url.endsWith("/browser")) return {browser: {grants: [], profiles: [], tabs: []}};
+      if (url.endsWith("/windows")) return {windows: [sharedWindow]};
+      if (url.includes("/observation?")) return {observation: foregroundObservation()};
+      return {status: {...foregroundStatus(foregroundSession()), stream_supported: false}};
+    });
+    try {
+      h.bind();
+      await flush();
+      const obsInitial = h.calls.filter(call => call.url.includes("/observation?")).length;
+      assert.ok(obsInitial >= 1);
+
+      h.panel.surfaces[1].fire("click");
+      await flush();
+      const obsPaused = h.calls.filter(call => call.url.includes("/observation?")).length;
+      h.tick();
+      await flush();
+      h.tick();
+      await flush();
+      assert.equal(h.calls.filter(call => call.url.includes("/observation?")).length, obsPaused,
+        "HTTP desktop /observation polling must stay paused in browser mode");
+
+      h.panel.surfaces[0].fire("click");
+      await flush();
+      assert.ok(h.calls.filter(call => call.url.includes("/observation?")).length > obsPaused,
+        "returning to desktop mode must resume /observation polling");
+    } finally { h.close(); }
+  }
 });
