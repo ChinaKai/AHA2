@@ -21,6 +21,12 @@ const (
 	operationTTL   = 12 * time.Second
 )
 
+// SurfaceElementID addresses the whole shared target for foreground input.
+const SurfaceElementID = "$surface"
+
+// ObservationTTL is how long an observation can authorize an action.
+const ObservationTTL = observationTTL
+
 type Error struct{ Code string }
 
 func (e *Error) Error() string  { return e.Code }
@@ -460,7 +466,10 @@ func (m *Manager) begin(ctx context.Context, taskID, sessionID, actor string, re
 		if !ok {
 			return nil, Window{}, "", 0, failure("stale_observation")
 		}
-		supported := action.ElementID == "$surface" && slices.Contains(snapshot.inputActions, action.Kind)
+		if action.ElementID != SurfaceElementID && !slices.ContainsFunc(snapshot.elements, func(e Element) bool { return e.ID == action.ElementID }) {
+			return nil, Window{}, "", 0, failure("element_not_found")
+		}
+		supported := action.ElementID == SurfaceElementID && slices.Contains(snapshot.inputActions, action.Kind)
 		if supported {
 			if err := validateForegroundInput(action.Action, snapshot.width, snapshot.height); err != nil {
 				return nil, Window{}, "", 0, err
@@ -668,7 +677,13 @@ func (m *Manager) Act(ctx context.Context, taskID, actor string, request ActionR
 	if request.ActionID != "" && !ValidViewID(request.ActionID) {
 		return Status{}, failure("invalid_action")
 	}
-	if request.Revision == 0 || request.ObservationID == "" || request.ElementID == "" ||
+	// Foreground input addresses the whole shared surface. Whole-desktop shares
+	// expose no elements, so an omitted element ID means that surface; the
+	// observation, revision, claim and input_actions checks below still apply.
+	if request.ElementID == "" {
+		request.ElementID = SurfaceElementID
+	}
+	if request.Revision == 0 || request.ObservationID == "" ||
 		len(request.ElementID) > 2048 || !utf8.ValidString(request.Value) ||
 		utf8.RuneCountInString(request.Value) > 8192 || strings.ContainsRune(request.Value, '\x00') {
 		return Status{}, failure("invalid_action")

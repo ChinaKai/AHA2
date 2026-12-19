@@ -306,7 +306,7 @@ input operations, not restricted to the UIA control list. Use the same actions
 endpoint with `element_id:"$surface"`, the fresh observation/session IDs and
 revision, and a kind listed in `input_actions`:
 
-- `click` / `double_click`: `x`, `y` in screenshot pixels, optional
+- `click` / `double_click`: `x`, `y` in logical pixels, optional
   `button:"left"|"right"|"middle"`.
 - `drag`: `x`, `y`, `end_x`, `end_y`, optional button.
 - `scroll`: `x`, `y`, `delta_x`, `delta_y` (each bounded to 2400 pixels).
@@ -314,6 +314,22 @@ revision, and a kind listed in `input_actions`:
 - `key`: `keys` such as `["CTRL","L"]`, `["ENTER"]`, `["WIN","R"]`;
   at most four keys, all pressed and released in one operation.
 - `focus`: restore a minimized window and activate it. Observe again afterwards.
+
+`x`/`y`/`end_x`/`end_y` are always logical target pixels: `0..width-1` and
+`0..height-1` of the observation, origin at the shared window rectangle or
+monitor top-left. An omitted `element_id` means `$surface`. Without `action_id`
+an observation authorizes one action; with a unique `action_id` it may be
+reused until it expires, and a repeated `action_id` is refused.
+Through the `aha2_desktop` MCP, `desktop_observe` defaults to a 1280x720
+quality-70 JPEG preview, returned as an MCP image block plus JSON metadata with
+`coordinate_space:"logical"`, `width`/`height`, `image_width`/`image_height`
+and `scale_x`/`scale_y` (image/logical). Convert image pixels with
+`x = image_x / scale_x`. `desktop_action` accepts optional `wait_ms` (0-5000)
+after a successful action. Tool errors start with a fixed code such as
+`invalid_arguments`, `invalid_coordinates`, `stale_observation`,
+`stale_revision`, `element_not_found`, `not_claimed`, `owner_control`,
+`session_revoked`, `secure_desktop`, `password_element`, `target_changed`,
+`input_blocked` or `busy`, followed by a short hint.
 
 Foreground input intentionally occupies the host keyboard, mouse and focus.
 The automatic access notice (or explicit legacy claim) announces this.
