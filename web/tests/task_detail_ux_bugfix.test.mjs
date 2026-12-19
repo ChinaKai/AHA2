@@ -217,7 +217,7 @@ test("Turn token usage is isolated from session context metrics and context tota
   const dshReadHeavyTurn = turnTokenUsage({input_tokens: 40, cached_input_tokens: 800, output_tokens: 15, context_tokens: 840}, "dsh");
   assert.deepEqual(dshReadHeavyTurn, {input: 40, output: 15, contextTokens: 840});
   const agyTurn = turnTokenUsage({input_tokens: 1500, cached_input_tokens: 800, cache_creation_input_tokens: 500, output_tokens: 100, context_tokens: 1500}, "agy");
-  assert.deepEqual(agyTurn, {input: 200, output: 100, contextTokens: 1500});
+  assert.deepEqual(agyTurn, {input: 1500, output: 100, contextTokens: 1500});
   const dshCardHTML = renderAgentTurnCard({
     task: baseTask,
     latest_round: {id: "round-dsh", task_id: "task-1207", sequence: 10, status: "running", elapsed_ms: 5000, created_at: ""},

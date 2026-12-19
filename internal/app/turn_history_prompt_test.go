@@ -318,7 +318,12 @@ func startScopedProcess(t *testing.T, taskID, agentID, workDir string) int {
 }
 
 func processRunning(pid int) bool {
-	if err := syscall.Kill(pid, 0); err != nil {
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	defer process.Release()
+	if err := process.Signal(syscall.Signal(0)); err != nil {
 		return false
 	}
 	// A killed child stays a zombie until the runner reaps it.

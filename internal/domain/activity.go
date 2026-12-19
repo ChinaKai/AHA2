@@ -40,8 +40,13 @@ type ActivityToolCall struct {
 // phase, while the tool name (which only exists in the event stream) becomes
 // unavailable and the UI falls back to a generic tool label.
 type TurnActivityState struct {
-	OpenTools     []ActivityToolCall
-	ThinkingSince time.Time
+	OpenTools       []ActivityToolCall
+	ThinkingSince   time.Time
+	ToolWaitStart   time.Time
+	ToolWait        time.Duration
+	EstimatedOutput float64
+	StreamOutput    float64
+	LastOutputAt    time.Time
 }
 
 // TaskActivity is a lightweight snapshot shared by Task detail responses and

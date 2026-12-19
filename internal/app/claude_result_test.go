@@ -55,8 +55,8 @@ func (f *steppedClaude) Run(ctx context.Context, cmd workspace.Command, line wor
 }
 
 func TestClaudeResultHistoryAndInbox(t *testing.T) {
-	const first = `{"type":"result","subtype":"success","session_id":"test-session","result":"A 原文","usage":{"output_tokens":21},"duration_ms":100}`
-	const repeated = `{"type":"result","subtype":"success","session_id":"test-session","result":"A 原文","usage":{"output_tokens":21},"duration_ms":200}`
+	const first = `{"type":"result","subtype":"success","session_id":"test-session","result":"A 原文","usage":{"output_tokens":21},"duration_api_ms":2100,"modelUsage":{"model":{"outputTokens":18},"small":{"outputTokens":3}},"duration_ms":100}`
+	const repeated = `{"type":"result","subtype":"success","session_id":"test-session","result":"A 原文","usage":{"output_tokens":21},"duration_api_ms":2100,"modelUsage":{"model":{"outputTokens":18},"small":{"outputTokens":3}},"duration_ms":200}`
 	const second = `{"type":"result","subtype":"success","session_id":"test-session","result":"B 原文","usage":{"output_tokens":23},"duration_ms":200}`
 	for _, mode := range []string{
 		"duration", "stale after replay", "stale then answer", "stale then failure",
@@ -169,6 +169,16 @@ func TestClaudeResultHistoryAndInbox(t *testing.T) {
 			turns, err := db.ListTurns(ctx, task.ID)
 			if err != nil || len(turns) == 0 {
 				t.Fatal("missing turns", err)
+			}
+			if mode == "duration" {
+				summary, err := db.TaskUsage(ctx, task.ID)
+				if err != nil || summary.Total != 21 || len(summary.ByModel) != 2 || summary.ByModel[1].Total != 3 || summary.ModelTPS != 10 || summary.Estimated {
+					t.Fatalf("settled replay usage=%+v, err=%v", summary, err)
+				}
+				synced, err := db.SyncTurns(ctx, task.ID)
+				if err != nil || len(synced) != 1 || synced[0].Usage["model_active_ms"] != float64(2100) || synced[0].Usage["tool_wait_ms"] != float64(0) {
+					t.Fatalf("missing turn timing in sync projection, err=%v", err)
+				}
 			}
 			want := []string{"A 原文"}
 			runs, usage, replies := 1, 1, 1

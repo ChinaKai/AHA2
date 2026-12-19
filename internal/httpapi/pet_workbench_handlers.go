@@ -227,7 +227,7 @@ func (s *Server) petInsights(writer http.ResponseWriter, request *http.Request) 
 
 // petInsightTokens totals the pet's tokens with the Task list's algorithm
 // (taskTotalTokens). That algorithm treats usage differently per backend:
-//   - claude and dsh: the session total is the sum of its Turns' usage, so
+//   - claude, agy and dsh: the session total is the sum of its Turns' usage, so
 //     the Turns that started in the window can be summed on their own;
 //   - codex (and anything else): the session row carries the provider's
 //     running session total and a Turn only holds its delta against that
@@ -245,7 +245,7 @@ func (s *Server) petInsightTokens(ctx context.Context, taskID string, windowTurn
 	}
 	windowed := true
 	for _, turn := range windowTurns {
-		if backend := backends[turn.RuntimeConfigSnapshotID]; backend != "claude" && backend != "dsh" {
+		if backend := backends[turn.RuntimeConfigSnapshotID]; !domain.SessionSumsTurns(backend) && backend != "dsh" {
 			windowed = false
 			break
 		}

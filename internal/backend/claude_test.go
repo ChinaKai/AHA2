@@ -832,3 +832,13 @@ func TestClaudeExecuteSeparatesBillingAndLocalBlocking(t *testing.T) {
 		t.Fatal("an unrelated number was treated as a provider billing status")
 	}
 }
+
+func TestClaudeResultModelUsage(t *testing.T) {
+	events, _, _ := parseClaudeLine(`{"type":"result","subtype":"success","result":"done","duration_api_ms":1800,"usage":{"input_tokens":42,"output_tokens":4,"service_tier":"standard"},"modelUsage":{"alpha":{"inputTokens":40,"outputTokens":3,"cacheReadInputTokens":10,"cacheCreationInputTokens":5,"costUSD":0.1,"unrelated":{"field":1}},"beta":{"inputTokens":2,"outputTokens":1},"bad":{"outputTokens":"invalid"}}}`)
+	usage := events[0].Data["usage"].(map[string]any)
+	models := usage["model_usage"].(map[string]any)
+	alpha := models["alpha"].(map[string]any)
+	if usage["duration_api_ms"] != float64(1800) || usage["input_tokens"] != float64(42) || usage["service_tier"] != "standard" || len(models) != 2 || len(alpha) != 4 || alpha["cache_read_input_tokens"] != float64(10) || alpha["cache_creation_input_tokens"] != float64(5) || usage["cache_read_input_tokens"] != float64(10) {
+		t.Fatalf("usage=%#v", usage)
+	}
+}

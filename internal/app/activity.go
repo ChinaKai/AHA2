@@ -3,20 +3,24 @@ package app
 import (
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 // noteExecutionActivity keeps the minimal live tool state that the stored Turn
-// cannot answer. Only event type, tool identity and tool name are inspected;
-// command lines, tool arguments and output tails stay out of this tracker.
+// cannot answer. Output is counted without retaining text.
+// Command lines, tool arguments and output tails stay out of this tracker.
 func (s *Service) noteExecutionActivity(turn domain.Turn, event ExecutionEvent) {
 	switch event.Type {
-	case "agent_command_started", "agent_command_finished", "agent_resumed":
+	case "agent_command_started", "agent_command_finished", "agent_resumed", "agent_message", "agent_reasoning", "agent_usage":
 	default:
 		return
 	}
-	now := s.now().UTC()
+	now := turn.LastActivityAt
+	if now.IsZero() {
+		now = s.now().UTC()
+	}
 	s.activityMu.Lock()
 	defer s.activityMu.Unlock()
 	state := s.activities[turn.ID]
@@ -25,7 +29,33 @@ func (s *Service) noteExecutionActivity(turn domain.Turn, event ExecutionEvent) 
 		s.activities[turn.ID] = state
 	}
 	switch event.Type {
+	case "agent_message", "agent_reasoning":
+		text, _ := event.Data["text"].(string)
+		// Streaming placeholders contain the entire segment. Replace its estimate
+		// until the durable message commits it once.
+		var estimate float64
+		for _, r := range text {
+			if r < 128 {
+				estimate += 0.25
+			} else {
+				estimate++
+			}
+		}
+		if event.Type == "agent_message" && event.Data["streaming"] == true {
+			state.StreamOutput = estimate
+		} else {
+			if event.Type == "agent_message" {
+				state.StreamOutput = 0
+			}
+			state.EstimatedOutput += estimate
+		}
+		state.LastOutputAt = now
+	case "agent_usage":
+		state.LastOutputAt = now
 	case "agent_command_started":
+		if len(state.OpenTools) == 0 {
+			state.ToolWaitStart = now
+		}
 		id := activityToolID(event.Data)
 		// Some providers repeat a start for the same call. Replace instead of
 		// stacking duplicates so one finish cannot leave a stale open call.
@@ -39,6 +69,10 @@ func (s *Service) noteExecutionActivity(turn domain.Turn, event ExecutionEvent) 
 		state.OpenTools = removeActivityToolCall(state.OpenTools, activityToolID(event.Data))
 		if len(state.OpenTools) == 0 {
 			state.ThinkingSince = now
+			if !state.ToolWaitStart.IsZero() {
+				state.ToolWait += max(0, now.Sub(state.ToolWaitStart))
+				state.ToolWaitStart = time.Time{}
+			}
 		}
 	case "agent_resumed":
 		state.ThinkingSince = now
@@ -80,11 +114,9 @@ func (s *Service) activityState(turnID string) *domain.TurnActivityState {
 	if state == nil {
 		return nil
 	}
-	snapshot := &domain.TurnActivityState{
-		OpenTools:     append([]domain.ActivityToolCall(nil), state.OpenTools...),
-		ThinkingSince: state.ThinkingSince,
-	}
-	return snapshot
+	snapshot := *state
+	snapshot.OpenTools = append([]domain.ActivityToolCall(nil), state.OpenTools...)
+	return &snapshot
 }
 
 func (s *Service) clearActivity(turnID string) {
@@ -132,4 +164,26 @@ func (s *Service) TaskActivity(round domain.TaskRound, turns []domain.Turn) *dom
 	})
 	activity := s.activitySnapshot(candidates[0])
 	return &activity
+}
+
+// Count the union of outstanding tool intervals. Stop at the last model
+// event so profile sync, CLI shutdown and reply persistence do not inflate it.
+func (s *Service) TurnGeneration(turn domain.Turn, now time.Time) (activeMS, waitMS int64, estimated float64) {
+	state := s.activityState(turn.ID)
+	if state == nil || turn.FirstEventAt.IsZero() {
+		return
+	}
+	if !turn.BackendFinishedAt.IsZero() {
+		now = turn.BackendFinishedAt
+		if !state.LastOutputAt.IsZero() && state.LastOutputAt.Before(now) && len(state.OpenTools) == 0 {
+			now = state.LastOutputAt
+		}
+	}
+	wait := state.ToolWait
+	if !state.ToolWaitStart.IsZero() {
+		wait += max(0, now.Sub(state.ToolWaitStart))
+	}
+	elapsed := max(0, now.Sub(turn.FirstEventAt))
+	wait = min(wait, elapsed)
+	return (elapsed - wait).Milliseconds(), wait.Milliseconds(), state.EstimatedOutput + state.StreamOutput
 }

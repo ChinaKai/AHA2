@@ -44,8 +44,14 @@ func (u TokenUsage) CacheReadTokens() float64 {
 	return u.CacheRead
 }
 
+// SessionSumsTurns distinguishes providers whose context snapshot contains
+// only the latest turn. DSH keeps its own context snapshot but sums task usage.
+func SessionSumsTurns(backend string) bool {
+	return backend == "claude" || backend == "agy"
+}
+
 func (u TokenUsage) usesSeparateCacheInput(backend string) bool {
-	return backend == "claude" || backend == "dsh" || (backend == "" && (u.CacheRead > 0 || u.CacheWrite > 0))
+	return SessionSumsTurns(backend) || backend == "dsh" || (backend == "" && (u.CacheRead > 0 || u.CacheWrite > 0))
 }
 
 func (u TokenUsage) UncachedInput(backend string) float64 {

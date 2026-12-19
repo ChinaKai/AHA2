@@ -2361,6 +2361,17 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		}
 		s.recordExecutionEvent(context.Background(), turn, event)
 	})
+	if turn.BackendFinishedAt.IsZero() {
+		turn.BackendFinishedAt = s.now().UTC()
+	}
+	if len(turn.Usage) > 0 {
+		active, wait, _ := s.TurnGeneration(turn, turn.BackendFinishedAt)
+		if api := int64(usageValue(turn.Usage["duration_api_ms"])); api > 0 {
+			active = api
+		}
+		turn.Usage["model_active_ms"] = active
+		turn.Usage["tool_wait_ms"] = wait
+	}
 	if syncClaudeProfile != nil {
 		syncErr := syncClaudeProfile()
 		syncClaudeProfile = nil
@@ -2391,7 +2402,6 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			}
 		}
 	}
-	turn.BackendFinishedAt = s.now().UTC()
 	if claudeReplies.index > 0 {
 		if len(claudeReplies.pending) > 0 {
 			writeCtx, cancel := terminalWriteContext()
@@ -2792,6 +2802,9 @@ func turnUsage(backendName string, current, baseline map[string]any) map[string]
 			result[key] = currentValue - baselineValue
 		}
 	}
+	// Codex totals are session-wide even when a legacy baseline lacks
+	// total_tokens. Derive this turn from the differenced counters.
+	result["total_tokens"] = usageValue(result["input_tokens"]) + usageValue(result["output_tokens"])
 	return result
 }
 

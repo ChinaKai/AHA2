@@ -92,11 +92,11 @@ func TestTaskListTokenTotalsIncludeCacheCreationTokens(t *testing.T) {
 
 	// task-claude: turns (150 + 300 + 450 + 50 = 950) + snapshot-only (10 + 20 + 30 + 5 = 65) = 1015
 	// task-dsh: 10 + 8 + 4 + 3 = 25
-	// task-agy: max(1000, 800+500) + 100 = 1400
+	// task-agy: 1000 + 800 + 500 + 100 = 2400
 	want := map[string]float64{
 		"task-claude": 1015,
 		"task-dsh":    25,
-		"task-agy":    1400,
+		"task-agy":    2400,
 	}
 	checkTotals := func() {
 		t.Helper()

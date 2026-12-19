@@ -16,7 +16,7 @@ var taskListUsageSQL = `
 	WITH task_ids AS (SELECT value FROM json_each(?)),
 	sessions AS MATERIALIZED (
 		SELECT id, task_id, backend, context_usage_json,
-		       CASE WHEN backend NOT IN ('claude','dsh') AND json_valid(context_usage_json)
+		       CASE WHEN backend NOT IN ('claude','dsh','agy') AND json_valid(context_usage_json)
 		            THEN json_type(context_usage_json)='object' AND json(context_usage_json)<>'{}'
 		            ELSE 0 END AS has_preferred_snapshot
 		FROM backend_sessions WHERE task_id IN task_ids
@@ -58,7 +58,7 @@ func taskUsageSum(key string) string {
 }
 
 // TaskListTokenTotals preserves the list's provider-specific accounting:
-// Claude and DSH sum Turn usage, while other backends prefer the provider's
+// Claude, agy and DSH sum Turn usage, while other backends prefer the provider's
 // session snapshot and fall back to the latest Turn's usage.
 func (s *Store) TaskListTokenTotals(ctx context.Context, taskIDs []string) (map[string]float64, error) {
 	totals := make(map[string]float64, len(taskIDs))
@@ -81,7 +81,7 @@ func (s *Store) TaskListTokenTotals(ctx context.Context, taskIDs []string) (map[
 		case "dsh":
 			// DSH list totals count each reported delta, including across model
 			// changes. The context snapshot is a different metric.
-		case "claude":
+		case "claude", "agy":
 			if latest == "" {
 				counters = domain.ReadTokenUsage(decodeJSON(snapshot, map[string]any{}))
 			}

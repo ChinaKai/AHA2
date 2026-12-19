@@ -4542,6 +4542,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateBrowserTaskAutoOpen(ctx); err != nil {
 		return fmt.Errorf("apply schema v208 browser task auto open: %w", err)
 	}
+	if err := s.migrateAgySessionUsage(ctx); err != nil {
+		return fmt.Errorf("apply schema v209 agy session usage: %w", err)
+	}
 	return nil
 }
 

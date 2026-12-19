@@ -92,7 +92,7 @@ func (u *SessionUsage) scanUsage(scanner interface{ Scan(...any) error }, sessio
 
 func (u SessionUsage) valid() bool {
 	return !parseTime(u.updatedAt).IsZero() && u.Total == u.Counters.Total(u.Backend) &&
-		(!u.cursor.Valid || u.Backend == "claude" && (!u.SourceTurnSequence.Valid || u.cursor.Int64 >= u.SourceTurnSequence.Int64))
+		(!u.cursor.Valid || domain.SessionSumsTurns(u.Backend) && (!u.SourceTurnSequence.Valid || u.cursor.Int64 >= u.SourceTurnSequence.Int64))
 }
 
 func (u SessionUsage) ready() bool {
@@ -128,7 +128,7 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 		u.SourceTurnSequence, u.Counters = sql.NullInt64{}, domain.TokenUsage{}
 		u.cursor = sql.NullInt64{}
 	}
-	if u.Backend != "claude" {
+	if !domain.SessionSumsTurns(u.Backend) {
 		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
 		// Codex turn usage may be a baseline-relative delta. The provider's
 		// session snapshot is absolute. DSH context likewise uses the last
@@ -162,7 +162,7 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 		if err := rows.Scan(&u.SourceTurnSequence, &raw); err != nil {
 			return false, err
 		}
-		u.Counters.Add(claudeTurnCounters(decodeJSON(raw, map[string]any{})))
+		u.Counters.Add(additiveTurnCounters(decodeJSON(raw, map[string]any{})))
 		count++
 	}
 	if err := rows.Err(); err != nil {
@@ -176,15 +176,15 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 	return !u.cursor.Valid, saveSessionUsage(ctx, tx, u)
 }
 
-func claudeTurnCounters(raw map[string]any) domain.TokenUsage {
+func additiveTurnCounters(raw map[string]any) domain.TokenUsage {
 	counters := domain.ReadTokenUsage(raw)
-	counters.ReportedTotal = 0 // Claude's total is derived from its summed counters.
+	counters.ReportedTotal = 0 // Sum components, ignoring any reported total.
 	return counters
 }
 
 // updateSessionUsage records a change to a terminal turn in the same write
-// transaction. Non-Claude sessions have an indexed latest-usage lookup.
-// Claude applies both sides of a correction, including writes to old turns.
+// transaction. Snapshot sessions have an indexed latest-usage lookup.
+// Additive usage applies both sides of a correction, including writes to old turns.
 func updateSessionUsage(ctx context.Context, tx *sql.Tx, taskID, agentID, sessionID string, sequence int,
 	previous, current map[string]any,
 ) error {
@@ -214,7 +214,7 @@ func updateSessionUsageBatch(ctx context.Context, tx *sql.Tx, taskID, agentID, s
 	if err != nil {
 		return err
 	}
-	if !u.valid() || u.Backend != "claude" {
+	if !u.valid() || !domain.SessionSumsTurns(u.Backend) {
 		_, err := rebuildSessionUsagePage(ctx, tx, u)
 		return err
 	}
@@ -228,7 +228,7 @@ func updateSessionUsageBatch(ctx context.Context, tx *sql.Tx, taskID, agentID, s
 			advance = true
 			continue
 		}
-		if err := applyClaudeUsageChange(ctx, tx, &u, change); err != nil {
+		if err := applyAdditiveUsageChange(ctx, tx, &u, change); err != nil {
 			return err
 		}
 	}
@@ -244,10 +244,10 @@ func updateSessionUsageBatch(ctx context.Context, tx *sql.Tx, taskID, agentID, s
 	return saveSessionUsage(ctx, tx, u)
 }
 
-func applyClaudeUsageChange(ctx context.Context, tx *sql.Tx, u *SessionUsage, change sessionUsageChange) error {
+func applyAdditiveUsageChange(ctx context.Context, tx *sql.Tx, u *SessionUsage, change sessionUsageChange) error {
 	sequence, previous, current := int64(change.sequence), change.previous, change.current
-	u.Counters.Subtract(claudeTurnCounters(previous))
-	u.Counters.Add(claudeTurnCounters(current))
+	u.Counters.Subtract(additiveTurnCounters(previous))
+	u.Counters.Add(additiveTurnCounters(current))
 	switch {
 	case len(current) > 0:
 		if !u.SourceTurnSequence.Valid || sequence > u.SourceTurnSequence.Int64 {
@@ -352,8 +352,27 @@ func (s *Store) migrateBackendSessionUsage(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, backendSessionUsageSchema); err != nil {
 		return fmt.Errorf("create session usage schema: %w", err)
 	}
-	// Startup backfill only visits session metadata here. A restart skips
-	// completed sessions and resumes partially processed Claude sessions.
+	return s.backfillSessionUsage(ctx, backendSessionUsageVersion)
+}
+
+// Even a numerically consistent agy snapshot (e.g. a final turn with no
+// cache reads) must be invalidated. Reuse the indexed, paged v174 repair.
+func (s *Store) migrateAgySessionUsage(ctx context.Context) error {
+	const version = 209
+	var applied bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?)", version).Scan(&applied); err != nil || applied {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, taskUsageTimingIndex); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM backend_session_usage WHERE backend_session_id IN (SELECT id FROM backend_sessions WHERE backend='agy')"); err != nil {
+		return err
+	}
+	return s.backfillSessionUsage(ctx, version)
+}
+
+func (s *Store) backfillSessionUsage(ctx context.Context, version int) error {
 	type sessionKey struct {
 		rowID               int64
 		taskID, agentID, id string
@@ -392,6 +411,6 @@ func (s *Store) migrateBackendSessionUsage(ctx context.Context) error {
 		}
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(?,?)`,
-		backendSessionUsageVersion, timeString(time.Now()))
+		version, timeString(time.Now()))
 	return err
 }

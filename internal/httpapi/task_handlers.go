@@ -246,7 +246,7 @@ func backendSessionUsage(backend string, turns []domain.Turn, fallback map[strin
 	if len(turns) == 0 {
 		return fallback
 	}
-	if backend != "claude" {
+	if !domain.SessionSumsTurns(backend) {
 		if len(fallback) > 0 {
 			return fallback
 		}
@@ -785,7 +785,7 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 		eventCursor        int64
 	)
 	var pending sync.WaitGroup
-	pending.Add(8)
+	pending.Add(9)
 	// Each goroutine gets its own recovery: net/http only traps panics on the
 	// handler goroutine, so without this a panic here would take down the whole
 	// process instead of failing one section of one response.
@@ -795,6 +795,15 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 			runTaskDetailQuery(taskID, name, s.recordTaskDetailPanic, run)
 		}()
 	}
+	var summary *domain.TaskUsageSummary
+	query("TaskUsage", func() {
+		result, err := s.store.TaskUsage(ctx, taskID)
+		if err != nil {
+			slog.Warn("read task usage", "task_id", taskID, "error", err)
+			return
+		}
+		summary = &result
+	})
 	query("decorateChannelTask", func() { s.decorateChannelTask(ctx, &task) })
 	query("TaskAgents", func() { agents, _ = s.app.TaskAgents(ctx, taskID) })
 	query("TaskMemory", func() { memory, _ = s.store.TaskMemory(ctx, taskID) })
@@ -811,8 +820,13 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 	if s.app != nil {
 		activity = s.app.TaskActivity(round, turns)
 	}
+	if summary != nil {
+		task.TotalTokens = int64(summary.Total)
+		s.applyLiveThroughput(summary, turns, activity, now)
+	}
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok": true, "task": task, "latest_round": round, "turns": turns, "activity": activity, "agents": agents, "memory": compactTaskMemory(memory),
+		"usage_summary":       summary,
 		"hardware":            hardwareGroups,
 		"hardware_resources":  hardwareResources,
 		"permission_requests": permissionRequests,
@@ -1223,7 +1237,7 @@ func contextMetrics(turn domain.Turn, sessions []store.SessionUsage, active stor
 			// the response only, and keep the committed summary authoritative
 			// if this turn settled between the two reads.
 			live := domain.ReadTokenUsage(turn.Usage)
-			if session.Backend == "claude" {
+			if domain.SessionSumsTurns(session.Backend) {
 				if !session.SourceTurnSequence.Valid {
 					counters = domain.TokenUsage{}
 				}
@@ -1320,10 +1334,37 @@ func applyRoundTiming(round *domain.TaskRound, now time.Time) {
 	round.ElapsedMS = elapsedMilliseconds(start, round.FinishedAt, now)
 }
 
+func (s *Server) applyLiveThroughput(summary *domain.TaskUsageSummary, turns []domain.Turn, activity *domain.TaskActivity, now time.Time) {
+	if s.app == nil {
+		return
+	}
+	for i := range turns {
+		turn := &turns[i]
+		if turn.Status != domain.TurnRunning && turn.Status != domain.TurnWaiting {
+			continue
+		}
+		active, wait, estimate := s.app.TurnGeneration(*turn, now)
+		output := usageNumber(turn.Usage, "output_tokens")
+		if output <= 0 {
+			output = estimate
+		}
+		live := domain.LiveThroughput(active, wait, output)
+		live.StartupMS = turn.BackendStartDurationMS
+		turn.Throughput = &live
+		if summary.Current == nil || activity != nil && activity.TurnID == turn.ID {
+			summary.Current = &live
+		}
+	}
+}
+
 func applyTurnTimings(turns []domain.Turn, now time.Time) {
 	for index := range turns {
 		turn := &turns[index]
 		terminal := turn.Status.Terminal()
+		if terminal {
+			timing := turn.FinalThroughput()
+			turn.Throughput = &timing
+		}
 		turn.ElapsedMS = elapsedMilliseconds(turn.QueuedAt, turn.FinishedAt, now)
 		if !turn.PreparedAt.IsZero() {
 			turn.QueueDurationMS = elapsedMilliseconds(turn.QueuedAt, turn.PreparedAt, now)
@@ -1389,6 +1430,23 @@ func (s *Server) applyTurnContextUsage(ctx context.Context, turns []domain.Turn)
 			turn.Usage = map[string]any{}
 		}
 		rawInput := usageNumber(turn.Usage, "input_tokens")
+		var backend string
+		if rawInput > 0 || turn.Usage["total_tokens"] != nil {
+			var ok bool
+			backend, ok = backends[turn.RuntimeConfigSnapshotID]
+			if !ok {
+				snapshot, err := s.store.RuntimeSnapshot(ctx, turn.RuntimeConfigSnapshotID)
+				if err == nil {
+					backend = snapshot.Backend
+				}
+				backends[turn.RuntimeConfigSnapshotID] = backend
+			}
+
+			// Old Codex turns stored a cumulative total alongside per-turn inputs.
+			if backend == "codex" && turn.Usage["total_tokens"] != nil {
+				turn.Usage["total_tokens"] = rawInput + usageNumber(turn.Usage, "output_tokens")
+			}
+		}
 		if turn.ContextWindow > 0 && turn.Usage["context_used_tokens"] != nil {
 			// ACP reports context occupancy independently of its per-prompt
 			// token totals.
@@ -1403,14 +1461,6 @@ func (s *Server) applyTurnContextUsage(ctx context.Context, turns []domain.Turn)
 				turn.Usage["context_tokens"] = float64(turn.PromptChars) / 4
 			}
 			continue
-		}
-		backend, ok := backends[turn.RuntimeConfigSnapshotID]
-		if !ok {
-			snapshot, err := s.store.RuntimeSnapshot(ctx, turn.RuntimeConfigSnapshotID)
-			if err == nil {
-				backend = snapshot.Backend
-			}
-			backends[turn.RuntimeConfigSnapshotID] = backend
 		}
 		contextTokens := contextTokensForUsage(backend, turn.Usage)
 		turn.Usage["total_input_tokens"] = rawInput
@@ -1544,7 +1594,7 @@ func taskRuntimeWorkDir(task domain.Task, workspace domain.Workspace) string {
 
 func contextTokensForUsage(backend string, current map[string]any) float64 {
 	currentInput := usageNumber(current, "input_tokens")
-	if backend == "claude" || backend == "dsh" {
+	if domain.SessionSumsTurns(backend) || backend == "dsh" {
 		cacheRead := usageNumber(current, "cached_input_tokens")
 		if cacheRead <= 0 {
 			cacheRead = usageNumber(current, "cache_read_input_tokens")

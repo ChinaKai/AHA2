@@ -2076,6 +2076,24 @@ label.model-add-override { margin-block: 10px 4px; }
 .ctx-scroll { min-height: 0; overflow: auto; }
 .ctx-loading { display: flex; align-items: center; justify-content: center; min-height: 240px; gap: 8px; color: var(--muted); }
 .ctx-view { padding: 12px; overflow: auto; background: var(--color-canvas); }
+.ctx-task-usage { margin-bottom: 8px; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); font-variant-numeric: tabular-nums; }
+.ctx-task-usage summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; cursor: pointer; color: var(--muted); font-size: 11px; }
+.ctx-task-usage summary::-webkit-details-marker { display: none; }
+.ctx-task-usage summary::after { content: "›"; color: var(--color-accent-ink); font-size: 16px; }
+.ctx-task-usage[open] summary::after { transform: rotate(90deg); }
+.ctx-task-usage summary span { flex: 1 1 auto; overflow-wrap: anywhere; }
+.ctx-task-usage summary strong { display: block; margin-top: 2px; color: var(--color-text); font-size: 14px; }
+.ctx-task-usage h4 { margin: 12px 0 6px; padding-top: 8px; border-top: 1px solid var(--color-border); font-size: 12px; }
+.ctx-task-usage small { display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.ctx-usage-row { margin-top: 8px; }
+.ctx-usage-row > div, .ctx-usage-time span { display: flex; justify-content: space-between; gap: 6px; font-size: 12px; }
+.ctx-usage-row b { min-width: 0; overflow-wrap: anywhere; }
+.ctx-usage-row strong { color: var(--color-accent-ink); }
+.ctx-usage-row progress { display: block; margin: 4px 0; height: 4px; }
+.ctx-usage-row .context-meter, .ctx-usage-row .context-meter::-webkit-progress-bar { background: var(--color-surface-muted); }
+.ctx-usage-row .context-meter::-webkit-progress-value { background: var(--color-accent); }
+.ctx-usage-row .context-meter::-moz-progress-bar { background: var(--color-accent); }
+.ctx-usage-time { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 4px 12px; margin-bottom: 6px; }
 .ctx-window-card { margin-bottom: 8px; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); }
 .ctx-window-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
 .ctx-window-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }

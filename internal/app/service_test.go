@@ -2095,10 +2095,10 @@ func usageNumberForTest(usage map[string]any, key string) float64 {
 }
 
 func TestTurnUsageSubtractsCodexSessionBaseline(t *testing.T) {
-	current := map[string]any{"input_tokens": float64(1000), "cached_input_tokens": float64(800), "output_tokens": float64(50)}
+	current := map[string]any{"input_tokens": float64(1000), "cached_input_tokens": float64(800), "output_tokens": float64(50), "total_tokens": 1050}
 	baseline := map[string]any{"input_tokens": float64(700), "cached_input_tokens": float64(600), "output_tokens": float64(20)}
 	delta := turnUsage("codex", current, baseline)
-	if usageValue(delta["input_tokens"]) != 300 || usageValue(delta["cached_input_tokens"]) != 200 || usageValue(delta["output_tokens"]) != 30 {
+	if usageValue(delta["input_tokens"]) != 300 || usageValue(delta["cached_input_tokens"]) != 200 || usageValue(delta["output_tokens"]) != 30 || usageValue(delta["total_tokens"]) != 330 {
 		t.Fatalf("codex turn delta = %#v", delta)
 	}
 	claude := turnUsage("claude", current, baseline)

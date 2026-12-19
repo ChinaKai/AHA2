@@ -152,6 +152,10 @@ func TestBackendSessionUsageTerminalWrites(t *testing.T) {
 			`{"input_tokens":20,"cache_read_input_tokens":9,"cache_creation_input_tokens":2,"output_tokens":4}`,
 			`{"input_tokens":10,"cache_read_input_tokens":8,"output_tokens":3}`,
 			`{"input_tokens":20,"cache_read_input_tokens":9,"cache_creation_input_tokens":2,"output_tokens":4}`, 21, 56},
+		{"agy", `{"input_tokens":10,"cached_input_tokens":80,"output_tokens":3}`,
+			`{"input_tokens":20,"cached_input_tokens":90,"cache_creation_input_tokens":2,"output_tokens":4}`,
+			`{"input_tokens":10,"cached_input_tokens":80,"output_tokens":3}`,
+			`{"input_tokens":20,"cached_input_tokens":90,"cache_creation_input_tokens":2,"output_tokens":4}`, 93, 209},
 		{"codex", `{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}`,
 			`{"input_tokens":130,"cached_input_tokens":100,"output_tokens":15}`,
 			`{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}`,
@@ -236,7 +240,7 @@ func TestBackendSessionUsageTerminalWrites(t *testing.T) {
 			}
 			assertUsage(session.ID, "active", tc.nextTotal, second.Sequence)
 
-			if tc.backend == "claude" {
+			if tc.backend == "claude" || tc.backend == "agy" {
 				first.Usage["input_tokens"] = float64(15)
 				if err := db.UpdateTurn(ctx, first, domain.TurnSucceeded); err != nil {
 					t.Fatal(err)
@@ -346,5 +350,51 @@ func TestRecoverInterruptedRebuildsMissingSessionUsageOnce(t *testing.T) {
 			usages[0].SourceTurnSequence.Int64 != int64(second.Sequence) {
 			t.Fatalf("session usage=%+v, err=%v, want 12 tokens at sequence %d", usages, err, second.Sequence)
 		}
+	}
+}
+
+func TestAgySessionUsageUpgrade(t *testing.T) {
+	db, task, turn, snapshot := sessionUsageTestFixture(t)
+	ctx := t.Context()
+	snapshot.ID, snapshot.Backend = "agy-snapshot", "agy"
+	if err := db.CreateRuntimeSnapshot(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	session := domain.BackendSession{ID: "agy", TaskID: task.ID, AgentID: "main", WorkspaceID: task.WorkspaceID, ModelID: snapshot.ModelID, Backend: "agy", Status: "active", ContextUsageJSON: `{"input_tokens":8909,"cached_input_tokens":169416,"output_tokens":760}`}
+	if err := db.UpsertBackendSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range [][3]int{{33417, 94419, 5008}, {35261, 536245, 8135}, {8909, 169416, 760}} {
+		raw := fmt.Sprintf(`{"input_tokens":%d,"cached_input_tokens":%d,"output_tokens":%d}`, c[0], c[1], c[2])
+		if _, err := db.db.ExecContext(ctx, `INSERT INTO turns(id,task_id,agent_id,sequence,input_message_id,status,backend_session_id,runtime_config_snapshot_id,queued_at,usage_json)
+ VALUES(?,?,'main',?,?,'succeeded','agy',?,'',?)`, fmt.Sprintf("agy-%d", i), task.ID, turn.Sequence+i+1, turn.InputMessageID, snapshot.ID, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=209;
+ UPDATE backend_session_usage SET input_tokens=8909,cached_input_tokens=169416,output_tokens=760,total_tokens=170176 WHERE backend_session_id='agy'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, db.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var total float64
+	if err := reopened.db.QueryRowContext(ctx, `SELECT total_tokens FROM backend_session_usage WHERE backend_session_id='agy'`).Scan(&total); err != nil || total != 891570 {
+		t.Fatalf("backfill total=%v err=%v", total, err)
+	}
+	totals, err := reopened.TaskListTokenTotals(ctx, []string{task.ID})
+	if err != nil || totals[task.ID] != 891570 {
+		t.Fatalf("list totals=%v err=%v", totals, err)
+	}
+	summary, err := reopened.TaskUsage(ctx, task.ID)
+	if err != nil || summary.Total != 891570 || summary.UncachedInput != 77587 ||
+		summary.CacheRead != 800080 || summary.Output != 13903 || len(summary.ByModel) != 1 ||
+		summary.ByModel[0].TurnCount != 3 || summary.ByModel[0].Share != 1 {
+		t.Fatalf("task summary=%+v err=%v", summary, err)
 	}
 }

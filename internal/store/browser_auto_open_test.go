@@ -109,7 +109,7 @@ func TestBrowserTaskAutoOpenMigrationFromV207(t *testing.T) {
 	}
 	if _, err := st.db.ExecContext(ctx, `
 		DROP TABLE browser_task_auto_open;
-		DELETE FROM schema_migrations WHERE version=208;`); err != nil {
+		DELETE FROM schema_migrations WHERE version>=208;`); err != nil {
 		t.Fatal(err)
 	}
 	var maxVersion int

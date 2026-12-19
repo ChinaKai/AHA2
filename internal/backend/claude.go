@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"runtime"
 	"strings"
@@ -140,6 +141,10 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 			return
 		}
 		events, parsedReply, parsedSession := parseClaudePayload(payload)
+		var emptyUsage map[string]any
+		if payload["type"] == "result" && len(events) == 0 {
+			emptyUsage = claudeResultUsage(payload)
+		}
 		finalizing, changed, duplicate := completion.observe(runContext, payload, events, parsedReply)
 		if duplicate {
 			stream.dropEcho(strings.TrimSpace(parsedReply))
@@ -167,6 +172,9 @@ func (adapter Claude) Execute(ctx context.Context, request Request, emit func(Ev
 		}
 		if parsedSession != "" {
 			sessionID = parsedSession
+		}
+		if len(emptyUsage) > 0 {
+			send(Event{Type: "agent_usage", Data: map[string]any{"usage": emptyUsage}})
 		}
 		if payload["type"] == "result" && parsedReply == "" && len(events) == 0 && reply != "" {
 			terminalError, providerError = true, "Claude returned an empty follow-up result"
@@ -477,7 +485,7 @@ func parseClaudePayload(payload map[string]any) ([]Event, string, string) {
 		if subtype == "success" && !isError && claudeString(payload, "terminal_reason", "terminalReason") != "blocking_limit" {
 			if text, ok := payload["result"].(string); ok && strings.TrimSpace(text) != "" {
 				data := map[string]any{"text": text, "final": true}
-				if usage, ok := payload["usage"].(map[string]any); ok {
+				if usage := claudeResultUsage(payload); len(usage) > 0 {
 					data["usage"] = usage
 				}
 				return []Event{{Type: "agent_message", Data: data}}, text, sessionID
@@ -492,6 +500,9 @@ func parseClaudePayload(payload map[string]any) ([]Event, string, string) {
 		// failed result that must not be reported as a successful Turn just
 		// because commentary arrived earlier.
 		data := map[string]any{"message": claudeResultErrorText(payload), "terminal": true}
+		if usage := claudeResultUsage(payload); len(usage) > 0 {
+			data["usage"] = usage
+		}
 		if subtype != "" {
 			data["subtype"] = subtype
 		}
@@ -894,4 +905,50 @@ func (stream *claudeStream) flush(trimTail string) []Event {
 		return nil
 	}
 	return []Event{{Type: "agent_message", Data: map[string]any{"text": joined, "intermediate": true}}}
+}
+
+// Only copy token counters from modelUsage. Costs, provider metadata and
+// arbitrary nested values do not belong in the persisted turn or its events.
+func claudeResultUsage(payload map[string]any) map[string]any {
+	rawUsage, _ := payload["usage"].(map[string]any)
+	// Replay identity includes the original usage but explicitly excludes timing.
+	usage := maps.Clone(rawUsage)
+	if usage == nil {
+		usage = map[string]any{}
+	}
+	if ms := usageNumber(payload["duration_api_ms"]); ms > 0 {
+		usage["duration_api_ms"] = ms
+	}
+	models, _ := payload["modelUsage"].(map[string]any)
+	breakdown := map[string]any{}
+	sums := map[string]float64{}
+	for name, value := range models {
+		raw, _ := value.(map[string]any)
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		tokens := map[string]any{}
+		for source, target := range map[string]string{
+			"inputTokens": "input_tokens", "outputTokens": "output_tokens",
+			"cacheReadInputTokens": "cache_read_input_tokens", "cacheCreationInputTokens": "cache_creation_input_tokens",
+			"reasoningOutputTokens": "reasoning_output_tokens",
+		} {
+			if count := usageNumber(raw[source]); count > 0 {
+				tokens[target] = count
+				sums[target] += count
+			}
+		}
+		if len(tokens) > 0 {
+			breakdown[name] = tokens
+		}
+	}
+	if len(breakdown) > 0 {
+		usage["model_usage"] = breakdown
+		for key, count := range sums {
+			if _, ok := usage[key]; !ok {
+				usage[key] = count
+			}
+		}
+	}
+	return usage
 }

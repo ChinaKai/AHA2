@@ -3,7 +3,7 @@ import {icon} from "./icons.js";
 import {currentLocale, t, tr} from "./i18n.js";
 import {CLAUDE_DEFAULT_EFFORT_LEVELS, DEFAULT_EFFORT_LEVELS, effortOptionsHTML, fastModeFieldHTML, isEffortToken, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, runtimeSelectionEffortLevels} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
-import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskLiveInbox, TaskMemory, Turn} from "./types.js";
+import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskLiveInbox, TaskMemory, TaskUsageSummary, UsageGroup, Turn} from "./types.js";
 import {stableTextSignature} from "./ui_helpers.js";
 
 export type TaskRealtimeState = "connecting" | "live" | "fallback";
@@ -162,7 +162,7 @@ function terminalRoundLabel(roundStatus: string, activity: TaskActivity | null |
   return statusLabel(roundStatus);
 }
 
-export function usageNumber(usage: Record<string, number> | undefined, key: string): number {
+export function usageNumber(usage: Turn["usage"], key: string): number {
   const value = Number(usage?.[key] || 0);
   return Number.isFinite(value) ? value : 0;
 }
@@ -193,18 +193,18 @@ export interface TurnTokenUsage {
 }
 
 // Per-Turn token usage strictly isolated from session-cumulative context metrics.
-// Codex/agy report cached tokens inside input_tokens; Claude/DSH report
+// Codex includes cached tokens in input_tokens. Claude, agy and DSH report
 // uncached input_tokens separately from cache read/creation tokens.
-export function turnTokenUsage(usage: Record<string, number> | undefined, backend = ""): TurnTokenUsage {
+export function turnTokenUsage(usage: Turn["usage"], backend = ""): TurnTokenUsage {
   const rawInput = usageNumber(usage, "input_tokens");
   const cachedInput = usageNumber(usage, "cached_input_tokens");
   const cacheRead = usageNumber(usage, "cache_read_input_tokens");
   const cacheWrite = usageNumber(usage, "cache_creation_input_tokens");
   const normalizedBackend = backend.trim().toLowerCase();
-  const separateCacheInput = normalizedBackend === "claude" || normalizedBackend === "dsh"
+  const separateCacheInput = normalizedBackend === "claude" || normalizedBackend === "dsh" || normalizedBackend === "agy"
     || (!normalizedBackend && (cacheRead > 0 || cacheWrite > 0));
   const subtractCached = !separateCacheInput && (
-    normalizedBackend === "codex" || normalizedBackend === "agy"
+    normalizedBackend === "codex"
       ? (cachedInput > 0 || cacheWrite > 0)
       : (cachedInput > 0 && rawInput >= cachedInput)
   );
@@ -273,6 +273,60 @@ function metricBytes(value: number): string {
   if (value < 1024) return `${metricNumber(value)} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function usagePercent(value: number): string {
+  return (100 * Math.max(0, Math.min(1, Number(value) || 0))).toFixed(1) + "%";
+}
+
+function renderUsageRow(row: UsageGroup, label: string, detail = ""): string {
+  const share = usagePercent(row.share);
+  const tokens = t("usage.breakdown", {
+    input: metricNumber(row.uncached_input_tokens), read: metricNumber(row.cache_read_tokens),
+    write: metricNumber(row.cache_write_tokens), output: metricNumber(row.output_tokens),
+  });
+  return `<div class="ctx-usage-row">
+    <div><b data-i18n-ignore title="${escapeHTML(detail || label)}">${escapeHTML(label)}</b><strong>${share}</strong></div>
+    <progress class="context-meter" max="1" value="${Math.max(0, Math.min(1, Number(row.share) || 0))}" aria-label="${escapeHTML(label)}"></progress>
+    <small>${t("usage.turns", {count: metricNumber(row.turn_count)})} · ${metricNumber(row.total_tokens)} tokens</small>
+    <small>${tokens}</small>
+  </div>`;
+}
+
+export function renderTaskUsage(summary?: TaskUsageSummary): string {
+  if (!summary) return "";
+  const clock = summary.current || summary;
+  const speed = clock.basis === "model" ? clock.model_tps : clock.effective_tps;
+  const speedLabel = clock.estimated ? "usage.live" : clock.basis === "model" ? "usage.model"
+    : clock.basis === "effective" ? "usage.effective" : "usage.speed";
+  const rate = Number.isFinite(speed) && speed > 0 ? speed.toFixed(1) : "—";
+  const hasInput = summary.uncached_input_tokens + summary.cache_read_tokens + summary.cache_write_tokens > 0;
+  const models = summary.by_model.map(row => {
+    const name = row.model_name || row.wire_model || row.model_id || t("usage.noModel");
+    const label = [name, row.backend].filter(Boolean).join(" · ");
+    return renderUsageRow(row, label, [row.model_id, row.wire_model].filter(Boolean).join(" · "));
+  }).join("");
+  const agents = summary.by_agent.length > 1 ? summary.by_agent.map(row => renderUsageRow(row, row.agent_id)).join("") : "";
+  const phases = [
+    [t("usage.startup"), clock.startup_ms || undefined],
+    [t("usage.active"), clock.model_active_ms || undefined],
+    [t("usage.tools"), clock.model_active_ms || clock.tool_wait_ms ? clock.tool_wait_ms : undefined],
+    [t("usage.elapsed"), clock.effective_ms || undefined],
+  ] as const;
+  return `<details id="ctx-task-usage" class="ctx-task-usage">
+    <summary>
+      <span>${t("usage.lifetime")}<strong>${metricNumber(summary.total_tokens)}</strong></span>
+      <span>${t("usage.hit")}<strong>${hasInput ? usagePercent(summary.cache_hit_ratio) : "—"}</strong></span>
+      <span>${t(speedLabel)}<strong>${rate} TPS</strong></span>
+    </summary>
+    ${models ? `<h4>${t("usage.models")}</h4>${models}` : ""}
+    ${agents ? `<h4>${t("usage.agents")}</h4>${agents}` : ""}
+    <h4>${t(summary.current ? "usage.currentTime" : "usage.time")}</h4>
+    <div class="ctx-usage-time">${phases.map(([label, ms]) =>
+      `<span>${label} <b>${ms === undefined ? "—" : formatDuration(ms)}</b></span>`
+    ).join("")}</div>
+    <small>${t(clock.estimated ? "usage.liveNote" : "usage.note")}</small>
+  </details>`;
 }
 
 export function renderContextMetrics(context: TaskContextDetail["context"], sessionActionDisabled = false): string {

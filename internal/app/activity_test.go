@@ -157,3 +157,28 @@ func TestTaskActivityPrefersAnUnfinishedMainTurn(t *testing.T) {
 		t.Fatalf("activity = %+v, want the running Main turn", activity)
 	}
 }
+
+func TestGenerationCountsParallelToolsAndReplacesStream(t *testing.T) {
+	s, _, now := activityTestService(t)
+	turn := activityTurn(now)
+	record := func(sec int, kind string, data map[string]any) {
+		turn.LastActivityAt = turn.FirstEventAt.Add(time.Duration(sec) * time.Second)
+		s.noteExecutionActivity(turn, ExecutionEvent{Type: kind, Data: data})
+	}
+	record(1, "agent_reasoning", map[string]any{"text": "思考"})
+	record(2, "agent_command_started", map[string]any{"item_id": "a"})
+	record(3, "agent_command_started", map[string]any{"item_id": "a"})
+	record(4, "agent_command_started", map[string]any{"tool_call_id": "b"})
+	record(5, "agent_command_finished", map[string]any{"item_id": "a"})
+	if active, wait, out := s.TurnGeneration(turn, turn.FirstEventAt.Add(6*time.Second)); active != 2000 || wait != 4000 || out != 2 {
+		t.Fatalf("during wait: %d %d %v", active, wait, out)
+	}
+	record(6, "agent_command_finished", map[string]any{"tool_call_id": "b"})
+	record(7, "agent_message", map[string]any{"streaming": true, "text": "abcd"})
+	record(8, "agent_message", map[string]any{"streaming": true, "text": "abcdefgh"})
+	record(8, "agent_message", map[string]any{"final": true, "text": "abcdefgh"})
+	turn.BackendFinishedAt = now.Add(time.Second)
+	if active, wait, out := s.TurnGeneration(turn, now); active != 4000 || wait != 4000 || out != 4 {
+		t.Fatalf("at finish: %d %d %v", active, wait, out)
+	}
+}

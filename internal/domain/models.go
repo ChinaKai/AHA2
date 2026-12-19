@@ -826,6 +826,7 @@ type Turn struct {
 	InboxBatchID             string         `json:"inbox_batch_id,omitempty"`
 	ChannelReplyDecision     string         `json:"channel_reply_decision,omitempty"`
 	Usage                    map[string]any `json:"usage,omitempty"`
+	Throughput               *Throughput    `json:"throughput,omitempty"`
 	QueuedAt                 time.Time      `json:"queued_at"`
 	QueuedAtMS               int64          `json:"queued_at_ms"`
 	PreparedAt               time.Time      `json:"prepared_at,omitempty"`

@@ -59,41 +59,11 @@ func TestTokenUsageTotalAndUncachedConsistency(t *testing.T) {
 		t.Fatalf("dsh component total = %v, want 25", got)
 	}
 
-	// Agy (ACP) can report cachedWriteTokens -> cache_creation_input_tokens.
-	// Case 1: inclusive input_tokens covering both cache read and cache write.
-	agyInclusive := ReadTokenUsage(map[string]any{
-		"input_tokens":                float64(1_500),
-		"cached_input_tokens":         float64(800),
-		"cache_creation_input_tokens": float64(500),
-		"output_tokens":               float64(100),
-	})
-	agyInclusiveCached := agyInclusive.CacheReadTokens() + agyInclusive.CacheWrite
-	if got := agyInclusive.UncachedInput("agy"); got != 200 {
-		t.Fatalf("agy inclusive uncached = %v, want 200", got)
-	}
-	if got := agyInclusive.Total("agy"); got != 1_600 || got < agyInclusiveCached {
-		t.Fatalf("agy inclusive total = %v, cached = %v, want 1600", got, agyInclusiveCached)
-	}
-	if want := agyInclusive.UncachedInput("agy") + agyInclusiveCached + agyInclusive.Output; agyInclusive.Total("agy") != want {
-		t.Fatalf("agy inclusive formula mismatch: total=%v, sum=%v", agyInclusive.Total("agy"), want)
-	}
-
-	// Case 2: cache_creation_input_tokens reported outside input_tokens so
-	// input_tokens < cached_read + cache_write. Total must never fall below cached.
-	agyOverflow := ReadTokenUsage(map[string]any{
-		"input_tokens":                float64(1_000),
-		"cached_input_tokens":         float64(800),
-		"cache_creation_input_tokens": float64(500),
-		"output_tokens":               float64(100),
-	})
-	agyOverflowCached := agyOverflow.CacheReadTokens() + agyOverflow.CacheWrite
-	if got := agyOverflow.UncachedInput("agy"); got != 0 {
-		t.Fatalf("agy overflow uncached = %v, want 0", got)
-	}
-	if got := agyOverflow.Total("agy"); got < agyOverflowCached || got != 1_400 {
-		t.Fatalf("agy overflow total = %v, cached = %v, want 1400 (>= cached)", got, agyOverflowCached)
-	}
-	if want := agyOverflow.UncachedInput("agy") + agyOverflowCached + agyOverflow.Output; agyOverflow.Total("agy") != want {
-		t.Fatalf("agy overflow formula mismatch: total=%v, sum=%v", agyOverflow.Total("agy"), want)
+	// ACP input excludes both cachedReadTokens and cachedWriteTokens.
+	for _, input := range []float64{1000, 1500} {
+		u := TokenUsage{Input: input, CachedInput: 800, CacheWrite: 500, Output: 100, Reasoning: 20}
+		if u.UncachedInput("agy") != input || u.Total("agy") != input+1400 {
+			t.Errorf("agy input=%v uncached=%v total=%v", input, u.UncachedInput("agy"), u.Total("agy"))
+		}
 	}
 }

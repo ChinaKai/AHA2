@@ -58,6 +58,7 @@ import {
   renderTaskReviewDecision,
   renderTaskModelSlot,
   renderContextMetrics,
+  renderTaskUsage,
   renderLiveInbox,
   usageNumber,
   validateAgentConfigInput,
@@ -3895,6 +3896,7 @@ function taskRuntimeSignature(detail: TaskDetail | null): string {
   if (!detail) return "";
   return JSON.stringify({
     task: [detail.task.status, detail.task.updated_at],
+    usage: state.taskTool === "context" ? detail.usage_summary : undefined,
     round: detail.latest_round ? [
       detail.latest_round.id, detail.latest_round.status, detail.latest_round.started_at, detail.latest_round.finished_at,
     ] : null,
@@ -6868,6 +6870,7 @@ function taskCtxHtml(): string {
     ? t("context.promptWithChars", {count: new Intl.NumberFormat("en-US").format(Math.round(promptChars))})
     : t("context.prompt");
   return `<div class="ctx-view">
+    ${renderTaskUsage(state.selectedTask?.usage_summary)}
     ${renderContextMetrics(context, sessionActionDisabled)}
     <details class="prompt-snapshot"><summary>${escapeHTML(promptTitle)}</summary><div class="prompt-snapshot-body markdown-body">${renderMarkdown(context.prompt || t("context.noPrompt"))}</div></details>
     ${renderLiveInbox(context.live_inbox)}

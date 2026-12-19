@@ -816,7 +816,48 @@ export interface Task {
   agent_api_last_checked_at?: string;
 }
 
+export interface TurnUsage extends Record<string, unknown> {
+  context_tokens?: number;
+  duration_api_ms?: number;
+  model_active_ms?: number;
+  tool_wait_ms?: number;
+  model_usage?: Record<string, Record<string, number>>;
+}
+
+export interface Throughput {
+  startup_ms: number;
+  model_active_ms: number;
+  tool_wait_ms: number;
+  effective_ms: number;
+  model_tps: number;
+  effective_tps: number;
+  basis?: "model" | "effective";
+  estimated?: boolean;
+}
+
+export interface UsageTotals {
+  total_tokens: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  reasoning_output_tokens: number;
+}
+
+export interface UsageGroup extends UsageTotals {
+  turn_count: number;
+  share: number;
+}
+
+export interface TaskUsageSummary extends UsageTotals, Throughput {
+  cache_hit_ratio: number;
+  by_model: Array<UsageGroup & {backend: string; model_id: string; model_name: string; wire_model: string}>;
+  by_agent: Array<UsageGroup & {agent_id: string}>;
+  current?: Throughput;
+}
+
 export interface Turn {
+  throughput?: Throughput;
   id: string;
   task_id: string;
   round_id: string;
@@ -832,7 +873,7 @@ export interface Turn {
   backend_session_id?: string;
   context_window?: number;
   prompt_chars?: number;
-  usage?: Record<string, number>;
+  usage?: TurnUsage;
   queued_at: string;
   queued_at_ms: number;
   prepared_at?: string;
@@ -1408,6 +1449,7 @@ export interface TaskPermissionRequest {
 }
 
 export interface TaskDetail {
+  usage_summary?: TaskUsageSummary;
   task: Task;
   latest_round?: TaskRound;
   turns: Turn[];
@@ -1449,7 +1491,7 @@ export interface TaskContextDetail {
     prompt?: string;
     prompt_chars?: number;
     context_window?: number;
-    usage?: Record<string, number>;
+    usage?: TurnUsage;
     context_percent?: number;
     live_inbox?: TaskLiveInbox;
     metrics?: {
