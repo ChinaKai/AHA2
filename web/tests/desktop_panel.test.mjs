@@ -1875,3 +1875,35 @@ test("an unverifiable password mask withholds the frame", async () => {
     assert.equal(h.panel.querySelector("#desktop-image").getAttribute("src"), null);
   } finally { h.close(); }
 });
+
+test("desktop panel notifies shared-control status changes across poll and stop", async () => {
+  const {hasActiveSharedControlTarget} = await import(pathToFileURL(resolve(root, "build/task_tools.js")));
+  let currentSession = null;
+  const h = harness("shared-indicator", ({url}) => {
+    if (url.endsWith("/windows")) return {windows: [sharedWindow]};
+    if (url.endsWith("/stop")) {
+      currentSession = null;
+      return {status: status(null)};
+    }
+    if (url.includes("/observation?")) return {observation: observation()};
+    return {status: status(currentSession)};
+  });
+  const updates = [];
+  try {
+    const task = detail("shared-indicator");
+    desktop.renderDesktopPanel(task);
+    desktop.bindDesktopPanel(task, h.notify, update => updates.push(update));
+    await flush();
+    assert.ok(updates.length >= 1);
+    assert.equal(hasActiveSharedControlTarget(updates.at(-1)), false);
+
+    currentSession = session({task_id: "shared-indicator", expires_at: "0001-01-01T00:00:00Z"});
+    h.tick();
+    await flush();
+    assert.equal(hasActiveSharedControlTarget(updates.at(-1)), true);
+
+    h.panel.querySelector("#desktop-stop").fire("click");
+    await flush();
+    assert.equal(hasActiveSharedControlTarget(updates.at(-1)), false);
+  } finally { h.close(); }
+});

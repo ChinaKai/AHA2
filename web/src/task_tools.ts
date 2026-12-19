@@ -2,7 +2,7 @@ import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
 import {renderHardwareGroupSwitcher, renderHardwarePanel} from "./hardware_panel.js";
 import {renderTaskMemory} from "./task_agents.js";
-import type {TaskDetail} from "./types.js";
+import type {HardwareGroup, TaskDetail, TaskMailOptions} from "./types.js";
 
 export type TaskTool = "channel" | "context" | "hardware" | "mail" | "browser" | "memory";
 export type TaskToolMode = "split" | "fullscreen";
@@ -88,6 +88,52 @@ export function taskToolShortLabel(tool: TaskTool | "workspace"): string {
   return t(`task.tool.short.${tool}`);
 }
 
+export function isTaskHardwareActive(groups?: ReadonlyArray<Pick<HardwareGroup, "mode">> | null): boolean {
+  return Boolean(groups?.some(group => {
+    const mode = String(group?.mode || "").trim();
+    return Boolean(mode) && mode !== "off";
+  }));
+}
+
+export function isTaskMailActive(options?: Pick<TaskMailOptions, "accounts"> | null): boolean {
+  return Boolean(options?.accounts?.length);
+}
+
+export function syncTaskToolConnectedButton(button: Element, connected: boolean): void {
+  button.classList.toggle("connected", connected);
+  const dots = button.querySelectorAll(".task-tool-status-dot");
+  if (connected) {
+    if (!dots.length) {
+      const label = button.querySelector(".task-tool-label");
+      const doc = button.ownerDocument;
+      if (doc && typeof doc.createElement === "function") {
+        const dot = doc.createElement("span");
+        dot.className = "task-tool-status-dot";
+        dot.setAttribute("aria-hidden", "true");
+        if (label && label.parentNode === button) button.insertBefore(dot, label);
+        else button.appendChild(dot);
+      } else if (label && "insertAdjacentHTML" in label) {
+        (label as HTMLElement).insertAdjacentHTML("beforebegin", `<span class="task-tool-status-dot" aria-hidden="true"></span>`);
+      }
+    } else if (dots.length > 1) {
+      for (let i = 1; i < dots.length; i++) dots[i].remove();
+    }
+  } else {
+    dots.forEach(dot => dot.remove());
+  }
+}
+
+export function syncTaskToolConnected(
+  tool: TaskTool,
+  connected: boolean,
+  root: ParentNode | null = typeof document !== "undefined" ? document : null,
+): void {
+  if (!root) return;
+  root.querySelectorAll(`[data-task-tool="${tool}"]`).forEach(button => {
+    syncTaskToolConnectedButton(button, connected);
+  });
+}
+
 export function renderTaskToolButtons(
   active: TaskTool | "",
   options: {
@@ -97,6 +143,7 @@ export function renderTaskToolButtons(
     pendingPermissions?: number;
     pendingMail?: number;
     hardwareActive?: boolean;
+    mailActive?: boolean;
     browserActive?: boolean;
   } = {},
 ): string {
@@ -104,6 +151,7 @@ export function renderTaskToolButtons(
   const renderButton = (tool: typeof tools[number]): string => {
     const connected = (tool.id === "channel" && Boolean(options.channelConnected))
       || (tool.id === "hardware" && Boolean(options.hardwareActive))
+      || (tool.id === "mail" && Boolean(options.mailActive))
       || (tool.id === "browser" && Boolean(options.browserActive));
     const label = tool.id === "channel" && options.channelLabel ? options.channelLabel : taskToolTitle(tool.id);
     // Permission requests belong to the channel page, so its badge carries the

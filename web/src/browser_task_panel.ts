@@ -22,6 +22,7 @@ export interface BrowserTaskPanelOptions {
   onChange: () => void;
   onOpenTargets?: () => void;
   onGranted?: () => void;
+  onStateChange?: (browser: Pick<TaskBrowserState, "grants" | "session">) => void;
 }
 
 export interface BrowserTaskPanelHandle {
@@ -558,7 +559,7 @@ function bookmarkMenuHTML(state: PanelState): string {
 }
 
 export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): BrowserTaskPanelHandle {
-  const {container, selector = null, taskID, notify, onChange, onOpenTargets, onGranted} = options;
+  const {container, selector = null, taskID, notify, onChange, onOpenTargets, onGranted, onStateChange} = options;
   const state: PanelState = {
     profiles: [], host: null, grant: null, tabs: [], bookmarks: [], profileID: "", selectedTabID: "",
     loading: true, binding: false, bookmarksLoading: false, bookmarksLoaded: false, bookmarksError: "",
@@ -1929,6 +1930,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const afterIDs = state.tabs.map(tab => tab.id).join("\n");
     const afterTabs = state.tabs.map(tab => `${tab.id}|${tab.url}|${tab.title}|${tab.active ? 1 : 0}|${tab.focused ? 1 : 0}`).join("\n");
     const afterHost = state.host ? `${state.host.available}|${installedBrowsers(state.host).join(",")}|${displayLabel(state.host, state.profileID)}|${state.host.code || ""}` : "";
+    onStateChange?.(data);
     return {
       changed: beforeGrant !== (active?.id || "") || beforeTabs !== afterTabs
         || selectionChanged || beforeProfile !== state.profileID || beforeHost !== afterHost
@@ -2175,6 +2177,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       state.bookmarksLoaded = false;
       state.bookmarksMenu = "";
       state.startPageGrantID = "";
+      onStateChange?.({grants: [], session: null});
       await load();
       notify("notice", sharedWindow ? windowText("已关闭本任务的窗口，其他窗口保持打开", "This task’s window was closed. Other windows remain open.") : windowText("已关闭浏览器共享，页面保持打开", "Browser sharing stopped. Pages remain open."));
     } catch (error) {
@@ -2279,6 +2282,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       state.grant = result.grant;
       state.profileID = result.grant.profile_id;
       state.startPageGrantID = "";
+      onStateChange?.({grants: [result.grant], session: result.session || null});
       await load();
       notify("notice", result.grant.shared_window ? windowText("已为本任务打开独立窗口，共用此 Profile 的登录状态", "This task has its own window and shares this profile’s sign-in state.") : result.session
         ? `已开启浏览器共享（会话 ${stateLabel(result.session.state)}）`

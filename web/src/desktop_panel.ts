@@ -6,6 +6,14 @@ import {icon} from "./icons.js";
 import type {TaskDetail} from "./types.js";
 
 type Notice = (type: "error" | "notice", message: string) => void;
+export interface SharedControlStateUpdate {
+  desktop?: {session?: {id?: string; expires_at?: string} | null} | null;
+  browser?: {
+    grants?: Array<{status?: string; expires_at?: string; session?: {state?: string} | null}>;
+    session?: {state?: string} | null;
+  } | null;
+}
+type SharedControlChange = (update: SharedControlStateUpdate) => void;
 type InputKind = "click" | "double_click" | "move" | "drag" | "scroll" | "text" | "key" | "focus";
 interface SharedWindow {
   id: string; title: string; process: string; desktop_id?: string; monitor_id?: string;
@@ -125,6 +133,7 @@ interface Binding {
   previewWidth: number; previewHeight: number;
   removePopover: () => void;
   browserHandle: BrowserPanelHandle | null;
+  onSharedControlChange?: SharedControlChange;
   listeners: Array<() => void>;
 }
 
@@ -997,6 +1006,10 @@ function closeStream(binding: Binding): void {
   clearImage(binding);
 }
 
+function notifyDesktopSharedControl(binding: Binding): void {
+  binding.onSharedControlChange?.({desktop: binding.state.status});
+}
+
 function setStatus(binding: Binding, status: Status): void {
   const old = binding.state.status?.session;
   if (old?.id !== status.session?.id) {
@@ -1010,6 +1023,7 @@ function setStatus(binding: Binding, status: Status): void {
     if (old?.id !== status.session?.id || old?.revision !== status.session?.revision) clearImage(binding);
   }
   applyStatus(binding.state, status);
+  notifyDesktopSharedControl(binding);
 }
 
 function streamFailure(binding: Binding, message: string, terminal = false): void {
@@ -1307,6 +1321,8 @@ async function poll(binding: Binding, windows = false): Promise<void> {
       if (!valid()) return;
       binding.lastStatusAt = Date.now();
       setStatus(binding, response.status);
+    } else if (state.status?.session) {
+      notifyDesktopSharedControl(binding);
     }
     state.denied = false;
     state.error = state.actionError;
@@ -1427,6 +1443,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
       if (suffix === "/switch") {
         state.status = null;
         binding.lastStatusAt = 0;
+        notifyDesktopSharedControl(binding);
       }
     }
   } finally {
@@ -2036,6 +2053,7 @@ function mountBrowserTaskPanel(binding: Binding): void {
       // and let the main panel own the tab strip, address bar and preview.
       onGranted: () => setPopover(binding, ""),
       onOpenTargets: () => setPopover(binding, "targets"),
+      onStateChange: browser => binding.onSharedControlChange?.({browser}),
     });
     if (cancelled) { handle.dispose(); return; }
     binding.browserHandle = {
@@ -2071,9 +2089,12 @@ function disposeBrowserPanel(binding: Binding): void {
   }
 }
 
-export function bindDesktopPanel(detail: TaskDetail, notify: Notice): void {
+export function bindDesktopPanel(detail: TaskDetail, notify: Notice, onSharedControlChange?: SharedControlChange): void {
   const root = document.querySelector<HTMLElement>("#desktop-tool");
-  if (active?.root === root && active.state.taskID === detail.task.id && active.state.remote === Boolean(detail.task.read_only)) return;
+  if (active?.root === root && active.state.taskID === detail.task.id && active.state.remote === Boolean(detail.task.read_only)) {
+    if (onSharedControlChange) active.onSharedControlChange = onSharedControlChange;
+    return;
+  }
   stopDesktopPanel();
   if (!root || root.dataset.taskId !== detail.task.id) return;
   const state = stateFor(detail);
@@ -2088,7 +2109,7 @@ export function bindDesktopPanel(detail: TaskDetail, notify: Notice): void {
     viewID: randomID(), socket: null, socketKey: "", socketGeneration: 0, socketReady: false, socketTimer: 0,
     retries: 0, retryAt: 0, retryKey: "", decoding: false, decoder: null, decodeTimer: 0, blobURLs: new Set(),
     imageURL: "", lastFrameAt: 0, lastStatusAt: 0, decodePending: 0, pendingText: null, removeLayout: () => {},
-    previewWidth: 0, previewHeight: 0, removePopover: () => {}, browserHandle: null, listeners: []};
+    previewWidth: 0, previewHeight: 0, removePopover: () => {}, browserHandle: null, onSharedControlChange, listeners: []};
   active = binding;
   root.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement>(
     ".desktop-picture-bar button, .desktop-picture-bar input, .desktop-input-bar button, .desktop-input-bar textarea, .desktop-mouse button, .desktop-mouse input",
@@ -2461,10 +2482,13 @@ export function stopDesktopPanel(): void {
   binding.state.busy = "";
 }
 
-export function refreshDesktopPanel(detail: TaskDetail, notify: Notice): boolean {
+export function refreshDesktopPanel(detail: TaskDetail, notify: Notice, onSharedControlChange?: SharedControlChange): boolean {
   const root = document.querySelector<HTMLElement>("#desktop-tool");
   if (!root || root.dataset.taskId !== detail.task.id) return false;
-  if (active?.root === root && active.state.remote === Boolean(detail.task.read_only)) return false;
+  if (active?.root === root && active.state.remote === Boolean(detail.task.read_only)) {
+    if (onSharedControlChange) active.onSharedControlChange = onSharedControlChange;
+    return false;
+  }
   if (!root.parentElement) return false;
   const header = root.querySelector<HTMLElement>(".desktop-task-header");
   stopDesktopPanel();
@@ -2474,6 +2498,6 @@ export function refreshDesktopPanel(detail: TaskDetail, notify: Notice): boolean
   const next = container.firstElementChild!;
   root.replaceWith(next);
   if (header) next.querySelector(".desktop-task-header")?.replaceWith(header);
-  bindDesktopPanel(detail, notify);
+  bindDesktopPanel(detail, notify, onSharedControlChange);
   return true;
 }

@@ -14,6 +14,7 @@ import type {
 
 type Transport = "serial" | "network";
 type Notice = (type: "error" | "notice", message: string) => void;
+type HardwareChange = (groups: HardwareGroup[]) => void;
 type HardwareDraft = HardwareGroup & {_password?: string; _clearPassword?: boolean};
 
 interface StreamState {
@@ -348,7 +349,7 @@ export function renderHardwarePanel(detail: TaskDetail): string {
   </div>`;
 }
 
-export function bindHardwarePanel(detail: TaskDetail, notify: Notice): void {
+export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?: HardwareChange): void {
   stopHardwarePanel();
   const root = document.querySelector<HTMLElement>("#hardware-tool");
   if (!root) return;
@@ -378,7 +379,7 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice): void {
     } finally {
       swappingPanelDOM = false;
     }
-    bindHardwarePanel(detail, notify);
+    bindHardwarePanel(detail, notify, onChange);
   };
   const reportError = (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -406,6 +407,7 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice): void {
     // group while the console sits on 串口) would otherwise leave 连接 disabled
     // until the page is reloaded.
     reconcileTransport(state);
+    onChange?.(response.groups);
     notify("notice", message);
     rerender();
   };
@@ -570,7 +572,7 @@ export function stopHardwarePanel(): void {
   activeTerminal = null;
 }
 
-export function refreshHardwarePanel(detail: TaskDetail, notify: Notice): boolean {
+export function refreshHardwarePanel(detail: TaskDetail, notify: Notice, onChange?: HardwareChange): boolean {
   const state = panelStates.get(detail.task.id);
   if (!state) return false;
   const groups = cloneGroups(detail.hardware || []);
@@ -585,7 +587,7 @@ export function refreshHardwarePanel(detail: TaskDetail, notify: Notice): boolea
   const body = document.querySelector<HTMLElement>("#task-tool-panel-body");
   if (!body) return false;
   body.innerHTML = renderHardwarePanel(detail);
-  bindHardwarePanel(detail, notify);
+  bindHardwarePanel(detail, notify, onChange);
   return true;
 }
 

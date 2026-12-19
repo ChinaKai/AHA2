@@ -29,8 +29,12 @@ const {
 } = await import(fromBuild("task_agents"));
 const {
   hasActiveSharedControlTarget,
+  isTaskHardwareActive,
+  isTaskMailActive,
   renderTaskToolButtons,
   shouldAutoCollapseSharedControl,
+  syncTaskToolConnected,
+  syncTaskToolConnectedButton,
 } = await import(fromBuild("task_tools"));
 const {renderDesktopPanel} = await import(fromBuild("desktop_panel"));
 
@@ -405,4 +409,186 @@ test("proactive outreach card preserves line breaks, watchdog updates fold clean
   assert.doesNotMatch(css, /\.task-channel-member-list \{[^}]*max-height:/);
   assert.doesNotMatch(css, /\.task-channel-topic-list \{[^}]*max-height:/);
   assert.match(css, /\.conversation-toolbar \{ position: absolute;/);
+});
+
+test("top-bar hardware, mail, and shared-control status indicators use consistent active rules and DOM sync", async () => {
+  // 1. hardwareActive: ignore global hardware_resources; only active task bindings (mode !== "off") light up.
+  const detailWithGlobalResourcesOnly = {
+    task: baseTask,
+    hardware: [],
+    hardware_resources: [{id: "res-1", mode: "serial"}],
+  };
+  assert.equal(isTaskHardwareActive(detailWithGlobalResourcesOnly.hardware), false);
+  assert.equal(isTaskHardwareActive(undefined), false);
+  assert.equal(isTaskHardwareActive(null), false);
+  assert.equal(isTaskHardwareActive([{mode: "off"}]), false);
+  assert.equal(isTaskHardwareActive([{mode: ""}]), false);
+  assert.equal(isTaskHardwareActive([{mode: "serial"}]), true);
+  assert.equal(isTaskHardwareActive([{mode: "network"}]), true);
+  assert.equal(isTaskHardwareActive([{mode: "both"}]), true);
+  assert.equal(isTaskHardwareActive([{mode: "off"}, {mode: "network"}]), true);
+
+  const hardwareOffBtn = renderTaskToolButtons("", {hardwareActive: isTaskHardwareActive(detailWithGlobalResourcesOnly.hardware)})
+    .match(/<button[^>]*data-task-tool="hardware"[^>]*>.*?<\/button>/)?.[0] || "";
+  assert.doesNotMatch(hardwareOffBtn, /\bconnected\b/);
+  assert.doesNotMatch(hardwareOffBtn, /task-tool-status-dot/);
+
+  const hardwareOnBtn = renderTaskToolButtons("", {hardwareActive: isTaskHardwareActive([{mode: "both"}])})
+    .match(/<button[^>]*data-task-tool="hardware"[^>]*>.*?<\/button>/)?.[0] || "";
+  assert.match(hardwareOnBtn, /\bconnected\b/);
+  assert.match(hardwareOnBtn, /<span class="task-tool-status-dot" aria-hidden="true"><\/span><span class="task-tool-label">硬件<\/span>/);
+
+  // 2. mailActive: off without accounts, on with effective accounts, coexists with pending badge.
+  assert.equal(isTaskMailActive(null), false);
+  assert.equal(isTaskMailActive({accounts: []}), false);
+  assert.equal(isTaskMailActive({accounts: [{account: {id: "mail-1"}}]}), true);
+
+  const mailOffBtn = renderTaskToolButtons("", {mailActive: isTaskMailActive({accounts: []})})
+    .match(/<button[^>]*data-task-tool="mail"[^>]*>.*?<\/button>/)?.[0] || "";
+  assert.doesNotMatch(mailOffBtn, /\bconnected\b/);
+  assert.doesNotMatch(mailOffBtn, /task-tool-status-dot/);
+
+  const mailOnAndPendingBtn = renderTaskToolButtons("", {
+    mailActive: isTaskMailActive({accounts: [{account: {id: "mail-1"}}]}),
+    pendingMail: 3,
+  }).match(/<button[^>]*data-task-tool="mail"[^>]*>.*?<\/button>/)?.[0] || "";
+  assert.match(mailOnAndPendingBtn, /\bconnected\b/);
+  assert.match(mailOnAndPendingBtn, /\bhas-pending\b/);
+  assert.match(mailOnAndPendingBtn, /<span class="task-tool-status-dot" aria-hidden="true"><\/span><span class="task-tool-label">邮件<\/span><span class="task-tool-badge">3<\/span>/);
+
+  // 3. browserActive: active desktop (incl. Go zero expires_at) or browser grant lights up; stopped/revoked/expired turns off.
+  const now = Date.parse("2026-12-19T10:00:00Z");
+  const activeDesktopZeroExpiry = hasActiveSharedControlTarget({
+    desktop: {session: {id: "s-zero", expires_at: "0001-01-01T00:00:00Z"}},
+    browser: {grants: [], session: null},
+  }, now);
+  assert.equal(activeDesktopZeroExpiry, true);
+  const browserOnBtn = renderTaskToolButtons("", {browserActive: activeDesktopZeroExpiry})
+    .match(/<button[^>]*data-task-tool="browser"[^>]*>.*?<\/button>/)?.[0] || "";
+  assert.match(browserOnBtn, /\bconnected\b/);
+  assert.match(browserOnBtn, /<span class="task-tool-status-dot" aria-hidden="true"><\/span><span class="task-tool-label">共享<\/span>/);
+
+  assert.equal(hasActiveSharedControlTarget({
+    desktop: {session: null},
+    browser: {grants: [{status: "active", expires_at: "2026-12-19T11:00:00Z", session: {state: "ready"}}]},
+  }, now), true);
+  assert.equal(hasActiveSharedControlTarget({
+    desktop: {session: null},
+    browser: {grants: [{status: "revoked", expires_at: "2026-12-19T11:00:00Z", session: {state: "ready"}}]},
+  }, now), false);
+  assert.equal(hasActiveSharedControlTarget({
+    desktop: {session: {id: "s-exp", expires_at: "2026-12-19T09:59:59Z"}},
+    browser: {grants: [{status: "active", expires_at: "2026-12-19T09:59:59Z"}]},
+  }, now), false);
+
+  const browserOffBtn = renderTaskToolButtons("", {browserActive: false})
+    .match(/<button[^>]*data-task-tool="browser"[^>]*>.*?<\/button>/)?.[0] || "";
+  assert.doesNotMatch(browserOffBtn, /\bconnected\b/);
+  assert.doesNotMatch(browserOffBtn, /task-tool-status-dot/);
+
+  // 4. DOM sync helper: false -> true -> true (no duplicate dot) -> false, preserving pending badge.
+  class FakeEl {
+    constructor(tag, className = "", attrs = {}) {
+      this.tagName = tag.toUpperCase();
+      this._classes = new Set(className.split(/\s+/).filter(Boolean));
+      this.attributes = new Map(Object.entries(attrs));
+      this.children = [];
+      this.parentNode = null;
+      this.ownerDocument = fakeDoc;
+      this.classList = {
+        toggle: (name, force) => {
+          const on = force === undefined ? !this._classes.has(name) : Boolean(force);
+          if (on) this._classes.add(name);
+          else this._classes.delete(name);
+          return on;
+        },
+        contains: name => this._classes.has(name),
+      };
+    }
+    set className(value) { this._classes = new Set(String(value).split(/\s+/).filter(Boolean)); }
+    get className() { return [...this._classes].join(" "); }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      child.parentNode = this;
+      const idx = this.children.indexOf(ref);
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    matches(selector) {
+      if (selector.startsWith(".")) return this._classes.has(selector.slice(1));
+      const attrMatch = selector.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+      if (attrMatch) return this.attributes.get(attrMatch[1]) === attrMatch[2];
+      return false;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const fakeDoc = {createElement: tag => new FakeEl(tag)};
+  const rootEl = new FakeEl("div");
+  const mailButton = new FakeEl("button", "icon-button task-tool-button has-pending", {"data-task-tool": "mail"});
+  const iconEl = new FakeEl("span", "task-tool-icon", {"aria-hidden": "true"});
+  const labelEl = new FakeEl("span", "task-tool-label");
+  const badgeEl = new FakeEl("span", "task-tool-badge");
+  mailButton.appendChild(iconEl);
+  mailButton.appendChild(labelEl);
+  mailButton.appendChild(badgeEl);
+  rootEl.appendChild(mailButton);
+
+  syncTaskToolConnected("mail", false, rootEl);
+  assert.equal(mailButton.classList.contains("connected"), false);
+  assert.equal(mailButton.querySelectorAll(".task-tool-status-dot").length, 0);
+  assert.equal(mailButton.classList.contains("has-pending"), true);
+  assert.equal(mailButton.querySelectorAll(".task-tool-badge").length, 1);
+
+  syncTaskToolConnected("mail", true, rootEl);
+  assert.equal(mailButton.classList.contains("connected"), true);
+  assert.equal(mailButton.querySelectorAll(".task-tool-status-dot").length, 1);
+  assert.deepEqual(mailButton.children.map(el => el.className), [
+    "task-tool-icon",
+    "task-tool-status-dot",
+    "task-tool-label",
+    "task-tool-badge",
+  ]);
+  assert.equal(mailButton.querySelector(".task-tool-status-dot").getAttribute("aria-hidden"), "true");
+
+  // Idempotent on repeated true calls: never inserts duplicate dots.
+  syncTaskToolConnectedButton(mailButton, true);
+  assert.equal(mailButton.querySelectorAll(".task-tool-status-dot").length, 1);
+
+  syncTaskToolConnected("mail", false, rootEl);
+  assert.equal(mailButton.classList.contains("connected"), false);
+  assert.equal(mailButton.querySelectorAll(".task-tool-status-dot").length, 0);
+  assert.equal(mailButton.classList.contains("has-pending"), true);
+  assert.equal(mailButton.querySelectorAll(".task-tool-badge").length, 1);
+
+  // 5. main.ts wiring regressions: no hardware_resources fallback, passes all active flags, resets on task switch.
+  const mainSource = await readFile(resolve(root, "src", "main.ts"), "utf8");
+  assert.doesNotMatch(mainSource, /hardwareActive:\s*Boolean\(detail\.hardware\?\.length \|\| detail\.hardware_resources\?\.length\)/);
+  assert.match(mainSource, /hardwareActive:\s*isTaskHardwareActive\(detail\.hardware\),\s*mailActive:\s*isTaskMailActive\(state\.taskMailOptions\),\s*browserActive:\s*state\.taskSharedControlActive/);
+  assert.match(mainSource, /if \(!detail\.task\.read_only && detail\.task\.status !== "draft"\) \{\s*void probeTaskSharedControl\(detail, version, shouldProbeSharedControl\);/);
+  assert.match(mainSource, /syncTaskHardwareIndicator\(detail\);/);
+  assert.match(mainSource, /syncTaskSharedControlIndicator\(\);/);
 });

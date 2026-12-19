@@ -1418,7 +1418,7 @@ test("built web contains responsive application", async () => {
   assert.match(hardwarePanel, /syncTitleGroupSwitcher/);
   assert.match(script, /hardware:\s*detail\.hardware/);
   assert.match(script, /hardwareResources:\s*\[\]/);
-  assert.match(script, /refreshHardwarePanel\(detail, setMessage\)/);
+  assert.match(script, /refreshHardwarePanel\(detail, setMessage/);
   assert.match(css, /\.hardware-title-group-switcher/);
   assert.match(css, /\.hardware-title-group-menu/);
   assert.match(css, /\.hardware-resource-dialog \[hidden\] \{ display: none !important; \}/);

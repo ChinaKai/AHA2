@@ -35,7 +35,7 @@ import {renderComposerAgentOptions, renderComposerTools, renderConversationFilte
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
-import {TASK_TOOL_DEFAULT_WIDTH, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldAutoCollapseSharedControl, taskToolShortLabel} from "./task_tools.js";
+import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldAutoCollapseSharedControl, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
 import type {SharedControlProbe, TaskTool, TaskToolMode} from "./task_tools.js";
 import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
@@ -200,6 +200,7 @@ interface State extends ModelHealthState {
   taskMailOptions: TaskMailOptions | null;
   taskMailLoading: boolean;
   taskMailError: string;
+  taskSharedControlActive: boolean;
   tasks: Task[];
   knowledge: Knowledge[];
   knowledgeLibraries: KnowledgeLibrary[];
@@ -777,6 +778,7 @@ const state: State = {
   taskMailOptions: null,
   taskMailLoading: false,
   taskMailError: "",
+  taskSharedControlActive: false,
   tasks: [],
   knowledge: [],
   knowledgeLibraries: [],
@@ -3500,6 +3502,7 @@ function closeTaskDetail(): void {
   stopTaskToolPanels();
   const returnID = taskCardFocusReturnID;
   state.selectedTask = null;
+  resetTaskSharedControlState();
   clearTaskCardFocusReturn();
   closeEvents();
   render();
@@ -3527,6 +3530,7 @@ function showTaskLoading(task: Task): void {
   state.taskMailOptions = null;
   state.taskMailLoading = true;
   state.taskMailError = "";
+  resetTaskSharedControlState();
   state.taskTool = "";
   // Drafts live in taskDraftStore keyed by Task + agent. Switching Tasks only
   // changes which entry the composer reads; it never clears the store.
@@ -3543,20 +3547,80 @@ function showTaskLoading(task: Task): void {
   render();
 }
 
-async function probeSharedControlForPinnedTask(detail: TaskDetail, version: number): Promise<void> {
+let taskSharedControlProbe: SharedControlProbe = {desktop: null, browser: null};
+let taskSharedControlProbeVersion = 0;
+let taskDesktopStateSeq = 0;
+let taskBrowserStateSeq = 0;
+
+function resetTaskSharedControlState(): void {
+  state.taskSharedControlActive = false;
+  taskSharedControlProbe = {desktop: null, browser: null};
+  taskSharedControlProbeVersion++;
+  taskDesktopStateSeq++;
+  taskBrowserStateSeq++;
+}
+
+function syncTaskHardwareIndicator(detail: TaskDetail | null = state.selectedTask): void {
+  syncTaskToolConnected("hardware", isTaskHardwareActive(detail?.hardware));
+}
+
+function syncTaskSharedControlIndicator(active = state.taskSharedControlActive): void {
+  syncTaskToolConnected("browser", active);
+}
+
+function applyTaskSharedControlUpdate(taskID: string, patch: Partial<SharedControlProbe>): void {
+  if (!state.selectedTask || state.selectedTask.task.id !== taskID) return;
+  if (state.selectedTask.task.read_only || state.selectedTask.task.status === "draft") {
+    state.taskSharedControlActive = false;
+    taskSharedControlProbe = {desktop: null, browser: null};
+    syncTaskSharedControlIndicator(false);
+    return;
+  }
+  if ("desktop" in patch) {
+    taskDesktopStateSeq++;
+    taskSharedControlProbe = {...taskSharedControlProbe, desktop: patch.desktop ?? null};
+  }
+  if ("browser" in patch) {
+    taskBrowserStateSeq++;
+    taskSharedControlProbe = {...taskSharedControlProbe, browser: patch.browser ?? null};
+  }
+  const active = hasActiveSharedControlTarget(taskSharedControlProbe);
+  state.taskSharedControlActive = active;
+  syncTaskSharedControlIndicator(active);
+}
+
+async function probeTaskSharedControl(detail: TaskDetail, version: number, reopenPinned = false): Promise<void> {
   const taskID = detail.task.id;
-  if (detail.task.read_only || detail.task.status === "draft") return;
+  if (detail.task.read_only || detail.task.status === "draft") {
+    if (version === taskOpenVersion && state.selectedTask?.task.id === taskID) {
+      state.taskSharedControlActive = false;
+      taskSharedControlProbe = {desktop: null, browser: null};
+      syncTaskSharedControlIndicator(false);
+    }
+    return;
+  }
+  const probeVersion = ++taskSharedControlProbeVersion;
+  const desktopSeq = taskDesktopStateSeq;
+  const browserSeq = taskBrowserStateSeq;
   const [desktopResult, browserResult] = await Promise.allSettled([
     api.request<{status?: SharedControlProbe["desktop"]}>(`/api/v1/tasks/${encodeURIComponent(taskID)}/desktop`),
     api.taskBrowser(taskID),
   ]);
-  if (version !== taskOpenVersion || !state.selectedTask || state.selectedTask.task.id !== taskID) return;
-  if (state.taskTool !== "" || state.taskToolPinned !== "browser") return;
-  const probe: SharedControlProbe = {
-    desktop: desktopResult.status === "fulfilled" ? (desktopResult.value?.status || null) : null,
-    browser: browserResult.status === "fulfilled" ? (browserResult.value?.browser || null) : null,
+  if (version !== taskOpenVersion || probeVersion !== taskSharedControlProbeVersion
+    || !state.selectedTask || state.selectedTask.task.id !== taskID) return;
+  const nextProbe: SharedControlProbe = {
+    desktop: taskDesktopStateSeq === desktopSeq
+      ? (desktopResult.status === "fulfilled" ? (desktopResult.value?.status || null) : null)
+      : taskSharedControlProbe.desktop,
+    browser: taskBrowserStateSeq === browserSeq
+      ? (browserResult.status === "fulfilled" ? (browserResult.value?.browser || null) : null)
+      : taskSharedControlProbe.browser,
   };
-  if (!shouldAutoCollapseSharedControl(detail, probe)) {
+  taskSharedControlProbe = nextProbe;
+  const active = hasActiveSharedControlTarget(nextProbe);
+  state.taskSharedControlActive = active;
+  syncTaskSharedControlIndicator(active);
+  if (reopenPinned && state.taskTool === "" && state.taskToolPinned === "browser" && !shouldAutoCollapseSharedControl(detail, nextProbe)) {
     state.taskTool = "browser";
     render();
   }
@@ -3572,6 +3636,7 @@ async function openTask(taskID: string): Promise<void> {
   openingTaskID = taskID;
   const summary = taskListItems().find(task => task.id === taskID) || state.tasks.find(task => task.id === taskID);
   if (summary) showTaskLoading(summary);
+  else resetTaskSharedControlState();
   try {
     const attachmentDrop = taskAttachmentDropPage.load();
     // Read-only mirrors use the same filter state as local Tasks: the control
@@ -3615,7 +3680,9 @@ async function openTask(taskID: string): Promise<void> {
     if (detail.task.read_only || detail.task.status === "draft") closeEvents();
     else openEvents(taskID, state.taskEventCursor);
     render();
-    if (shouldProbeSharedControl) void probeSharedControlForPinnedTask(detail, version);
+    if (!detail.task.read_only && detail.task.status !== "draft") {
+      void probeTaskSharedControl(detail, version, shouldProbeSharedControl);
+    }
     // The band rides on state.tasks; switching Tasks must not leave it showing
     // the snapshot from before the switch.
     refreshListData();
@@ -3637,6 +3704,7 @@ async function openTask(taskID: string): Promise<void> {
   } catch (error) {
     if (version === taskOpenVersion) {
       state.selectedTask = null;
+      resetTaskSharedControlState();
       state.taskDetailLoading = false;
     }
     throw error;
@@ -3677,15 +3745,9 @@ function updateTaskChannelButton(): void {
   const label = taskChannelButtonLabel(state.taskChannelDestination);
   const tooltip = taskChannelToolLabel();
   buttons.forEach(button => {
-    button.classList.toggle("connected", connected);
+    syncTaskToolConnectedButton(button, connected);
     button.title = tooltip;
     button.setAttribute("aria-label", label);
-    const dot = button.querySelector<HTMLElement>(".task-tool-status-dot");
-    if (connected && !dot) {
-      button.querySelector<HTMLElement>(".task-tool-label")?.insertAdjacentHTML("beforebegin", `<span class="task-tool-status-dot" aria-hidden="true"></span>`);
-    } else if (!connected && dot) {
-      dot.remove();
-    }
   });
 }
 
@@ -3894,7 +3956,10 @@ async function loadTaskMail(taskID: string): Promise<void> {
     state.taskMailError = error instanceof Error ? error.message : String(error);
   } finally {
     state.taskMailLoading = false;
-    if (state.selectedTask?.task.id === taskID) render();
+    if (state.selectedTask?.task.id === taskID) {
+      syncTaskMailIndicator();
+      render();
+    }
   }
 }
 
@@ -3920,6 +3985,7 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
   if (version !== taskOpenVersion || state.selectedTask?.task.id !== taskID || state.selectedTaskAgent !== agentID) return false;
   detail.agents ||= [];
   state.selectedTask = detail;
+  syncTaskHardwareIndicator(detail);
   // The band reads state.tasks, so a status/title change seen through the
   // per-Task stream has to reach that copy too. Without this the band keeps
   // showing a finished Task until the list page is visited again.
@@ -3972,6 +4038,7 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
     ]);
     if (options) {
       state.taskMailOptions = options;
+      syncTaskMailIndicator();
       changed ||= JSON.stringify(options) !== previousMail;
     }
     if (accounts) state.mailAccounts = accounts.accounts || [];
@@ -6778,9 +6845,11 @@ function syncTaskPermissionIndicators(detail: TaskDetail): void {
 function syncTaskMailIndicator(): void {
   const buttons = document.querySelectorAll<HTMLButtonElement>('[data-task-tool="mail"]');
   if (!buttons.length) return;
+  const connected = isTaskMailActive(state.taskMailOptions);
   const pending = taskMailPendingCount();
-  const label = pending > 0 ? `邮件（${pending} 条待审批）` : "邮件";
+  const label = pending > 0 ? `邮件（${pending > 99 ? "99+" : pending} 条待审批）` : "邮件";
   buttons.forEach(button => {
+    syncTaskToolConnectedButton(button, connected);
     const badge = button.querySelector<HTMLElement>(".task-tool-badge");
     button.classList.toggle("has-pending", pending > 0);
     button.title = label;
@@ -6822,6 +6891,7 @@ function taskMailActions(): {reload: () => Promise<void>; notify: (type: "error"
       if (!taskID) return;
       mailRefreshRequested = true;
       await refreshTaskRuntime(taskID);
+      syncTaskMailIndicator();
       render();
     },
   };
@@ -6922,7 +6992,7 @@ function taskDetailView(detail: TaskDetail): string {
     content: `<span class="task-tool-icon" aria-hidden="true">${icon("folder")}</span><span class="task-tool-label">${workspaceShort}</span>`,
   });
   return shell(`<section class="task-screen">
-    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: Boolean(detail.hardware?.length || detail.hardware_resources?.length)})}</div></header>
+    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: isTaskHardwareActive(detail.hardware), mailActive: isTaskMailActive(state.taskMailOptions), browserActive: state.taskSharedControlActive})}</div></header>
     <div class="task-grid${toolLayout}" style="--task-tool-width:${state.taskToolWidth}%">
       ${chat}
       ${renderTaskToolPanel(state.taskTool, detail, state.selectedTaskAgent, taskCtxHtml(), state.taskToolMode, taskChannelPanelHTML(), state.taskToolPinned === state.taskTool, taskMailPanelHTML(detail), desktopTaskContent())}
@@ -7242,7 +7312,9 @@ function updateTaskLiveRegions(): void {
   const nextFailure = taskFailureBannerHtml(detail);
   if (failureSlot && failureSlot.innerHTML !== nextFailure) failureSlot.innerHTML = nextFailure;
   syncTaskPermissionIndicators(detail);
+  syncTaskHardwareIndicator(detail);
   syncTaskMailIndicator();
+  syncTaskSharedControlIndicator();
   const agentSelect = document.querySelector<HTMLSelectElement>("#composer-agent");
   if (!detail.agents.some(agent => agent.agent_id === state.selectedTaskAgent)) {
     state.selectedTaskAgent = detail.agents.some(agent => agent.agent_id === "main")
@@ -7263,9 +7335,11 @@ function updateTaskLiveRegions(): void {
   }
   const toolBody = document.querySelector<HTMLElement>("#task-tool-panel-body");
   if (toolBody && state.taskTool === "hardware") {
-    refreshHardwarePanel(detail, setMessage);
+    refreshHardwarePanel(detail, setMessage, () => {
+      if (state.selectedTask?.task.id === detail.task.id) syncTaskHardwareIndicator(detail);
+    });
   } else if (toolBody && state.taskTool === "browser") {
-    desktopTaskPage.loaded()?.refreshDesktopPanel(detail, setMessage);
+    desktopTaskPage.loaded()?.refreshDesktopPanel(detail, setMessage, update => applyTaskSharedControlUpdate(detail.task.id, update));
   } else if (toolBody && state.taskTool) {
     replaceRegionHTML(toolBody, renderTaskToolContent(state.taskTool, detail, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(detail)));
     bindSessionActions();
@@ -8961,8 +9035,16 @@ function bindMessageComposer(): void {
 function bindTaskToolsAndPanels(): void {
   bindTaskToolLayout();
   if (state.taskTool === "mail" && state.selectedTask) bindTaskMailPanel(state.selectedTask, state.taskMailOptions, taskMailActions());
-  if (state.taskTool === "hardware" && state.selectedTask) bindHardwarePanel(state.selectedTask, setMessage);
-  if (state.taskTool === "browser" && state.selectedTask) desktopTaskPage.loaded()?.bindDesktopPanel(state.selectedTask, setMessage);
+  if (state.taskTool === "hardware" && state.selectedTask) {
+    const detail = state.selectedTask;
+    bindHardwarePanel(detail, setMessage, () => {
+      if (state.selectedTask?.task.id === detail.task.id) syncTaskHardwareIndicator(detail);
+    });
+  }
+  if (state.taskTool === "browser" && state.selectedTask) {
+    const taskID = state.selectedTask.task.id;
+    desktopTaskPage.loaded()?.bindDesktopPanel(state.selectedTask, setMessage, update => applyTaskSharedControlUpdate(taskID, update));
+  }
   if (state.taskTool === "channel" && state.selectedTask) bindTaskChannelPanel();
   if (state.view === "knowledge" && !state.selectedProject && !state.selectedTask) {
     bindKnowledgeVaultPage({render, setMessage, announce: announceStatus, openDraft: openKnowledgeTriageDraft});
@@ -9455,8 +9537,12 @@ function openEvents(taskID: string, after = 0): void {
     try {
       const payload = JSON.parse((event as MessageEvent).data) as {sequence?: number; type?: string};
       const sequence = Number(payload.sequence || 0);
-      if (String(payload.type || "").startsWith("mail_")) mailRefreshRequested = true;
-      if (payload.type === "channel_routes_changed" && !(sequence && sequence <= state.taskEventCursor)) refreshTaskChannelRoutes(taskID);
+      const eventType = String(payload.type || "");
+      if (eventType.startsWith("mail_")) mailRefreshRequested = true;
+      if (eventType === "channel_routes_changed" && !(sequence && sequence <= state.taskEventCursor)) refreshTaskChannelRoutes(taskID);
+      if ((eventType.startsWith("desktop_") || eventType.startsWith("browser_")) && !(sequence && sequence <= state.taskEventCursor) && state.selectedTask) {
+        void probeTaskSharedControl(state.selectedTask, taskOpenVersion, false);
+      }
       if (sequence && sequence <= state.taskEventCursor) return;
       state.taskEventCursor = Math.max(state.taskEventCursor, sequence);
     } catch {
