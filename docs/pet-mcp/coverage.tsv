@@ -29,18 +29,18 @@ DELETE /api/v1/mail-templates/{id}	httpapi	internal/httpapi/server.go	deleteMail
 DELETE /api/v1/mcp-servers/{id}	httpapi	internal/httpapi/server.go	deleteMCPServer	owner_session	v2:f223076cd6b7	pending	pending	pending	pending	pending
 DELETE /api/v1/models/{id}	httpapi	internal/httpapi/server.go	deleteModel	owner_session	v2:52557dc08e49	pending	pending	pending	pending	pending
 DELETE /api/v1/pet/watches/{task}	httpapi	internal/httpapi/server.go	deletePetWatch	owner_session	v2:776e3956e9d8	pending	pending	pending	pending	pending
-DELETE /api/v1/projects/{id}	httpapi	internal/httpapi/server.go	deleteProject	owner_session	v2:1ee3c61193ef	pending	pending	pending	pending	pending
+DELETE /api/v1/projects/{id}	httpapi	internal/httpapi/server.go	deleteProject	owner_session	v2:69972031d7b4	pending	pending	pending	pending	pending
 DELETE /api/v1/projects/{id}/knowledge	httpapi	internal/httpapi/server.go	deleteProjectKnowledge	owner_session	v2:a089e4af3fd9	pending	pending	pending	pending	pending
 DELETE /api/v1/projects/{id}/product-lines/{line}	httpapi	internal/httpapi/server.go	deleteProductLine	owner_session	v2:2e2e8f716c70	pending	pending	pending	pending	pending
 DELETE /api/v1/providers/{id}	httpapi	internal/httpapi/server.go	deleteProvider	owner_session	v2:3d2298bb1e2c	pending	pending	pending	pending	pending
 DELETE /api/v1/settings/proxy/profiles/{id}	httpapi	internal/httpapi/server.go	deleteProxyProfile	owner_session	v2:982255987a3c	pending	pending	pending	pending	pending
 DELETE /api/v1/skills/{id}	httpapi	internal/httpapi/server.go	rejectRemovedSkillWrite	owner_session	v2:2f6743290d55	none	owner session; still rejected	removed legacy Skill write; Web and API both answer 405, Skill changes use the vault Skill operations	internal/httpapi/skill_write_removed_test.go:TestRemovedSkillWriteRoutesReturnMethodNotAllowed	stale
-DELETE /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	deleteTask	owner_session	v2:2e300d85546b	pending	pending	pending	pending	pending
+DELETE /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	deleteTask	owner_session	v2:4f5ce399503a	pending	pending	pending	pending	pending
 DELETE /api/v1/tasks/{id}/attachments/{attachment}	httpapi	internal/httpapi/server.go	deleteTaskAttachment	owner_session	v2:dc1e177726af	pending	pending	pending	pending	pending
 DELETE /api/v1/tasks/{id}/channel-routes/{route}	httpapi	internal/httpapi/server.go	unbindTaskChannelRoute	owner_session	v2:a0947641fe83	pending	pending	pending	pending	pending
 DELETE /api/v1/tasks/{id}/remote-mirror	httpapi	internal/httpapi/server.go	retireRemoteTaskMirror	owner_session	v2:abafebae9f29	pending	pending	pending	pending	pending
 DELETE /api/v1/tasks/{id}/workspace-terminal/{terminal}	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalDelete	owner_session	v2:95149dd08c6a	pending	pending	pending	pending	pending
-DELETE /api/v1/workspaces/{id}	httpapi	internal/httpapi/server.go	deleteWorkspace	owner_session	v2:367598c5e161	pending	pending	pending	pending	pending
+DELETE /api/v1/workspaces/{id}	httpapi	internal/httpapi/server.go	deleteWorkspace	owner_session	v2:67d6a6cfe5f3	pending	pending	pending	pending	pending
 DELETE /api/v1/workspaces/{id}/remote-mirror	httpapi	internal/httpapi/server.go	retireRemoteWorkspaceMirror	owner_session	v2:325a35f47b36	pending	pending	pending	pending	pending
 DELETE /api/v1/workspaces/{workspace}/workspace-terminal/{terminal}	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalDelete	owner_session	v2:95149dd08c6a	pending	pending	pending	pending	pending
 GET /api/channel-runtime/v1/deliveries/{id}/attachment	httpapi	internal/httpapi/server.go	channelRuntimeMediaContent	channel_runtime	v2:bcc75dc66fd4	pending	pending	pending	pending	pending
@@ -444,9 +444,9 @@ POST /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	bindTa
 POST /api/v1/tasks/{id}/complete	httpapi	internal/httpapi/server.go	completeTask	owner_session	v2:6e38ba6f4482	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/desktop/actions	httpapi	internal/httpapi/desktop_handlers.go	desktopAct	owner_session	v2:cefe4281291d	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/desktop/control	httpapi	internal/httpapi/desktop_handlers.go	desktopControl	owner_session	v2:2faee5399408	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/desktop/session	httpapi	internal/httpapi/desktop_handlers.go	desktopOpen	owner_session	v2:2d6f06935d83	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/desktop/session	httpapi	internal/httpapi/desktop_handlers.go	desktopOpen	owner_session	v2:d4721df7286b	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/desktop/stop	httpapi	internal/httpapi/desktop_handlers.go	desktopStop	owner_session	v2:5fe673a6d709	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/desktop/switch	httpapi	internal/httpapi/desktop_handlers.go	desktopSwitch	owner_session	v2:0e2f5a9e3d85	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/desktop/switch	httpapi	internal/httpapi/desktop_handlers.go	desktopSwitch	owner_session	v2:81179e2966f6	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/hardware/{hardware}/connect	httpapi	internal/httpapi/server.go	connectHardware	owner_session	v2:5fada28f9a19	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/hardware/{hardware}/disconnect	httpapi	internal/httpapi/server.go	disconnectHardware	owner_session	v2:01630e71140a	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/hardware/{hardware}/host-key/trust	httpapi	internal/httpapi/server.go	trustHardwareSSHHostKey	owner_session	v2:7e05ce0e6d8a	pending	pending	pending	pending	pending
