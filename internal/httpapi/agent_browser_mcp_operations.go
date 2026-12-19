@@ -1,8 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"strings"
+
+	"github.com/ChinaKai/AHA2/internal/browser"
 )
 
 func (s *Server) browserMCPOperations() []agentMCPOperation {
@@ -87,13 +90,20 @@ func (s *Server) agentBrowserOpen(writer http.ResponseWriter, request *http.Requ
 		writeErrorDetail(writer, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	grant, reused, err := service.AutoOpenGrant(request.Context(), browserActor(request), call.Task.ID)
+	targetURL := strings.TrimSpace(payload.URL)
+	if targetURL != "" {
+		validatedURL, urlErr := browser.ValidateTargetURL(targetURL)
+		if urlErr != nil {
+			writeBrowserFailure(writer, urlErr)
+			return
+		}
+		targetURL = validatedURL
+	}
+	actor := browserActor(request)
+	grant, reused, err := service.AutoOpenGrant(request.Context(), actor, call.Task.ID)
 	if err != nil {
 		writeBrowserFailure(writer, err)
 		return
-	}
-	if !reused {
-		s.publishTaskBrowserEvent(call.Task.ID, "browser_grant_changed")
 	}
 	result := map[string]any{
 		"ok":            true,
@@ -102,9 +112,12 @@ func (s *Server) agentBrowserOpen(writer http.ResponseWriter, request *http.Requ
 		"shared_window": grant.SharedWindow,
 		"capabilities":  grant.Capabilities,
 	}
-	if targetURL := strings.TrimSpace(payload.URL); targetURL != "" {
-		tab, openErr := service.OpenTab(request.Context(), browserActor(request), grant.ID, targetURL)
+	if targetURL != "" {
+		tab, openErr := service.OpenTab(request.Context(), actor, grant.ID, targetURL)
 		if openErr != nil {
+			if !reused {
+				_, _ = service.RevokeGrant(context.WithoutCancel(request.Context()), actor, grant.ID)
+			}
 			writeBrowserFailure(writer, openErr)
 			return
 		}
@@ -116,6 +129,9 @@ func (s *Server) agentBrowserOpen(writer http.ResponseWriter, request *http.Requ
 		if refreshed, tabErr := service.Tabs(request.Context(), grant.ID); tabErr == nil {
 			grant.Tabs = refreshed
 		}
+	}
+	if !reused {
+		s.publishTaskBrowserEvent(request.Context(), call.Task.ID, "browser_grant_changed")
 	}
 	tabs := make([]agentBrowserMCPTab, 0, len(grant.Tabs))
 	for _, tab := range grant.Tabs {

@@ -30,6 +30,7 @@ type browserAPIFixture struct {
 	client  *http.Client
 	csrf    string
 	store   *store.Store
+	app     *app.Service
 	host    *browsertest.FakeHost
 	service *browser.Service
 	task    domain.Task
@@ -56,7 +57,7 @@ func newBrowserAPIFixture(t *testing.T, host *browsertest.FakeHost) *browserAPIF
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 	fixture := &browserAPIFixture{
-		server: server, client: client, store: database, host: host, service: service,
+		server: server, client: client, store: database, app: appService, host: host, service: service,
 		task: createHardwareAPITask(t, database), agents: agents,
 	}
 	fixture.csrf = registerOwner(t, client, server.URL)

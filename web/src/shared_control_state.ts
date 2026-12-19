@@ -51,3 +51,20 @@ export function resolveInitialSharedControlMode(
     ? "browser"
     : "display";
 }
+
+// Live SSE delivers browser_* / desktop_* events directly to probeTaskSharedControl.
+// Fallback polling runs every 2s, so throttle shared-control probes to >=10s to
+// avoid amplifying /desktop and /browser (host.Health) traffic.
+export const SHARED_CONTROL_FALLBACK_PROBE_MS = 10_000;
+
+export function shouldRefreshSharedControlOnFallback(options: {
+  realtimeState: "connecting" | "live" | "fallback";
+  lastProbeAt: number;
+  now?: number;
+  throttleMS?: number;
+}): boolean {
+  if (options.realtimeState !== "fallback") return false;
+  const now = options.now ?? Date.now();
+  const throttleMS = options.throttleMS ?? SHARED_CONTROL_FALLBACK_PROBE_MS;
+  return options.lastProbeAt <= 0 || now - options.lastProbeAt >= throttleMS;
+}

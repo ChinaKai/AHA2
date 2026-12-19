@@ -116,3 +116,28 @@ func TestServiceAutoOpenLifecycleAndFallback(t *testing.T) {
 		t.Fatalf("expected exclusive fallback on non-window host: %+v reused=%v", exclusiveGrant, reused3)
 	}
 }
+
+func TestServiceAutoOpenPropagatesStoreError(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	profile, err := f.service.CreateProfile(ctx, "owner", "Work Edge", domain.BrowserKindEdge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.UpdateTaskAutoOpen(ctx, "owner", f.task.ID, true, profile.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Closing the database makes BrowserTaskAutoOpen fail with a non-ErrNoRows
+	// store error; AutoOpenGrant must propagate it rather than misreporting
+	// browser_auto_open_disabled.
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = f.service.AutoOpenGrant(ctx, "agent:main@t1", f.task.ID)
+	if err == nil {
+		t.Fatal("expected error from closed store")
+	}
+	if browser.Code(err) == "browser_auto_open_disabled" {
+		t.Fatalf("store error was misclassified as browser_auto_open_disabled: %v", err)
+	}
+}

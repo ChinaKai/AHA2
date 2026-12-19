@@ -36,10 +36,12 @@ const tools: Array<{id: TaskTool; label: string; iconName: string; group: "colla
 ];
 
 export {
+  SHARED_CONTROL_FALLBACK_PROBE_MS,
   hasActiveBrowserTarget,
   hasActiveDesktopTarget,
   hasActiveSharedControlTarget,
   resolveInitialSharedControlMode,
+  shouldRefreshSharedControlOnFallback,
   type SharedControlProbe,
 } from "./shared_control_state.js";
 

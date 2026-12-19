@@ -30,10 +30,12 @@ const {
 const {
   hasActiveBrowserTarget,
   hasActiveDesktopTarget,
+  SHARED_CONTROL_FALLBACK_PROBE_MS,
   hasActiveSharedControlTarget,
   isTaskHardwareActive,
   isTaskMailActive,
   renderTaskToolButtons,
+  shouldRefreshSharedControlOnFallback,
   resolveInitialSharedControlMode,
   syncTaskToolConnected,
   syncTaskToolConnectedButton,
@@ -619,4 +621,19 @@ test("top-bar hardware, mail, and shared-control status indicators use consisten
   assert.match(mainSource, /if \(!detail\.task\.read_only && detail\.task\.status !== "draft"\) \{\s*void probeTaskSharedControl\(detail, version\);/);
   assert.match(mainSource, /syncTaskHardwareIndicator\(detail\);/);
   assert.match(mainSource, /syncTaskSharedControlIndicator\(\);/);
+
+  // 6. S2: runtime refresh never amplifies /desktop and /browser while SSE is live,
+  // and throttles fallback polling to >=10s; auto_open alone never lights the top-bar dot.
+  assert.equal(SHARED_CONTROL_FALLBACK_PROBE_MS >= 10_000, true);
+  assert.equal(shouldRefreshSharedControlOnFallback({realtimeState: "live", lastProbeAt: 0, now: 50_000}), false);
+  assert.equal(shouldRefreshSharedControlOnFallback({realtimeState: "connecting", lastProbeAt: 0, now: 50_000}), false);
+  assert.equal(shouldRefreshSharedControlOnFallback({realtimeState: "fallback", lastProbeAt: 0, now: 50_000}), true);
+  assert.equal(shouldRefreshSharedControlOnFallback({realtimeState: "fallback", lastProbeAt: 45_000, now: 50_000}), false);
+  assert.equal(shouldRefreshSharedControlOnFallback({realtimeState: "fallback", lastProbeAt: 40_000, now: 50_000}), true);
+  assert.equal(hasActiveSharedControlTarget({
+    desktop: {session: null},
+    browser: {auto_open: {enabled: true, profile_id: "p1"}, grants: [], session: null},
+  }, now), false);
+  assert.match(mainSource, /shouldRefreshSharedControlOnFallback\(\{/);
+  assert.match(mainSource, /eventType\.startsWith\("browser_"\)/);
 });

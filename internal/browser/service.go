@@ -1204,6 +1204,13 @@ func (s *Service) TaskBrowserState(ctx context.Context, taskID string) (TaskBrow
 	return view, nil
 }
 
+// ValidateTargetURL checks that raw is a valid http(s) URL within the browser
+// URL policy. Callers that open a grant and a tab together call this first so
+// an invalid URL never leaves an unused grant or window behind.
+func ValidateTargetURL(raw string) (string, error) {
+	return validateTargetURL(raw)
+}
+
 func validateTargetURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -1702,11 +1709,14 @@ func (s *Service) AutoOpenGrant(ctx context.Context, actor, taskID string) (Gran
 		return GrantView{}, false, conflict("browser_task_ended", "已结束的任务不能打开共享浏览器")
 	}
 	cfg, err := s.store.BrowserTaskAutoOpen(ctx, taskID)
-	if errors.Is(err, sql.ErrNoRows) || !cfg.Enabled {
-		return GrantView{}, false, forbidden("browser_auto_open_disabled", "当前任务未开启按需共享浏览器")
-	}
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return GrantView{}, false, forbidden("browser_auto_open_disabled", "当前任务未开启按需共享浏览器")
+		}
 		return GrantView{}, false, err
+	}
+	if !cfg.Enabled {
+		return GrantView{}, false, forbidden("browser_auto_open_disabled", "当前任务未开启按需共享浏览器")
 	}
 	profileID := strings.TrimSpace(cfg.ProfileID)
 	if profileID == "" {

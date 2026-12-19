@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -307,21 +308,25 @@ func (s *Server) taskBrowser(writer http.ResponseWriter, request *http.Request) 
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "browser": state})
 }
 
-func (s *Server) publishTaskBrowserEvent(taskID, eventType string) {
-	if s == nil || s.app == nil || strings.TrimSpace(taskID) == "" {
+func (s *Server) publishTaskBrowserEvent(ctx context.Context, taskID, eventType string) {
+	if s == nil || s.app == nil || s.store == nil || strings.TrimSpace(taskID) == "" {
 		return
 	}
-	hub := s.app.Hub()
-	if hub == nil {
-		return
-	}
-	hub.Publish(taskID, domain.Event{
+	event := domain.Event{
 		ID:            domain.NewID("event"),
 		AggregateType: "task",
 		AggregateID:   taskID,
 		Type:          eventType,
 		OccurredAt:    time.Now().UTC(),
-	})
+	}
+	seq, err := s.store.AppendEvent(ctx, event)
+	if err != nil {
+		return
+	}
+	event.Sequence = seq
+	if hub := s.app.Hub(); hub != nil {
+		hub.Publish(taskID, event)
+	}
 }
 
 func (s *Server) updateTaskBrowserAutoOpen(writer http.ResponseWriter, request *http.Request) {
@@ -415,7 +420,7 @@ func (s *Server) createTaskBrowserGrant(writer http.ResponseWriter, request *htt
 		writeBrowserFailure(writer, err)
 		return
 	}
-	s.publishTaskBrowserEvent(grant.TaskID, "browser_grant_changed")
+	s.publishTaskBrowserEvent(request.Context(), grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusCreated, map[string]any{
 		"ok": true, "grant": grant, "session": grant.Session,
 	})
@@ -444,7 +449,7 @@ func (s *Server) revokeBrowserGrant(writer http.ResponseWriter, request *http.Re
 		writeBrowserFailure(writer, err)
 		return
 	}
-	s.publishTaskBrowserEvent(grant.TaskID, "browser_grant_changed")
+	s.publishTaskBrowserEvent(request.Context(), grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "grant": grant})
 }
 
@@ -807,7 +812,7 @@ func (s *Server) agentBrowserRelease(writer http.ResponseWriter, request *http.R
 		writeBrowserFailure(writer, err)
 		return
 	}
-	s.publishTaskBrowserEvent(grant.TaskID, "browser_grant_changed")
+	s.publishTaskBrowserEvent(request.Context(), grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "grant": released})
 }
 

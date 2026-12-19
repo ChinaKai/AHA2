@@ -35,7 +35,7 @@ import {renderComposerAgentOptions, renderComposerTools, renderConversationFilte
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import type {TaskStatusGroup} from "./task_filters.js";
 import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
-import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
+import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolMode, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldRefreshSharedControlOnFallback, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
 import type {SharedControlProbe, TaskTool, TaskToolMode} from "./task_tools.js";
 import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
 import type {InteractiveRegionState, ModelHealthView} from "./ui_helpers.js";
@@ -3550,6 +3550,7 @@ function showTaskLoading(task: Task): void {
 let taskSharedControlProbe: SharedControlProbe = {desktop: null, browser: null};
 let taskSharedControlProbed = false;
 let taskSharedControlProbeVersion = 0;
+let taskSharedControlLastProbeAt = 0;
 let taskDesktopStateSeq = 0;
 let taskBrowserStateSeq = 0;
 
@@ -3558,6 +3559,7 @@ function resetTaskSharedControlState(): void {
   taskSharedControlProbe = {desktop: null, browser: null};
   taskSharedControlProbed = false;
   taskSharedControlProbeVersion++;
+  taskSharedControlLastProbeAt = 0;
   taskDesktopStateSeq++;
   taskBrowserStateSeq++;
 }
@@ -3603,6 +3605,7 @@ async function probeTaskSharedControl(detail: TaskDetail, version: number): Prom
     return;
   }
   const probeVersion = ++taskSharedControlProbeVersion;
+  taskSharedControlLastProbeAt = Date.now();
   const desktopSeq = taskDesktopStateSeq;
   const browserSeq = taskBrowserStateSeq;
   const [desktopResult, browserResult] = await Promise.allSettled([
@@ -3982,7 +3985,11 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
   detail.agents ||= [];
   state.selectedTask = detail;
   syncTaskHardwareIndicator(detail);
-  if (!detail.task.read_only && detail.task.status !== "draft") {
+  if (!detail.task.read_only && detail.task.status !== "draft"
+    && shouldRefreshSharedControlOnFallback({
+      realtimeState: state.taskRealtimeState,
+      lastProbeAt: taskSharedControlLastProbeAt,
+    })) {
     void probeTaskSharedControl(detail, version);
   }
   // The band reads state.tasks, so a status/title change seen through the

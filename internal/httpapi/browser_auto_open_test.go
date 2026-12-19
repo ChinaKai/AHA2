@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -251,4 +252,154 @@ func TestBrowserAutoOpenOwnerHTTPAndMCPFlow(t *testing.T) {
 	if res.StatusCode != http.StatusForbidden || payload["error"] != "task_read_only" {
 		t.Fatalf("read-only task auto-open update status=%d payload=%#v", res.StatusCode, payload)
 	}
+}
+
+func TestBrowserAutoOpenInvalidURLAndOpenTabFailureLeaveNoOrphanGrant(t *testing.T) {
+	ctx := context.Background()
+	host := browsertest.New()
+	f := newBrowserAPIFixture(t, host)
+
+	res, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Work Edge"})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create profile: %d %#v", res.StatusCode, payload)
+	}
+	profileID := payload["profile"].(map[string]any)["id"].(string)
+
+	res, payload = f.do(t, http.MethodPut, "/api/v1/tasks/"+f.task.ID+"/browser/auto-open", map[string]any{
+		"enabled": true, "profile_id": profileID,
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("enable auto-open: %d %#v", res.StatusCode, payload)
+	}
+
+	_, token := browserMCPToken(t, f, f.task, "batch-auto-open-bad-url")
+	mcpURL := browserMCPURL(f)
+
+	// 1. Invalid URL (javascript:alert(1)) must fail before opening any grant/window.
+	badURL := coreMCPCallTool(t, mcpURL, token, "browser_open", map[string]any{
+		"url": "javascript:alert(1)",
+	})
+	if badURL.Status != http.StatusOK || !badURL.IsError || !strings.HasPrefix(badURL.Text, "browser_url_invalid:") {
+		t.Fatalf("expected browser_url_invalid, got %#v", badURL)
+	}
+	grants, err := f.store.BrowserTaskGrants(ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeCount := 0
+	now := time.Now().UTC()
+	for _, g := range grants {
+		if g.Active(now) {
+			activeCount++
+		}
+	}
+	if activeCount != 0 {
+		t.Fatalf("expected 0 active grants after invalid URL failure, got %d (%+v)", activeCount, grants)
+	}
+
+	// 2. Host OpenTab failure on a brand-new (!reused) grant must revoke that grant cleanly.
+	host.FailOpenTab = errors.New("simulated host tab failure")
+	tabFail := coreMCPCallTool(t, mcpURL, token, "browser_open", map[string]any{
+		"url": "https://example.com/start",
+	})
+	host.FailOpenTab = nil
+	if tabFail.Status != http.StatusOK || !tabFail.IsError {
+		t.Fatalf("expected OpenTab failure error, got %#v", tabFail)
+	}
+	grants, err = f.store.BrowserTaskGrants(ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeCount = 0
+	now = time.Now().UTC()
+	for _, g := range grants {
+		if g.Active(now) {
+			activeCount++
+		}
+	}
+	if activeCount != 0 {
+		t.Fatalf("expected 0 active grants after OpenTab rollback, got %d (%+v)", activeCount, grants)
+	}
+}
+
+func TestBrowserAutoOpenErrorCodeAllowlistAndSSEEvents(t *testing.T) {
+	// S3: verify all newly added auto-open error codes pass safeAgentOperationCode intact.
+	for _, code := range []string{
+		"browser_auth_required",
+		"browser_session_not_ready",
+		"browser_session_changed",
+		"browser_profile_host_mismatch",
+		"browser_auto_open_disabled",
+		"browser_auto_open_profile_missing",
+		"browser_url_invalid",
+	} {
+		got := safeAgentOperationCode([]byte(`{"ok":false,"error":"` + code + `"}`))
+		if got != code {
+			t.Fatalf("safeAgentOperationCode(%q) = %q, want %q", code, got, code)
+		}
+	}
+
+	host := browsertest.New()
+	f := newBrowserAPIFixture(t, host)
+	res, payload := f.do(t, http.MethodPost, "/api/v1/browser/profiles", map[string]any{"browser_kind": "edge", "name": "Auth Edge"})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create profile: %d %#v", res.StatusCode, payload)
+	}
+	profileID := payload["profile"].(map[string]any)["id"].(string)
+	res, payload = f.do(t, http.MethodPut, "/api/v1/tasks/"+f.task.ID+"/browser/auto-open", map[string]any{
+		"enabled": true, "profile_id": profileID,
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("enable auto-open: %d %#v", res.StatusCode, payload)
+	}
+	_, token := browserMCPToken(t, f, f.task, "batch-auto-open-auth")
+	mcpURL := browserMCPURL(f)
+
+	// End-to-end S3: host returning auth_required surfaces browser_auth_required (not operation_failed).
+	host.OpenState = domain.BrowserSessionStateAuthRequired
+	authCall := coreMCPCallTool(t, mcpURL, token, "browser_open", map[string]any{})
+	if authCall.Status != http.StatusOK || !authCall.IsError || !strings.HasPrefix(authCall.Text, "browser_auth_required:") {
+		t.Fatalf("expected browser_auth_required, got %#v", authCall)
+	}
+
+	// Reset profile to ready and subscribe to Task Hub events to verify SSE delivery (Sequence > 0).
+	host.OpenState = domain.BrowserSessionStateReady
+	_, _ = f.do(t, http.MethodDelete, "/api/v1/browser/profiles/"+profileID+"/session", nil)
+
+	events, unsubscribe := f.app.Hub().Subscribe(f.task.ID)
+	defer unsubscribe()
+	openCall := coreMCPCallTool(t, mcpURL, token, "browser_open", map[string]any{})
+	if openCall.Status != http.StatusOK || openCall.IsError {
+		t.Fatalf("browser_open=%#v", openCall)
+	}
+	var opened struct {
+		GrantID string `json:"grant_id"`
+	}
+	if err := json.Unmarshal([]byte(openCall.Text), &opened); err != nil || opened.GrantID == "" {
+		t.Fatalf("decode open=%s err=%v", openCall.Text, err)
+	}
+	expectGrantEvent := func(label string) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case ev := <-events:
+				if ev.Type == "browser_grant_changed" {
+					if ev.Sequence <= 0 {
+						t.Fatalf("%s published browser_grant_changed with Sequence=%d, want > 0 for SSE delivery", label, ev.Sequence)
+					}
+					return
+				}
+			case <-deadline:
+				t.Fatalf("%s did not publish browser_grant_changed event", label)
+			}
+		}
+	}
+	expectGrantEvent("browser_open")
+
+	releaseCall := coreMCPCallTool(t, mcpURL, token, "browser_release", map[string]any{"grant_id": opened.GrantID})
+	if releaseCall.Status != http.StatusOK || releaseCall.IsError {
+		t.Fatalf("browser_release=%#v", releaseCall)
+	}
+	expectGrantEvent("browser_release")
 }
