@@ -2129,9 +2129,9 @@ test("round card reports uncached turn input and isolates it from session contex
     event_cursor: 0,
     server_time_ms: 0,
   }, "live", {input_tokens: 39_700_000, output_tokens: 2_800_000});
-  assert.match(html, /<small>Input<\/small><strong>400<\/strong>/);
-  assert.match(html, /<small>Output<\/small><strong>6\.2K<\/strong>/);
-  assert.match(html, /<small>Context<\/small><strong>128\.6K \/ 258\.4K<\/strong>/);
+  assert.match(html, /<small>本轮输入<\/small><strong>400<\/strong>/);
+  assert.match(html, /<small>本轮输出<\/small><strong>6\.2K<\/strong>/);
+  assert.match(html, /<small>当前上下文<\/small><strong>128\.6K \/ 258\.4K<\/strong>/);
   assert.doesNotMatch(html, /<small>Turn Cache<\/small>/);
   assert.doesNotMatch(html, /39\.7M|2\.8M/);
 });

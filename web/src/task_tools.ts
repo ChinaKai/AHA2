@@ -120,7 +120,7 @@ export function renderTaskToolButtons(
   const morePending = secondary.reduce((sum, tool) => sum + (tool.id === "mail" ? Math.max(0, Number(options.pendingMail) || 0) : 0), 0);
   const moreBadge = morePending > 0 ? `<span class="task-tool-badge">${morePending > 99 ? "99+" : morePending}</span>` : "";
   const moreItems = `${options.workspaceMenuHTML || ""}${secondary.map(tool => renderButton(tool, true)).join("")}`;
-  parts.push(`<details class="task-tool-more" data-task-tool-more>
+  parts.push(`<span class="task-tool-divider task-tool-more-divider" aria-hidden="true"></span><details class="task-tool-more" data-task-tool-more>
     <summary class="task-tool-button task-tool-more-trigger ${moreActive ? "active" : ""} ${morePending > 0 ? "has-pending" : ""}" title="${escapeHTML(t("task.tool.more"))}" aria-label="${escapeHTML(t("task.tool.more"))}"><span class="task-tool-label">${escapeHTML(t("task.tool.more"))} ▾</span>${moreBadge}</summary>
     <div class="task-tool-more-menu" role="menu">${moreItems}</div>
   </details>`);

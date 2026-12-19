@@ -297,23 +297,27 @@ export function renderContextMetrics(context: TaskContextDetail["context"], sess
     [t("context.output"), metricNumber(summary.output), outputDetail],
   ];
   const sessionLabel = t(metrics.session_exists ? "context.sessionFile" : "context.sessionUnavailable");
-  const ahaTokens = Number(metrics.aha_prompt_tokens || 0);
-  const ahaChars = Number(metrics.aha_prompt_chars || context.prompt_chars || 0);
+  const windowCap = contextWindow > 0 ? t("context.windowCap", {window: compactNumber(contextWindow)}) : "";
   return `<section class="ctx-window-card">
     <div class="ctx-window-head">
       <div class="ctx-window-title"><small>${t("context.windowTitle")}</small><strong>${escapeHTML(windowValue)}</strong></div>
-      <span class="ctx-window-detail">${escapeHTML(windowDetail)}</span>
+      <span class="ctx-window-detail">${escapeHTML(contextCollected && windowCap ? windowCap : windowDetail)}</span>
     </div>
     <progress class="context-meter" max="100" value="${meterPercent.toFixed(1)}"></progress>
+    ${contextCollected ? `<div class="ctx-window-foot"><span>${escapeHTML(windowDetail)}</span></div>` : ""}
   </section>
+  <div class="ctx-section-head"><strong>${t("context.sessionTotalsTitle")}</strong><small>${t("context.sessionTotalsNote")}</small></div>
   <section class="ctx-token-grid">${rows.map(([label, value, detail]) =>
     `<div><small>${label}</small><strong>${value}</strong><span>${detail}</span></div>`
   ).join("")}</section>
-  <div class="ctx-meta-strip">
-    <div class="ctx-meta-item"><small>AHA</small><strong>${metricNumber(ahaTokens)}</strong><span>${t("context.characters", {count: metricNumber(ahaChars)})}</span></div>
-    <div class="ctx-meta-item"><small>${t("context.session")}</small><strong>${metricBytes(Number(metrics.session_size_bytes || 0))}</strong><span>${sessionLabel}</span>${sessionID ? `<div class="session-id-row"><code class="session-id" title="${escapeHTML(sessionID)}">${escapeHTML(sessionID)}</code><button type="button" class="icon-button" data-copy-session-id="${escapeHTML(sessionID)}" title="${t("context.copySession")}" aria-label="${t("context.copySession")}">${icon("copy")}</button></div>` : ""}</div>
-  </div>
-  <div class="ctx-session-actions"><span>${escapeHTML(context.agent_id || "main")} · ${t("context.session")}</span><button type="button" data-session-action="compact" ${controlsDisabled ? "disabled" : ""}>${t("task.action.compact")}</button><button type="button" data-session-action="reset" class="danger" ${controlsDisabled ? "disabled" : ""}>${t("task.action.reset")}</button></div>`;
+  <section class="ctx-control-card">
+    <div class="ctx-control-head">
+      <strong>${t("context.sessionControl")}</strong>
+      <small>${escapeHTML(context.agent_id || "main")} · ${metricBytes(Number(metrics.session_size_bytes || 0))} · ${sessionLabel}</small>
+    </div>
+    ${sessionID ? `<div class="session-id-row"><code class="session-id" title="${escapeHTML(sessionID)}">${escapeHTML(sessionID)}</code><button type="button" class="icon-button" data-copy-session-id="${escapeHTML(sessionID)}" title="${t("context.copySession")}" aria-label="${t("context.copySession")}">${icon("copy")}</button></div>` : ""}
+    <div class="ctx-session-actions"><button type="button" data-session-action="compact" ${controlsDisabled ? "disabled" : ""}>${t("task.action.compact")}</button><button type="button" data-session-action="reset" class="danger" ${controlsDisabled ? "disabled" : ""}>${t("task.action.reset")}</button></div>
+  </section>`;
 }
 
 export function renderLiveInbox(inbox?: TaskLiveInbox): string {
@@ -490,9 +494,9 @@ export function renderAgentTurnCard(
           <span><small>${t("conversation.turn.finalize")}</small><strong>${formatDuration(Number(focus.finalize_duration_ms || 0))}</strong></span>
         </div>
         <div class="turn-stage-grid turn-token-grid">
-          <span><small>Input</small><strong>${compactNumber(turnTokens.input)}</strong></span>
-          <span><small>Output</small><strong>${compactNumber(turnTokens.output)}</strong></span>
-          <span><small>Context</small><strong>${escapeHTML(focusContextDisplay)}</strong></span>
+          <span><small>${t("round.tokens.input")}</small><strong>${compactNumber(turnTokens.input)}</strong></span>
+          <span><small>${t("round.tokens.output")}</small><strong>${compactNumber(turnTokens.output)}</strong></span>
+          <span><small>${t("round.tokens.context")}</small><strong>${escapeHTML(focusContextDisplay)}</strong></span>
         </div>
         ${timestampMs(focus.stalled_at_ms || focus.stalled_at) > 0 ? `<div class="turn-stalled-note"><strong>等待 Backend 流事件</strong><span>可能处于模型推理、网络重连或上游排队，AHA 会在空闲超时后中断并自动重试一次；有工具未退出时，静默满 30 分钟才取消本轮。</span></div>` : ""}
         ${failure ? `<div class="turn-failure"><strong>${escapeHTML(failure.agent_id)} 失败</strong><span>${escapeHTML(failure.error || "Backend 执行失败，未返回详细原因")}</span></div>` : ""}

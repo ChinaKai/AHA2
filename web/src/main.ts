@@ -6814,9 +6814,13 @@ function taskCtxHtml(): string {
   const context = value.context || {};
   const sessionActionDisabled = !state.selectedTask || taskComposerFlags(state.selectedTask).readOnly
     || Boolean(state.selectedTask?.turns.some(turn => turn.agent_id === state.selectedTaskAgent && isActiveTurn(turn.status)));
+  const promptChars = Number(context.metrics?.aha_prompt_chars || context.prompt_chars || 0);
+  const promptTitle = promptChars > 0
+    ? t("context.promptWithChars", {count: new Intl.NumberFormat("en-US").format(Math.round(promptChars))})
+    : t("context.prompt");
   return `<div class="ctx-view">
     ${renderContextMetrics(context, sessionActionDisabled)}
-    <details class="prompt-snapshot"><summary>${t("context.prompt")}</summary><div class="prompt-snapshot-body markdown-body">${renderMarkdown(context.prompt || t("context.noPrompt"))}</div></details>
+    <details class="prompt-snapshot"><summary>${escapeHTML(promptTitle)}</summary><div class="prompt-snapshot-body markdown-body">${renderMarkdown(context.prompt || t("context.noPrompt"))}</div></details>
     ${renderLiveInbox(context.live_inbox)}
   </div>`;
 }

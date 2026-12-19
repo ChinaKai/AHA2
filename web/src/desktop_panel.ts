@@ -461,7 +461,8 @@ export function renderDesktopPanel(detail: TaskDetail, header = ""): string {
         <div id="desktop-empty-stage" class="desktop-empty-stage">
           <span class="desktop-empty-icon" aria-hidden="true">${icon("monitor")}</span>
           <p id="desktop-capture-status" class="desktop-empty desktop-capture-notice" role="status">${tr("当前任务尚无共享目标")}</p>
-          <button type="button" id="desktop-empty-target" class="desktop-empty-target">${icon("browser")}${tr("选择共享目标")}</button>
+          <p class="desktop-empty-hint">${tr("仅在需要让 Agent 观察或操作浏览器/桌面时开启；切换到未共享的任务时会自动收起本面板。")}</p>
+          <button type="button" id="desktop-empty-target" class="desktop-empty-target primary">${icon("browser")}${tr("选择共享目标")}</button>
         </div>
       </div>
       <section id="desktop-targets-popover" class="desktop-popover" role="dialog" aria-label="共享目标" hidden>
@@ -764,6 +765,8 @@ function updateDOM(binding: Binding): void {
     emptyStage.classList.toggle("is-empty-target", showEmptyTarget);
     const emptyIcon = emptyStage.querySelector<HTMLElement>(".desktop-empty-icon");
     if (emptyIcon) emptyIcon.hidden = !showEmptyTarget;
+    const emptyHint = emptyStage.querySelector<HTMLElement>(".desktop-empty-hint");
+    if (emptyHint) emptyHint.hidden = !showEmptyTarget;
   }
   root.querySelector<HTMLButtonElement>("#desktop-refresh")!.disabled = Boolean(state.busy);
   // Revocation remains available even while a native operation is pending.
