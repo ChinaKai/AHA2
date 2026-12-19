@@ -90,7 +90,13 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 // +2,343 B including summaries in both scenarios (measured on top of
 // task-1217), and raised each limit by that increment. Measured after it:
 // five_servers 83 tools / 49,810 B / 73,465 B, full_resources 109 tools /
-// 59,802 B / 90,867 B.
+// 59,802 B / 90,867 B. Before task-1232, baseline measured five_servers
+// 83 tools / 50,249 B / 73,904 B and full_resources 109 tools / 60,241 B /
+// 91,306 B; task-1232 added snapshot_after/frame_after/wait_for/actions/
+// wait_for_download to aha2_browser (+0 tools, +941 B schema and estimated
+// load in full_resources only; measured: 109 tools / 61,182 B / 92,247 B,
+// every individual tool <= 1,600 B) and raised full_resources limits by that
+// increment.
 func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 	const estimatedSummaryBytes = 285
 	catalog := builtinMCPTools()
@@ -100,7 +106,7 @@ func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 		tools, schema, withSummary int
 	}{
 		{"five_servers", false, 86, 50_800, 74_400},
-		{"full_resources", true, 109, 60_300, 91_400},
+		{"full_resources", true, 109, 61_300, 92_400},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			count, schema := 0, 0

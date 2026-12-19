@@ -553,6 +553,12 @@ func validDownloadID(value string) bool {
 	return true
 }
 
+// SafeDownloadFilename strips directory prefixes, control characters, and
+// excessive length from a host-reported download filename.
+func SafeDownloadFilename(raw string) string {
+	return safeDownloadFilename(raw)
+}
+
 func safeDownloadFilename(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, "\\") {
