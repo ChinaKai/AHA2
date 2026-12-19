@@ -43,13 +43,21 @@ func RedactHistory(page domain.HardwareIOPage, secret string) domain.HardwareIOP
 		return page
 	}
 	page.Items = append([]domain.HardwareIOEvent(nil), page.Items...)
+	// Only a stream's first segment, before its first released record, can
+	// continue a credential from an earlier page; the filter restarts after a
+	// released record, so later bytes must not feed heads or totals.
 	heads := map[string][]byte{}
 	totals := map[string]int{}
+	segmentEnded := map[string]bool{}
 	for _, item := range page.Items {
+		key := item.Transport + "\x00" + item.Direction
 		if promptReleasedRecord(item) {
+			segmentEnded[key] = true
 			continue
 		}
-		key := item.Transport + "\x00" + item.Direction
+		if segmentEnded[key] {
+			continue
+		}
 		totals[key] += len(item.Data)
 		if room := len(secret) - len(heads[key]); room > 0 {
 			heads[key] = append(heads[key], item.Data[:min(room, len(item.Data))]...)

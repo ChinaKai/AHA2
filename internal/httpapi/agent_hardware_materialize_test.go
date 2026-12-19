@@ -344,7 +344,8 @@ func TestHardwareFileMaterializePullsOnReadOnlyButExecNeedsWrite(t *testing.T) {
 	pulled := decodeToolJSON(t, f.materialize(t, map[string]any{"hardware_id": "device", "source": "adb_pull", "remote_path": "/data/log.txt"}))
 	assertScratchFile(t, pulled, []byte("read only ok"))
 	result := f.materialize(t, map[string]any{"hardware_id": "device", "source": "adb_exec", "args": []string{"exec-out", "screencap", "-p"}})
-	if !result.IsError || !strings.Contains(result.Text, "hardware_read_only") {
+	// Like the other hardware writes, the denial is HTTP 403 on MCP too.
+	if result.Status != http.StatusForbidden {
 		t.Fatalf("read-only adb_exec=%#v", result)
 	}
 	response := agentRequest(t, f.api.URL+"/api/v1/agent/hardware/device/materialize", http.MethodPost, f.token, map[string]any{"source": "adb_exec", "args": []string{"exec-out", "screencap", "-p"}})

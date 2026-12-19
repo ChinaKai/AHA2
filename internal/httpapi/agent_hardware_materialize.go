@@ -65,6 +65,15 @@ func (s *Server) agentMaterializeHardwareFile(writer http.ResponseWriter, reques
 	}
 	input.Transport = strings.TrimSpace(request.URL.Query().Get("transport"))
 	result, err := s.agentHardwareMaterialize(request.Context(), call, func() bool { return true }, request.PathValue("hardware"), input)
+	var operation *agentOperationError
+	if errors.As(err, &operation) && operation.Status == http.StatusForbidden {
+		writeError(writer, http.StatusForbidden, operation.Code)
+		return
+	}
+	if errors.Is(err, app.ErrAgentCallForbidden) {
+		writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
+		return
+	}
 	if err != nil {
 		code, message := hardwareMCPErrorCode(err)
 		writeJSON(writer, hardwareMaterializeStatus(code), map[string]any{"ok": false, "error": code, "message": message})
@@ -113,6 +122,12 @@ func (s *Server) agentHardwareMaterialize(ctx context.Context, call app.AgentCal
 	}()
 	if !agentHardwareMCPIDPattern.MatchString(hardwareID) {
 		return nil, materializeError("invalid_arguments", "hardware_id must be a bound hardware ID")
+	}
+	// source adb_exec is device I/O: the same write gate as the other
+	// hardware write tools runs before any lookup or device command, and a
+	// denial is HTTP 403 on both MCP and HTTP.
+	if input.Source == "adb_exec" && !writeAllowed() {
+		return nil, fmt.Errorf("source adb_exec needs a writable Main call: %w", app.ErrAgentCallForbidden)
 	}
 	group, err := s.store.HardwareGroup(ctx, call.Task.ID, hardwareID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -174,10 +189,7 @@ func (s *Server) agentHardwareMaterialize(ctx context.Context, call app.AgentCal
 		args := []string{"exec-out", "cat " + hardware.ShellQuote(remote)}
 		if input.Source == "adb_exec" {
 			if call.Task.Status.Terminal() || call.Task.ReadOnly || !group.Writable() {
-				return nil, materializeError("hardware_read_only", "source adb_exec needs writable hardware; pulls work on read-only hardware")
-			}
-			if !writeAllowed() {
-				return nil, materializeError("agent_operation_forbidden", "source adb_exec needs a writable Main call")
+				return nil, &agentOperationError{Status: http.StatusForbidden, Code: "hardware_read_only"}
 			}
 			if !adbStreamArgsAllowed(group, input.Args) {
 				return nil, materializeError("adb_command_not_allowed", "only device-scoped ADB commands are allowed")

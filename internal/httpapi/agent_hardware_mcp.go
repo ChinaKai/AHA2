@@ -317,9 +317,9 @@ func (s *Server) callAgentHardwareMCPTool(writer http.ResponseWriter, request *h
 
 	case "hardware_file_materialize":
 		var args hardwareMaterializeInput
-		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil {
+		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil || args.Transport != "" {
 			auditResult = "invalid"
-			invalidToolError("hardware_file_materialize accepts hardware_id, transport, source, remote_path, args, filename and timeout_seconds")
+			invalidToolError("hardware_file_materialize accepts hardware_id, source, remote_path, args, filename and timeout_seconds")
 			return
 		}
 		hardwareID := strings.TrimSpace(args.HardwareID)
@@ -724,6 +724,9 @@ func hardwareMCPErrorCode(err error) (string, string) {
 	}
 	if errors.Is(err, errHardwareMCPResponseTooLarge) {
 		return "hardware_response_too_large", "response exceeds the size budget"
+	}
+	if errors.Is(err, app.ErrAgentCallForbidden) {
+		return "agent_operation_forbidden", "this call may not perform hardware writes"
 	}
 	var typed *hardwareMCPError
 	if errors.As(err, &typed) {

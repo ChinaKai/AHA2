@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -93,10 +94,11 @@ func TestHardwareListReportsProtocolAndLoginStateWithoutSensitiveFields(t *testi
 
 // fakeShell answers the hardware_exec marker protocol like a minimal
 // BusyBox shell: it echoes input, prints the begin marker, the command
-// output and the end marker with the exit status.
+// output and the end marker with the exit status. "split127" sends the end
+// marker's exit status in two chunks, as a slow serial line does.
 func fakeShell(t *testing.T, conn net.Conn, secret string) {
 	t.Helper()
-	command := regexp.MustCompile(`^echo "__AHA_X""([0-9a-f]+)_B"; (.*); echo "__AHA_X""([0-9a-f]+)_E:\$\?"$`)
+	command := regexp.MustCompile(`^echo "__AHA_X""([0-9a-f]+)_B"; eval '((?:[^']|'\\'')*)'; echo "__AHA_X""([0-9a-f]+)_E:\$\?_"$`)
 	go func() {
 		reader := bufio.NewReader(conn)
 		for {
@@ -105,25 +107,39 @@ func fakeShell(t *testing.T, conn net.Conn, secret string) {
 				return
 			}
 			line = strings.TrimRight(line, "\r\n")
-			reply := line + "\r\n"
+			reply, later := line+"\r\n", ""
 			if match := command.FindStringSubmatch(line); match != nil {
-				nonce, body := match[1], match[2]
+				nonce, body := match[1], strings.ReplaceAll(match[2], `'\''`, `'`)
+				end := "__AHA_X" + nonce + "_E:"
 				reply += "__AHA_X" + nonce + "_B\r\n"
 				switch body {
 				case "uname -a":
-					reply += "\x1b[1mLinux\x1b[0m fixture 6.1\r\n__AHA_X" + nonce + "_E:0\r\n$ "
+					reply += "\x1b[1mLinux\x1b[0m fixture 6.1\r\n" + end + "0_\r\n$ "
 				case "false":
-					reply += "__AHA_X" + nonce + "_E:1\r\n$ "
+					reply += end + "1_\r\n$ "
 				case "cat secret":
-					reply += "token=" + secret + "\r\n__AHA_X" + nonce + "_E:0\r\n$ "
+					reply += "token=" + secret + "\r\n" + end + "0_\r\n$ "
+				case "echo 'quoted' ;":
+					reply += "quoted\r\n" + end + "0_\r\n$ "
 				case "hang":
 					reply += "partial output\r\n"
+				case "split127":
+					reply += "sh: split127: not found\r\n" + end + "1"
+					later = "27_\r\n$ "
 				}
 			} else if line == "status" {
 				reply += "OK ready\r\n$ "
 			}
 			if _, err := conn.Write([]byte(reply)); err != nil {
 				return
+			}
+			if later != "" {
+				// Longer than the 50 ms wait poll, so the first chunk is
+				// observed on its own.
+				time.Sleep(300 * time.Millisecond)
+				if _, err := conn.Write([]byte(later)); err != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -187,6 +203,10 @@ func TestHardwareCursorsSendWaitAndTerminalExec(t *testing.T) {
 	secret := decodeToolJSON(t, f.mcp(t, "hardware_exec", map[string]any{"hardware_id": "board", "command": "cat secret"}))
 	if strings.Contains(secret["output"].(string), f.secret) || !strings.Contains(secret["output"].(string), "token=") {
 		t.Fatalf("exec leaked the stored credential: %v", secret)
+	}
+	quoted := decodeToolJSON(t, f.mcp(t, "hardware_exec", map[string]any{"hardware_id": "board", "command": "echo 'quoted' ;"}))
+	if quoted["exit_code"] != float64(0) || quoted["output"] != "quoted" {
+		t.Fatalf("exec quoted=%v", quoted)
 	}
 	hung := decodeToolJSON(t, f.mcp(t, "hardware_exec", map[string]any{"hardware_id": "board", "command": "hang", "timeout_seconds": 1}))
 	if hung["timed_out"] != true || hung["completed"] != false || hung["exit_code"] != nil || hung["output"] != "partial output" {
@@ -430,5 +450,104 @@ func TestADBExecEncodingOverMCPAndHTTPCompatibility(t *testing.T) {
 	heavy := coreMCPCallTool(t, server.URL+"/api/v1/agent/hardware/mcp", f.token, "hardware_adb_exec", map[string]any{"hardware_id": "device", "args": []string{"shell", "id"}})
 	if heavy.IsError || len(heavy.Text) > 64<<10 || !strings.Contains(heavy.Text, `"stdout_truncated":true`) {
 		t.Fatalf("quote-heavy size=%d truncated=%v", len(heavy.Text), strings.Contains(heavy.Text, `"stdout_truncated":true`))
+	}
+}
+
+// TestHardwareTerminalExecOnRealShells drives the marker protocol through
+// real dash, BusyBox sh and bash reading the connection: trailing ";", a
+// trailing "# comment", single quotes and a multi-digit status all complete
+// with the exact exit code.
+func TestHardwareTerminalExecOnRealShells(t *testing.T) {
+	shells := [][]string{{"dash", "-s"}, {"busybox", "sh", "-s"}, {"bash", "--norc", "-s"}}
+	ran := 0
+	for _, shell := range shells {
+		path, err := exec.LookPath(shell[0])
+		if err != nil {
+			continue
+		}
+		ran++
+		t.Run(shell[0], func(t *testing.T) {
+			f := newHardwareAuthorizationFixture(t, false)
+			if result := f.mcp(t, "hardware_connect", map[string]any{"hardware_id": "board"}); result.IsError {
+				t.Fatalf("connect=%#v", result)
+			}
+			conn := f.connection(t)
+			_, _ = conn.Write([]byte("$ "))
+			deadline := time.Now().Add(3 * time.Second)
+			for f.manager.Status(f.task.ID, "board", "network", false).LoginStatus != "authenticated" {
+				if time.Now().After(deadline) {
+					t.Fatal("fixture shell did not authenticate")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			process := exec.Command(path, shell[1:]...)
+			process.Stdin, process.Stdout, process.Stderr = conn, conn, conn
+			process.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
+			if err := process.Start(); err != nil {
+				t.Fatal(err)
+			}
+			// Close the connection first: Wait also waits for the goroutine
+			// copying it into the shell's stdin.
+			t.Cleanup(func() { _ = conn.Close(); _ = process.Process.Kill(); _ = process.Wait() })
+			for _, tc := range []struct {
+				command, output string
+				exitCode        float64
+			}{
+				{"false;", "", 1},
+				{"echo hi # trailing comment", "hi", 0},
+				{`printf '%s\n' "it's"`, "it's", 0},
+				{"aha_missing_command_1218", "", 127},
+				{"(exit 42) ;", "", 42},
+			} {
+				result := decodeToolJSON(t, f.mcp(t, "hardware_exec", map[string]any{"hardware_id": "board", "command": tc.command, "timeout_seconds": 10}))
+				if result["completed"] != true || result["exit_code"] != tc.exitCode {
+					t.Fatalf("%q: %v", tc.command, result)
+				}
+				if tc.exitCode == 127 {
+					if !strings.Contains(result["output"].(string), "not found") {
+						t.Fatalf("%q output=%q", tc.command, result["output"])
+					}
+				} else if result["output"] != tc.output {
+					t.Fatalf("%q output=%q want %q", tc.command, result["output"], tc.output)
+				}
+			}
+		})
+	}
+	if ran == 0 {
+		t.Skip("no dash, busybox or bash on this host")
+	}
+}
+
+// TestHardwareTerminalExecSplitExitStatus: a multi-digit status arriving in
+// two serial chunks ("_E:1" then "27_") is read only once the closing "_"
+// arrives. The stored credential ends with "2": a history page that starts
+// with the second chunk "27_" masks its leading "2" as a possible end of a
+// credential begun earlier, so the wait must redact its whole window at once
+// instead of joining separately redacted polls, and still report 127.
+func TestHardwareTerminalExecSplitExitStatus(t *testing.T) {
+	f := newHardwareAuthorizationFixtureWithSecretSuffix(t, false, "2")
+	if result := f.mcp(t, "hardware_connect", map[string]any{"hardware_id": "board"}); result.IsError {
+		t.Fatalf("connect=%#v", result)
+	}
+	conn := f.connection(t)
+	_, _ = conn.Write([]byte("$ "))
+	deadline := time.Now().Add(3 * time.Second)
+	for f.manager.Status(f.task.ID, "board", "network", false).LoginStatus != "authenticated" {
+		if time.Now().After(deadline) {
+			t.Fatal("fixture shell did not authenticate")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fakeShell(t, conn, f.secret)
+	for range 2 {
+		split := decodeToolJSON(t, f.mcp(t, "hardware_exec", map[string]any{"hardware_id": "board", "command": "split127", "timeout_seconds": 5}))
+		if split["exit_code"] != float64(127) || split["completed"] != true || split["output"] != "sh: split127: not found" {
+			t.Fatalf("exec split status=%v", split)
+		}
+	}
+	// Nothing of the split status is left for the next command.
+	next := decodeToolJSON(t, f.mcp(t, "hardware_exec", map[string]any{"hardware_id": "board", "command": "uname -a"}))
+	if next["exit_code"] != float64(0) || next["output"] != "Linux fixture 6.1" {
+		t.Fatalf("exec after split=%v", next)
 	}
 }

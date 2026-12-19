@@ -121,6 +121,8 @@ func TestAgentHardwareSharedAuthorizationRejectsWritesBeforeEffects(t *testing.T
 						{"hardware_send", "/board/send", map[string]any{"hardware_id": "board", "data": "NO-EFFECT\n"}, map[string]any{"data": "NO-EFFECT\n"}},
 						{"hardware_login", "/board/login", map[string]any{"hardware_id": "board", "wakeup": true}, map[string]any{"wakeup": true}},
 						{"hardware_adb_exec", "/device/adb/exec", map[string]any{"hardware_id": "device", "args": []string{"shell", "id"}}, map[string]any{"args": []string{"shell", "id"}}},
+						{"hardware_exec", "/board/exec", map[string]any{"hardware_id": "board", "command": "NO-EFFECT"}, map[string]any{"command": "NO-EFFECT"}},
+						{"hardware_file_materialize", "/device/materialize", map[string]any{"hardware_id": "device", "source": "adb_exec", "args": []string{"exec-out", "screencap", "-p"}}, map[string]any{"source": "adb_exec", "args": []string{"exec-out", "screencap", "-p"}}},
 					} {
 						mcp := f.mcp(t, op.name, op.args)
 						if mcp.Status != http.StatusForbidden {

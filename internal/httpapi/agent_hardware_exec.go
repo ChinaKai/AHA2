@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,21 +44,27 @@ type hardwareOutputWait struct {
 
 // hardwareWaitOutput polls retained terminal rows after the cursor until
 // match reports true, the window ends or ctx ends. Without match it waits the
-// whole window. It reads through hardwareHistoryPage, so the text passes the
-// same redaction as hardware_terminal_read, and it never moves the cursor
+// whole window. The text passes the same redaction as hardware_terminal_read
+// (applied to the whole window, see below), and the cursor never moves
 // backwards. timedOut is set only when a match was requested and missed.
 func (s *Server) hardwareWaitOutput(ctx context.Context, group domain.HardwareGroup, transport string, after int64, wait time.Duration, match func(string) bool) hardwareOutputWait {
 	result := hardwareOutputWait{nextAfter: after}
 	deadline := time.Now().Add(wait)
-	var stripper hardware.ANSIStripper
+	// Raw received rows of the whole window stay in memory (bounded) and are
+	// redacted, decoded and ANSI-stripped together on every poll. Joining
+	// separately redacted polls would mask a credential-prefix tail at each
+	// poll boundary for good (an exit status "1" before "27_" when the
+	// credential starts with "1") and split a UTF-8 rune into U+FFFD.
+	var raw []domain.HardwareIOEvent
+	rawBytes := 0
 	text := ""
 	for {
+		grew := false
 		for {
-			page, err := s.hardwareHistoryPage(ctx, group, transport, result.nextAfter, 500)
+			page, err := s.store.HardwareIOPage(ctx, group.TaskID, group.ID, transport, result.nextAfter, 500)
 			if err != nil || len(page.Items) == 0 {
 				break
 			}
-			page = hardware.TextHistory(page)
 			advanced := false
 			for _, item := range page.Items {
 				if item.Sequence <= result.nextAfter {
@@ -66,15 +73,25 @@ func (s *Server) hardwareWaitOutput(ctx context.Context, group domain.HardwareGr
 				result.nextAfter = item.Sequence
 				advanced = true
 				if item.Direction == "rx" {
-					text += stripper.Feed(item.Data)
+					raw = append(raw, item)
+					rawBytes += len(item.Data)
+					grew = true
 				}
 			}
-			if len(text) > hardwareWaitBufferBytes {
-				text = tailUTF8(text, hardwareWaitBufferBytes)
+			for rawBytes > hardwareWaitBufferBytes && len(raw) > 1 {
+				rawBytes -= len(raw[0].Data)
+				raw = raw[1:]
 				result.truncated = true
 			}
 			if !page.HasMore || !advanced {
 				break
+			}
+		}
+		if grew {
+			text = s.hardwareWindowText(group, raw)
+			if len(text) > hardwareWaitBufferBytes {
+				text = tailUTF8(text, hardwareWaitBufferBytes)
+				result.truncated = true
 			}
 		}
 		if match != nil && match(text) {
@@ -98,6 +115,18 @@ func (s *Server) hardwareWaitOutput(ctx context.Context, group domain.HardwareGr
 	}
 	result.text = text
 	return result
+}
+
+// hardwareWindowText renders retained received rows as one redacted,
+// decoded and ANSI-stripped text, the way one history page would show them.
+func (s *Server) hardwareWindowText(group domain.HardwareGroup, rows []domain.HardwareIOEvent) string {
+	page := s.redactHardwareHistory(group, domain.HardwareIOPage{Items: slices.Clone(rows)})
+	page = hardware.TextHistory(page)
+	var joined strings.Builder
+	for _, item := range page.Items {
+		joined.WriteString(item.Data)
+	}
+	return hardware.StripANSI(joined.String())
 }
 
 func tailUTF8(value string, limit int) string {
@@ -328,9 +357,16 @@ func (s *Server) execHardwareTerminal(writer http.ResponseWriter, request *http.
 	nonce := hex.EncodeToString(nonceBytes)
 	// The echoed command line holds `"__AHA_X""<nonce>_B"`; only the shell's
 	// output joins the two halves, so an echo can never look like a marker.
+	// The end marker closes with "_" so an exit status split across two
+	// serial chunks ("_E:1" then "27_") is never read as complete early.
+	// The command runs through eval of one single-quoted word: a trailing
+	// ";" or "# comment" stays inside it and cannot break or swallow the end
+	// marker, $? is the command's status, and everything stays on one input
+	// line so the shell prints no prompt or echo between the markers. eval is
+	// POSIX and exists in BusyBox ash, dash and bash.
 	begin := hardwareExecMarkerPrefix + nonce + "_B"
-	end := regexp.MustCompile(regexp.QuoteMeta(hardwareExecMarkerPrefix+nonce+"_E:") + `(-?[0-9]+)`)
-	line := `echo "` + hardwareExecMarkerPrefix + `""` + nonce + `_B"; ` + command + `; echo "` + hardwareExecMarkerPrefix + `""` + nonce + `_E:$?"`
+	end := regexp.MustCompile(regexp.QuoteMeta(hardwareExecMarkerPrefix+nonce+"_E:") + `(-?[0-9]+)_`)
+	line := `echo "` + hardwareExecMarkerPrefix + `""` + nonce + `_B"; eval ` + hardware.ShellQuote(command) + `; echo "` + hardwareExecMarkerPrefix + `""` + nonce + `_E:$?_"`
 	if lineEnding == "" {
 		lineEnding = "lf"
 		if hardwareProtocol(group, transport) == domain.HardwareProtocolTelnet {

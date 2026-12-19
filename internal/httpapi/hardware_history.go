@@ -17,6 +17,12 @@ func (s *Server) hardwareHistoryPage(ctx context.Context, group domain.HardwareG
 	if err != nil {
 		return page, err
 	}
+	return s.redactHardwareHistory(group, page), nil
+}
+
+// redactHardwareHistory masks the stored credential in a window of retained
+// rows and maps internal record sources to their public names.
+func (s *Server) redactHardwareHistory(group domain.HardwareGroup, page domain.HardwareIOPage) domain.HardwareIOPage {
 	if group.CredentialRef != "" && s.secrets != nil {
 		if secret, ok := s.secrets.Get(group.CredentialRef); ok {
 			page = hardware.RedactHistory(page, secret)
@@ -25,7 +31,7 @@ func (s *Server) hardwareHistoryPage(ctx context.Context, group domain.HardwareG
 	for index := range page.Items {
 		page.Items[index].Source = hardware.PublicIOSource(page.Items[index].Source)
 	}
-	return page, nil
+	return page
 }
 
 // hardwareLatestSequence is the current terminal cursor: the newest stored

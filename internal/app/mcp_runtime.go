@@ -337,6 +337,7 @@ func (s *Service) workspaceMCPInjected(ctx context.Context, task domain.Task, in
 //     (channel input does not revoke an active owner grant); or
 //  2. the Task enabled on-demand auto-open with an existing Profile and the
 //     Turn is not channel-hosted.
+//
 // Pet access always requires its live view permission.
 func (s *Service) browserMCPInjected(ctx context.Context, task domain.Task, inboxBatchID string) bool {
 	if !s.petDomainReadable(ctx, task) {

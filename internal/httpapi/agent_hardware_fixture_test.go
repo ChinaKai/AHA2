@@ -7,6 +7,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/hardware"
+	"io"
 	"net"
 	"net/http/httptest"
 	"strconv"
@@ -33,6 +34,13 @@ type hardwareAuthorizationFixture struct {
 
 func newHardwareAuthorizationFixture(t *testing.T, pet bool) *hardwareAuthorizationFixture {
 	t.Helper()
+	return newHardwareAuthorizationFixtureWithSecretSuffix(t, pet, "")
+}
+
+// newHardwareAuthorizationFixtureWithSecretSuffix ends the random stored
+// credential with suffix, so redaction edges can be reproduced on purpose.
+func newHardwareAuthorizationFixtureWithSecretSuffix(t *testing.T, pet bool, suffix string) *hardwareAuthorizationFixture {
+	t.Helper()
 	h := newCoreMCPHarness(t)
 	base := createHardwareAPITask(t, h.database)
 	task := base
@@ -49,7 +57,7 @@ func newHardwareAuthorizationFixture(t *testing.T, pet bool) *hardwareAuthorizat
 	if _, err := rand.Read(secretBytes[:]); err != nil {
 		t.Fatal("fixture secret generation failed")
 	}
-	f.secret = hex.EncodeToString(secretBytes[:])
+	f.secret = hex.EncodeToString(secretBytes[:]) + suffix
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -82,6 +90,13 @@ func newHardwareAuthorizationFixture(t *testing.T, pet bool) *hardwareAuthorizat
 		}
 		f.executions.Add(1)
 		return hardware.ADBExecResult{Stdout: []byte("fake-adb-result")}, nil
+	}, StreamADB: func(ctx context.Context, _, _ string, _ []string, stdout io.Writer, _ time.Duration) (hardware.ADBExecResult, error) {
+		if ctx.Err() != nil {
+			return hardware.ADBExecResult{}, ctx.Err()
+		}
+		f.executions.Add(1)
+		_, err := stdout.Write([]byte("fake-adb-stream"))
+		return hardware.ADBExecResult{}, err
 	}}).Handler())
 	t.Cleanup(f.server.Close)
 	if task.Status == domain.TaskDraft {

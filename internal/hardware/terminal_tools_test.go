@@ -319,3 +319,23 @@ func (writer *failingWriter) Write(data []byte) (int, error) {
 	writer.count += len(data)
 	return len(data), nil
 }
+
+// A page's first segment ends at the first released prompt record: the
+// continuation guard is computed from that segment alone, exactly like the
+// replay filter that restarts after the released record. A lone "o" that may
+// continue an earlier page's "r" stays masked even when more output follows
+// the released record.
+func TestRedactHistoryContinuationUsesOnlyTheFirstSegment(t *testing.T) {
+	t.Parallel()
+	page := RedactHistory(domain.HardwareIOPage{Items: []domain.HardwareIOEvent{
+		{Sequence: 1, Transport: "network", Direction: "rx", Data: "o", Source: "runtime"},
+		{Sequence: 2, Transport: "network", Direction: "rx", Data: "root@board:~# ", Source: sourcePromptReleased},
+		{Sequence: 3, Transport: "network", Direction: "rx", Data: "x", Source: "runtime"},
+	}}, "root")
+	if page.Items[0].Data == "o" {
+		t.Fatalf("first-segment fragment was released: %q", page.Items[0].Data)
+	}
+	if page.Items[1].Data != "root@board:~# " || page.Items[2].Data != "x" {
+		t.Fatalf("released prompt or later output changed: %q %q", page.Items[1].Data, page.Items[2].Data)
+	}
+}
