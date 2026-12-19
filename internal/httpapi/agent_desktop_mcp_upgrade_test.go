@@ -29,6 +29,8 @@ type desktopMCPUpgradeFixture struct {
 	fullCalls  int
 	actErr     error
 	observeErr error
+	onAct      func(desktop.Action) error
+	onObserve  func(desktop.Observation) desktop.Observation
 }
 
 func newDesktopMCPUpgradeFixture(t *testing.T) *desktopMCPUpgradeFixture {
@@ -79,12 +81,20 @@ func (p *desktopMCPUpgradeFixture) ObservePreview(_ context.Context, _ desktop.W
 	observation := p.frame()
 	observation.Image, observation.Mime = p.image, "image/jpeg"
 	observation.PreviewWidth, observation.PreviewHeight = 1280, 699
+	if p.onObserve != nil {
+		observation = p.onObserve(observation)
+	}
 	return observation, nil
 }
 
 func (p *desktopMCPUpgradeFixture) ActForeground(_ context.Context, _ desktop.Window, action desktop.Action, _ desktop.Observation) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.onAct != nil {
+		if err := p.onAct(action); err != nil {
+			return err
+		}
+	}
 	if p.actErr != nil {
 		return p.actErr
 	}
@@ -99,6 +109,7 @@ func (p *desktopMCPUpgradeFixture) actionCount() int {
 }
 
 type desktopMCPUpgradeEnv struct {
+	serverURL  string
 	url, token string
 	manager    *desktop.Manager
 	provider   *desktopMCPUpgradeFixture
@@ -116,7 +127,7 @@ func newDesktopMCPUpgradeEnv(t *testing.T, kind string) desktopMCPUpgradeEnv {
 	t.Cleanup(server.Close)
 	turn := createCoreTurn(t, h.database, task, "main", "batch-desktop-upgrade")
 	seedControlChannel(t, h.database, task, turn, "plain_with_route")
-	env := desktopMCPUpgradeEnv{url: server.URL + "/api/v1/agent/desktop/mcp", token: h.issue(task.ID, "main", turn.ID),
+	env := desktopMCPUpgradeEnv{serverURL: server.URL, url: server.URL + "/api/v1/agent/desktop/mcp", token: h.issue(task.ID, "main", turn.ID),
 		manager: manager, provider: provider, taskID: task.ID}
 	if kind != "" {
 		selection := desktop.TargetSelection{Kind: "window", WindowID: "feishu"}
@@ -484,8 +495,13 @@ func TestDesktopMCPSchemaMakesElementIDOptional(t *testing.T) {
 			if _, ok := properties["wait_ms"]; !ok {
 				t.Fatal("wait_ms missing")
 			}
+			for _, field := range []string{"observe_after", "actions", "max_width", "max_height", "quality"} {
+				if _, ok := properties[field]; !ok {
+					t.Fatalf("desktop_action schema missing %q", field)
+				}
+			}
 			data, _ := json.Marshal(op.Tool)
-			for _, word := range []string{"logical pixels", "action_id", "wait_ms", "Omit element_id"} {
+			for _, word := range []string{"logical pixels", "action_id", "wait_ms", "Omit element_id", "observe_after", "Enter, Tab, Escape, Ctrl+Shift+N"} {
 				if !strings.Contains(string(data), word) {
 					t.Fatalf("desktop_action description lacks %q", word)
 				}
@@ -495,5 +511,360 @@ func TestDesktopMCPSchemaMakesElementIDOptional(t *testing.T) {
 				t.Fatalf("desktop_observe schema = %#v %q", required, op.Tool.Description)
 			}
 		}
+	}
+}
+
+func TestDesktopMCPActionObserveAfterSuccessAndDegradedError(t *testing.T) {
+	env := newDesktopMCPUpgradeEnv(t, "desktop")
+	_, first := env.observe(t, nil)
+
+	// 1. observe_after: true with default and custom preview parameters returns native image + fresh observation_id.
+	call := env.act(t, first, map[string]any{
+		"kind": "click", "x": 120, "y": 240, "wait_ms": 30,
+		"observe_after": true, "max_width": 640, "quality": 55,
+	})
+	if call.IsError || len(call.Content) != 2 {
+		t.Fatalf("observe_after = %#v", call)
+	}
+	img, text := call.Content[0], call.Content[1]
+	if img.Type != "image" || img.MIMEType != "image/jpeg" || img.Data != env.provider.image {
+		t.Fatalf("observe_after image = type %q mime %q", img.Type, img.MIMEType)
+	}
+	if strings.Contains(text.Text, env.provider.image) || strings.Contains(text.Text, "opaque-surface-token") || strings.Contains(text.Text, `"image":`) {
+		t.Fatalf("observe_after JSON leaked base64 or surface: %s", text.Text)
+	}
+	var next struct {
+		desktopObserveMeta
+		Status         desktop.Status `json:"status"`
+		CompletedSteps int            `json:"completed_steps"`
+		WaitedMS       int            `json:"waited_ms"`
+	}
+	decodeMCPText(t, call, &next)
+	if !next.OK || next.CompletedSteps != 1 || next.WaitedMS != 30 || next.Observation.ID == "" || next.Observation.ID == first.Observation.ID ||
+		next.CoordinateSpace != "logical" || next.Width != 2576 || next.Height != 1408 || !next.ImageAvailable ||
+		next.ImageWidth != 1280 || next.ImageHeight != 699 || next.ScaleX != 0.4969 || next.ScaleY != 0.4964 ||
+		next.ObservationTTLMS != 30000 || next.CoordinateHint == "" {
+		t.Fatalf("observe_after metadata = %+v", next)
+	}
+	if got := env.provider.options[len(env.provider.options)-1]; got != (desktop.FrameOptions{MaxWidth: 640, MaxHeight: 720, Quality: 55}) {
+		t.Fatalf("observe_after preview options = %#v", got)
+	}
+	// The fresh observation_id returned by observe_after directly authorizes the next action without a separate desktop_observe.
+	if follow := env.act(t, next.desktopObserveMeta, map[string]any{"kind": "focus"}); follow.IsError {
+		t.Fatalf("follow-up action using observe_after observation_id failed: %#v", follow)
+	}
+
+	// 2. If action succeeds but post-action observe fails, do NOT report the action as failed.
+	for _, tc := range []struct {
+		name     string
+		obsErr   error
+		wantCode string
+	}{
+		{"secure_desktop", errors.New("desktop secure_desktop"), "secure_desktop"},
+		{"identity_unavailable", errors.New("desktop desktop_identity_unavailable"), "desktop_unavailable"},
+		{"raw_crash", errors.New(`C:\Users\secret-path\Feishu.exe capture boom`), "native_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env.provider.mu.Lock()
+			env.provider.observeErr = nil
+			env.provider.mu.Unlock()
+			_, fresh := env.observe(t, nil)
+			env.provider.mu.Lock()
+			env.provider.onAct = func(desktop.Action) error {
+				env.provider.observeErr = tc.obsErr
+				return nil
+			}
+			env.provider.mu.Unlock()
+			degraded := env.act(t, fresh, map[string]any{"kind": "click", "x": 10, "y": 20, "observe_after": true})
+			env.provider.mu.Lock()
+			env.provider.onAct = nil
+			env.provider.observeErr = nil
+			env.provider.mu.Unlock()
+			if degraded.IsError || len(degraded.Content) != 1 {
+				t.Fatalf("degraded observe_after reported action failure: %#v", degraded)
+			}
+			for _, leak := range []string{"secret-path", "Feishu.exe", "capture boom", "opaque-surface-token"} {
+				if strings.Contains(degraded.Text, leak) {
+					t.Fatalf("degraded observe_after leaked %q: %s", leak, degraded.Text)
+				}
+			}
+			var payload map[string]any
+			decodeMCPText(t, degraded, &payload)
+			if payload["ok"] != true || payload["completed_steps"] != float64(1) || payload["observe_after_error"] != tc.wantCode {
+				t.Fatalf("degraded observe_after payload = %#v", payload)
+			}
+			if hint, _ := payload["observe_after_hint"].(string); !strings.Contains(hint, "desktop_observe") {
+				t.Fatalf("degraded observe_after_hint lacks desktop_observe reminder: %q", hint)
+			}
+		})
+	}
+}
+
+func TestDesktopMCPActionKeyAliasesAndUnsafeChords(t *testing.T) {
+	env := newDesktopMCPUpgradeEnv(t, "desktop")
+	for _, tc := range []struct {
+		in   []string
+		want []string
+	}{
+		{[]string{"Enter"}, []string{"ENTER"}},
+		{[]string{"enter"}, []string{"ENTER"}},
+		{[]string{"return"}, []string{"ENTER"}},
+		{[]string{"Ctrl", "Shift", "n"}, []string{"CTRL", "SHIFT", "N"}},
+		{[]string{"Option", "f4"}, []string{"ALT", "F4"}},
+		{[]string{"ArrowDown"}, []string{"DOWN"}},
+		{[]string{"Spacebar"}, []string{"SPACE"}},
+		{[]string{"Del"}, []string{"DELETE"}},
+		{[]string{"Back"}, []string{"BACKSPACE"}},
+		{[]string{"Esc"}, []string{"ESCAPE"}},
+	} {
+		_, meta := env.observe(t, nil)
+		call := env.act(t, meta, map[string]any{"kind": "key", "keys": tc.in})
+		if call.IsError {
+			t.Fatalf("keys %v failed: %#v", tc.in, call)
+		}
+		got := env.provider.actions[len(env.provider.actions)-1].Keys
+		if strings.Join(got, "+") != strings.Join(tc.want, "+") {
+			t.Fatalf("keys %v -> %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	_, meta := env.observe(t, nil)
+	before := env.provider.actionCount()
+	for _, blocked := range [][]string{
+		{"Control", "Option", "Del"},
+		{"Meta", "l"},
+		{"Super", "Control", "ArrowRight"},
+		{"Option", "Tab"},
+		{"Win", "Tab"},
+		{"Ctrl", "Control", "a"},
+		{"UnknownKey"},
+	} {
+		call := env.act(t, meta, map[string]any{"kind": "key", "keys": blocked})
+		wantDesktopMCPCode(t, call, "invalid_key")
+		if !strings.Contains(call.Text, "Enter") || !strings.Contains(call.Text, "Ctrl+Shift+N") {
+			t.Fatalf("invalid_key hint lacks key examples: %q", call.Text)
+		}
+	}
+	if env.provider.actionCount() != before {
+		t.Fatal("blocked key alias reached provider")
+	}
+}
+
+func TestDesktopMCPActionBatchSuccessAndFailFast(t *testing.T) {
+	env := newDesktopMCPUpgradeEnv(t, "desktop")
+	_, meta := env.observe(t, nil)
+
+	// 1. [click(x,y), text(...), key(["Enter"])] + observe_after: true in one call.
+	call := env.act(t, meta, map[string]any{
+		"actions": []map[string]any{
+			{"kind": "click", "x": 400, "y": 300, "wait_ms": 30},
+			{"kind": "text", "value": "alice@example.com"},
+			{"kind": "key", "keys": []string{"Enter"}},
+		},
+		"observe_after": true,
+	})
+	if call.IsError || len(call.Content) != 2 || env.provider.actionCount() != 3 {
+		t.Fatalf("batch + observe_after failed: call=%#v count=%d", call, env.provider.actionCount())
+	}
+	var okMeta struct {
+		desktopObserveMeta
+		CompletedSteps int `json:"completed_steps"`
+		WaitedMS       int `json:"waited_ms"`
+	}
+	decodeMCPText(t, call, &okMeta)
+	if !okMeta.OK || okMeta.CompletedSteps != 3 || okMeta.WaitedMS < 30 || okMeta.Observation.ID == "" || okMeta.Observation.ID == meta.Observation.ID {
+		t.Fatalf("batch metadata = %+v", okMeta)
+	}
+	if env.provider.actions[2].Keys[0] != "ENTER" {
+		t.Fatalf("batch key not canonicalized: %#v", env.provider.actions[2])
+	}
+
+	// 2. Pre-execution validation errors reject the whole batch before step 0 runs.
+	before := env.provider.actionCount()
+	_, fresh := env.observe(t, nil)
+	tooMany := make([]map[string]any, desktop.MaxBatchActions+1)
+	for i := range tooMany {
+		tooMany[i] = map[string]any{"kind": "focus"}
+	}
+	for _, bad := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"neither kind nor actions", map[string]any{}},
+		{"both kind and actions", map[string]any{"kind": "focus", "actions": []map[string]any{{"kind": "focus"}}}},
+		{"empty actions", map[string]any{"actions": []map[string]any{}}},
+		{"too many actions", map[string]any{"actions": tooMany}},
+		{"top-level field mixed with actions", map[string]any{"x": 10, "actions": []map[string]any{{"kind": "focus"}}}},
+		{"step missing coordinates", map[string]any{"actions": []map[string]any{{"kind": "focus"}, {"kind": "click"}}}},
+		{"cumulative wait_ms over 10000", map[string]any{"wait_ms": 2001, "actions": []map[string]any{{"kind": "focus", "wait_ms": 4000}, {"kind": "focus", "wait_ms": 4000}}}},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			wantDesktopMCPCode(t, env.act(t, fresh, bad.args), "invalid_arguments")
+		})
+	}
+	if env.provider.actionCount() != before {
+		t.Fatal("invalid batch reached provider")
+	}
+
+	// 3. Fail-fast mid-batch: step 0 executes, step 1 fails, step 2 never runs, completed_steps & failed_step reported.
+	env.provider.mu.Lock()
+	env.provider.onAct = func(action desktop.Action) error {
+		if action.Kind == "text" {
+			return errors.New("desktop password_element")
+		}
+		return nil
+	}
+	env.provider.mu.Unlock()
+	call = env.act(t, fresh, map[string]any{
+		"actions": []map[string]any{
+			{"kind": "click", "x": 10, "y": 10},
+			{"kind": "text", "value": "secret"},
+			{"kind": "key", "keys": []string{"Enter"}},
+		},
+		"observe_after": true,
+	})
+	env.provider.mu.Lock()
+	env.provider.onAct = nil
+	env.provider.mu.Unlock()
+	wantDesktopMCPCode(t, call, "password_element")
+	if env.provider.actionCount() != before+1 {
+		t.Fatalf("fail-fast ran %d actions, want 1", env.provider.actionCount()-before)
+	}
+	if len(call.Content) != 2 {
+		t.Fatalf("fail-fast content blocks = %#v", call.Content)
+	}
+	var failMeta struct {
+		OK             bool   `json:"ok"`
+		Error          string `json:"error"`
+		CompletedSteps int    `json:"completed_steps"`
+		FailedStep     int    `json:"failed_step"`
+	}
+	if err := json.Unmarshal([]byte(call.Content[1].Text), &failMeta); err != nil {
+		t.Fatalf("decode fail-fast metadata: %v (%s)", err, call.Content[1].Text)
+	}
+	if failMeta.OK || failMeta.Error != "password_element" || failMeta.CompletedSteps != 1 || failMeta.FailedStep != 1 {
+		t.Fatalf("fail-fast metadata = %+v", failMeta)
+	}
+}
+
+func TestDesktopMCPCrossMonitorFocusRecoveryAndKeyboardBlocking(t *testing.T) {
+	env := newDesktopMCPUpgradeEnv(t, "desktop")
+	focusOnShared := false
+	env.provider.mu.Lock()
+	env.provider.onObserve = func(obs desktop.Observation) desktop.Observation {
+		if !focusOnShared {
+			obs.ControlError = "desktop_foreground_unavailable"
+			obs.InputActions = []string{"click", "double_click", "move", "drag", "scroll", "focus"}
+		}
+		return obs
+	}
+	env.provider.onAct = func(action desktop.Action) error {
+		if (action.Kind == "text" || action.Kind == "key") && !focusOnShared {
+			return errors.New("desktop foreground_outside_monitor")
+		}
+		if action.Kind == "click" && action.X == 500 && action.Y == 400 {
+			focusOnShared = true
+		}
+		return nil
+	}
+	env.provider.mu.Unlock()
+
+	// 1. Observe when foreground is unavailable / on primary monitor still allows pointer + focus, not text/key.
+	call, meta := env.observe(t, nil)
+	if call.IsError || meta.Observation.ControlError != "desktop_foreground_unavailable" {
+		t.Fatalf("unfocused desktop observe = %#v %+v", call, meta)
+	}
+	if len(meta.Observation.InputActions) != 6 {
+		t.Fatalf("expected 6 pointer+focus actions, got %v", meta.Observation.InputActions)
+	}
+
+	// 2. Standalone text/key is blocked with target_changed (no cross-monitor keystrokes).
+	wantDesktopMCPCode(t, env.act(t, meta, map[string]any{"kind": "text", "value": "must-not-leak"}), "target_changed")
+	wantDesktopMCPCode(t, env.act(t, meta, map[string]any{"kind": "key", "keys": []string{"Enter"}}), "target_changed")
+	if env.provider.actionCount() != 0 {
+		t.Fatal("cross-monitor keyboard reached provider")
+	}
+
+	// 3. Batch [click(wallpaper), text] where click did NOT restore focus fails fast at step 1 with target_changed.
+	failBatch := env.act(t, meta, map[string]any{
+		"actions": []map[string]any{
+			{"kind": "click", "x": 5, "y": 5},
+			{"kind": "text", "value": "still-blocked"},
+		},
+	})
+	wantDesktopMCPCode(t, failBatch, "target_changed")
+	if env.provider.actionCount() != 1 {
+		t.Fatalf("expected only click to run, got %d", env.provider.actionCount())
+	}
+
+	// 4. Batch [click(app on shared monitor), text, key] + observe_after restores focus and completes end-to-end!
+	_, meta = env.observe(t, nil)
+	okBatch := env.act(t, meta, map[string]any{
+		"actions": []map[string]any{
+			{"kind": "click", "x": 500, "y": 400, "wait_ms": 20},
+			{"kind": "text", "value": "hello github"},
+			{"kind": "key", "keys": []string{"Enter"}},
+		},
+		"observe_after": true,
+	})
+	if okBatch.IsError || len(okBatch.Content) != 2 {
+		t.Fatalf("focus-recovery batch failed: %#v", okBatch)
+	}
+	var afterMeta desktopObserveMeta
+	decodeMCPText(t, okBatch, &afterMeta)
+	if afterMeta.Observation.ControlError != "" || len(afterMeta.Observation.InputActions) != 8 {
+		t.Fatalf("after focus recovery expected full input_actions, got err=%q actions=%v", afterMeta.Observation.ControlError, afterMeta.Observation.InputActions)
+	}
+}
+
+func TestDesktopMCPIdentityUnavailableErrorMapping(t *testing.T) {
+	env := newDesktopMCPUpgradeEnv(t, "desktop")
+	env.provider.mu.Lock()
+	env.provider.observeErr = errors.New("desktop desktop_identity_unavailable")
+	env.provider.mu.Unlock()
+	call, _ := env.observe(t, nil)
+	wantDesktopMCPCode(t, call, "desktop_unavailable")
+}
+
+func TestDesktopMCPObserveNoImageStripsNestedPreviewDimensions(t *testing.T) {
+	env := newDesktopMCPUpgradeEnv(t, "desktop")
+	env.provider.mu.Lock()
+	env.provider.onObserve = func(obs desktop.Observation) desktop.Observation {
+		obs.Image = ""
+		obs.PreviewWidth = 1280
+		obs.PreviewHeight = 699
+		return obs
+	}
+	env.provider.mu.Unlock()
+	call, meta := env.observe(t, nil)
+	if call.IsError || len(call.Content) != 1 || meta.ImageAvailable || meta.ImageWidth != 0 || meta.ImageHeight != 0 {
+		t.Fatalf("no-image observe = %#v %+v", call, meta)
+	}
+	if strings.Contains(call.Text, `"preview_width"`) || strings.Contains(call.Text, `"preview_height"`) {
+		t.Fatalf("nested observation kept preview dimensions without image: %s", call.Text)
+	}
+}
+
+func TestHTTPDesktopAgentObserveWithoutPreviewParamsKeepsFullSize(t *testing.T) {
+	env := newDesktopMCPUpgradeEnv(t, "desktop")
+	session := env.session(t)
+	response := agentRequest(t, env.serverURL+"/api/v1/agent/desktop/observation?session_id="+session.ID, http.MethodGet, env.token, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP observe status = %d", response.StatusCode)
+	}
+	var body struct {
+		OK          bool                `json:"ok"`
+		Observation desktop.Observation `json:"observation"`
+	}
+	decodeResponse(t, response, &body)
+	if !body.OK || body.Observation.ID == "" || body.Observation.Width != 2576 || body.Observation.Height != 1408 {
+		t.Fatalf("HTTP full-size observation = %+v", body)
+	}
+	env.provider.mu.Lock()
+	fullCalls := env.provider.fullCalls
+	previewCalls := len(env.provider.options)
+	env.provider.mu.Unlock()
+	if fullCalls != 1 || previewCalls != 0 {
+		t.Fatalf("HTTP observe without preview params called full=%d preview=%d, want full=1 preview=0", fullCalls, previewCalls)
 	}
 }

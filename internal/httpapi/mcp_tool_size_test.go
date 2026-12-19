@@ -90,11 +90,13 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 // +2,343 B including summaries in both scenarios (measured on top of
 // task-1217), and raised each limit by that increment. Measured after it:
 // five_servers 83 tools / 49,810 B / 73,465 B, full_resources 109 tools /
-// 59,802 B / 90,867 B. task-1233 added hardware_file_push and wait/batch/filter
-// options on hardware_terminal_read/hardware_connect/hardware_exec: +1 tool,
-// +1,305 B schema and +1,590 B including summaries in both scenarios. Measured
-// after it: five_servers 84 tools / 51,554 B / 75,494 B, full_resources 110
-// tools / 61,546 B / 92,896 B (still well under the 139 / 100,672 B ceiling).
+// 59,802 B / 90,867 B. Before task-1231/1232/1233, baseline measured
+// five_servers 83 tools / 50,249 B / 73,904 B and full_resources 109 tools /
+// 60,241 B / 91,306 B. Combining task-1231 (desktop acceleration), task-1232
+// (browser acceleration: +0 tools, +941 B in full_resources) and task-1233
+// (hardware_file_push + hardware wait/connect/batch/filter: +1 tool) measures:
+// five_servers 84 tools / 51,513 B / 75,453 B, full_resources 110 tools /
+// 62,446 B / 93,796 B (every tool <= 1,600 B, well under 139 / 100,672 B).
 func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 	const estimatedSummaryBytes = 285
 	catalog := builtinMCPTools()
@@ -103,8 +105,8 @@ func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 		maximal                    bool
 		tools, schema, withSummary int
 	}{
-		{"five_servers", false, 87, 52_200, 76_100},
-		{"full_resources", true, 110, 61_700, 93_100},
+		{"five_servers", false, 87, 52_100, 76_000},
+		{"full_resources", true, 110, 62_600, 94_000},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			count, schema := 0, 0

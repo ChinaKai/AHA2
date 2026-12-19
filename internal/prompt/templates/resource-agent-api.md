@@ -311,22 +311,33 @@ revision, and a kind listed in `input_actions`:
 - `drag`: `x`, `y`, `end_x`, `end_y`, optional button.
 - `scroll`: `x`, `y`, `delta_x`, `delta_y` (each bounded to 2400 pixels).
 - `text`: `value` containing Unicode text. No clipboard write.
-- `key`: `keys` such as `["CTRL","L"]`, `["ENTER"]`, `["WIN","R"]`;
+- `key`: `keys` such as `["Enter"]`, `["Tab"]`, `["Escape"]`, `["Ctrl","Shift","N"]`,
+  `["WIN","R"]` (case-insensitive with common aliases like Return, Esc, Del, Back,
+  Spacebar, Control, Option, ArrowUp..ArrowDown, PageUp/PageDown, F1..F12, A-Z, 0-9);
   at most four keys, all pressed and released in one operation.
-- `focus`: restore a minimized window and activate it. Observe again afterwards.
+- `focus`: restore a minimized window and activate it, or focus a target on a shared
+  desktop monitor. Observe again afterwards.
 
 `x`/`y`/`end_x`/`end_y` are always logical target pixels: `0..width-1` and
 `0..height-1` of the observation, origin at the shared window rectangle or
 monitor top-left. An omitted `element_id` means `$surface`. Without `action_id`
-an observation authorizes one action; with a unique `action_id` it may be
-reused until it expires, and a repeated `action_id` is refused.
+an observation authorizes one action (or one `actions` batch); with a unique
+`action_id` it may be reused until it expires, and a repeated `action_id` is
+refused.
 Through the `aha2_desktop` MCP, `desktop_observe` defaults to a 1280x720
 quality-70 JPEG preview, returned as an MCP image block plus JSON metadata with
 `coordinate_space:"logical"`, `width`/`height`, `image_width`/`image_height`
 and `scale_x`/`scale_y` (image/logical). Convert image pixels with
-`x = image_x / scale_x`. `desktop_action` accepts optional `wait_ms` (0-5000)
-after a successful action. Tool errors start with a fixed code such as
-`invalid_arguments`, `invalid_coordinates`, `stale_observation`,
+`x = image_x / scale_x`. `desktop_action` supports either a single `kind` or
+`actions` (1-8 sequential fail-fast steps, cumulative `wait_ms` <= 10000),
+optional `wait_ms` (0-5000) after completion, and `observe_after: true`
+(with optional `max_width`/`max_height`/`quality`) to return the next frame
+and fresh `observation_id` in the same call. On whole-desktop shares
+(`window.kind="desktop"`), if foreground focus is on another monitor or bare
+desktop shell, pointer actions inside the shared monitor and `focus` remain
+available while `text`/`key` stay blocked until focus returns to the shared
+monitor. Tool errors start with a fixed code such as
+`invalid_arguments`, `invalid_coordinates`, `invalid_key`, `stale_observation`,
 `stale_revision`, `element_not_found`, `not_claimed`, `owner_control`,
 `session_revoked`, `secure_desktop`, `password_element`, `target_changed`,
 `input_blocked` or `busy`, followed by a short hint.

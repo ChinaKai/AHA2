@@ -27,8 +27,11 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 		{
 			Tool: mcpTool{
 				Name:        "browser_open",
-				Description: "Open or reuse this Task's bound shared browser; optional url opens a tab.",
-				InputSchema: mcpObject(map[string]any{"url": mcpString()}),
+				Description: "Open/reuse Task browser (optional url). Prefer snapshot_after:true for initial snapshot.",
+				InputSchema: mcpObject(map[string]any{
+					"url":            browserMCPCompactString(),
+					"snapshot_after": browserMCPCompactBool(),
+				}),
 			},
 			Method:  http.MethodPost,
 			Handler: s.agentBrowserOpen,
@@ -38,9 +41,52 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 		op("browser_tab_bind_current", "Bind current tab to a grant.", http.MethodPost, s.agentBrowserBindCurrent, false, true, nil),
 		op("browser_tab_activate", "Activate a granted tab.", http.MethodPost, s.agentBrowserActivate, true, true, nil),
 		op("browser_tab_close", "Close a granted tab.", http.MethodDelete, s.agentBrowserCloseTab, true, true, nil),
-		op("browser_navigate", "Navigate a granted tab.", http.MethodPost, s.agentBrowserNavigate, true, true, map[string]any{"url": mcpString()}, "url"),
-		op("browser_action", "Act in a granted tab by ref or coordinates.", http.MethodPost, s.agentBrowserAction, true, true, map[string]any{
-			"kind": mcpEnum("click", "double_click", "type", "key", "scroll", "hover"), "ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "text": map[string]any{"type": "string", "maxLength": 65536}, "keys": map[string]any{"type": "array", "items": mcpString(), "maxItems": 16}, "delta_x": mcpInteger(-100000, 100000), "delta_y": mcpInteger(-100000, 100000), "wait_ms": mcpInteger(0, 5000)}, "kind"),
+		{
+			Tool: mcpTool{
+				Name:        "browser_navigate",
+				Description: "Navigate tab. Prefer wait_for + snapshot_after:true (or frame_after:true) to cut turns.",
+				InputSchema: mcpObject(map[string]any{
+					"grant_id":       browserMCPCompactString(),
+					"tab_id":         browserMCPCompactString(),
+					"url":            browserMCPCompactString(),
+					"wait_for":       browserMCPWaitForSchema(),
+					"snapshot_after": browserMCPCompactBool(),
+					"frame_after":    browserMCPCompactBool(),
+				}, "grant_id", "tab_id", "url"),
+			},
+			Method:     http.MethodPost,
+			Handler:    s.agentBrowserNavigate,
+			PathFields: map[string]string{"grant_id": "grant", "tab_id": "tab"},
+			Write:      true,
+		},
+		{
+			Tool: mcpTool{
+				Name:        "browser_action",
+				Description: "Act in tab (kind or 1-8 actions). Prefer actions + wait_for + snapshot_after:true to cut turns; wait_for_download waits ms for new downloads.",
+				InputSchema: mcpObject(map[string]any{
+					"grant_id":          browserMCPCompactString(),
+					"tab_id":            browserMCPCompactString(),
+					"kind":              mcpEnum("click", "double_click", "type", "key", "scroll", "hover"),
+					"ref":               browserMCPCompactString(),
+					"x":                 browserMCPCompactInt(),
+					"y":                 browserMCPCompactInt(),
+					"text":              browserMCPCompactString(),
+					"keys":              map[string]any{"type": "array", "items": browserMCPCompactString()},
+					"delta_x":           browserMCPCompactInt(),
+					"delta_y":           browserMCPCompactInt(),
+					"wait_ms":           browserMCPCompactInt(),
+					"actions":           map[string]any{"type": "array", "minItems": 1, "maxItems": browserMCPMaxBatchSteps, "items": browserMCPActionStepSchema()},
+					"wait_for":          browserMCPWaitForSchema(),
+					"wait_for_download": browserMCPCompactInt(),
+					"snapshot_after":    browserMCPCompactBool(),
+					"frame_after":       browserMCPCompactBool(),
+				}, "grant_id", "tab_id"),
+			},
+			Method:     http.MethodPost,
+			Handler:    s.agentBrowserAction,
+			PathFields: map[string]string{"grant_id": "grant", "tab_id": "tab"},
+			Write:      true,
+		},
 		op("browser_upload", "Upload bounded bytes to a granted tab.", http.MethodPost, s.agentBrowserUpload, true, true, map[string]any{
 			"ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "files": map[string]any{"type": "array", "minItems": 1, "maxItems": 5, "items": mcpObject(map[string]any{"name": mcpString(), "content_base64": map[string]any{"type": "string", "maxLength": 524288}}, "name", "content_base64")}}, "files"),
 		op("browser_upload_file", "Stream 1-5 workspace/scratch files by path to a tab.", http.MethodPost, s.agentBrowserUploadFile, true, true, map[string]any{

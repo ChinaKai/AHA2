@@ -76,6 +76,19 @@ namespace AHADesktop {
         static Target ForegroundTarget() {
             return CurrentForegroundTarget(false);
         }
+        static Target TryDesktopForegroundTarget() {
+            InputDesktopGuard();
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return null;
+            Target target;
+            try { target = InspectIdentity(hwnd); }
+            catch (NativeFailure error) {
+                if (error.Code == "stale_target") return null;
+                throw;
+            }
+            NotElevated(target);
+            return target;
+        }
         static Target CurrentForegroundTarget(bool captureOnly) {
             InputDesktopGuard();
             IntPtr hwnd = GetForegroundWindow();
@@ -197,7 +210,8 @@ namespace AHADesktop {
             if (unique.Count != names.Length) Fail("invalid_request");
             if (unique.Contains("CTRL") && unique.Contains("ALT") && unique.Contains("DELETE") ||
                 unique.Contains("WIN") && unique.Contains("CTRL") && unique.Contains("F4") ||
-                unique.Contains("WIN") && (unique.Contains("L") || unique.Contains("U"))) Fail("unsafe_key_chord");
+                unique.Contains("WIN") && (unique.Contains("L") || unique.Contains("U") || unique.Contains("TAB")) ||
+                unique.Contains("ALT") && unique.Contains("TAB")) Fail("unsafe_key_chord");
             var down = new List<Input>();
             var up = new List<Input>();
             int nonModifiers = 0;
@@ -285,12 +299,14 @@ namespace AHADesktop {
                 if (scope.Length != 2 || scope[1] == "") Fail("monitor_required");
                 surface.Monitor = ResolveMonitor(scope[1], false);
                 surface.DesktopID = current.ToString("D");
-                surface.Target = CurrentForegroundTarget(captureOnly);
+                surface.Target = captureOnly ? TryDesktopForegroundTarget() : CurrentForegroundTarget(false);
                 if (captureOnly) {
                     int cloaked;
-                    if (!IsWindowVisible(surface.Target.Handle) ||
+                    if (surface.Target == null || !IsWindowVisible(surface.Target.Handle) ||
                         DwmGetWindowAttribute(surface.Target.Handle, 14, out cloaked, 4) != 0 || cloaked != 0)
                         surface.ControlError = "desktop_foreground_unavailable";
+                    else if (MonitorFromWindow(surface.Target.Handle, 0) != surface.Monitor.Handle)
+                        surface.ControlError = "desktop_foreground_outside_monitor";
                 }
                 surface.Bounds = surface.Monitor.Bounds;
                 surface.Window = DesktopWindow(granted, surface.Monitor);
@@ -302,9 +318,19 @@ namespace AHADesktop {
                 surface.Window = grant.Window;
             }
             Rect b = surface.Bounds;
-            surface.Identity = id + "|" + surface.DesktopID + "|" + surface.Target.ID + "|" +
-                b.Left + "," + b.Top + "," + b.Right + "," + b.Bottom + "|" + (IsIconic(surface.Target.Handle) ? "min" : "shown");
+            string targetID = surface.Target == null ? "none" : surface.Target.ID;
+            string windowState = surface.Target == null ? "none" : (IsIconic(surface.Target.Handle) ? "min" : "shown");
+            surface.Identity = id + "|" + surface.DesktopID + "|" + targetID + "|" +
+                b.Left + "," + b.Top + "," + b.Right + "," + b.Bottom + "|" + windowState;
             return surface;
+        }
+        static bool SurfaceScopeMatches(Surface surface, string expected) {
+            if (string.IsNullOrEmpty(expected)) return false;
+            string[] actualParts = surface.Identity.Split('|');
+            string[] expectedParts = expected.Split('|');
+            return actualParts.Length == 5 && expectedParts.Length == 5 &&
+                actualParts[0] == expectedParts[0] && actualParts[1] == expectedParts[1] &&
+                actualParts[3] == expectedParts[3];
         }
         static string CaptureDesktop(Rect bounds, out string error) {
             error = "";
@@ -375,10 +401,48 @@ namespace AHADesktop {
             }
             if (before.ControlError == "") before.ControlError = after.ControlError;
         }
+        static bool DesktopPointerRecoverable(Surface surface) {
+            return surface.Desktop && (surface.ControlError == "desktop_foreground_unavailable" ||
+                surface.ControlError == "desktop_foreground_outside_monitor");
+        }
         static string[] CaptureActions(Surface surface, string image) {
+            if (DesktopPointerRecoverable(surface)) {
+                return image == "" ? new string[] { "focus" } :
+                    new string[] { "click", "double_click", "move", "scroll", "drag", "focus" };
+            }
             if (surface.ControlError != "") return new string[0];
             return image == "" ? new string[] { "focus" } :
                 new string[] { "click", "double_click", "move", "scroll", "text", "key", "drag", "focus" };
+        }
+        static void FocusDesktopMonitor(Surface surface) {
+            if (!surface.Desktop || surface.Monitor == null) return;
+            if (surface.Target != null && surface.ControlError == "") return;
+            IntPtr trayCandidate = IntPtr.Zero;
+            IntPtr window = GetTopWindow(IntPtr.Zero);
+            for (int count = 0; window != IntPtr.Zero && count < 1024; count++, window = GetWindow(window, 2)) {
+                if (MonitorFromWindow(window, 0) != surface.Monitor.Handle) continue;
+                try {
+                    Target candidate = InspectPickerWindow(window);
+                    if (!IsIconic(candidate.Handle) && IsWindowEnabled(candidate.Handle)) {
+                        Activate(candidate);
+                        return;
+                    }
+                } catch { }
+                if (trayCandidate == IntPtr.Zero) {
+                    var cls = new StringBuilder(64);
+                    if (GetClassName(window, cls, cls.Capacity) > 0) {
+                        string name = cls.ToString();
+                        if (name == "Shell_SecondaryTrayWnd" || name == "Shell_TrayWnd") {
+                            try {
+                                Target tray = InspectIdentity(window);
+                                NotElevated(tray);
+                                trayCandidate = tray.Handle;
+                            } catch { }
+                        }
+                    }
+                }
+            }
+            if (trayCandidate != IntPtr.Zero) SetForegroundWindow(trayCandidate);
         }
         static void Activate(Target target) {
             InputDesktopGuard();
@@ -476,6 +540,10 @@ namespace AHADesktop {
             Target actual = ForegroundTarget();
             if (actual.ID != surface.Target.ID) Fail("foreground_changed");
         }
+        static void CheckDesktopPointerScope(Surface surface, string id) {
+            Surface current = ReadSurface(id, true);
+            if (!SurfaceScopeMatches(current, surface.Identity)) Fail("refresh_required");
+        }
         static void ForegroundAction(Dictionary<string, object> request) {
             string id = Text(request, "window_id");
             var action = request["action"] as Dictionary<string, object>;
@@ -483,16 +551,39 @@ namespace AHADesktop {
             string kind = Text(action, "kind");
             if (kind != "focus" && kind != "click" && kind != "double_click" && kind != "move" && kind != "drag" &&
                 kind != "scroll" && kind != "text" && kind != "key") Fail("unsupported_action");
-            Surface surface = ReadSurface(id);
+            bool desktop = id.StartsWith("desktop:", StringComparison.Ordinal);
+            bool pointerOrFocus = kind == "focus" || kind == "click" || kind == "double_click" ||
+                kind == "move" || kind == "drag" || kind == "scroll";
+            Surface surface;
+            if (desktop && pointerOrFocus) {
+                surface = ReadSurface(id, true);
+            } else {
+                try { surface = ReadSurface(id, false); }
+                catch (NativeFailure error) {
+                    if (desktop && (error.Code == "foreground_unavailable" || error.Code == "stale_target" || error.Code == "unsupported_target"))
+                        Fail("foreground_outside_monitor");
+                    throw;
+                }
+            }
             if (kind == "focus") {
-                if (!surface.Desktop) Activate(surface.Target);
+                if (surface.Desktop) FocusDesktopMonitor(surface);
+                else Activate(surface.Target);
                 return;
             }
-            if (surface.Identity != Text(request, "surface") ||
+            bool identityMatch = surface.Desktop
+                ? SurfaceScopeMatches(surface, Text(request, "surface"))
+                : surface.Identity == Text(request, "surface");
+            if (!identityMatch ||
                 Number(request, "width") != surface.Bounds.Right - surface.Bounds.Left ||
                 Number(request, "height") != surface.Bounds.Bottom - surface.Bounds.Top) Fail("refresh_required");
-            if (!surface.Desktop) Activate(surface.Target);
-            CheckForeground(surface, id);
+            if (!surface.Desktop) {
+                Activate(surface.Target);
+                CheckForeground(surface, id);
+            } else if (!pointerOrFocus) {
+                CheckForeground(surface, id);
+            } else {
+                CheckDesktopPointerScope(surface, id);
+            }
             IdleInput();
             if (kind == "key") {
                 MonitorKeyboardGuard(surface);
@@ -540,7 +631,8 @@ namespace AHADesktop {
             Point start = ScreenPoint(surface, Number(action, "x"), Number(action, "y"));
             CheckPoint(surface, start);
             if (kind == "move") {
-                CheckForeground(surface, id);
+                if (surface.Desktop) CheckDesktopPointerScope(surface, id);
+                else CheckForeground(surface, id);
                 SendBatch(new List<Input> { Move(start) }, new List<Input>());
                 return;
             }
@@ -572,7 +664,8 @@ namespace AHADesktop {
                 release.Add(Mouse(up, 0, 0, 0));
                 if (kind == "double_click") { inputs.Add(Mouse(down, 0, 0, 0)); inputs.Add(Mouse(up, 0, 0, 0)); }
             }
-            CheckForeground(surface, id);
+            if (surface.Desktop) CheckDesktopPointerScope(surface, id);
+            else CheckForeground(surface, id);
             SendBatch(inputs, release);
         }
         public static string RunForeground(string requestJSON) {

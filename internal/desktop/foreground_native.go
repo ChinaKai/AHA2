@@ -49,12 +49,24 @@ func (p *nativeProvider) ObserveForeground(ctx context.Context, window Window) (
 
 func (p *nativeProvider) ActForeground(ctx context.Context, window Window, action Action, observation Observation) error {
 	if window.ID == "" || len(window.ID) > 128 || observation.Window.ID != window.ID ||
-		observation.Surface == "" || len(observation.Surface) > 2048 || action.ElementID != "$surface" ||
-		!slices.Contains(observation.InputActions, action.Kind) {
+		observation.Surface == "" || len(observation.Surface) > 2048 || action.ElementID != "$surface" {
+		return errors.New("desktop invalid_request")
+	}
+	if !slices.Contains(observation.InputActions, action.Kind) {
+		if desktopPointerRecoverable(window, observation.ControlError) && (action.Kind == "text" || action.Kind == "key") {
+			return errors.New("desktop foreground_outside_monitor")
+		}
 		return errors.New("desktop invalid_request")
 	}
 	if err := validateNativeForegroundAction(action, observation.Width, observation.Height); err != nil {
 		return err
+	}
+	if action.Kind == "key" {
+		normalized, _, ok := normalizeForegroundKeys(action.Keys)
+		if !ok {
+			return errors.New("desktop invalid_request")
+		}
+		action.Keys = normalized
 	}
 	_, err := p.foregroundCall(ctx, nativeRequest{
 		Operation: "foreground_act", WindowID: window.ID, Action: action,
@@ -120,34 +132,12 @@ func validateNativeForegroundAction(a Action, width, height int) error {
 }
 
 func validateNativeKeys(keys []string) error {
-	if len(keys) < 1 || len(keys) > 4 {
-		return errors.New("desktop invalid_request")
-	}
-	seen := map[string]bool{}
-	nonModifier := 0
-	for _, key := range keys {
-		if seen[key] {
-			return errors.New("desktop invalid_request")
-		}
-		seen[key] = true
-		if slices.Contains([]string{"CTRL", "ALT", "SHIFT", "WIN"}, key) {
-			continue
-		}
-		nonModifier++
-		valid := len(key) == 1 && (key[0] >= 'A' && key[0] <= 'Z' || key[0] >= '0' && key[0] <= '9')
-		valid = valid || slices.Contains([]string{"ENTER", "ESC", "ESCAPE", "TAB", "SPACE", "BACKSPACE",
-			"DELETE", "INSERT", "HOME", "END", "PAGEUP", "PAGEDOWN", "LEFT", "RIGHT", "UP", "DOWN",
-			"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"}, key)
-		if !valid {
-			return errors.New("desktop invalid_request")
-		}
-	}
-	if nonModifier > 1 {
-		return errors.New("desktop invalid_request")
-	}
-	if seen["CTRL"] && seen["ALT"] && seen["DELETE"] || seen["WIN"] && seen["CTRL"] && seen["F4"] ||
-		seen["WIN"] && seen["L"] || seen["WIN"] && seen["U"] {
+	_, unsafe, ok := normalizeForegroundKeys(keys)
+	if unsafe {
 		return errors.New("desktop unsafe_key_chord")
+	}
+	if !ok {
+		return errors.New("desktop invalid_request")
 	}
 	return nil
 }

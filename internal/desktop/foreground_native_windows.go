@@ -67,7 +67,11 @@ func cleanupForegroundEvents(request nativeRequest) []foregroundCleanupInput {
 				seen[unit] = true
 			}
 		}
-	} else if a.Kind == "key" && validateNativeKeys(a.Keys) == nil {
+	} else if a.Kind == "key" {
+		normalized, _, ok := normalizeForegroundKeys(a.Keys)
+		if !ok {
+			return result
+		}
 		named := map[string]uint16{
 			"CTRL": 0x11, "ALT": 0x12, "SHIFT": 0x10, "WIN": 0x5B, "ENTER": 13, "ESC": 27, "ESCAPE": 27,
 			"TAB": 9, "SPACE": 32, "BACKSPACE": 8, "DELETE": 0x2E, "INSERT": 0x2D, "HOME": 0x24, "END": 0x23,
@@ -75,10 +79,10 @@ func cleanupForegroundEvents(request nativeRequest) []foregroundCleanupInput {
 			"F1": 0x70, "F2": 0x71, "F3": 0x72, "F4": 0x73, "F5": 0x74, "F6": 0x75,
 			"F7": 0x76, "F8": 0x77, "F9": 0x78, "F10": 0x79, "F11": 0x7A, "F12": 0x7B,
 		}
-		for i := len(a.Keys) - 1; i >= 0; i-- {
-			key := named[a.Keys[i]]
-			if len(a.Keys[i]) == 1 {
-				key = uint16(a.Keys[i][0])
+		for i := len(normalized) - 1; i >= 0; i-- {
+			key := named[normalized[i]]
+			if len(normalized[i]) == 1 {
+				key = uint16(normalized[i][0])
 			}
 			flags := uint32(2)
 			if key == 0x5B || key >= 0x21 && key <= 0x2E {

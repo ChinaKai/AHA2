@@ -22,7 +22,21 @@ const (
 	desktopMCPDefaultMaxHeight = 720
 	desktopMCPDefaultQuality   = 70
 	desktopMCPMaxWaitMS        = 5000
+	desktopMCPMaxBatchWaitMS   = desktop.MaxBatchWaitMS
 )
+
+func desktopActionStepSchema() map[string]any {
+	number := map[string]any{"type": "number"}
+	return mcpObject(map[string]any{
+		"kind":       mcpEnum("click", "double_click", "move", "drag", "scroll", "text", "key", "focus"),
+		"element_id": mcpString(),
+		"value":      map[string]any{"type": "string", "maxLength": 4096},
+		"x":          number, "y": number, "end_x": number, "end_y": number, "delta_x": number, "delta_y": number,
+		"button":  mcpEnum("left", "right", "middle"),
+		"keys":    map[string]any{"type": "array", "items": mcpString(), "maxItems": 16},
+		"wait_ms": mcpInteger(0, desktopMCPMaxWaitMS),
+	}, "kind")
+}
 
 func (s *Server) desktopMCPOperations() []agentMCPOperation {
 	base := func(extra map[string]any, required ...string) map[string]any {
@@ -33,15 +47,24 @@ func (s *Server) desktopMCPOperations() []agentMCPOperation {
 		return mcpObject(fields, append([]string{"session_id"}, required...)...)
 	}
 	number := map[string]any{"type": "number"}
+	kindEnum := mcpEnum("click", "double_click", "move", "drag", "scroll", "text", "key", "focus")
+	buttonEnum := mcpEnum("left", "right", "middle")
+	keysArray := map[string]any{"type": "array", "items": mcpString(), "maxItems": 16}
+	valueString := map[string]any{"type": "string", "maxLength": 4096}
 	return []agentMCPOperation{
-		{Tool: mcpTool{Name: "desktop_status", Description: "Read this Task's authorized desktop target and status. No new control or targets.", InputSchema: mcpObject(map[string]any{})}, Handler: s.desktopStatus, Method: http.MethodGet},
-		{Tool: mcpTool{Name: "desktop_observe", Description: "Observe the shared target: an image block plus JSON metadata. Defaults 1280x720 q70. desktop_action x,y use logical pixels (0..width-1, 0..height-1), not image pixels: x = image_x / scale_x, y = image_y / scale_y. The observation expires in 30s.", InputSchema: base(map[string]any{"view_id": mcpString(), "max_width": mcpInteger(320, 1920), "max_height": mcpInteger(180, 1080), "quality": mcpInteger(35, 85)})}, Handler: s.desktopObserve, Method: http.MethodGet, QueryFields: []string{"session_id", "view_id", "max_width", "max_height", "quality"}},
-		{Tool: mcpTool{Name: "desktop_control", Description: "Register this Turn as agent controller of an existing share. Cannot grant access or change target.", InputSchema: base(map[string]any{"revision": mcpInteger(1, 9007199254740991), "controller": mcpEnum("agent")}, "revision", "controller")}, Handler: s.desktopControl, Method: http.MethodPost, Write: true},
-		{Tool: mcpTool{Name: "desktop_action", Description: "Input on the shared surface; kind must be in input_actions. Omit element_id. click/double_click/move/scroll need x,y; drag also end_x,end_y; scroll delta_x/delta_y; text value; key keys; focus nothing. x,y are logical pixels from desktop_observe. No action_id: observation single-use; unique action_id: reuse it for 30s. wait_ms waits after.", InputSchema: base(map[string]any{
+		{Tool: mcpTool{Name: "desktop_status", Description: "Read this Task's desktop share status.", InputSchema: mcpObject(map[string]any{})}, Handler: s.desktopStatus, Method: http.MethodGet},
+		{Tool: mcpTool{Name: "desktop_observe", Description: "Observe shared target (image + JSON, default 1280x720 q70, TTL 30s). Use logical x = image_x / scale_x, y = image_y / scale_y.", InputSchema: base(map[string]any{"view_id": mcpString(), "max_width": mcpInteger(320, 1920), "max_height": mcpInteger(180, 1080), "quality": mcpInteger(35, 85)})}, Handler: s.desktopObserve, Method: http.MethodGet, QueryFields: []string{"session_id", "view_id", "max_width", "max_height", "quality"}},
+		{Tool: mcpTool{Name: "desktop_control", Description: "Register this Turn as agent controller of the existing share.", InputSchema: base(map[string]any{"revision": mcpInteger(1, 9007199254740991), "controller": mcpEnum("agent")}, "revision", "controller")}, Handler: s.desktopControl, Method: http.MethodPost, Write: true},
+		{Tool: mcpTool{Name: "desktop_action", Description: "Act on surface via kind or actions (1-8 steps, wait_ms<=10000). Omit element_id; x,y logical pixels; keys aliases (Enter, Tab, Escape, Ctrl+Shift+N). action_id: 30s reuse. Set observe_after:true in visual loops.", InputSchema: base(map[string]any{
 			"revision": mcpInteger(1, 9007199254740991), "observation_id": mcpString(), "element_id": mcpString(), "view_id": mcpString(), "action_id": mcpString(),
-			"kind": mcpEnum("click", "double_click", "move", "drag", "scroll", "text", "key", "focus"), "value": map[string]any{"type": "string", "maxLength": 4096}, "x": number, "y": number, "end_x": number, "end_y": number, "delta_x": number, "delta_y": number, "button": mcpEnum("left", "right", "middle"), "keys": map[string]any{"type": "array", "items": mcpString(), "maxItems": 16},
-			"wait_ms": mcpInteger(0, desktopMCPMaxWaitMS),
-		}, "revision", "observation_id", "kind")}, Handler: s.desktopAct, Method: http.MethodPost, Write: true, ResultFields: []string{"ok", "status"}},
+			"kind": kindEnum, "value": valueString, "x": number, "y": number, "end_x": number, "end_y": number, "delta_x": number, "delta_y": number, "button": buttonEnum, "keys": keysArray,
+			"actions":       map[string]any{"type": "array", "minItems": 1, "maxItems": desktop.MaxBatchActions, "items": map[string]any{"type": "object"}},
+			"wait_ms":       mcpInteger(0, desktopMCPMaxWaitMS),
+			"observe_after": map[string]any{"type": "boolean"},
+			"max_width":     mcpInteger(320, 1920),
+			"max_height":    mcpInteger(180, 1080),
+			"quality":       mcpInteger(35, 85),
+		}, "revision", "observation_id")}, Handler: s.desktopAct, Method: http.MethodPost, Write: true, ResultFields: []string{"ok", "status"}},
 		{Tool: mcpTool{Name: "desktop_stop", Description: "Stop only this Task's desktop share.", InputSchema: base(nil)}, Handler: s.agentDesktopStop, Method: http.MethodPost, Write: true},
 	}
 }
@@ -126,7 +149,15 @@ func (s *Server) agentDesktopMCP(writer http.ResponseWriter, request *http.Reque
 		if len(input.Arguments) == 0 {
 			input.Arguments = json.RawMessage(`{}`)
 		}
-		for _, op := range s.desktopMCPOperations() {
+		operations := s.desktopMCPOperations()
+		var observeOp agentMCPOperation
+		for _, candidate := range operations {
+			if candidate.Tool.Name == "desktop_observe" {
+				observeOp = candidate
+				break
+			}
+		}
+		for _, op := range operations {
 			if op.Tool.Name != input.Name {
 				continue
 			}
@@ -134,7 +165,11 @@ func (s *Server) agentDesktopMCP(writer http.ResponseWriter, request *http.Reque
 				writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
 				return
 			}
-			arguments, waitMS, prepareErr := prepareDesktopMCPArguments(op, input.Arguments)
+			if op.Tool.Name == "desktop_action" {
+				s.handleDesktopActionMCP(request, call.Task.ID, call.Turn.ID, op, observeOp, input.Arguments, respond, fail)
+				return
+			}
+			arguments, _, prepareErr := prepareDesktopMCPArguments(op, input.Arguments)
 			var result map[string]any
 			callErr := prepareErr
 			if callErr == nil {
@@ -149,14 +184,9 @@ func (s *Server) agentDesktopMCP(writer http.ResponseWriter, request *http.Reque
 				fail(code + ": " + hint)
 				return
 			}
-			switch op.Tool.Name {
-			case "desktop_observe":
+			if op.Tool.Name == "desktop_observe" {
 				respond(desktopObserveMCPContent(result))
 				return
-			case "desktop_action":
-				if waitMS > 0 {
-					result["waited_ms"] = desktopMCPWait(request, waitMS)
-				}
 			}
 			data, encodeErr := json.Marshal(result)
 			if encodeErr != nil {
@@ -182,11 +212,143 @@ type desktopMCPArgumentError struct{ hint string }
 
 func (e *desktopMCPArgumentError) Error() string { return "invalid tool arguments" }
 
-// prepareDesktopMCPArguments validates the tool schema, fills observation
-// defaults and removes MCP-only fields (wait_ms) before the shared handler,
-// whose JSON decoder rejects unknown fields, sees the request.
+type preparedDesktopAction struct {
+	singleArgs   json.RawMessage
+	batch        *desktop.BatchActionRequest
+	trailingWait int
+	observeAfter bool
+	observeArgs  json.RawMessage
+}
+
+func (s *Server) handleDesktopActionMCP(request *http.Request, taskID, turnID string,
+	op, observeOp agentMCPOperation, raw json.RawMessage, respond func(any), fail func(string)) {
+	prepared, prepareErr := prepareDesktopActionMCP(op, raw)
+	var statusVal any
+	completedSteps := 0
+	waitedMS := 0
+	failedStep := -1
+	var callErr error = prepareErr
+	if callErr == nil {
+		if prepared.batch == nil {
+			result, err := runAgentMCPOperation(request, op, prepared.singleArgs)
+			callErr = err
+			if err == nil {
+				statusVal = result["status"]
+				completedSteps = 1
+			}
+		} else {
+			batchRes, err := s.runDesktopMCPBatch(request, *prepared.batch)
+			completedSteps = batchRes.CompletedSteps
+			waitedMS = batchRes.WaitedMS
+			failedStep = batchRes.FailedStep
+			callErr = err
+			if err == nil {
+				statusVal = batchRes.Status
+			}
+		}
+	}
+	code, hint := "", ""
+	if callErr != nil {
+		code, hint = desktopMCPError(callErr)
+	}
+	auditMeta := map[string]any{
+		"tool":          op.Tool.Name,
+		"turn_id":       turnID,
+		"argument_keys": coreMCPArgumentKeys(raw),
+		"success":       callErr == nil,
+		"error":         code,
+	}
+	if prepared.batch != nil {
+		auditMeta["batch"] = true
+		auditMeta["completed_steps"] = completedSteps
+		if failedStep >= 0 {
+			auditMeta["failed_step"] = failedStep
+		}
+	}
+	if prepared.observeAfter {
+		auditMeta["observe_after"] = true
+	}
+	if callErr != nil {
+		s.audit(request, "agent.desktop_mcp.call", "task", taskID, auditMeta)
+		if prepared.batch != nil && failedStep >= 0 {
+			summary := fmt.Sprintf("%s: %s (completed_steps=%d, failed_step=%d)", code, hint, completedSteps, failedStep)
+			if completedSteps > 0 {
+				summary += "; prior steps already took effect, observe before retrying"
+			}
+			errMeta := map[string]any{
+				"ok":              false,
+				"error":           code,
+				"hint":            hint,
+				"completed_steps": completedSteps,
+				"failed_step":     failedStep,
+				"waited_ms":       waitedMS,
+			}
+			metaBytes, _ := json.Marshal(errMeta)
+			respond(map[string]any{
+				"isError": true,
+				"content": []map[string]any{
+					{"type": "text", "text": summary},
+					{"type": "text", "text": string(metaBytes)},
+				},
+			})
+			return
+		}
+		fail(code + ": " + hint)
+		return
+	}
+	if prepared.trailingWait > 0 {
+		waitedMS += desktopMCPWait(request, prepared.trailingWait)
+	}
+	if prepared.observeAfter {
+		obsResult, obsErr := runAgentMCPOperation(request, observeOp, prepared.observeArgs)
+		if obsErr != nil {
+			obsCode, obsHint := desktopMCPError(obsErr)
+			auditMeta["observe_after_error"] = obsCode
+			s.audit(request, "agent.desktop_mcp.call", "task", taskID, auditMeta)
+			out := map[string]any{
+				"ok":                  true,
+				"status":              statusVal,
+				"completed_steps":     completedSteps,
+				"waited_ms":           waitedMS,
+				"observe_after_error": obsCode,
+				"observe_after_hint":  obsHint + "; action already succeeded, call desktop_observe to refresh",
+			}
+			data, encodeErr := json.Marshal(out)
+			if encodeErr != nil {
+				fail("operation_failed: result unavailable")
+				return
+			}
+			respond(map[string]any{"content": []map[string]any{{"type": "text", "text": string(data)}}})
+			return
+		}
+		s.audit(request, "agent.desktop_mcp.call", "task", taskID, auditMeta)
+		respond(desktopObserveMCPContentWithExtra(obsResult, map[string]any{
+			"status":          statusVal,
+			"completed_steps": completedSteps,
+			"waited_ms":       waitedMS,
+		}))
+		return
+	}
+	s.audit(request, "agent.desktop_mcp.call", "task", taskID, auditMeta)
+	out := map[string]any{"ok": true, "status": statusVal}
+	if prepared.batch != nil {
+		out["completed_steps"] = completedSteps
+	}
+	if waitedMS > 0 {
+		out["waited_ms"] = waitedMS
+	}
+	data, encodeErr := json.Marshal(out)
+	if encodeErr != nil {
+		fail("operation_failed: result unavailable")
+		return
+	}
+	respond(map[string]any{"content": []map[string]any{{"type": "text", "text": string(data)}}})
+}
+
+// prepareDesktopMCPArguments validates the tool schema and fills observation
+// defaults before the shared handler sees the request.
 func prepareDesktopMCPArguments(op agentMCPOperation, raw json.RawMessage) (json.RawMessage, int, error) {
-	if op.Tool.Name != "desktop_observe" && op.Tool.Name != "desktop_action" {
+	if op.Tool.Name != "desktop_observe" {
 		return raw, 0, nil
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -196,33 +358,119 @@ func prepareDesktopMCPArguments(op agentMCPOperation, raw json.RawMessage) (json
 		return nil, 0, &desktopMCPArgumentError{hint: "arguments must be one JSON object"}
 	}
 	if validateMCPOperation(arguments, op.Tool.InputSchema) != nil {
-		if op.Tool.Name == "desktop_observe" {
-			return nil, 0, &desktopMCPArgumentError{hint: "desktop_observe needs session_id; optional max_width 320-1920, max_height 180-1080, quality 35-85"}
-		}
-		return nil, 0, &desktopMCPArgumentError{hint: "desktop_action needs session_id, revision, observation_id and kind; element_id must be omitted or non-empty; wait_ms 0-5000; unknown fields are refused"}
+		return nil, 0, &desktopMCPArgumentError{hint: "desktop_observe needs session_id; optional max_width 320-1920, max_height 180-1080, quality 35-85"}
 	}
-	waitMS := 0
-	if op.Tool.Name == "desktop_observe" {
-		for key, value := range map[string]int{"max_width": desktopMCPDefaultMaxWidth, "max_height": desktopMCPDefaultMaxHeight, "quality": desktopMCPDefaultQuality} {
-			if _, ok := arguments[key]; !ok {
-				arguments[key] = json.Number(fmt.Sprint(value))
-			}
+	for key, value := range map[string]int{"max_width": desktopMCPDefaultMaxWidth, "max_height": desktopMCPDefaultMaxHeight, "quality": desktopMCPDefaultQuality} {
+		if _, ok := arguments[key]; !ok {
+			arguments[key] = json.Number(fmt.Sprint(value))
 		}
-	} else {
-		if hint := desktopActionShapeHint(arguments); hint != "" {
-			return nil, 0, &desktopMCPArgumentError{hint: hint}
-		}
-		if value, ok := arguments["wait_ms"].(json.Number); ok {
-			n, _ := value.Int64()
-			waitMS = int(n)
-		}
-		delete(arguments, "wait_ms")
 	}
 	data, err := json.Marshal(arguments)
 	if err != nil {
 		return nil, 0, &desktopMCPArgumentError{hint: "arguments could not be encoded"}
 	}
-	return data, waitMS, nil
+	return data, 0, nil
+}
+
+func prepareDesktopActionMCP(op agentMCPOperation, raw json.RawMessage) (preparedDesktopAction, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var arguments map[string]any
+	if decoder.Decode(&arguments) != nil || decoder.Decode(new(any)) != io.EOF || arguments == nil {
+		return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "arguments must be one JSON object"}
+	}
+	rawActions, hasActions := arguments["actions"]
+	if hasActions {
+		delete(arguments, "actions")
+	}
+	if validateMCPOperation(arguments, op.Tool.InputSchema) != nil {
+		return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "desktop_action needs session_id, revision, observation_id, and either kind or actions (1-8 steps); element_id must be omitted or non-empty; wait_ms 0-5000 (batch total <= 10000); optional observe_after with max_width 320-1920, max_height 180-1080, quality 35-85; unknown fields are refused"}
+	}
+	if hasActions {
+		batchSchema := map[string]any{"type": "array", "minItems": 1, "maxItems": desktop.MaxBatchActions, "items": desktopActionStepSchema()}
+		if validateMCPOperation(rawActions, batchSchema) != nil {
+			return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "actions must be 1-8 valid action objects (each with kind and matching fields, optional wait_ms 0-5000); unknown fields are refused"}
+		}
+		arguments["actions"] = rawActions
+	}
+	prepared := preparedDesktopAction{}
+	if obsAfter, ok := arguments["observe_after"].(bool); ok {
+		prepared.observeAfter = obsAfter
+	}
+	if prepared.observeAfter {
+		obsArgs := map[string]any{"session_id": arguments["session_id"]}
+		if viewID, ok := arguments["view_id"]; ok {
+			obsArgs["view_id"] = viewID
+		}
+		for key, def := range map[string]int{"max_width": desktopMCPDefaultMaxWidth, "max_height": desktopMCPDefaultMaxHeight, "quality": desktopMCPDefaultQuality} {
+			if val, ok := arguments[key]; ok {
+				obsArgs[key] = val
+			} else {
+				obsArgs[key] = json.Number(fmt.Sprint(def))
+			}
+		}
+		data, err := json.Marshal(obsArgs)
+		if err != nil {
+			return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "arguments could not be encoded"}
+		}
+		prepared.observeArgs = data
+	}
+	for _, key := range []string{"observe_after", "max_width", "max_height", "quality"} {
+		delete(arguments, key)
+	}
+	if value, ok := arguments["wait_ms"].(json.Number); ok {
+		n, _ := value.Int64()
+		prepared.trailingWait = int(n)
+	}
+	delete(arguments, "wait_ms")
+
+	_, hasKind := arguments["kind"]
+	if hasKind == hasActions {
+		return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "desktop_action needs either kind or actions (1-8 steps), not both"}
+	}
+	if !hasActions {
+		if hint := desktopActionShapeHint(arguments); hint != "" {
+			return preparedDesktopAction{}, &desktopMCPArgumentError{hint: hint}
+		}
+		data, err := json.Marshal(arguments)
+		if err != nil {
+			return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "arguments could not be encoded"}
+		}
+		prepared.singleArgs = data
+		return prepared, nil
+	}
+	for _, singleOnly := range []string{"element_id", "value", "x", "y", "end_x", "end_y", "delta_x", "delta_y", "button", "keys"} {
+		if _, ok := arguments[singleOnly]; ok {
+			return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "do not mix top-level action fields with actions; put each step's fields inside actions[]"}
+		}
+	}
+	items, _ := rawActions.([]any)
+	totalWait := prepared.trailingWait
+	for i, rawStep := range items {
+		stepMap, _ := rawStep.(map[string]any)
+		if hint := desktopActionShapeHint(stepMap); hint != "" {
+			return preparedDesktopAction{}, &desktopMCPArgumentError{hint: fmt.Sprintf("actions[%d]: %s", i, hint)}
+		}
+		if value, ok := stepMap["wait_ms"].(json.Number); ok {
+			n, _ := value.Int64()
+			totalWait += int(n)
+		}
+	}
+	if totalWait > desktopMCPMaxBatchWaitMS {
+		return preparedDesktopAction{}, &desktopMCPArgumentError{hint: fmt.Sprintf("total wait_ms across actions must be <= %d", desktopMCPMaxBatchWaitMS)}
+	}
+	encoded, err := json.Marshal(arguments)
+	if err != nil {
+		return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "arguments could not be encoded"}
+	}
+	var batch desktop.BatchActionRequest
+	dec := json.NewDecoder(bytes.NewReader(encoded))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&batch) != nil || dec.Decode(new(any)) != io.EOF {
+		return preparedDesktopAction{}, &desktopMCPArgumentError{hint: "invalid actions batch"}
+	}
+	prepared.batch = &batch
+	return prepared, nil
 }
 
 // desktopActionShapeHint refuses calls that would otherwise silently act at a
@@ -246,7 +494,7 @@ func desktopActionShapeHint(arguments map[string]any) string {
 		}
 	case "key":
 		if !has("keys") {
-			return `key needs keys, for example ["CTRL","L"]`
+			return `key needs keys, e.g. ["Enter"], ["Tab"], ["Escape"], or ["Ctrl","Shift","N"]`
 		}
 	}
 	return ""
@@ -270,6 +518,10 @@ func desktopMCPWait(request *http.Request, waitMS int) int {
 // a compact metadata block without base64. Coordinates for desktop_action are
 // always the logical target pixels in width/height; the image may be scaled.
 func desktopObserveMCPContent(result map[string]any) map[string]any {
+	return desktopObserveMCPContentWithExtra(result, nil)
+}
+
+func desktopObserveMCPContentWithExtra(result map[string]any, extra map[string]any) map[string]any {
 	observation, _ := result["observation"].(map[string]any)
 	if observation == nil {
 		observation = map[string]any{}
@@ -298,6 +550,8 @@ func desktopObserveMCPContent(result map[string]any) map[string]any {
 	}
 	if encoded == "" {
 		imageWidth, imageHeight = 0, 0
+		delete(observation, "preview_width")
+		delete(observation, "preview_height")
 	}
 	meta := map[string]any{
 		"ok":                 true,
@@ -309,6 +563,9 @@ func desktopObserveMCPContent(result map[string]any) map[string]any {
 		"image_width":        imageWidth,
 		"image_height":       imageHeight,
 		"observation_ttl_ms": desktop.ObservationTTL.Milliseconds(),
+	}
+	for key, value := range extra {
+		meta[key] = value
 	}
 	if encoded != "" && width > 0 && height > 0 {
 		scaleX := math.Round(imageWidth/width*10000) / 10000
@@ -368,8 +625,8 @@ var desktopMCPErrors = map[string]desktopMCPErrorInfo{
 	"desktop_invalid_actor":                     {"invalid_arguments", desktopHintInvalid},
 	"desktop_invalid_preview":                   {"invalid_arguments", "max_width 320-1920, max_height 180-1080, quality 35-85"},
 	"desktop_invalid_coordinates":               {"invalid_coordinates", "x,y (and end_x,end_y) must be logical pixels inside the observation width/height; convert image pixels with coordinate_hint"},
-	"desktop_invalid_key":                       {"invalid_key", "use 1-4 allowed key names with at most one non-modifier key"},
-	"desktop_unsafe_key_chord":                  {"invalid_key", "lock, sign-out and desktop switch chords are refused"},
+	"desktop_invalid_key":                       {"invalid_key", `use 1-4 allowed key names (case-insensitive with aliases, at most one non-modifier), e.g. Enter, Tab, Escape, Ctrl+Shift+N as ["Ctrl","Shift","N"]`},
+	"desktop_unsafe_key_chord":                  {"invalid_key", "lock, sign-out, task-switch and desktop switch chords are refused"},
 	"desktop_unsupported_action":                {"unsupported_action", "use a kind listed in observation.input_actions; an empty list means input is paused (see control_error)"},
 	"desktop_stale_observation":                 {"stale_observation", "observation expired (30s), was already used without action_id, or other input invalidated it; call desktop_observe and use the new observation_id"},
 	"desktop_frame_superseded":                  {"stale_observation", "input ran during capture; call desktop_observe again"},
@@ -401,6 +658,7 @@ var desktopMCPErrors = map[string]desktopMCPErrorInfo{
 	"desktop_unavailable":                       {"desktop_unavailable", desktopHintUnavailable},
 	"desktop_native_unavailable":                {"desktop_unavailable", desktopHintUnavailable},
 	"desktop_state_unavailable":                 {"desktop_unavailable", desktopHintUnavailable},
+	"desktop_identity_unavailable":              {"desktop_unavailable", desktopHintUnavailable},
 	"desktop_foreground_unavailable":            {"desktop_unavailable", desktopHintUnavailable},
 	"desktop_stale_target":                      {"target_changed", desktopHintChanged},
 	"desktop_surface_changed":                   {"target_changed", desktopHintChanged},
@@ -411,7 +669,7 @@ var desktopMCPErrors = map[string]desktopMCPErrorInfo{
 	"desktop_monitor_changed":                   {"target_changed", desktopHintChanged},
 	"desktop_monitor_required":                  {"target_changed", desktopHintChanged},
 	"desktop_monitor_unavailable":               {"target_changed", desktopHintChanged},
-	"desktop_foreground_outside_monitor":        {"target_changed", desktopHintChanged},
+	"desktop_foreground_outside_monitor":        {"target_changed", "foreground focus is outside the shared monitor; click or focus inside the shared monitor first, then retry keyboard input"},
 	"desktop_changed":                           {"target_changed", desktopHintChanged},
 	"desktop_target_mismatch":                   {"target_changed", desktopHintChanged},
 	"desktop_window_gone":                       {"target_changed", desktopHintChanged},
