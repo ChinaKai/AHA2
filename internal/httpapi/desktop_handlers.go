@@ -159,6 +159,42 @@ func (s *Server) desktopTargets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "targets": targets})
 }
 
+// Only owner endpoints resolve holder details. Never treat a failed lookup as
+// proof that a task has disappeared.
+func (s *Server) desktopStart(w http.ResponseWriter, r *http.Request, start func() (desktop.Status, error)) (desktop.Status, bool) {
+	ctx := r.Context()
+	for attempt := 0; ; attempt++ {
+		status, err := start()
+		if err == nil {
+			// The task may have ended before the manager registered its reservation.
+			_, _, ok := s.desktopTarget(w, r)
+			if !ok {
+				// A cancelled request can also make the second lookup fail.
+				_, _ = s.desktop.Stop(status.Session.TaskID, status.Session.ID)
+			}
+			return status, ok
+		}
+		var conflict *desktop.Error
+		if !errors.As(err, &conflict) || conflict.HolderTaskID == "" {
+			desktopError(w, err)
+			return desktop.Status{}, false
+		}
+		holder, lookupErr := s.store.TaskResourceState(ctx, conflict.HolderTaskID)
+		stale := errors.Is(lookupErr, sql.ErrNoRows) || lookupErr == nil && (holder.Status.Terminal() || holder.Retired)
+		if stale && attempt == 0 {
+			s.desktop.RevokeConflict(ctx, conflict)
+			continue
+		}
+		if stale || lookupErr != nil {
+			desktopError(w, err)
+		} else {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": conflict.Code,
+				"occupied_by": map[string]string{"task_id": conflict.HolderTaskID, "task_code": holder.Code, "task_title": holder.Title}})
+		}
+		return desktop.Status{}, false
+	}
+}
+
 func (s *Server) desktopOpen(w http.ResponseWriter, r *http.Request) {
 	taskID, _, ok := s.desktopTarget(w, r)
 	if !ok {
@@ -185,17 +221,16 @@ func (s *Server) desktopOpen(w http.ResponseWriter, r *http.Request) {
 	if payload.Target == nil && payload.WindowID == "" && payload.Mode == "foreground" {
 		payload.WindowID = "new-desktop"
 	}
-	var status desktop.Status
-	var err error
-	if payload.ConfirmShared {
-		status, err = s.desktop.OpenSharedTarget(r.Context(), taskID, *payload.Target, payload.Mode, payload.ConfirmForeground)
-	} else if payload.Target != nil {
-		status, err = s.desktop.OpenTarget(r.Context(), taskID, *payload.Target, payload.Mode, payload.ConfirmForeground)
-	} else {
-		status, err = s.desktop.OpenWithMode(r.Context(), taskID, payload.WindowID, payload.Mode, payload.ConfirmForeground)
-	}
-	if err != nil {
-		desktopError(w, err)
+	status, ok := s.desktopStart(w, r, func() (desktop.Status, error) {
+		if payload.ConfirmShared {
+			return s.desktop.OpenSharedTarget(r.Context(), taskID, *payload.Target, payload.Mode, payload.ConfirmForeground)
+		} else if payload.Target != nil {
+			return s.desktop.OpenTarget(r.Context(), taskID, *payload.Target, payload.Mode, payload.ConfirmForeground)
+		} else {
+			return s.desktop.OpenWithMode(r.Context(), taskID, payload.WindowID, payload.Mode, payload.ConfirmForeground)
+		}
+	})
+	if !ok {
 		return
 	}
 	// Window titles can contain private document names; audit IDs only.
@@ -220,16 +255,20 @@ func (s *Server) desktopSwitch(w http.ResponseWriter, r *http.Request) {
 	if !desktopJSON(w, r, &payload) {
 		return
 	}
-	var status desktop.Status
-	var err error
-	if payload.ConfirmShared {
-		status, err = s.desktop.SwitchSharedTarget(r.Context(), taskID, payload.SessionID, payload.Revision, payload.Target, payload.Mode, payload.ConfirmForeground)
-	} else {
-		status, err = s.desktop.SwitchTarget(r.Context(), taskID, payload.SessionID, payload.Revision, payload.Target, payload.Mode, payload.ConfirmForeground)
-	}
-	if err != nil {
-		s.audit(r, "task.desktop.switch_failed", "task", taskID, map[string]any{"session_id": payload.SessionID, "error": desktop.ErrorCode(err)})
-		desktopError(w, err)
+	status, ok := s.desktopStart(w, r, func() (desktop.Status, error) {
+		var status desktop.Status
+		var err error
+		if payload.ConfirmShared {
+			status, err = s.desktop.SwitchSharedTarget(r.Context(), taskID, payload.SessionID, payload.Revision, payload.Target, payload.Mode, payload.ConfirmForeground)
+		} else {
+			status, err = s.desktop.SwitchTarget(r.Context(), taskID, payload.SessionID, payload.Revision, payload.Target, payload.Mode, payload.ConfirmForeground)
+		}
+		if err != nil {
+			s.audit(r, "task.desktop.switch_failed", "task", taskID, map[string]any{"session_id": payload.SessionID, "error": desktop.ErrorCode(err)})
+		}
+		return status, err
+	})
+	if !ok {
 		return
 	}
 	s.audit(r, "task.desktop.switch", "task", taskID, map[string]any{"session_id": status.Session.ID, "mode": status.Session.Mode, "target_kind": status.Session.Window.Kind})

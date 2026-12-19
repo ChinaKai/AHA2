@@ -33,7 +33,6 @@ func (s *Server) deleteTask(writer http.ResponseWriter, request *http.Request) {
 		})
 		return
 	}
-	s.cleanupTaskHardware(request.Context(), id)
 	if err := s.store.DeleteTaskWithSyncTombstone(request.Context(), id); err != nil {
 		writeError(writer, http.StatusInternalServerError, "delete_task_failed")
 		return
@@ -113,7 +112,7 @@ func (s *Server) deleteWorkspace(writer http.ResponseWriter, request *http.Reque
 		writeJSON(writer, http.StatusForbidden, map[string]any{"ok": false, "error": "workspace_read_only", "message": "该 Workspace 属于其他设备，不能在本机删除"})
 		return
 	}
-	// Snapshot the Tasks before the transaction so hardware sessions and scratch
+	// Snapshot the Tasks before the transaction so scratch
 	// directories can be cleaned after their rows are gone. The store deletes the
 	// Tasks, their sync tombstones and the Workspace in one transaction, so a
 	// refusal leaves both sides intact.
@@ -143,7 +142,6 @@ func (s *Server) deleteWorkspace(writer http.ResponseWriter, request *http.Reque
 		if task.WorkspaceID != id {
 			continue
 		}
-		s.cleanupTaskHardware(request.Context(), task.ID)
 		s.cleanupTaskScratchIn(request.Context(), item, task)
 	}
 	s.cleanupWorkspaceSecret(item)
@@ -211,8 +209,10 @@ func (s *Server) deleteProject(writer http.ResponseWriter, request *http.Request
 		if task.ProjectID != id {
 			continue
 		}
-		s.cleanupTaskHardware(request.Context(), task.ID)
-		_ = s.store.DeleteTaskWithSyncTombstone(request.Context(), task.ID)
+		if err := s.store.DeleteTaskWithSyncTombstone(request.Context(), task.ID); err != nil {
+			writeError(writer, http.StatusInternalServerError, "delete_project_failed")
+			return
+		}
 		s.cleanupTaskScratch(request.Context(), task)
 		if task.RuntimeConfigSnapshotID != "" {
 			_ = s.store.DeleteRuntimeSnapshot(request.Context(), task.RuntimeConfigSnapshotID)
@@ -279,12 +279,16 @@ func (s *Server) cleanupTaskScratchIn(ctx context.Context, workspace domain.Work
 	}
 }
 
-func (s *Server) cleanupTaskHardware(ctx context.Context, taskID string) {
+func (s *Server) releaseTaskResources(ctx context.Context, taskID string, deletedGrants []domain.BrowserTaskGrant) {
+	s.desktop.Revoke(taskID)
 	if s.hardware != nil {
 		s.hardware.DisconnectTask(taskID)
 	}
-	// Bindings cascade with the Task. The resource and its credential are
-	// system-level and may still be used by other Tasks.
+	if s.browser != nil {
+		if err := s.browser.RevokeTaskGrants(ctx, taskID, deletedGrants); err != nil {
+			s.logger.Warn("release task browser grants failed", "task", taskID, "error", err)
+		}
+	}
 }
 
 func (s *Server) taskHasActiveTurn(ctx context.Context, taskID string) (bool, error) {

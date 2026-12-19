@@ -105,8 +105,18 @@ func (s *Store) resetChannelLifecycle(ctx context.Context, id, ownerID string, e
 			return domain.ChannelInstance{}, nil, err
 		}
 	}
+	var retiredTasks []string
+	if retire && instance.HostProjectID != "" {
+		retiredTasks, err = projectTaskIDsTx(ctx, tx, instance.HostProjectID)
+		if err != nil {
+			return domain.ChannelInstance{}, nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return domain.ChannelInstance{}, nil, err
+	}
+	for _, taskID := range retiredTasks {
+		s.releaseResources(ctx, taskID, nil)
 	}
 	updated, err := s.ChannelInstance(ctx, id)
 	return updated, refs, err
@@ -214,6 +224,16 @@ func (s *Store) PurgeRetiredChannelInstance(ctx context.Context, id, ownerID str
 		WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)`, instance.HostProjectID); err != nil {
 		return domain.ChannelInstance{}, err
 	}
+	taskIDs, err := projectTaskIDsTx(ctx, tx, instance.HostProjectID)
+	if err != nil {
+		return domain.ChannelInstance{}, err
+	}
+	resources := make(deletedTaskResources)
+	for _, id := range taskIDs {
+		if err := resources.capture(ctx, tx, id); err != nil {
+			return domain.ChannelInstance{}, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE project_id=?`, instance.HostProjectID); err != nil {
 		return domain.ChannelInstance{}, err
 	}
@@ -233,6 +253,7 @@ func (s *Store) PurgeRetiredChannelInstance(ctx context.Context, id, ownerID str
 	if err := tx.Commit(); err != nil {
 		return domain.ChannelInstance{}, err
 	}
+	resources.release(ctx, s)
 	s.removeOrphanedAttachmentBlobs(ctx, hashes)
 	return instance, nil
 }

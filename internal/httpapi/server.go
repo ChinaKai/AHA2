@@ -325,6 +325,9 @@ func New(config Config) *Server {
 		backupPreviewTimeout:     config.BackupPreviewTimeout,
 		agentContextTimeout:      config.AgentContextTimeout,
 	}
+	if server.store != nil {
+		server.store.SetTaskResourceReleaser(server.releaseTaskResources)
+	}
 	if server.app != nil && server.hardware != nil {
 		server.app.SetPetHardwareDisconnector(server.hardware)
 	}

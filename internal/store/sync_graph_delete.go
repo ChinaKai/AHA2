@@ -139,9 +139,10 @@ func (s *Store) DeleteWorkspaceWithSyncTombstone(ctx context.Context, id string)
 		return err
 	}
 	rows.Close()
+	resources := make(deletedTaskResources)
 	var attachmentHashes []string
 	for _, taskID := range taskIDs {
-		hashes, err := s.deleteTaskTx(ctx, tx, taskID, true)
+		hashes, err := s.deleteTaskTx(ctx, tx, taskID, true, resources)
 		if err != nil {
 			return err
 		}
@@ -187,6 +188,7 @@ func (s *Store) DeleteWorkspaceWithSyncTombstone(ctx context.Context, id string)
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	resources.release(ctx, s)
 	s.removeOrphanedAttachmentBlobs(ctx, attachmentHashes)
 	s.removeTaskHardwareIOFiles(taskIDs...)
 	return nil
@@ -240,9 +242,10 @@ func (s *Store) DeleteProjectWithSyncTombstone(ctx context.Context, id string) e
 		return err
 	}
 	rows.Close()
+	resources := make(deletedTaskResources)
 	var attachmentHashes []string
 	for _, task := range tasks {
-		hashes, err := s.deleteTaskTx(ctx, tx, task.id, true)
+		hashes, err := s.deleteTaskTx(ctx, tx, task.id, true, resources)
 		if err != nil {
 			return err
 		}
@@ -393,6 +396,7 @@ func (s *Store) DeleteProjectWithSyncTombstone(ctx context.Context, id string) e
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	resources.release(ctx, s)
 	s.removeOrphanedAttachmentBlobs(ctx, attachmentHashes)
 	for _, task := range tasks {
 		s.removeTaskHardwareIOFiles(task.id)

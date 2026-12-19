@@ -141,6 +141,9 @@ func (s *Store) FinishRoundStatusWithChannel(ctx context.Context, round domain.T
 	s.petWorkSeq.mu.Lock()
 	applied, err := s.finishRoundStatus(ctx, round, main, repairInterrupt, source, listener != nil, &change, projection)
 	s.petWorkSeq.mu.Unlock()
+	if err == nil && change.From != "" && change.To.Terminal() {
+		s.releaseResources(ctx, change.TaskID, nil)
+	}
 	if err == nil && listener != nil && change.TaskID != "" {
 		listener(context.WithoutCancel(ctx), change)
 	}

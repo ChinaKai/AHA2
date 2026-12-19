@@ -2171,3 +2171,29 @@ test("desktop stage viewport fullscreen toggles cleanly, keeps Escape & coordina
     assert.equal(h.document.body.classList.contains("shared-stage-fullscreen"), false);
   } finally { h.close(); }
 });
+
+test("sharing conflicts identify the holder without taking control", async () => {
+  for (const [code, holder, message] of [
+    ["desktop_foreground_in_use", {task_code: "task-1240", task_title: "<编辑器>"}, "桌面共享正被 task-1240（<编辑器>）占用"],
+    ["desktop_window_in_use", {task_code: "task-1240"}, "此窗口正由 task-1240 共享"],
+    ["desktop_foreground_in_use", undefined, "其他 Task 正在进行前台控制"],
+  ]) {
+    const h = harness("conflict-" + message, ({url}) => {
+      if (url.endsWith("/windows")) return {windows: [sharedWindow]};
+      if (url.endsWith("/session")) throw Object.assign(new Error(code), {status: 409, code, body: {occupied_by: holder}});
+      return {status: status(null)};
+    });
+    try {
+      h.bind();
+      await flush();
+      const chooser = h.panel.querySelector("#desktop-window");
+      chooser.value = JSON.stringify({kind: "window", id: sharedWindow.id});
+      chooser.fire("change");
+      h.panel.querySelector("#desktop-share").fire("click");
+      await flush();
+      assert.equal(h.panel.querySelector("#desktop-error").textContent, message);
+      assert.deepEqual(h.notices.at(-1), ["error", message]);
+      assert.ok(!h.calls.some(call => /\/(stop|control)$/.test(call.url)));
+    } finally { h.close(); }
+  }
+});

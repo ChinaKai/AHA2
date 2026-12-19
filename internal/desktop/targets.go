@@ -215,14 +215,16 @@ func (m *Manager) switchTarget(ctx context.Context, taskID, sessionID string, re
 	if mode == "foreground" {
 		for otherTask, other := range m.sessions {
 			if otherTask != taskID && other.Mode == "foreground" {
+				err := m.occupiedLocked("foreground_in_use", otherTask)
 				m.mu.Unlock()
-				return Status{}, failure("foreground_in_use")
+				return Status{}, err
 			}
 		}
 		for otherTask := range m.pendingForeground {
 			if otherTask != taskID {
+				err := m.occupiedLocked("foreground_in_use", otherTask)
 				m.mu.Unlock()
-				return Status{}, failure("foreground_in_use")
+				return Status{}, err
 			}
 		}
 		if m.runningForeground != "" && m.runningForeground != entry.operationID {
@@ -299,7 +301,7 @@ func (m *Manager) switchTarget(ctx context.Context, taskID, sessionID string, re
 	}
 	for otherTask, other := range m.sessions {
 		if otherTask != taskID && other.Window.ID == window.ID {
-			return Status{}, failure("window_in_use")
+			return Status{}, m.occupiedLocked("window_in_use", otherTask)
 		}
 	}
 	expires := m.now().Add(sessionTTL)
