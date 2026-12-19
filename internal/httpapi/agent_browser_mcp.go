@@ -207,6 +207,83 @@ func (s *Server) callAgentBrowserMCPTool(writer http.ResponseWriter, request *ht
 			writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
 			return
 		}
+		respondWithOptionalImage := func(value map[string]any, imageBlock map[string]any) {
+			data, marshalErr := json.Marshal(value)
+			if marshalErr != nil {
+				auditResult = "error"
+				toolError(errors.New("result could not be encoded"))
+				return
+			}
+			if imageBlock != nil {
+				respond(map[string]any{
+					"content": []map[string]any{
+						imageBlock,
+						{"type": "text", "text": string(data)},
+					},
+				})
+				return
+			}
+			respond(map[string]any{
+				"content": []map[string]any{{"type": "text", "text": string(data)}},
+			})
+		}
+		switch operation.Tool.Name {
+		case "browser_open":
+			res, invalidMsg, opErr := s.callAgentBrowserMCPOpen(request.Context(), request, call, operation, input.Arguments, auditIDs)
+			if invalidMsg != nil {
+				auditResult = "invalid"
+				invalidToolError(*invalidMsg)
+				return
+			}
+			if opErr != nil {
+				auditResult = "error"
+				fail(opErr)
+				return
+			}
+			respondJSON(res)
+			return
+		case "browser_navigate":
+			res, imageBlock, invalidMsg, opErr := s.callAgentBrowserMCPNavigate(request.Context(), request, call, operation, input.Arguments, auditIDs)
+			if invalidMsg != nil {
+				auditResult = "invalid"
+				invalidToolError(*invalidMsg)
+				return
+			}
+			if opErr != nil {
+				auditResult = "error"
+				fail(opErr)
+				return
+			}
+			respondWithOptionalImage(res, imageBlock)
+			return
+		case "browser_action":
+			res, imageBlock, batchFailure, invalidMsg, opErr := s.callAgentBrowserMCPAction(request.Context(), request, call, operation, input.Arguments, auditIDs)
+			if invalidMsg != nil {
+				auditResult = "invalid"
+				invalidToolError(*invalidMsg)
+				return
+			}
+			if batchFailure != nil {
+				auditResult = "error"
+				data, marshalErr := json.Marshal(batchFailure)
+				if marshalErr != nil {
+					toolError(errors.New("result could not be encoded"))
+					return
+				}
+				respond(map[string]any{
+					"isError": true,
+					"content": []map[string]any{{"type": "text", "text": string(data)}},
+				})
+				return
+			}
+			if opErr != nil {
+				auditResult = "error"
+				fail(opErr)
+				return
+			}
+			respondWithOptionalImage(res, imageBlock)
+			return
+		}
 		result, err := runAgentMCPOperation(request, operation, input.Arguments)
 		if err != nil {
 			auditResult = "error"

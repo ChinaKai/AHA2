@@ -68,32 +68,38 @@ type FakeHost struct {
 	FrameHeight      int
 	FrameData        []byte
 	FrameContentType string
-	ActivateCalls int
-	BookmarkCalls int
-	FailActivate  error
-	FailBookmarks error
-	FailSetFence  error
-	FailSession   error
-	OperationHold time.Duration
-	BookmarkList  []browser.HostBookmark
-	Sessions      map[string]*session
-	nextID        int
-	Now           func() time.Time
+	FailFrame        error
+	ActivateCalls    int
+	BookmarkCalls    int
+	FailActivate     error
+	FailBookmarks    error
+	FailSetFence     error
+	FailSession      error
+	OperationHold    time.Duration
+	BookmarkList     []browser.HostBookmark
+	Sessions         map[string]*session
+	nextID           int
+	Now              func() time.Time
 
 	SnapshotElements []browser.HostElement
 	// SnapshotText overrides the fixed "page text" body when non-empty. Tests
 	// use it to exercise bounded-response truncation without a real host.
-	SnapshotText     string
-	FailSnapshot     error
-	ActionCalls      []browser.HostAction
-	FailAction       error
-	UploadCalls         []browser.HostUpload
-	StreamUploadCalls   []FakeStreamUploadCall
-	FailUpload          error
-	DownloadsList       []browser.HostDownload
-	InProgressDownloads []browser.HostInProgressDownload
-	DownloadFiles    map[string]browser.HostDownloadFile
-	FailDownloads    error
+	SnapshotText         string
+	SnapshotCalls        int
+	OnSnapshot           func(call int, tab browser.HostTab) (browser.HostSnapshot, error)
+	FailSnapshot         error
+	ActionCalls          []browser.HostAction
+	OnAction             func(call int, action browser.HostAction) error
+	FailAction           error
+	UploadCalls          []browser.HostUpload
+	StreamUploadCalls    []FakeStreamUploadCall
+	FailUpload           error
+	DownloadsList        []browser.HostDownload
+	InProgressDownloads  []browser.HostInProgressDownload
+	DownloadsStatusCalls int
+	OnDownloadsStatus    func(call int) (browser.HostDownloadsList, error)
+	DownloadFiles        map[string]browser.HostDownloadFile
+	FailDownloads        error
 	ClearDownload    int
 	CookieList       []browser.HostCookie
 	CookieTruncated  bool
@@ -463,45 +469,68 @@ func (f *FakeHost) Navigate(_ context.Context, profileID, sessionID, tabID, targ
 
 func (f *FakeHost) Snapshot(_ context.Context, profileID, sessionID, tabID string) (browser.HostSnapshot, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.SnapshotCalls++
+	call := f.SnapshotCalls
+	hook := f.OnSnapshot
 	if f.FailSnapshot != nil {
-		return browser.HostSnapshot{}, f.FailSnapshot
+		err := f.FailSnapshot
+		f.mu.Unlock()
+		return browser.HostSnapshot{}, err
 	}
 	value, err := f.sessionLocked(profileID, sessionID)
 	if err != nil {
+		f.mu.Unlock()
 		return browser.HostSnapshot{}, err
 	}
 	tab, ok := value.tabs[tabID]
 	if !ok {
+		f.mu.Unlock()
 		return browser.HostSnapshot{}, &browser.Error{Code: "browser_tab_not_found", Message: "no tab", Status: http.StatusNotFound}
 	}
 	text := f.SnapshotText
 	if text == "" {
 		text = "page text"
 	}
+	elements := append([]browser.HostElement(nil), f.SnapshotElements...)
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(call, tab)
+	}
 	return browser.HostSnapshot{
 		URL: tab.URL, Title: tab.Title, Text: text,
-		Elements: append([]browser.HostElement(nil), f.SnapshotElements...),
+		Elements: elements,
 	}, nil
 }
 
 func (f *FakeHost) Action(_ context.Context, profileID, sessionID, tabID string, action browser.HostAction, fence string) (browser.HostActionResult, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.ActionCalls = append(f.ActionCalls, action)
+	call := len(f.ActionCalls)
+	hook := f.OnAction
 	if f.FailAction != nil {
-		return browser.HostActionResult{}, f.FailAction
+		err := f.FailAction
+		f.mu.Unlock()
+		return browser.HostActionResult{}, err
 	}
 	value, err := f.sessionLocked(profileID, sessionID)
 	if err != nil {
+		f.mu.Unlock()
 		return browser.HostActionResult{}, err
 	}
 	if _, ok := value.tabs[tabID]; !ok {
+		f.mu.Unlock()
 		return browser.HostActionResult{}, &browser.Error{Code: "browser_tab_not_found", Message: "no tab", Status: http.StatusNotFound}
 	}
 	holdStart, holdUntil := f.operationHold()
 	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
+		f.mu.Unlock()
 		return browser.HostActionResult{}, err
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		if hookErr := hook(call, action); hookErr != nil {
+			return browser.HostActionResult{}, hookErr
+		}
 	}
 	return browser.HostActionResult{Kind: action.Kind, Ref: action.Ref, X: action.X, Y: action.Y,
 		ToX: action.ToX, ToY: action.ToY}, nil
@@ -586,15 +615,24 @@ func (f *FakeHost) Downloads(ctx context.Context, profileID, sessionID string) (
 
 func (f *FakeHost) DownloadsStatus(_ context.Context, profileID, sessionID string) (browser.HostDownloadsList, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.DownloadsStatusCalls++
+	call := f.DownloadsStatusCalls
+	hook := f.OnDownloadsStatus
 	if f.FailDownloads != nil {
-		return browser.HostDownloadsList{}, f.FailDownloads
+		err := f.FailDownloads
+		f.mu.Unlock()
+		return browser.HostDownloadsList{}, err
 	}
 	if _, err := f.sessionLocked(profileID, sessionID); err != nil {
+		f.mu.Unlock()
 		return browser.HostDownloadsList{}, err
 	}
 	downloads := append([]browser.HostDownload{}, f.DownloadsList...)
 	inProgress := append([]browser.HostInProgressDownload{}, f.InProgressDownloads...)
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(call)
+	}
 	return browser.HostDownloadsList{
 		Downloads:       downloads,
 		InProgress:      inProgress,
@@ -663,6 +701,9 @@ func (f *FakeHost) ImportCookies(_ context.Context, profileID, sessionID string,
 func (f *FakeHost) Frame(_ context.Context, profileID, sessionID, tabID string) (browser.HostFrame, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.FailFrame != nil {
+		return browser.HostFrame{}, f.FailFrame
+	}
 	value, err := f.sessionLocked(profileID, sessionID)
 	if err != nil {
 		return browser.HostFrame{}, err
