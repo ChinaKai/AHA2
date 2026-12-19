@@ -5,7 +5,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createHostServer} from "./server.mjs";
 import {createDownloadStore} from "./downloads.mjs";
-import {MAX_ACTION_TEXT_BYTES} from "./interact.mjs";
+import {MAX_ACTION_TEXT_BYTES, captureElements} from "./interact.mjs";
 
 const futureFence = id => `${id}@${Date.now() + 60_000}`;
 
@@ -818,4 +818,266 @@ test("clear returns within its deadline when cancel hangs", async () => {
   // bounded clear must still have released the store for new work.
   void capture;
   await store.close();
+});
+
+test("captureElements collects non-standard icon buttons, custom radio/label, filters huge containers and deduplicates", async () => {
+  function makeNode({
+    tag = "div", id = "", attrs = {}, text = "", rect = {x: 10, y: 10, width: 32, height: 32},
+    style = {}, disabled = false, children = [], htmlFor = "", control = null,
+  } = {}) {
+    const node = {
+      tagName: tag.toUpperCase(),
+      id,
+      attrs: {...attrs},
+      innerText: text,
+      textContent: text,
+      disabled,
+      htmlFor,
+      control,
+      parentElement: null,
+      children: [],
+      style: {display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto", cursor: "default", ...style},
+      rect: {...rect, right: rect.x + rect.width, bottom: rect.y + rect.height},
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      removeAttribute(name) { delete this.attrs[name]; },
+      getBoundingClientRect() { return this.rect; },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      querySelector(sel) {
+        const matches = this.querySelectorAll(sel);
+        return matches[0] || null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(",").map(s => s.trim()).filter(Boolean);
+        const walk = el => {
+          for (const child of el.children) {
+            if (parts.some(p => matchSimple(child, p))) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    for (const child of children) {
+      child.parentElement = node;
+      node.children.push(child);
+    }
+    return node;
+  }
+
+  function matchSimple(el, sel) {
+    const tag = el.tagName.toLowerCase();
+    if (sel === "[data-aha2-ref]") return el.getAttribute("data-aha2-ref") !== null;
+    if (sel === "a[href]") return tag === "a" && el.getAttribute("href") !== null;
+    if (sel === "a:not([href])") return tag === "a" && el.getAttribute("href") === null;
+    if (sel === "input:not([type=hidden])") return tag === "input" && el.getAttribute("type") !== "hidden";
+    if (sel === "[contenteditable=true]") return el.getAttribute("contenteditable") === "true";
+    if (sel.startsWith("[role=") && sel.endsWith("]")) return el.getAttribute("role") === sel.slice(6, -1);
+    if (sel.startsWith("[") && sel.endsWith("]")) return el.getAttribute(sel.slice(1, -1)) !== null;
+    return tag === sel;
+  }
+
+  const innerBtnIcon = makeNode({tag: "span", text: "↓", style: {cursor: "pointer"}, rect: {x: 12, y: 12, width: 16, height: 16}});
+  const stdButton = makeNode({tag: "button", text: "保存", rect: {x: 10, y: 10, width: 80, height: 32}, children: [innerBtnIcon]});
+
+  const hiddenRadio = makeNode({tag: "input", attrs: {type: "radio"}, style: {opacity: "0"}, rect: {x: 0, y: 0, width: 0, height: 0}});
+  const customRadioLabel = makeNode({
+    tag: "label", text: "所有内容", style: {cursor: "pointer"}, rect: {x: 20, y: 60, width: 140, height: 28},
+    children: [hiddenRadio],
+  });
+
+  const roleOption = makeNode({tag: "div", attrs: {role: "option"}, text: "导出为 Markdown", rect: {x: 20, y: 96, width: 180, height: 30}});
+  const roleMenuItemRadio = makeNode({tag: "div", attrs: {role: "menuitemradio"}, text: "含子文档", rect: {x: 20, y: 132, width: 180, height: 30}});
+
+  const svgChild = makeNode({tag: "svg", style: {cursor: "pointer"}, rect: {x: 204, y: 24, width: 16, height: 16}});
+  const iconButtonDiv = makeNode({
+    tag: "div", attrs: {"data-tooltip": "下载附件"}, style: {cursor: "pointer"},
+    rect: {x: 200, y: 20, width: 28, height: 28}, children: [svgChild],
+  });
+
+  const titleSpan = makeNode({
+    tag: "span", attrs: {title: "更多操作"}, text: "···", style: {cursor: "pointer"},
+    rect: {x: 240, y: 20, width: 28, height: 28},
+  });
+
+  const priorityDiv = makeNode({
+    tag: "div", attrs: {"aria-label": "优先标签", title: "次级标题", "data-tooltip": "提示文本"}, text: "可见文字",
+    style: {cursor: "pointer"}, rect: {x: 280, y: 20, width: 40, height: 28},
+  });
+
+  const focusableCard = makeNode({
+    tag: "div", attrs: {tabindex: "0"}, text: "需求规格说明书.zip",
+    rect: {x: 20, y: 180, width: 320, height: 64},
+  });
+
+  const zeroSized = makeNode({tag: "div", attrs: {title: "隐藏图标"}, style: {cursor: "pointer"}, rect: {x: 0, y: 0, width: 0, height: 0}});
+  const hugeBackdrop = makeNode({tag: "div", text: "整页遮罩", style: {cursor: "pointer"}, rect: {x: 0, y: 0, width: 1200, height: 700}});
+
+  const rootNode = makeNode({
+    tag: "body",
+    children: [hugeBackdrop, stdButton, customRadioLabel, roleOption, roleMenuItemRadio, iconButtonDiv, titleSpan, priorityDiv, focusableCard, zeroSized],
+  });
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  globalThis.document = {
+    querySelectorAll: sel => rootNode.querySelectorAll(sel),
+    getElementById: id => rootNode.querySelectorAll("*").find(n => n.id === id) || null,
+  };
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: el => el.style,
+  };
+  try {
+    const fakePage = {evaluate: async (fn, arg) => fn(arg)};
+    const elements = await captureElements(fakePage, "e1-");
+    const names = elements.map(e => `${e.role}:${e.name}`);
+    assert.ok(names.includes("button:保存"), `missing standard button: ${JSON.stringify(names)}`);
+    assert.ok(names.includes("option:导出为 Markdown"), `missing role=option: ${JSON.stringify(names)}`);
+    assert.ok(names.includes("menuitemradio:含子文档"), `missing role=menuitemradio: ${JSON.stringify(names)}`);
+    assert.ok(names.includes("radio:所有内容"), `missing custom radio label: ${JSON.stringify(names)}`);
+    assert.ok(names.includes("button:下载附件"), `missing div icon button: ${JSON.stringify(names)}`);
+    assert.ok(names.includes("button:更多操作"), `missing span tooltip button: ${JSON.stringify(names)}`);
+    assert.ok(names.includes("button:优先标签"), `name priority wrong: ${JSON.stringify(names)}`);
+    assert.ok(names.includes("button:需求规格说明书.zip"), `missing tabindex card: ${JSON.stringify(names)}`);
+
+    // Standard controls must appear before supplemental Pass-2 controls.
+    assert.ok(names.indexOf("button:保存") < names.indexOf("button:下载附件"));
+    // Deduplication & filtering: child inside <button>, svg inside icon div, 0x0, and huge container excluded.
+    assert.equal(innerBtnIcon.getAttribute("data-aha2-ref"), null, "child inside standard button was duplicated");
+    assert.equal(svgChild.getAttribute("data-aha2-ref"), null, "child inside captured icon div was duplicated");
+    assert.equal(zeroSized.getAttribute("data-aha2-ref"), null, "0x0 element should be excluded");
+    assert.equal(hugeBackdrop.getAttribute("data-aha2-ref"), null, "oversized container should be excluded");
+    // Captured non-standard elements carry data-aha2-ref for browser_action(ref=...).
+    assert.match(iconButtonDiv.getAttribute("data-aha2-ref") || "", /^e1-\d+$/);
+    assert.match(customRadioLabel.getAttribute("data-aha2-ref") || "", /^e1-\d+$/);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+});
+
+test("downloads endpoint exposes in_progress metadata and streaming upload cleans temp files", async () => {
+  const {PassThrough} = await import("node:stream");
+  const {promises: fsPromises} = await import("node:fs");
+  const host = await startHost();
+  const base = `http://127.0.0.1:${host.host.server.address().port}`;
+  try {
+    const fence = futureFence("grant-stream");
+    const tabID = await openSession(host, fence);
+    const session = host.host.state.get("browser_profile_1");
+
+    // 1. In-progress download visibility while stream is open.
+    const stream = new PassThrough();
+    const pendingDownload = {
+      suggestedFilename: () => "feishu-export.zip",
+      createReadStream: async () => stream,
+      cancel: async () => {},
+      delete: async () => {},
+    };
+    const capturePromise = session.downloads.capture(pendingDownload, fence);
+    for (let i = 0; i < 50 && session.downloads.stats().inFlight === 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const whileSaving = await host.call("GET", "/v1/profiles/browser_profile_1/downloads");
+    assert.equal(whileSaving.status, 200);
+    assert.equal(whileSaving.body.downloads.length, 0);
+    assert.equal(whileSaving.body.in_progress_count, 1);
+    assert.equal(whileSaving.body.in_progress.length, 1);
+    assert.equal(whileSaving.body.in_progress[0].filename, "feishu-export.zip");
+    assert.equal(whileSaving.body.in_progress[0].state, "in_progress");
+    assert.equal("path" in whileSaving.body.in_progress[0], false);
+
+    stream.end(Buffer.from("zip-bytes"));
+    await capturePromise;
+    const afterDone = await host.call("GET", "/v1/profiles/browser_profile_1/downloads");
+    assert.equal(afterDone.status, 200);
+    assert.equal(afterDone.body.downloads.length, 1);
+    assert.equal(afterDone.body.in_progress_count, 0);
+    assert.deepEqual(afterDone.body.in_progress, []);
+
+    // 2. Streaming upload >2 MiB stages to temp dir, passes path to setInputFiles, then deletes temp dir.
+    await host.call("GET", `/v1/profiles/browser_profile_1/tabs/${tabID}/snapshot`);
+    const bigPayload = Buffer.alloc(3 * 1024 * 1024 + 321, 0x5a);
+    let capturedBytesDuringUpload = null;
+    let capturedPathDuringUpload = "";
+    const origLocator = host.page.locator;
+    host.page.locator = selector => {
+      const loc = origLocator(selector);
+      const origSetInput = loc.setInputFiles;
+      loc.setInputFiles = async files => {
+        capturedPathDuringUpload = files[0];
+        capturedBytesDuringUpload = await fsPromises.readFile(files[0]);
+        return origSetInput(files);
+      };
+      return loc;
+    };
+
+    const nameBuf = Buffer.from("large-archive.zip", "utf8");
+    const frames = [];
+    const begin = Buffer.alloc(3 + nameBuf.length);
+    begin[0] = 0x01;
+    begin.writeUInt16BE(nameBuf.length, 1);
+    nameBuf.copy(begin, 3);
+    frames.push(begin);
+    for (let offset = 0; offset < bigPayload.length; offset += 65536) {
+      const slice = bigPayload.subarray(offset, Math.min(offset + 65536, bigPayload.length));
+      const hdr = Buffer.alloc(5);
+      hdr[0] = 0x02;
+      hdr.writeUInt32BE(slice.length, 1);
+      frames.push(hdr, slice);
+    }
+    frames.push(Buffer.from([0x03, 0x04]));
+
+    const uploadResp = await fetch(`${base}/v1/profiles/browser_profile_1/tabs/${tabID}/uploads/stream`, {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer test-token",
+        "Content-Type": "application/x-aha2-upload-stream",
+        "X-AHA2-Session-Id": session.id,
+        "X-AHA2-Fence": fence,
+        "X-AHA2-Upload-Ref": "e1-4",
+      },
+      body: Buffer.concat(frames),
+    });
+    const uploadJSON = await uploadResp.json();
+    assert.equal(uploadResp.status, 200, JSON.stringify(uploadJSON));
+    assert.equal(uploadJSON.upload.file_count, 1);
+    assert.equal(uploadJSON.upload.total_bytes, bigPayload.length);
+    assert.ok(capturedPathDuringUpload.endsWith("large-archive.zip"));
+    assert.equal(capturedBytesDuringUpload.length, bigPayload.length);
+    assert.equal(Buffer.compare(capturedBytesDuringUpload, bigPayload), 0);
+    // Temp file and directory must be deleted immediately after request completes.
+    await assert.rejects(() => fsPromises.stat(capturedPathDuringUpload));
+
+    // 3. Aborted stream without commit byte fails with 408 and leaves no temp files.
+    const abortedResp = await fetch(`${base}/v1/profiles/browser_profile_1/tabs/${tabID}/uploads/stream`, {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer test-token",
+        "Content-Type": "application/x-aha2-upload-stream",
+        "X-AHA2-Session-Id": session.id,
+        "X-AHA2-Fence": fence,
+        "X-AHA2-Upload-Ref": "e1-4",
+      },
+      body: Buffer.concat(frames.slice(0, 3)),
+    });
+    const abortedJSON = await abortedResp.json();
+    assert.equal(abortedResp.status, 408);
+    assert.equal(abortedJSON.error.code, "browser_upload_transfer_interrupted");
+    const uploadRootEntries = await fsPromises.readdir(join(host.root, ".uploads", "browser_profile_1")).catch(() => []);
+    assert.deepEqual(uploadRootEntries, []);
+  } finally {
+    await host.close();
+  }
 });

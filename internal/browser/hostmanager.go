@@ -907,12 +907,28 @@ func (m *HostManager) Upload(ctx context.Context, profileID, sessionID, tabID st
 	return host.Upload(ctx, profileID, sessionID, tabID, upload, fence)
 }
 
+func (m *HostManager) UploadStream(ctx context.Context, profileID, sessionID, tabID string, target HostUploadStreamTarget, limit int64, producer HostUploadStreamProducer, fence string) (HostUploadResult, error) {
+	host, err := m.available()
+	if err != nil {
+		return HostUploadResult{}, err
+	}
+	return host.UploadStream(ctx, profileID, sessionID, tabID, target, limit, producer, fence)
+}
+
 func (m *HostManager) Downloads(ctx context.Context, profileID, sessionID string) ([]HostDownload, error) {
 	host, err := m.available()
 	if err != nil {
 		return nil, err
 	}
 	return host.Downloads(ctx, profileID, sessionID)
+}
+
+func (m *HostManager) DownloadsStatus(ctx context.Context, profileID, sessionID string) (HostDownloadsList, error) {
+	host, err := m.available()
+	if err != nil {
+		return HostDownloadsList{}, err
+	}
+	return host.DownloadsStatus(ctx, profileID, sessionID)
 }
 
 func (m *HostManager) Download(ctx context.Context, profileID, sessionID, downloadID string) (HostDownloadFile, error) {

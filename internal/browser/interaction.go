@@ -18,16 +18,18 @@ import (
 // loopback host before any Playwright call. The values are deliberately small
 // so one Agent action cannot turn into an unbounded input or memory budget.
 const (
-	MaxActionTextBytes  = 4096
-	MaxActionKeys       = 4
-	MaxActionKeyLength  = 32
-	MaxScrollDelta      = 4000
-	MaxCoordinate       = 100000
-	MaxRefLength        = 64
-	MaxUploadFiles      = 5
-	MaxUploadFileBytes  = 10 << 20
-	MaxUploadTotalBytes = 20 << 20
-	MaxFilenameBytes    = 255
+	MaxActionTextBytes   = 4096
+	MaxActionKeys        = 4
+	MaxActionKeyLength   = 32
+	MaxActionWaitMS      = 5000
+	MaxScrollDelta       = 4000
+	MaxCoordinate        = 100000
+	MaxRefLength         = 64
+	MaxUploadFiles       = 5
+	MaxUploadFileBytes   = 10 << 20
+	MaxUploadTotalBytes  = 20 << 20
+	MaxUploadStreamBytes = 200 << 20
+	MaxFilenameBytes     = 255
 	MaxCookies          = 300
 	MaxCookieNameBytes  = 256
 	MaxCookieValueBytes = 4096
@@ -108,12 +110,24 @@ func (s *Service) act(ctx context.Context, source, actor, grantID, tabID string,
 	}
 	s.touchSession(ctx, session)
 	s.auditActionResult(ctx, actor, "browser_tab.action", auditData, nil)
+	if action.WaitMS > 0 {
+		timer := time.NewTimer(time.Duration(action.WaitMS) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return HostActionResult{}, ctx.Err()
+		}
+	}
 	return result, nil
 }
 
 func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 	action.Kind = strings.TrimSpace(action.Kind)
 	action.Ref = strings.TrimSpace(action.Ref)
+	if action.WaitMS < 0 || action.WaitMS > MaxActionWaitMS {
+		return HostAction{}, badRequest("browser_action_invalid", "wait_ms 必须在 0 到 %d 之间", MaxActionWaitMS)
+	}
 	kinds := agentActionKinds
 	if allowOwner {
 		kinds = ownerActionKinds
@@ -368,6 +382,67 @@ func (s *Service) Upload(ctx context.Context, actor, grantID, tabID, ref string,
 	return result, nil
 }
 
+func (s *Service) UploadStream(ctx context.Context, actor, grantID, tabID string, target HostUploadStreamTarget, fileCount int, limit int64, producer HostUploadStreamProducer) (HostUploadResult, error) {
+	grant, tab, err := s.authorize(ctx, grantID, domain.BrowserCapabilityFiles, tabID)
+	if err != nil {
+		return HostUploadResult{}, err
+	}
+	target.Ref = strings.TrimSpace(target.Ref)
+	hasRef := target.Ref != ""
+	hasX := target.X != nil
+	hasY := target.Y != nil
+	if hasX != hasY {
+		return HostUploadResult{}, badRequest("browser_upload_invalid", "坐标 x/y 必须同时提供")
+	}
+	hasCoords := hasX && hasY
+	if hasRef == hasCoords {
+		return HostUploadResult{}, badRequest("browser_upload_invalid", "请提供文件输入元素 ref 或坐标")
+	}
+	if hasRef && (len(target.Ref) > MaxRefLength || !safeRef(target.Ref)) {
+		return HostUploadResult{}, badRequest("browser_upload_invalid", "文件输入元素 ref 格式无效")
+	}
+	if hasCoords && (*target.X < 0 || *target.X > MaxCoordinate || *target.Y < 0 || *target.Y > MaxCoordinate) {
+		return HostUploadResult{}, badRequest("browser_upload_invalid", "坐标超出允许范围")
+	}
+	if fileCount < 1 || fileCount > MaxUploadFiles {
+		return HostUploadResult{}, badRequest("browser_upload_invalid", "文件数量必须在 1 到 %d 之间", MaxUploadFiles)
+	}
+	if limit <= 0 || limit > MaxUploadStreamBytes {
+		limit = MaxUploadStreamBytes
+	}
+	if producer == nil {
+		return HostUploadResult{}, badRequest("browser_upload_invalid", "缺少上传文件流")
+	}
+	session, err := s.sessionForGrant(ctx, grant)
+	if err != nil {
+		return HostUploadResult{}, err
+	}
+	var result HostUploadResult
+	err = s.withOperationHold(ctx, grant, func(expiresAt time.Time) error {
+		hostResult, callErr := s.host.UploadStream(ctx, grant.ProfileID, session.HostSessionID, tab.HostTabID,
+			target, limit, producer, s.operationFence(grant, expiresAt))
+		if callErr != nil {
+			return sanitizeHostError(callErr)
+		}
+		if _, _, authErr := s.authorize(ctx, grantID, domain.BrowserCapabilityFiles, tabID); authErr != nil {
+			return authErr
+		}
+		result = hostResult
+		return nil
+	})
+	auditData := map[string]any{
+		"task_id": tab.TaskID, "tab_id": tab.ID, "ref": target.Ref,
+		"file_count": result.FileCount, "total_bytes": result.TotalBytes,
+	}
+	if err != nil {
+		s.auditActionResult(ctx, actor, "browser_tab.upload", auditData, err)
+		return HostUploadResult{}, err
+	}
+	s.touchSession(ctx, session)
+	s.auditActionResult(ctx, actor, "browser_tab.upload", auditData, nil)
+	return result, nil
+}
+
 // UploadFile is one Agent-supplied upload. Data comes from the API body; the
 // host hands it to Playwright as an in-memory FilePayload and never accepts a
 // host path.
@@ -391,26 +466,38 @@ func validUploadFilename(raw string) (string, error) {
 }
 
 func (s *Service) Downloads(ctx context.Context, actor, grantID string) ([]HostDownload, error) {
+	status, err := s.DownloadsStatus(ctx, actor, grantID)
+	return status.Downloads, err
+}
+
+func (s *Service) DownloadsStatus(ctx context.Context, actor, grantID string) (HostDownloadsList, error) {
 	grant, _, err := s.authorize(ctx, grantID, domain.BrowserCapabilityFiles, "")
 	if err != nil {
-		return nil, err
+		return HostDownloadsList{}, err
 	}
 	session, err := s.sessionForGrant(ctx, grant)
 	if err != nil {
-		return nil, err
+		return HostDownloadsList{}, err
 	}
-	downloads, err := s.host.Downloads(ctx, grant.ProfileID, session.HostSessionID)
+	status, err := s.host.DownloadsStatus(ctx, grant.ProfileID, session.HostSessionID)
 	if err != nil {
-		return nil, sanitizeHostError(err)
+		return HostDownloadsList{}, sanitizeHostError(err)
 	}
 	if _, _, err := s.authorize(ctx, grantID, domain.BrowserCapabilityFiles, ""); err != nil {
-		return nil, err
+		return HostDownloadsList{}, err
 	}
+	if status.Downloads == nil {
+		status.Downloads = []HostDownload{}
+	}
+	if status.InProgress == nil {
+		status.InProgress = []HostInProgressDownload{}
+	}
+	status.InProgressCount = len(status.InProgress)
 	s.touchSession(ctx, session)
 	s.audit(ctx, actor, "browser_download.list", "browser_task_grant", grant.ID, map[string]any{
-		"task_id": grant.TaskID, "count": len(downloads), "result": "ok",
+		"task_id": grant.TaskID, "count": len(status.Downloads), "in_progress_count": status.InProgressCount, "result": "ok",
 	})
-	return downloads, nil
+	return status, nil
 }
 
 func (s *Service) Download(ctx context.Context, actor, grantID, downloadID string) (HostDownloadFile, error) {

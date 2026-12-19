@@ -40,10 +40,12 @@ func (s *Server) browserMCPOperations() []agentMCPOperation {
 		op("browser_tab_close", "Close a granted tab.", http.MethodDelete, s.agentBrowserCloseTab, true, true, nil),
 		op("browser_navigate", "Navigate a granted tab.", http.MethodPost, s.agentBrowserNavigate, true, true, map[string]any{"url": mcpString()}, "url"),
 		op("browser_action", "Act in a granted tab by ref or coordinates.", http.MethodPost, s.agentBrowserAction, true, true, map[string]any{
-			"kind": mcpEnum("click", "double_click", "type", "key", "scroll", "hover"), "ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "text": map[string]any{"type": "string", "maxLength": 65536}, "keys": map[string]any{"type": "array", "items": mcpString(), "maxItems": 16}, "delta_x": mcpInteger(-100000, 100000), "delta_y": mcpInteger(-100000, 100000)}, "kind"),
+			"kind": mcpEnum("click", "double_click", "type", "key", "scroll", "hover"), "ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "text": map[string]any{"type": "string", "maxLength": 65536}, "keys": map[string]any{"type": "array", "items": mcpString(), "maxItems": 16}, "delta_x": mcpInteger(-100000, 100000), "delta_y": mcpInteger(-100000, 100000), "wait_ms": mcpInteger(0, 5000)}, "kind"),
 		op("browser_upload", "Upload bounded bytes to a granted tab.", http.MethodPost, s.agentBrowserUpload, true, true, map[string]any{
 			"ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "files": map[string]any{"type": "array", "minItems": 1, "maxItems": 5, "items": mcpObject(map[string]any{"name": mcpString(), "content_base64": map[string]any{"type": "string", "maxLength": 524288}}, "name", "content_base64")}}, "files"),
-		op("browser_frame", "Read one authorized frame as base64.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
+		op("browser_upload_file", "Stream 1-5 workspace/scratch files by path to a tab.", http.MethodPost, s.agentBrowserUploadFile, true, true, map[string]any{
+			"ref": mcpString(), "x": mcpInteger(0, 100000), "y": mcpInteger(0, 100000), "paths": map[string]any{"type": "array", "minItems": 1, "maxItems": 5, "items": mcpString()}}, "paths"),
+		op("browser_frame", "Read one authorized frame as image and viewport metadata.", http.MethodGet, s.agentBrowserFrame, true, false, nil),
 		op("browser_downloads_list", "List this grant's downloads.", http.MethodGet, s.agentBrowserDownloads, false, false, nil),
 		op("browser_download_get", "Read a grant's bounded download.", http.MethodGet, s.agentBrowserDownload, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
 		op("browser_download_materialize", "Stream a grant's download into Agent scratch.", http.MethodPost, s.agentBrowserDownloadMaterialize, false, false, map[string]any{"download_id": mcpString()}, "download_id"),
@@ -201,6 +203,20 @@ func browserMCPSafeResult(name string, result map[string]any) map[string]any {
 		view["bookmarks"] = items
 	case "browser_downloads_list":
 		view["downloads"] = result["downloads"]
+		if inProgress, ok := result["in_progress"]; ok {
+			view["in_progress"] = inProgress
+		} else {
+			view["in_progress"] = []any{}
+		}
+		if count, ok := result["in_progress_count"]; ok {
+			view["in_progress_count"] = count
+		} else {
+			view["in_progress_count"] = 0
+		}
+	case "browser_upload_file":
+		if upload, ok := result["upload"]; ok {
+			view["upload"] = upload
+		}
 	case "browser_download_materialize":
 		view["path"] = result["path"]
 		view["filename"] = result["filename"]

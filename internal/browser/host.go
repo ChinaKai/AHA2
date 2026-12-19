@@ -3,6 +3,7 @@ package browser
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -37,7 +38,12 @@ type Host interface {
 	// Upload hands Agent-supplied bytes to one file input or file chooser.
 	// The bytes stay in memory; no caller-supplied or host path is accepted.
 	Upload(ctx context.Context, profileID, sessionID, tabID string, upload HostUpload, fence string) (HostUploadResult, error)
+	// UploadStream streams 1..MaxUploadFiles files to the host's isolated temp
+	// directory without buffering large payloads in JSON/base64, hands them to
+	// Playwright setInputFiles, and deletes the temp files immediately.
+	UploadStream(ctx context.Context, profileID, sessionID, tabID string, target HostUploadStreamTarget, limit int64, producer HostUploadStreamProducer, fence string) (HostUploadResult, error)
 	Downloads(ctx context.Context, profileID, sessionID string) ([]HostDownload, error)
+	DownloadsStatus(ctx context.Context, profileID, sessionID string) (HostDownloadsList, error)
 	// Download opens one captured file as a stream. The returned Body is owned
 	// by the caller and must always be closed; AHA never buffers the whole file.
 	Download(ctx context.Context, profileID, sessionID, downloadID string) (HostDownloadFile, error)
@@ -125,6 +131,7 @@ type HostAction struct {
 	Keys   []string `json:"keys,omitempty"`
 	DeltaX int      `json:"delta_x,omitempty"`
 	DeltaY int      `json:"delta_y,omitempty"`
+	WaitMS int      `json:"wait_ms,omitempty"`
 }
 
 // HostActionResult echoes only non-sensitive addressing metadata. Page text,
@@ -156,6 +163,15 @@ type HostUploadResult struct {
 	TotalBytes int64  `json:"total_bytes"`
 }
 
+type HostUploadStreamTarget struct {
+	Ref string
+	X   *int
+	Y   *int
+}
+
+// HostUploadStreamProducer streams 1..MaxUploadFiles files sequentially into emit.
+type HostUploadStreamProducer func(ctx context.Context, emit func(filename string, reader io.Reader) error) error
+
 // HostDownload is download metadata. The host-local file path is never part of
 // the payload.
 type HostDownload struct {
@@ -163,6 +179,20 @@ type HostDownload struct {
 	Filename  string `json:"filename"`
 	Size      int64  `json:"size"`
 	CreatedAt string `json:"created_at,omitempty"`
+}
+
+// HostInProgressDownload is sanitized metadata for an in-flight download.
+type HostInProgressDownload struct {
+	ID        string `json:"id"`
+	Filename  string `json:"filename"`
+	State     string `json:"state"`
+	CreatedAt string `json:"created_at,omitempty"`
+}
+
+type HostDownloadsList struct {
+	Downloads       []HostDownload           `json:"downloads"`
+	InProgress      []HostInProgressDownload `json:"in_progress"`
+	InProgressCount int                      `json:"in_progress_count"`
 }
 
 // HostDownloadFile is one captured download opened for streaming. Body is the
@@ -345,6 +375,10 @@ func hostErrorMessage(code string) string {
 		return "页面操作执行失败"
 	case "browser_upload_invalid":
 		return "上传文件参数无效"
+	case "browser_upload_too_large":
+		return "上传文件超过大小上限"
+	case "browser_upload_transfer_interrupted":
+		return "上传文件传输中断"
 	case "browser_upload_failed":
 		return "文件上传失败"
 	case "browser_download_not_found":
@@ -385,6 +419,7 @@ var hostCodes = map[string]bool{
 	"browser_element_not_found": true, "browser_element_stale": true,
 	"browser_element_not_actionable": true, "browser_action_invalid": true,
 	"browser_action_failed": true, "browser_upload_invalid": true,
+	"browser_upload_too_large": true, "browser_upload_transfer_interrupted": true,
 	"browser_upload_failed": true, "browser_download_not_found": true,
 	"browser_download_failed": true, "browser_cookie_invalid": true,
 	"browser_cookie_export_failed": true, "browser_cookie_import_failed": true,
@@ -650,13 +685,170 @@ func (h *HTTPHost) Upload(ctx context.Context, profileID, sessionID, tabID strin
 	return result.Upload, err
 }
 
-func (h *HTTPHost) Downloads(ctx context.Context, profileID, sessionID string) ([]HostDownload, error) {
-	var result struct {
-		Downloads []HostDownload `json:"downloads"`
+func (h *HTTPHost) UploadStream(ctx context.Context, profileID, sessionID, tabID string, target HostUploadStreamTarget, limit int64, producer HostUploadStreamProducer, fence string) (HostUploadResult, error) {
+	if producer == nil {
+		return HostUploadResult{}, badRequest("browser_upload_invalid", "缺少上传文件流")
 	}
+	if limit <= 0 || limit > MaxUploadStreamBytes {
+		limit = MaxUploadStreamBytes
+	}
+	endpoint := profilePath(profileID) + "/tabs/" + url.PathEscape(tabID) + "/uploads/stream"
+	pipeReader, pipeWriter := io.Pipe()
+	producerDone := make(chan error, 1)
+	go func() {
+		var total int64
+		var count int
+		buf := make([]byte, 32<<10)
+		emit := func(filename string, source io.Reader) error {
+			count++
+			if count > MaxUploadFiles {
+				return badRequest("browser_upload_invalid", "文件数量不能超过 %d 个", MaxUploadFiles)
+			}
+			safeName, err := validUploadFilename(filename)
+			if err != nil {
+				return err
+			}
+			nameBytes := []byte(safeName)
+			if len(nameBytes) == 0 || len(nameBytes) > 1024 {
+				return badRequest("browser_upload_invalid", "文件名无效")
+			}
+			header := make([]byte, 3+len(nameBytes))
+			header[0] = 0x01
+			binary.BigEndian.PutUint16(header[1:3], uint16(len(nameBytes)))
+			copy(header[3:], nameBytes)
+			if _, err := pipeWriter.Write(header); err != nil {
+				return err
+			}
+			var fileBytes int64
+			for {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				n, readErr := source.Read(buf)
+				if n > 0 {
+					if total+int64(n) > limit {
+						return &Error{Code: "browser_upload_too_large", Message: "上传文件超过大小上限", Status: http.StatusRequestEntityTooLarge}
+					}
+					var chunkHeader [5]byte
+					chunkHeader[0] = 0x02
+					binary.BigEndian.PutUint32(chunkHeader[1:5], uint32(n))
+					if _, err := pipeWriter.Write(chunkHeader[:]); err != nil {
+						return err
+					}
+					if _, err := pipeWriter.Write(buf[:n]); err != nil {
+						return err
+					}
+					fileBytes += int64(n)
+					total += int64(n)
+				}
+				if readErr == io.EOF {
+					break
+				}
+				if readErr != nil {
+					return readErr
+				}
+			}
+			if fileBytes < 1 {
+				return badRequest("browser_upload_invalid", "上传文件不能为空")
+			}
+			_, err = pipeWriter.Write([]byte{0x03})
+			return err
+		}
+		err := producer(ctx, emit)
+		if err == nil && count < 1 {
+			err = badRequest("browser_upload_invalid", "至少上传一个文件")
+		}
+		if err == nil {
+			_, err = pipeWriter.Write([]byte{0x04})
+		}
+		_ = pipeWriter.CloseWithError(err)
+		producerDone <- err
+	}()
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, h.baseURL+endpoint, pipeReader)
+	if err != nil {
+		_ = pipeReader.Close()
+		<-producerDone
+		return HostUploadResult{}, newError(http.StatusServiceUnavailable, "browser_host_unavailable", "浏览器宿主地址无效")
+	}
+	request.Header.Set("Content-Type", "application/x-aha2-upload-stream")
+	request.Header.Set("X-AHA2-Session-Id", sessionID)
+	request.Header.Set("X-AHA2-Fence", fence)
+	if target.Ref != "" {
+		request.Header.Set("X-AHA2-Upload-Ref", target.Ref)
+	}
+	if target.X != nil && target.Y != nil {
+		request.Header.Set("X-AHA2-Upload-X", strconv.Itoa(*target.X))
+		request.Header.Set("X-AHA2-Upload-Y", strconv.Itoa(*target.Y))
+	}
+	if h.token != "" {
+		request.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	client := h.streamClient
+	if client == nil {
+		client = h.client
+	}
+	response, doErr := client.Do(request)
+	_ = pipeReader.Close()
+	prodErr := <-producerDone
+	if prodErr != nil && !errors.Is(prodErr, io.ErrClosedPipe) {
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		return HostUploadResult{}, prodErr
+	}
+	if doErr != nil {
+		if errors.Is(doErr, context.DeadlineExceeded) || isTimeout(doErr) {
+			return HostUploadResult{}, &Error{Code: "browser_host_timeout", Status: http.StatusGatewayTimeout,
+				Message: hostErrorMessage("browser_host_timeout")}
+		}
+		return HostUploadResult{}, &Error{Code: "browser_host_unavailable", Status: http.StatusServiceUnavailable,
+			Message: hostErrorMessage("browser_host_unavailable")}
+	}
+	defer response.Body.Close()
+	payload, _ := io.ReadAll(io.LimitReader(response.Body, maxHostErrorBodyBytes))
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		code := "browser_upload_failed"
+		var failure hostErrorBody
+		if json.Unmarshal(payload, &failure) == nil && strings.TrimSpace(failure.Error.Code) != "" {
+			code = strings.TrimSpace(failure.Error.Code)
+		}
+		status := response.StatusCode
+		if status < 400 || status >= 600 {
+			status = http.StatusBadGateway
+		}
+		return HostUploadResult{}, &Error{Code: code, Message: hostErrorMessage(code), Status: status}
+	}
+	var result struct {
+		Upload HostUploadResult `json:"upload"`
+	}
+	if err := json.Unmarshal(payload, &result); err != nil {
+		return HostUploadResult{}, &Error{Code: "browser_host_bad_response", Status: http.StatusBadGateway,
+			Message: hostErrorMessage("browser_host_bad_response")}
+	}
+	return result.Upload, nil
+}
+
+func (h *HTTPHost) Downloads(ctx context.Context, profileID, sessionID string) ([]HostDownload, error) {
+	status, err := h.DownloadsStatus(ctx, profileID, sessionID)
+	return status.Downloads, err
+}
+
+func (h *HTTPHost) DownloadsStatus(ctx context.Context, profileID, sessionID string) (HostDownloadsList, error) {
+	var result HostDownloadsList
 	path := profilePath(profileID) + "/downloads?session_id=" + url.QueryEscape(sessionID)
 	err := h.call(ctx, http.MethodGet, path, nil, &result)
-	return result.Downloads, err
+	if err != nil {
+		return HostDownloadsList{}, err
+	}
+	if result.Downloads == nil {
+		result.Downloads = []HostDownload{}
+	}
+	if result.InProgress == nil {
+		result.InProgress = []HostInProgressDownload{}
+	}
+	result.InProgressCount = len(result.InProgress)
+	return result, nil
 }
 
 // maxHostErrorBodyBytes bounds how much of a non-2xx host response is read to

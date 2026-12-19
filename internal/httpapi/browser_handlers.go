@@ -630,12 +630,13 @@ type browserActionPayload struct {
 	Keys   []string `json:"keys"`
 	DeltaX int      `json:"delta_x"`
 	DeltaY int      `json:"delta_y"`
+	WaitMS int      `json:"wait_ms"`
 }
 
 func (p browserActionPayload) action() browser.HostAction {
 	return browser.HostAction{
 		Kind: p.Kind, Ref: p.Ref, X: p.X, Y: p.Y, ToX: p.ToX, ToY: p.ToY,
-		Text: p.Text, Keys: p.Keys, DeltaX: p.DeltaX, DeltaY: p.DeltaY,
+		Text: p.Text, Keys: p.Keys, DeltaX: p.DeltaX, DeltaY: p.DeltaY, WaitMS: p.WaitMS,
 	}
 }
 
@@ -1029,13 +1030,18 @@ func (s *Server) agentBrowserDownloads(writer http.ResponseWriter, request *http
 	if !ok {
 		return
 	}
-	downloads, err := service.Downloads(request.Context(), browserActor(request), grant.ID)
+	status, err := service.DownloadsStatus(request.Context(), browserActor(request), grant.ID)
 	if err != nil {
 		writeBrowserFailure(writer, err)
 		return
 	}
 	writer.Header().Set("Cache-Control", "no-store")
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "downloads": downloads})
+	writeJSON(writer, http.StatusOK, map[string]any{
+		"ok":                true,
+		"downloads":         status.Downloads,
+		"in_progress":       status.InProgress,
+		"in_progress_count": status.InProgressCount,
+	})
 }
 
 func (s *Server) agentBrowserDownload(writer http.ResponseWriter, request *http.Request) {

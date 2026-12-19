@@ -3,8 +3,10 @@
 package browsertest
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +15,16 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/browser"
 )
+
+type FakeStreamUploadFile struct {
+	Filename string
+	Data     []byte
+}
+
+type FakeStreamUploadCall struct {
+	Target browser.HostUploadStreamTarget
+	Files  []FakeStreamUploadFile
+}
 
 type session struct {
 	windows   map[string]*session
@@ -52,8 +64,10 @@ type FakeHost struct {
 	FrameCalls        int
 	// FrameWidth/FrameHeight are the CSS viewport dimensions reported with a
 	// fake frame. Defaults keep the old 1280x800 fixture size.
-	FrameWidth    int
-	FrameHeight   int
+	FrameWidth       int
+	FrameHeight      int
+	FrameData        []byte
+	FrameContentType string
 	ActivateCalls int
 	BookmarkCalls int
 	FailActivate  error
@@ -73,9 +87,11 @@ type FakeHost struct {
 	FailSnapshot     error
 	ActionCalls      []browser.HostAction
 	FailAction       error
-	UploadCalls      []browser.HostUpload
-	FailUpload       error
-	DownloadsList    []browser.HostDownload
+	UploadCalls         []browser.HostUpload
+	StreamUploadCalls   []FakeStreamUploadCall
+	FailUpload          error
+	DownloadsList       []browser.HostDownload
+	InProgressDownloads []browser.HostInProgressDownload
 	DownloadFiles    map[string]browser.HostDownloadFile
 	FailDownloads    error
 	ClearDownload    int
@@ -516,16 +532,74 @@ func (f *FakeHost) Upload(_ context.Context, profileID, sessionID, tabID string,
 	return browser.HostUploadResult{Ref: upload.Ref, FileCount: len(upload.Files), TotalBytes: total}, nil
 }
 
-func (f *FakeHost) Downloads(_ context.Context, profileID, sessionID string) ([]browser.HostDownload, error) {
+func (f *FakeHost) UploadStream(ctx context.Context, profileID, sessionID, tabID string, target browser.HostUploadStreamTarget, limit int64, producer browser.HostUploadStreamProducer, fence string) (browser.HostUploadResult, error) {
+	f.mu.Lock()
+	if f.FailUpload != nil {
+		err := f.FailUpload
+		f.mu.Unlock()
+		return browser.HostUploadResult{}, err
+	}
+	value, err := f.sessionLocked(profileID, sessionID)
+	if err != nil {
+		f.mu.Unlock()
+		return browser.HostUploadResult{}, err
+	}
+	if _, ok := value.tabs[tabID]; !ok {
+		f.mu.Unlock()
+		return browser.HostUploadResult{}, &browser.Error{Code: "browser_tab_not_found", Message: "no tab", Status: http.StatusNotFound}
+	}
+	holdStart, holdUntil := f.operationHold()
+	if err := f.fenceLocked(profileID, sessionID, fence, holdStart, holdUntil); err != nil {
+		f.mu.Unlock()
+		return browser.HostUploadResult{}, err
+	}
+	f.mu.Unlock()
+
+	var files []FakeStreamUploadFile
+	var total int64
+	err = producer(ctx, func(filename string, reader io.Reader) error {
+		var buf bytes.Buffer
+		n, copyErr := io.Copy(&buf, io.LimitReader(reader, limit-total+1))
+		if copyErr != nil {
+			return copyErr
+		}
+		if total+n > limit {
+			return &browser.Error{Code: "browser_upload_too_large", Message: "too large", Status: http.StatusRequestEntityTooLarge}
+		}
+		total += n
+		files = append(files, FakeStreamUploadFile{Filename: filename, Data: buf.Bytes()})
+		return nil
+	})
+	if err != nil {
+		return browser.HostUploadResult{}, err
+	}
+	f.mu.Lock()
+	f.StreamUploadCalls = append(f.StreamUploadCalls, FakeStreamUploadCall{Target: target, Files: files})
+	f.mu.Unlock()
+	return browser.HostUploadResult{Ref: target.Ref, FileCount: len(files), TotalBytes: total}, nil
+}
+
+func (f *FakeHost) Downloads(ctx context.Context, profileID, sessionID string) ([]browser.HostDownload, error) {
+	status, err := f.DownloadsStatus(ctx, profileID, sessionID)
+	return status.Downloads, err
+}
+
+func (f *FakeHost) DownloadsStatus(_ context.Context, profileID, sessionID string) (browser.HostDownloadsList, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.FailDownloads != nil {
-		return nil, f.FailDownloads
+		return browser.HostDownloadsList{}, f.FailDownloads
 	}
 	if _, err := f.sessionLocked(profileID, sessionID); err != nil {
-		return nil, err
+		return browser.HostDownloadsList{}, err
 	}
-	return append([]browser.HostDownload(nil), f.DownloadsList...), nil
+	downloads := append([]browser.HostDownload{}, f.DownloadsList...)
+	inProgress := append([]browser.HostInProgressDownload{}, f.InProgressDownloads...)
+	return browser.HostDownloadsList{
+		Downloads:       downloads,
+		InProgress:      inProgress,
+		InProgressCount: len(inProgress),
+	}, nil
 }
 
 func (f *FakeHost) Download(_ context.Context, profileID, sessionID, downloadID string) (browser.HostDownloadFile, error) {
@@ -604,7 +678,15 @@ func (f *FakeHost) Frame(_ context.Context, profileID, sessionID, tabID string) 
 	if height <= 0 {
 		height = 800
 	}
-	return browser.HostFrame{ContentType: "image/jpeg", Data: []byte{0xff, 0xd8, 0xff, 0xd9},
+	contentType := f.FrameContentType
+	if contentType == "" {
+		contentType = "image/jpeg"
+	}
+	data := f.FrameData
+	if len(data) == 0 {
+		data = []byte{0xff, 0xd8, 0xff, 0xd9}
+	}
+	return browser.HostFrame{ContentType: contentType, Data: data,
 		Width: width, Height: height}, nil
 }
 

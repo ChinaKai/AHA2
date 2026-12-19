@@ -274,6 +274,7 @@ func (s *Service) browserMCPDetail() domain.MCPServer {
 		"browser_snapshot":             "读取当前标签页的可读文本与最多 200 个元素（ref/role/name/bounds）；不含输入值、HTML、Cookie 或可执行动作。",
 		"browser_open":                 "按 owner 为当前 Task 绑定的 Profile 按需打开或幂等复用共享浏览器（支持分窗时自动分窗），可选传入 url 打开标签页；不接受 profile_id。",
 		"browser_download_materialize": "将当前授权下的浏览器下载流式落盘到当前 Agent 的 scratch 目录，仅返回路径、文件名、字节数、SHA-256 和媒体类型；支持大于 2 MiB 的大文件，不经模型上下文且不自动解压。",
+		"browser_upload_file":          "按当前 Task 工作区相对路径或当前 Agent 隔离 scratch 路径流式上传 1–5 个文件到已授权标签页；支持大文件，仅可写 Main 且非渠道托管 Turn 可用。",
 	}
 	tools := make([]domain.MCPTool, 0, len(BrowserMCPToolNames()))
 	for _, name := range BrowserMCPToolNames() {

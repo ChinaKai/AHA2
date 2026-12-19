@@ -675,6 +675,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("GET /api/v1/agent/browser/grants/{grant}/tabs/{tab}/frame", s.withAgentCapability(http.HandlerFunc(s.agentBrowserFrame)))
 	mux.Handle("POST /api/v1/agent/browser/grants/{grant}/tabs/{tab}/actions", s.withAgentCapability(http.HandlerFunc(s.agentBrowserAction)))
 	mux.Handle("POST /api/v1/agent/browser/grants/{grant}/tabs/{tab}/files", s.withAgentCapability(http.HandlerFunc(s.agentBrowserUpload)))
+	mux.Handle("POST /api/v1/agent/browser/grants/{grant}/tabs/{tab}/upload-file", s.withAgentCapability(http.HandlerFunc(s.agentBrowserUploadFile)))
 	mux.Handle("GET /api/v1/agent/browser/grants/{grant}/downloads", s.withAgentCapability(http.HandlerFunc(s.agentBrowserDownloads)))
 	mux.Handle("GET /api/v1/agent/browser/grants/{grant}/downloads/{download}", s.withAgentCapability(http.HandlerFunc(s.agentBrowserDownload)))
 	mux.Handle("POST /api/v1/agent/browser/grants/{grant}/downloads/{download}/materialize", s.withAgentCapability(http.HandlerFunc(s.agentBrowserDownloadMaterialize)))

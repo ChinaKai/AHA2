@@ -16,6 +16,7 @@ export const MAX_UPLOAD_FILES = 5;
 export const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024;
 export const MAX_UPLOAD_BODY_BYTES = 32 * 1024 * 1024;
+export const MAX_STREAM_UPLOAD_TOTAL_BYTES = 200 * 1024 * 1024;
 export const MAX_FILENAME_CHARS = 255;
 
 const KEY_ALIASES = new Map([
@@ -47,34 +48,42 @@ export function isElementRef(value) {
 }
 
 // captureElements clears the previous snapshot's markers, walks a bounded list
-// of interactive elements, and assigns a generation-scoped short ref. It never
-// reads input values (a password field's value must not leave the page).
+// of interactive elements (native/ARIA controls first, then compact non-standard
+// clickable controls such as icon buttons and custom radios/labels), and assigns
+// a generation-scoped short ref. It never reads input values.
 export async function captureElements(page, prefix) {
   return page.evaluate(({max, prefix}) => {
     for (const node of document.querySelectorAll("[data-aha2-ref]")) {
       node.removeAttribute("data-aha2-ref");
     }
-    const selector = [
+    const standardSelector = [
       "a[href]", "button", "input:not([type=hidden])", "select", "textarea",
       "[role=button]", "[role=link]", "[role=textbox]", "[role=checkbox]",
       "[role=radio]", "[role=combobox]", "[role=tab]", "[role=menuitem]",
-      "[contenteditable=true]", "summary",
+      "[role=menuitemradio]", "[role=menuitemcheckbox]", "[role=option]",
+      "[role=switch]", "[contenteditable=true]", "summary",
     ].join(",");
+    const supplementalSelector = [
+      "label", "[tabindex]", "[title]", "[aria-label]", "[data-tooltip]",
+      "div", "span", "li", "a:not([href])", "i", "svg", "img",
+    ].join(",");
+    const attrText = (element, name) => String(element.getAttribute(name) || "").replace(/\s+/g, " ").trim();
     const nameOf = element => {
       const values = [
         element.getAttribute("aria-label"),
         element.getAttribute("alt"),
         element.getAttribute("title"),
+        element.getAttribute("data-tooltip"),
         element.getAttribute("placeholder"),
       ];
       const labelledBy = element.getAttribute("aria-labelledby");
       if (labelledBy) {
         for (const id of labelledBy.split(/\s+/)) {
           const node = document.getElementById(id);
-          if (node) values.push(node.innerText);
+          if (node) values.push(node.innerText || node.textContent);
         }
       }
-      if (element.labels && element.labels.length) values.push(element.labels[0].innerText);
+      if (element.labels && element.labels.length) values.push(element.labels[0].innerText || element.labels[0].textContent);
       values.push(element.innerText || element.textContent);
       for (const value of values) {
         const text = String(value || "").replace(/\s+/g, " ").trim();
@@ -97,27 +106,65 @@ export async function captureElements(page, prefix) {
         if (type === "button" || type === "submit" || type === "reset" || type === "file") return "button";
         return "textbox";
       }
+      if (tag === "label") {
+        const target = element.control ||
+          (element.htmlFor ? document.getElementById(element.htmlFor) : null) ||
+          (typeof element.querySelector === "function" ? element.querySelector("input,select,textarea,[role=radio],[role=checkbox]") : null);
+        if (target) {
+          const targetRole = String(target.getAttribute?.("role") || "").trim().toLowerCase();
+          if (targetRole === "radio" || targetRole === "checkbox") return targetRole;
+          const targetType = String(target.getAttribute?.("type") || "").trim().toLowerCase();
+          if (targetType === "radio" || targetType === "checkbox") return targetType;
+        }
+        return "button";
+      }
       if (element.isContentEditable) return "textbox";
       return "button";
     };
-    const result = [];
-    const seen = new Set();
-    for (const element of document.querySelectorAll(selector)) {
-      if (result.length >= max) break;
-      if (seen.has(element)) continue;
-      seen.add(element);
-      if (element.disabled || element.getAttribute("aria-hidden") === "true") continue;
+    const isVisibleRect = element => {
+      if (element.disabled || element.getAttribute("aria-hidden") === "true") return null;
       const style = window.getComputedStyle(element);
-      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) continue;
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0 || style.pointerEvents === "none") {
+        return null;
+      }
       const rect = element.getBoundingClientRect();
-      if (rect.width < 2 || rect.height < 2) continue;
-      if (rect.bottom < 0 || rect.right < 0 || rect.top > window.innerHeight || rect.left > window.innerWidth) continue;
+      if (rect.width < 2 || rect.height < 2) return null;
+      if (rect.bottom < 0 || rect.right < 0 || rect.top > window.innerHeight || rect.left > window.innerWidth) return null;
+      return {rect, style};
+    };
+    const isCompactRect = rect => {
+      const vw = Math.max(1, Number(window.innerWidth) || 1280);
+      const vh = Math.max(1, Number(window.innerHeight) || 800);
+      if (rect.width * rect.height > vw * vh * 0.35) return false;
+      if (rect.height > Math.max(320, vh * 0.6)) return false;
+      if (rect.width > Math.max(600, vw * 0.85) && rect.height > Math.max(200, vh * 0.5)) return false;
+      return true;
+    };
+    const result = [];
+    const captured = new Set();
+    const hasCapturedAncestor = element => {
+      let parent = element.parentElement;
+      while (parent) {
+        if (captured.has(parent)) return true;
+        parent = parent.parentElement;
+      }
+      return false;
+    };
+    const hasCapturedDescendant = element => {
+      if (typeof element.contains !== "function") return false;
+      for (const node of captured) {
+        if (node !== element && element.contains(node)) return true;
+      }
+      return false;
+    };
+    const addElement = (element, rect) => {
       const role = roleOf(element);
       const actions = ["click"];
       if (role === "textbox" || role === "combobox") actions.push("type");
       else actions.push("double_click");
       const ref = `${prefix}${result.length + 1}`;
       element.setAttribute("data-aha2-ref", ref);
+      captured.add(element);
       result.push({
         ref, role, name: nameOf(element),
         bounds: {
@@ -126,6 +173,64 @@ export async function captureElements(page, prefix) {
         },
         actions,
       });
+    };
+
+    // Pass 1: standard native controls and explicit ARIA interactive roles.
+    const seen = new Set();
+    for (const element of document.querySelectorAll(standardSelector)) {
+      if (result.length >= max) break;
+      if (seen.has(element)) continue;
+      seen.add(element);
+      const visible = isVisibleRect(element);
+      if (!visible) continue;
+      addElement(element, visible.rect);
+    }
+
+    // Pass 2: compact non-standard clickable elements (icon buttons, custom
+    // radios/labels, tooltip controls, cursor:pointer items) without duplicating
+    // nodes inside already-captured controls or capturing large layout containers.
+    if (result.length < max) {
+      for (const element of document.querySelectorAll(supplementalSelector)) {
+        if (result.length >= max) break;
+        if (seen.has(element) || captured.has(element)) continue;
+        seen.add(element);
+        if (hasCapturedAncestor(element)) continue;
+        const visible = isVisibleRect(element);
+        if (!visible || !isCompactRect(visible.rect)) continue;
+
+        const tag = element.tagName.toLowerCase();
+        const explicitTabIndexAttr = element.getAttribute("tabindex");
+        const hasFocusableTabIndex = explicitTabIndexAttr !== null &&
+          explicitTabIndexAttr.trim() !== "" &&
+          Number.isFinite(Number(explicitTabIndexAttr)) &&
+          Number(explicitTabIndexAttr) >= 0;
+        const hasExplicitLabel = Boolean(
+          attrText(element, "aria-label") ||
+          attrText(element, "title") ||
+          attrText(element, "data-tooltip"),
+        );
+        const isPointer = visible.style.cursor === "pointer";
+        const isInteractiveLabel = tag === "label" && Boolean(
+          element.control ||
+          element.htmlFor ||
+          isPointer ||
+          hasFocusableTabIndex ||
+          hasExplicitLabel ||
+          (typeof element.querySelector === "function" && element.querySelector("input,select,textarea,[role=radio],[role=checkbox]")),
+        );
+
+        if (!isInteractiveLabel && !hasFocusableTabIndex && !hasExplicitLabel && !isPointer) continue;
+        // Skip wrappers that already enclose a captured interactive control
+        // (e.g. a label wrapping a visible captured input, or a clickable row
+        // wrapper around a standard button).
+        if (hasCapturedDescendant(element)) continue;
+
+        const name = nameOf(element);
+        const hasIconChild = tag === "svg" || tag === "img" || tag === "i" ||
+          (typeof element.querySelector === "function" && Boolean(element.querySelector("svg,img,i")));
+        if (!name && !hasExplicitLabel && !hasIconChild) continue;
+        addElement(element, visible.rect);
+      }
     }
     return result;
   }, {max: MAX_ELEMENTS, prefix});
@@ -320,12 +425,17 @@ export async function performAction(page, tab, action) {
   };
 }
 
-function decodeUploadFile(file) {
-  const name = String(file && file.filename || "").trim();
+export function validateUploadFilename(raw) {
+  const name = String(raw || "").trim();
   if (!name || [...name].length > MAX_FILENAME_CHARS || name === "." || name === ".." ||
-      /[\\/]/.test(name) || /[\u0000\r\n\u007f]/.test(name)) {
+      /[\\/]/.test(name) || /[\u0000-\u001f\u007f]/.test(name)) {
     throw Object.assign(new Error("invalid upload filename"), {code: "browser_upload_invalid"});
   }
+  return name;
+}
+
+function decodeUploadFile(file) {
+  const name = validateUploadFilename(file && file.filename);
   const base64 = String(file && file.content_base64 || "").trim();
   if (!base64 || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
     throw Object.assign(new Error("invalid upload payload"), {code: "browser_upload_invalid"});
@@ -426,6 +536,20 @@ export async function performUpload(page, tab, upload) {
   if (total > MAX_UPLOAD_TOTAL_BYTES) {
     throw Object.assign(new Error("upload is too large"), {code: "browser_upload_invalid"});
   }
+  return attachUploadPayloads(page, tab, upload, payloads, total);
+}
+
+// performUploadFiles hands host-staged temp file paths (streamed from AHA's
+// workspace/scratch) directly to Playwright setInputFiles without buffering
+// large files in Node memory.
+export async function performUploadFiles(page, tab, target, filePaths, totalBytes) {
+  if (!Array.isArray(filePaths) || filePaths.length < 1 || filePaths.length > MAX_UPLOAD_FILES) {
+    throw Object.assign(new Error("invalid upload file count"), {code: "browser_upload_invalid"});
+  }
+  return attachUploadPayloads(page, tab, target, filePaths, totalBytes);
+}
+
+async function attachUploadPayloads(page, tab, upload, payloads, total) {
   const hasRef = typeof upload.ref === "string" && upload.ref.trim() !== "";
   const hasX = Number.isInteger(upload.x);
   const hasY = Number.isInteger(upload.y);

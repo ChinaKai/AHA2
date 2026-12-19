@@ -129,10 +129,18 @@ func createCoreTaskInProject(t *testing.T, h *coreMCPHarness, base domain.Task, 
 	return task
 }
 
+type coreMCPContentItem struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Data     string `json:"data"`
+	MIMEType string `json:"mimeType"`
+}
+
 type coreMCPToolCall struct {
 	Status  int
 	IsError bool
 	Text    string
+	Content []coreMCPContentItem
 	Code    int
 	Message string
 }
@@ -145,10 +153,8 @@ func coreMCPCallTool(t *testing.T, url, token, name string, arguments any) coreM
 	})
 	var payload struct {
 		Result *struct {
-			IsError bool `json:"isError"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
+			IsError bool                 `json:"isError"`
+			Content []coreMCPContentItem `json:"content"`
 		} `json:"result"`
 		Error json.RawMessage `json:"error"`
 	}
@@ -156,7 +162,14 @@ func coreMCPCallTool(t *testing.T, url, token, name string, arguments any) coreM
 	call := coreMCPToolCall{Status: response.StatusCode}
 	if payload.Result != nil {
 		call.IsError = payload.Result.IsError
-		if len(payload.Result.Content) > 0 {
+		call.Content = payload.Result.Content
+		for _, item := range payload.Result.Content {
+			if item.Type == "text" || (item.Type == "" && item.Text != "") {
+				call.Text = item.Text
+				break
+			}
+		}
+		if call.Text == "" && len(payload.Result.Content) > 0 {
 			call.Text = payload.Result.Content[0].Text
 		}
 	}

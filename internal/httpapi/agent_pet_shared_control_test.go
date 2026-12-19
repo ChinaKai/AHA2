@@ -204,6 +204,13 @@ func TestBrowserMCPEveryOperationForOrdinaryAndPetTasks(t *testing.T) {
 			if diskBytes, readErr := os.ReadFile(materialized.Path); readErr != nil || string(diskBytes) != "a,b\n1,2\n" {
 				t.Fatalf("materialized content=%q err=%v", diskBytes, readErr)
 			}
+			uploadPath := filepath.Join(workDir, "shared-upload.txt")
+			if err := os.WriteFile(uploadPath, []byte("stream-upload-body"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if uploaded := call("browser_upload_file", map[string]any{"grant_id": grant, "tab_id": tab, "ref": "e1", "paths": []string{"shared-upload.txt"}}); uploaded.IsError || len(host.StreamUploadCalls) != 1 {
+				t.Fatalf("upload_file=%#v calls=%d", uploaded, len(host.StreamUploadCalls))
+			}
 			if result := call("browser_tab_close", map[string]any{"grant_id": grant, "tab_id": tab}); result.IsError || host.CloseTabCalls != 1 {
 				t.Fatalf("close=%#v", result)
 			}

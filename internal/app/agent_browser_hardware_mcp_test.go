@@ -139,7 +139,7 @@ func TestBrowserAndHardwareMCPAreIndependentBuiltins(t *testing.T) {
 	// Read subsets must stay separate so adding write tools never advertises
 	// device I/O to read-only or non-Main callers.
 	wantHardware := []string{"hardware_list", "hardware_terminal_read", "hardware_connect", "hardware_disconnect", "hardware_send", "hardware_login", "hardware_adb_exec"}
-	wantBrowser := []string{"browser_status", "browser_tabs_list", "browser_snapshot", "browser_frame", "browser_downloads_list", "browser_download_get", "browser_download_materialize", "browser_bookmarks_list", "browser_cookie_metadata", "browser_open", "browser_tab_open", "browser_tab_bind_current", "browser_tab_activate", "browser_tab_close", "browser_navigate", "browser_action", "browser_upload", "browser_release"}
+	wantBrowser := []string{"browser_status", "browser_tabs_list", "browser_snapshot", "browser_frame", "browser_downloads_list", "browser_download_get", "browser_download_materialize", "browser_bookmarks_list", "browser_cookie_metadata", "browser_open", "browser_tab_open", "browser_tab_bind_current", "browser_tab_activate", "browser_tab_close", "browser_navigate", "browser_action", "browser_upload", "browser_upload_file", "browser_release"}
 	if strings.Join(HardwareMCPToolNames(), ",") != strings.Join(wantHardware, ",") || strings.Join(BrowserMCPToolNames(), ",") != strings.Join(wantBrowser, ",") {
 		t.Fatalf("published tools changed: browser=%v hardware=%v", BrowserMCPToolNames(), HardwareMCPToolNames())
 	}

@@ -7,9 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 )
 
 // agentMCPOperation binds one named, schema-checked tool to an existing Agent
@@ -42,7 +47,7 @@ func safeAgentOperationCode(body []byte) string {
 	}
 	_ = json.Unmarshal(body, &failure)
 	switch failure.Error {
-	case "browser_tab_not_active", "browser_auto_open_disabled", "browser_auto_open_profile_missing", "browser_auto_open_invalid", "browser_task_ended", "browser_url_invalid", "browser_host_unavailable", "browser_host_timeout", "browser_unavailable", "browser_profile_in_use", "browser_task_profile_limit", "browser_auth_required", "browser_session_not_ready", "browser_session_changed", "browser_profile_host_mismatch", "browser_grant_not_found", "browser_download_not_found", "browser_download_failed", "browser_download_too_large", "browser_download_scratch_unavailable", "browser_download_transfer_interrupted", "browser_download_workspace_unsupported", "browser_download_materialize_failed":
+	case "browser_tab_not_active", "browser_auto_open_disabled", "browser_auto_open_profile_missing", "browser_auto_open_invalid", "browser_task_ended", "browser_url_invalid", "browser_host_unavailable", "browser_host_timeout", "browser_unavailable", "browser_profile_in_use", "browser_task_profile_limit", "browser_auth_required", "browser_session_not_ready", "browser_session_changed", "browser_profile_host_mismatch", "browser_grant_not_found", "browser_download_not_found", "browser_download_failed", "browser_download_too_large", "browser_download_scratch_unavailable", "browser_download_transfer_interrupted", "browser_download_workspace_unsupported", "browser_download_materialize_failed", "browser_upload_invalid", "browser_upload_failed", "browser_upload_too_large", "browser_upload_path_invalid", "browser_upload_file_unavailable", "browser_upload_workspace_unsupported", "browser_upload_transfer_interrupted", "browser_element_not_found", "browser_element_stale", "browser_action_invalid", "browser_action_failed":
 		return failure.Error
 	case "hardware_not_connected", "hardware_credentials_not_configured", "hardware_login_options_invalid", "hardware_login_retry_limit", "hardware_encoding_invalid", "adb_output_limit_may_have_executed", "adb_timeout_may_have_executed", "hardware_read_only", "hardware_runtime_unavailable", "hardware_group_not_found", "hardware_transport_invalid", "hardware_connect_failed", "hardware_send_failed", "hardware_login_failed", "ssh_host_key_unknown", "adb_exec_unavailable", "adb_command_not_allowed", "adb_forward_remove_all_not_allowed", "adb_forward_remove_not_allowed", "adb_args_invalid", "adb_stdin_invalid", "adb_timeout_invalid", "adb_exec_failed", "managed_process_not_found", "managed_process_already_running", "managed_process_start_failed", "browser_capability_denied", "browser_grant_forbidden", "browser_grant_revoked", "browser_grant_expired", "browser_tab_not_found", "agent_operation_forbidden", "agent_turn_inactive", "task_read_only":
 		return failure.Error
@@ -281,7 +286,24 @@ func runAgentMCPOperation(request *http.Request, op agentMCPOperation, raw json.
 		return nil, errors.New("operation response exceeds limit")
 	}
 	if op.Binary {
-		return map[string]any{"media_type": response.header.Get("Content-Type"), "content_base64": base64.StdEncoding.EncodeToString(response.body.Bytes())}, nil
+		rawBytes := response.body.Bytes()
+		out := map[string]any{
+			"media_type":     response.header.Get("Content-Type"),
+			"content_base64": base64.StdEncoding.EncodeToString(rawBytes),
+		}
+		if op.Tool.Name == "browser_frame" {
+			vw := parsePositiveHeaderInt(response.header, "X-AHA2-Viewport-Width", "X-AHA-Viewport-Width")
+			vh := parsePositiveHeaderInt(response.header, "X-AHA2-Viewport-Height", "X-AHA-Viewport-Height")
+			out["viewport_width"] = vw
+			out["viewport_height"] = vh
+			var iw, ih int
+			if cfg, _, decodeErr := image.DecodeConfig(bytes.NewReader(rawBytes)); decodeErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+				iw, ih = cfg.Width, cfg.Height
+			}
+			out["image_width"] = iw
+			out["image_height"] = ih
+		}
+		return out, nil
 	}
 	if json.Unmarshal(response.body.Bytes(), &result) != nil {
 		return nil, errors.New("operation result unavailable")
@@ -296,4 +318,17 @@ func runAgentMCPOperation(request *http.Request, op agentMCPOperation, raw json.
 		return view, nil
 	}
 	return result, nil
+}
+
+func parsePositiveHeaderInt(headers http.Header, keys ...string) int {
+	for _, key := range keys {
+		raw := strings.TrimSpace(headers.Get(key))
+		if raw == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
 }

@@ -290,7 +290,7 @@ func TestAgentBrowserMCPToolsListSchemas(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("tools/list status=%d", status)
 	}
-	want := []string{"browser_action", "browser_bookmarks_list", "browser_cookie_metadata", "browser_download_get", "browser_download_materialize", "browser_downloads_list", "browser_frame", "browser_navigate", "browser_open", "browser_release", "browser_snapshot", "browser_status", "browser_tab_activate", "browser_tab_bind_current", "browser_tab_close", "browser_tab_open", "browser_tabs_list", "browser_upload"}
+	want := []string{"browser_action", "browser_bookmarks_list", "browser_cookie_metadata", "browser_download_get", "browser_download_materialize", "browser_downloads_list", "browser_frame", "browser_navigate", "browser_open", "browser_release", "browser_snapshot", "browser_status", "browser_tab_activate", "browser_tab_bind_current", "browser_tab_close", "browser_tab_open", "browser_tabs_list", "browser_upload", "browser_upload_file"}
 	sort.Strings(names)
 	if len(names) != len(want) {
 		t.Fatalf("tools=%v", names)

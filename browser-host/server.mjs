@@ -4,14 +4,15 @@
 
 import {browserKinds, launchBrowser} from "./browsers.mjs";
 import {createServer} from "node:http";
-import {timingSafeEqual} from "node:crypto";
+import {randomBytes, timingSafeEqual} from "node:crypto";
 import {constants as fsConstants, promises as fs} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {createProfileLocks, profileDir, safeProfileID} from "./lock.mjs";
 import {createTaskWindow} from "./windows.mjs";
 import {navigatePage, openTabPage, START_PAGE_URL} from "./tabs.mjs";
 import {
-  captureElements, performAction, performUpload, normalizeAction, MAX_UPLOAD_BODY_BYTES,
+  captureElements, performAction, performUpload, performUploadFiles, normalizeAction,
+  validateUploadFilename, MAX_UPLOAD_BODY_BYTES, MAX_UPLOAD_FILES, MAX_STREAM_UPLOAD_TOTAL_BYTES,
 } from "./interact.mjs";
 import {createDownloadStore} from "./downloads.mjs";
 import {
@@ -52,6 +53,158 @@ async function readJSON(request, limit = MAX_BODY) {
   }
   if (!chunks.length) return {};
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+// Binary framed upload stream protocol between AHA2 Go HTTPHost and browser-host:
+//   0x01 + uint16(nameLen) + nameBytes : begin file
+//   0x02 + uint32(chunkLen) + data     : file data chunk (<= 1 MiB)
+//   0x03                               : end file
+//   0x04                               : commit stream (must arrive before EOF)
+// Streams directly to isolated temp files under `<root>/.uploads/<profile>/<id>/`
+// so multi-tens-of-MiB uploads never sit in Node memory and are always cleaned.
+async function readUploadStreamToTemp(request, root, profileID) {
+  const uploadID = `upload-${randomBytes(12).toString("hex")}`;
+  const tempDir = join(root, ".uploads", profileID, uploadID);
+  await fs.mkdir(tempDir, {recursive: true, mode: 0o700});
+  const iterator = request[Symbol.asyncIterator]();
+  let pending = Buffer.alloc(0);
+  let eof = false;
+  const readExact = async count => {
+    while (pending.length < count) {
+      if (eof) return null;
+      const next = await iterator.next();
+      if (next.done) {
+        eof = true;
+        return null;
+      }
+      const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+      if (!chunk.length) continue;
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+    }
+    const slice = pending.subarray(0, count);
+    pending = pending.subarray(count);
+    return slice;
+  };
+  const drainSome = async (maxBytes, onChunk) => {
+    let remaining = maxBytes;
+    while (remaining > 0) {
+      if (!pending.length) {
+        if (eof) return false;
+        const next = await iterator.next();
+        if (next.done) {
+          eof = true;
+          return false;
+        }
+        const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+        if (!chunk.length) continue;
+        pending = chunk;
+      }
+      const take = Math.min(remaining, pending.length);
+      const slice = pending.subarray(0, take);
+      pending = pending.subarray(take);
+      await onChunk(slice);
+      remaining -= take;
+    }
+    return true;
+  };
+
+  let handle = null;
+  let currentPath = "";
+  let currentBytes = 0;
+  let totalBytes = 0;
+  const filePaths = [];
+  const failStream = (code, message) => Object.assign(new Error(message), {code});
+  try {
+    let committed = false;
+    while (true) {
+      const kindBuf = await readExact(1);
+      if (!kindBuf) throw failStream("browser_upload_transfer_interrupted", "upload stream ended before commit");
+      const kind = kindBuf[0];
+      if (kind === 0x01) {
+        if (handle) throw failStream("browser_upload_invalid", "nested file frame");
+        if (filePaths.length >= MAX_UPLOAD_FILES) {
+          throw failStream("browser_upload_invalid", "invalid upload file count");
+        }
+        const lenBuf = await readExact(2);
+        if (!lenBuf) throw failStream("browser_upload_transfer_interrupted", "truncated filename header");
+        const nameLen = lenBuf.readUInt16BE(0);
+        if (nameLen < 1 || nameLen > 1024) throw failStream("browser_upload_invalid", "invalid filename length");
+        const nameBuf = await readExact(nameLen);
+        if (!nameBuf) throw failStream("browser_upload_transfer_interrupted", "truncated filename");
+        const name = validateUploadFilename(nameBuf.toString("utf8"));
+        const slotDir = join(tempDir, String(filePaths.length));
+        await fs.mkdir(slotDir, {recursive: true, mode: 0o700});
+        currentPath = join(slotDir, name);
+        handle = await fs.open(currentPath, "wx", 0o600);
+        currentBytes = 0;
+      } else if (kind === 0x02) {
+        if (!handle) throw failStream("browser_upload_invalid", "chunk outside file frame");
+        const lenBuf = await readExact(4);
+        if (!lenBuf) throw failStream("browser_upload_transfer_interrupted", "truncated chunk header");
+        const chunkLen = lenBuf.readUInt32BE(0);
+        if (chunkLen < 1 || chunkLen > 1024 * 1024) {
+          throw failStream("browser_upload_invalid", "invalid chunk length");
+        }
+        if (totalBytes + chunkLen > MAX_STREAM_UPLOAD_TOTAL_BYTES) {
+          throw failStream("browser_upload_too_large", "upload exceeds maximum stream size");
+        }
+        const ok = await drainSome(chunkLen, async piece => {
+          await handle.write(piece);
+          currentBytes += piece.length;
+          totalBytes += piece.length;
+        });
+        if (!ok) throw failStream("browser_upload_transfer_interrupted", "truncated chunk payload");
+      } else if (kind === 0x03) {
+        if (!handle) throw failStream("browser_upload_invalid", "end outside file frame");
+        await handle.close();
+        handle = null;
+        if (currentBytes < 1) throw failStream("browser_upload_invalid", "empty upload file");
+        filePaths.push(currentPath);
+        currentPath = "";
+      } else if (kind === 0x04) {
+        if (handle || filePaths.length < 1) {
+          throw failStream("browser_upload_invalid", "incomplete upload stream");
+        }
+        committed = true;
+        break;
+      } else {
+        throw failStream("browser_upload_invalid", "unknown upload frame type");
+      }
+    }
+    if (!committed) throw failStream("browser_upload_transfer_interrupted", "upload stream not committed");
+    return {tempDir, filePaths, totalBytes};
+  } catch (error) {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+    await fs.rm(tempDir, {recursive: true, force: true}).catch(() => {});
+    throw error;
+  }
+}
+
+function parseStreamUploadTarget(headers) {
+  const ref = String(headers["x-aha2-upload-ref"] || "").trim();
+  const rawX = String(headers["x-aha2-upload-x"] || "").trim();
+  const rawY = String(headers["x-aha2-upload-y"] || "").trim();
+  const hasX = rawX !== "";
+  const hasY = rawY !== "";
+  if (hasX !== hasY) {
+    throw Object.assign(new Error("invalid upload target"), {code: "browser_upload_invalid"});
+  }
+  const target = {ref, x: null, y: null};
+  if (hasX) {
+    const x = Number(rawX);
+    const y = Number(rawY);
+    if (!Number.isInteger(x) || !Number.isInteger(y)) {
+      throw Object.assign(new Error("invalid upload target"), {code: "browser_upload_invalid"});
+    }
+    target.x = x;
+    target.y = y;
+  }
+  if ((ref !== "") === (hasX && hasY)) {
+    throw Object.assign(new Error("invalid upload target"), {code: "browser_upload_invalid"});
+  }
+  return target;
 }
 
 function validateURL(raw) {
@@ -796,7 +949,9 @@ export function createHostServer(options) {
       return json(response, 400, fail(400, "browser_profile_invalid", "invalid profile id").body);
     }
     let body = {};
-    if (request.method === "POST") {
+    const isStreamUpload = request.method === "POST" && parts[3] === "tabs" &&
+      parts.length === 7 && parts[5] === "uploads" && parts[6] === "stream";
+    if (request.method === "POST" && !isStreamUpload) {
       const isUpload = parts[3] === "tabs" && parts.length === 6 && parts[5] === "uploads";
       const isCookieImport = parts[3] === "cookies" && parts.length === 4;
       const limit = isUpload ? MAX_UPLOAD_BODY_BYTES : isCookieImport ? MAX_COOKIE_BODY : MAX_BODY;
@@ -961,7 +1116,7 @@ export function createHostServer(options) {
 
     const parent = state.get(profileID);
     if (!parent) return json(response, 404, fail(404, "browser_session_not_found", "no active session").body);
-    const suppliedSession = String(body.session_id || url.searchParams.get("session_id") || "");
+    const suppliedSession = String(body.session_id || request.headers["x-aha2-session-id"] || url.searchParams.get("session_id") || "");
     const session = parent.windows.get(suppliedSession) || parent;
     if (suppliedSession && suppliedSession !== session.id) {
       return json(response, 409, fail(409, "browser_session_changed", "session id mismatch").body);
@@ -985,7 +1140,13 @@ export function createHostServer(options) {
     if (parts[3] === "downloads" && parts.length >= 4 && parts.length <= 5) {
       if (parts.length === 4 && request.method === "GET") {
         try {
-          return json(response, 200, {downloads: await session.downloads.list(session.fence)});
+          const downloads = await session.downloads.list(session.fence);
+          const inProgress = await session.downloads.listInProgress(session.fence);
+          return json(response, 200, {
+            downloads,
+            in_progress: inProgress,
+            in_progress_count: inProgress.length,
+          });
         } catch {
           return json(response, 502, fail(502, "browser_download_failed", "读取下载列表失败").body);
         }
@@ -1201,15 +1362,25 @@ export function createHostServer(options) {
                   // A wedged page must not hold the whole frame request; the
                   // same short budget as the other page metadata probes.
                   const size = await settleWithin(() => tab.page.evaluate(() => ({
-                    width: window.innerWidth, height: window.innerHeight,
+                    width: Math.round(Number(window.innerWidth || document.documentElement?.clientWidth || 0)),
+                    height: Math.round(Number(window.innerHeight || document.documentElement?.clientHeight || 0)),
                   })), PAGE_METADATA_TIMEOUT_MS, null);
                   if (size && Number.isInteger(size.width) && Number.isInteger(size.height) &&
                       size.width > 0 && size.height > 0) {
                     return {width: size.width, height: size.height};
                   }
                 } catch {
-                  // No valid viewport: the Web UI fails closed for coordinate
-                  // input instead of guessing from image pixels.
+                  // Fallback to Playwright's tracked viewportSize below.
+                }
+                try {
+                  const fallback = typeof tab.page.viewportSize === "function" ? tab.page.viewportSize() : null;
+                  if (fallback && Number.isInteger(fallback.width) && Number.isInteger(fallback.height) &&
+                      fallback.width > 0 && fallback.height > 0) {
+                    return {width: fallback.width, height: fallback.height};
+                  }
+                } catch {
+                  // No valid viewport: callers receive 0 and fail closed for
+                  // coordinate scaling instead of guessing from image pixels.
                 }
                 return {width: 0, height: 0};
               })();
@@ -1307,6 +1478,56 @@ export function createHostServer(options) {
             }
           });
         });
+      }
+      if (parts.length === 7 && parts[5] === "uploads" && parts[6] === "stream" && request.method === "POST") {
+        let target;
+        try {
+          target = parseStreamUploadTarget(request.headers);
+        } catch (error) {
+          const code = error && error.code ? error.code : "browser_upload_invalid";
+          return json(response, 400, fail(400, code, "invalid upload target").body);
+        }
+        const suppliedFence = String(request.headers["x-aha2-fence"] || "");
+        const initialFence = fenceStatus(session, suppliedFence);
+        if (initialFence) return fenceFailure(response, initialFence);
+        let staged;
+        try {
+          staged = await readUploadStreamToTemp(request, root, profileID);
+        } catch (error) {
+          const code = error && error.code ? error.code : "browser_upload_failed";
+          const status = code === "browser_upload_too_large" ? 413
+            : code === "browser_upload_transfer_interrupted" ? 408
+              : code === "browser_upload_invalid" ? 400 : 502;
+          return json(response, status, fail(status, code, "file upload stream failed").body);
+        }
+        let uploadResult = null;
+        let uploadErr = null;
+        try {
+          await runMutation(response, session, suppliedFence, beforeMutation, failLeaseHold, async hold => {
+            return session.inputSlot.run(async () => {
+              if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
+              const fenceCode = fenceStatus(session, suppliedFence, hold);
+              if (fenceCode) return fenceFailure(response, fenceCode);
+              try {
+                uploadResult = await performUploadFiles(tab.page, tab, target, staged.filePaths, staged.totalBytes);
+                tab.frame = null;
+              } catch (error) {
+                uploadErr = error;
+              }
+            });
+          });
+        } finally {
+          await fs.rm(staged.tempDir, {recursive: true, force: true}).catch(() => {});
+        }
+        if (response.headersSent) return;
+        if (uploadErr) {
+          const code = uploadErr && uploadErr.code ? uploadErr.code : "browser_upload_failed";
+          const status = code === "browser_element_not_found" ? 404
+            : code === "browser_element_stale" ? 409
+              : code === "browser_upload_invalid" ? 400 : 502;
+          return json(response, status, fail(status, code, "file upload failed").body);
+        }
+        return json(response, 200, {upload: uploadResult});
       }
       if (parts.length === 6 && parts[5] === "uploads" && request.method === "POST") {
         return runMutation(response, session, body.fence, beforeMutation, failLeaseHold, async hold => {

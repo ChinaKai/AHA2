@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -201,7 +202,7 @@ func (s *Server) callAgentBrowserMCPTool(writer http.ResponseWriter, request *ht
 			writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
 			return
 		}
-		if (operation.Tool.Name == "browser_open" || operation.Tool.Name == "browser_download_materialize") && s.app.AgentBrowserMCPChannelBound(request.Context(), call) {
+		if (operation.Tool.Name == "browser_open" || operation.Tool.Name == "browser_download_materialize" || operation.Tool.Name == "browser_upload_file") && s.app.AgentBrowserMCPChannelBound(request.Context(), call) {
 			auditResult = "denied"
 			writeError(writer, http.StatusForbidden, "agent_operation_forbidden")
 			return
@@ -210,6 +211,10 @@ func (s *Server) callAgentBrowserMCPTool(writer http.ResponseWriter, request *ht
 		if err != nil {
 			auditResult = "error"
 			toolError(err)
+			return
+		}
+		if operation.Tool.Name == "browser_frame" {
+			respond(browserFrameMCPContent(result))
 			return
 		}
 		safe := browserMCPSafeResult(input.Name, result)
@@ -487,6 +492,43 @@ func browserMCPErrorCode(err error) (string, string) {
 		return code, browser.PublicMessage(typed)
 	}
 	return "browser_operation_failed", "browser operation failed"
+}
+
+func browserFrameMCPContent(result map[string]any) map[string]any {
+	mediaType, _ := result["media_type"].(string)
+	mediaType = strings.TrimSpace(mediaType)
+	if mediaType == "" {
+		mediaType = "image/jpeg"
+	}
+	encoded, _ := result["content_base64"].(string)
+	vw, _ := result["viewport_width"].(int)
+	vh, _ := result["viewport_height"].(int)
+	iw, _ := result["image_width"].(int)
+	ih, _ := result["image_height"].(int)
+	var scaleX, scaleY float64
+	if vw > 0 && iw > 0 {
+		scaleX = math.Round(float64(iw)/float64(vw)*10000) / 10000
+	}
+	if vh > 0 && ih > 0 {
+		scaleY = math.Round(float64(ih)/float64(vh)*10000) / 10000
+	}
+	meta := map[string]any{
+		"ok":              true,
+		"media_type":      mediaType,
+		"viewport_width":  vw,
+		"viewport_height": vh,
+		"image_width":     iw,
+		"image_height":    ih,
+		"scale_x":         scaleX,
+		"scale_y":         scaleY,
+	}
+	metaBytes, _ := json.Marshal(meta)
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "image", "data": encoded, "mimeType": mediaType},
+			{"type": "text", "text": string(metaBytes)},
+		},
+	}
 }
 
 func agentBrowserMCPTools() []mcpTool {

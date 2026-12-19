@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -115,6 +118,64 @@ func (s *Service) UploadAgentAttachment(ctx context.Context, claims agentapi.Cla
 		err = ErrAgentTurnInactive
 	}
 	return result, err
+}
+
+func (s *Service) StreamAgentBrowserUploadFile(ctx context.Context, call AgentCallContext, rawPath string, limit int64, consume func(context.Context, string, io.Reader) error) error {
+	bound, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
+	if err != nil {
+		return workspace.ErrAttachmentUploadSource
+	}
+	relativePath, err := normalizeAgentBrowserUploadPath(bound, workDir, call.Task.ID, call.Turn.AgentID, rawPath)
+	if err != nil {
+		return err
+	}
+	return workspace.StreamWorkspaceAttachment(ctx, bound, workDir, call.Task.ID, call.Turn.AgentID, relativePath, limit, consume)
+}
+
+func (s *Service) NormalizeAgentBrowserUploadPath(ctx context.Context, call AgentCallContext, rawPath string) (string, error) {
+	bound, workDir, err := s.agentAttachmentWorkspace(ctx, call.Task)
+	if err != nil {
+		return "", workspace.ErrAttachmentUploadSource
+	}
+	return normalizeAgentBrowserUploadPath(bound, workDir, call.Task.ID, call.Turn.AgentID, rawPath)
+}
+
+// normalizeAgentBrowserUploadPath accepts a Task-relative forward-slash path
+// (including `.aha2-context/<task>/scratch/<agent>/...`) OR an exact path
+// inside the calling Agent's own AgentScratchDir (such as the `path` returned
+// by `browser_download_materialize` / `attachment_materialize`). All other
+// absolute paths or traversal segments are rejected downstream by
+// workspace.StreamWorkspaceAttachment.
+func normalizeAgentBrowserUploadPath(bound domain.Workspace, workDir, taskID, agentID, rawPath string) (string, error) {
+	if rawPath == "" {
+		return "", workspace.ErrAttachmentUploadPath
+	}
+	scratchDir, err := workspace.AgentScratchDir(bound, workDir, taskID, agentID)
+	if err == nil && scratchDir != "" {
+		var suffix string
+		matched := false
+		if bound.Transport == "native" && runtime.GOOS == "windows" {
+			prefix := strings.TrimRight(filepath.Clean(scratchDir), `\/`)
+			cleanRaw := strings.ReplaceAll(rawPath, "/", `\`)
+			if len(cleanRaw) > len(prefix)+1 && strings.EqualFold(cleanRaw[:len(prefix)], prefix) && cleanRaw[len(prefix)] == '\\' {
+				suffix = strings.ReplaceAll(cleanRaw[len(prefix)+1:], `\`, "/")
+				matched = true
+			}
+		} else {
+			prefix := strings.TrimRight(scratchDir, "/")
+			if strings.HasPrefix(rawPath, prefix+"/") {
+				suffix = rawPath[len(prefix)+1:]
+				matched = true
+			}
+		}
+		if matched {
+			if suffix == "" {
+				return "", workspace.ErrAttachmentUploadPath
+			}
+			return ".aha2-context/" + taskID + "/scratch/" + agentID + "/" + suffix, nil
+		}
+	}
+	return rawPath, nil
 }
 
 func (s *Service) agentAttachmentWorkspace(ctx context.Context, task domain.Task) (domain.Workspace, string, error) {

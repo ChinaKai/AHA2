@@ -278,6 +278,18 @@ export function createDownloadStore(root, profileID, sessionID, options = {}) {
         }));
     },
 
+    async listInProgress(fence = "") {
+      return [...entries.values()]
+        .filter(entry => entry.state === "saving" && entry.fence === String(fence || ""))
+        .sort((left, right) => right.createdAt - left.createdAt)
+        .map(entry => ({
+          id: entry.id,
+          filename: entry.name,
+          state: "in_progress",
+          created_at: new Date(entry.createdAt).toISOString(),
+        }));
+    },
+
     async read(id, fence = "") {
       if (!/^download-[a-f0-9]{24}$/.test(String(id || ""))) return null;
       const entry = entries.get(id);
