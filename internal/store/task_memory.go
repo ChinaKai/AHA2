@@ -133,7 +133,7 @@ func memoryMergeFact(raw, at string) *domain.MemoryMerge {
 // Read only the verdict-bearing Turn. The caller interprets the existing
 // first-line verdict protocol and never exports the review body.
 func (s *Store) MemoryReview(ctx context.Context, id string) (*domain.MemoryReview, string) {
-	links, err := s.PetCodeReviewLinksBySource(ctx, []string{id})
+	links, err := s.petCodeReviewLinksBySource(ctx, []string{id}, false)
 	if err != nil || len(links[id]) == 0 {
 		return nil, ""
 	}

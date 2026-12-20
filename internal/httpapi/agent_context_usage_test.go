@@ -305,8 +305,11 @@ func TestAgentContextReadsSessionUsageWithLargeHistory(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		var latestReads, roundReads, summaryReads, repairReads, activeInboxTurnReads, memoryReads int
+		var latestReads, roundReads, summaryReads, repairReads, activeInboxTurnReads, memoryReads, reviewLinks int
 		for _, query := range statements {
+			if strings.Contains(query, "FROM pet_code_reviews link") {
+				reviewLinks++
+			}
 			switch {
 			case strings.Contains(query, "LEFT JOIN backend_session_usage"):
 				summaryReads++
@@ -323,6 +326,9 @@ func TestAgentContextReadsSessionUsageWithLargeHistory(t *testing.T) {
 			case strings.Contains(query, "FROM turns "):
 				t.Errorf("unexpected turn query: %s", query)
 			}
+		}
+		if reviewLinks != 1 {
+			t.Errorf("expected one review link lookup, got %d", reviewLinks)
 		}
 		if memoryReads != 1 {
 			t.Errorf("expected one bounded memory read, got %d", memoryReads)

@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -252,5 +254,82 @@ func TestPetCodeReviewLinksBySourceGroupsOldestFirst(t *testing.T) {
 	empty, err := database.PetCodeReviewLinksBySource(ctx, nil)
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("empty source set=%#v %v", empty, err)
+	}
+}
+
+// Capture the statements the readers actually execute, including the Turn
+// subquery inside the batched link lookup.
+func TestPetCodeReviewTurnReadPlans(t *testing.T) {
+	var queries []string
+	SetSQLQueryObserverForTest(func(q string) { queries = append(queries, q) })
+	defer SetSQLQueryObserverForTest(nil)
+	f := newHistoryFixture(t)
+	SetSQLQueryObserverForTest(nil)
+	db, ctx := f.database, f.ctx
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := f.task
+	source.ID, source.Code = "source", ""
+	must(db.CreateTask(ctx, source))
+	for i := range 12 {
+		older := source
+		older.ID, older.CreatedAt = fmt.Sprint("earlier-", i), source.CreatedAt.Add(-time.Minute)
+		must(db.CreateTask(ctx, older))
+		must(db.CreatePetCodeReviewLink(ctx, older.ID, source.ID))
+	}
+	must(db.CreatePetCodeReviewLink(ctx, f.task.ID, source.ID))
+	const history = 2048
+	_, err := db.db.ExecContext(ctx, `WITH RECURSIVE seq(n) AS (
+		SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?
+	) INSERT INTO turns(id,task_id,agent_id,sequence,input_message_id,status,runtime_config_snapshot_id,queued_at)
+	SELECT 'old-'||n,?,'main',n,?,'succeeded',?,'' FROM seq`, history, f.task.ID, f.message, f.task.RuntimeConfigSnapshotID)
+	must(err)
+	f.next = history
+	last := f.turn("verdict", "main", "review", domain.TurnSucceeded, nil)
+	f.turn("later-sub", "sub-001", "review", domain.TurnSucceeded, nil)
+
+	check := func(query, id string, link, turn bool) {
+		t.Helper()
+		plan := petInsightsPlan(t, db, query, id)
+		t.Log(plan)
+		if strings.Contains(plan, "SCAN ") || strings.Contains(plan, "TEMP B-TREE") ||
+			link != strings.Contains(plan, "SEARCH link USING INDEX idx_pet_code_reviews_source (source_task_id=?)") ||
+			turn != strings.Contains(plan, "SEARCH turns USING INDEX idx_turns_agent (task_id=? AND agent_id=?)") ||
+			strings.Count(query, "FROM turns") != strings.Count(query, "ORDER BY sequence DESC LIMIT 1") ||
+			strings.Count(query, "FROM turns") > 1 {
+			t.Fatalf("unexpected plan for %s:\n%s", query, plan)
+		}
+	}
+	queries = nil
+	links, err := db.PetCodeReviewLinksBySource(ctx, []string{source.ID})
+	must(err)
+	if len(queries) != 1 || len(links[source.ID]) != 13 || !links[source.ID][12].FinishedAt.Equal(last.FinishedAt) {
+		t.Fatalf("batch read: %d statements, links=%+v", len(queries), links)
+	}
+	check(queries[0], source.ID, true, true)
+	queries = nil
+	review, result := db.MemoryReview(ctx, source.ID)
+	if len(queries) != 3 || review == nil || review.TaskID != f.task.ID || !review.At.Equal(last.FinishedAt) || result != last.Result ||
+		!strings.Contains(queries[2], "FROM pet_code_reviews WHERE review_task_id=") {
+		t.Fatalf("single read: %d statements, review=%+v", len(queries), review)
+	}
+	check(queries[0], source.ID, true, false)
+	check(queries[1], f.task.ID, false, true)
+	// The existing verdict provenance check also tests for earlier delegated
+	// heads. This is a task-scoped range, not a latest-row lookup.
+	plan := petInsightsPlan(t, db, queries[2], f.task.ID, source.ID, last.InboxBatchID, last.Sequence)
+	if strings.Contains(plan, "SCAN ") || !strings.Contains(plan, "SEARCH prior USING INDEX idx_turns_agent (task_id=? AND agent_id=? AND sequence<?)") ||
+		strings.Count(plan, "idx_agent_inbox_task_batch_source") != 2 {
+		t.Fatalf("review head plan: %s", plan)
+	}
+	f.turn("failed", "main", "retry", domain.TurnFailed, nil)
+	links, err = db.PetCodeReviewLinksBySource(ctx, []string{source.ID})
+	must(err)
+	if !links[source.ID][12].FinishedAt.IsZero() {
+		t.Fatal("failed follow-up revived an earlier successful review")
 	}
 }

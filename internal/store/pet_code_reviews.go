@@ -90,6 +90,12 @@ func (s *Store) PetCodeReviewsForSource(ctx context.Context, sourceTaskID string
 // idx_pet_code_reviews_source and the caller sorts in memory, so the plan has
 // neither a full link scan nor a temporary ORDER BY sort.
 func (s *Store) PetCodeReviewLinksBySource(ctx context.Context, sourceTaskIDs []string) (map[string][]PetCodeReviewLink, error) {
+	return s.petCodeReviewLinksBySource(ctx, sourceTaskIDs, true)
+}
+
+// Lists need the latest Turn's finish only if it succeeded. A single memory read
+// already fetches the newest review's verdict and finish together.
+func (s *Store) petCodeReviewLinksBySource(ctx context.Context, sourceTaskIDs []string, includeFinish bool) (map[string][]PetCodeReviewLink, error) {
 	grouped := map[string][]PetCodeReviewLink{}
 	// A watched task can also be in the recent set. Avoid appending the
 	// same review twice when duplicate source IDs span two batches.
@@ -101,10 +107,13 @@ func (s *Store) PetCodeReviewLinksBySource(ctx context.Context, sourceTaskIDs []
 			seen[id] = true
 		}
 	}
+	finish := `''`
+	if includeFinish {
+		finish = `COALESCE((SELECT CASE WHEN status='succeeded' THEN finished_at ELSE '' END
+			FROM turns WHERE task_id=review.id AND agent_id='main' ORDER BY sequence DESC LIMIT 1),'')`
+	}
 	err := petTaskIDBatches(ids, func(args []any) error {
-		rows, err := s.db.QueryContext(ctx, `SELECT link.source_task_id,review.id,review.code,review.status,review.created_at,review.rowid,
-         COALESCE((SELECT CASE WHEN status='succeeded' THEN finished_at ELSE '' END FROM turns
-          WHERE task_id=review.id AND agent_id='main' ORDER BY sequence DESC LIMIT 1),'')
+		rows, err := s.db.QueryContext(ctx, `SELECT link.source_task_id,review.id,review.code,review.status,review.created_at,review.rowid,`+finish+`
 		FROM pet_code_reviews link
 		JOIN tasks review ON review.id=link.review_task_id
 		JOIN tasks source ON source.id=link.source_task_id AND source.project_id=review.project_id
