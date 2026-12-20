@@ -1,0 +1,158 @@
+package hostedapp
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"image"
+	"image/jpeg"
+	"net"
+	"slices"
+	"strings"
+	"testing"
+)
+
+type fakeRuntime struct {
+	running map[string]bool
+	volumes map[string]bool
+	fail    error
+}
+
+func (f *fakeRuntime) Location() string { return "linux" }
+func (f *fakeRuntime) Running(_ context.Context, i Instance) (bool, error) {
+	return f.running[i.ID], f.fail
+}
+func (f *fakeRuntime) Prepare(_ context.Context, i Instance, prepared bool) error {
+	if prepared && !f.volumes[i.ID] {
+		return ErrConflict
+	}
+	f.volumes[i.ID] = true
+	return nil
+}
+func (f *fakeRuntime) Start(_ context.Context, i Instance) error { f.running[i.ID] = true; return nil }
+func (f *fakeRuntime) Stop(_ context.Context, i Instance) error  { delete(f.running, i.ID); return nil }
+func (f *fakeRuntime) Connect(ctx context.Context, i Instance) (Pipe, error) {
+	if !f.running[i.ID] {
+		return nil, ErrStopped
+	}
+	pipe, peer := net.Pipe()
+	context.AfterFunc(ctx, func() { peer.Close() })
+	return pipe, nil
+}
+
+func TestLifecycle(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	driver := &fakeRuntime{running: map[string]bool{}, volumes: map[string]bool{}}
+	m := New(dir, driver)
+	a, err := m.Create("owner", "Notes", "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := m.Create("owner", "Notes", "editor")
+	if err != nil || a.ID == b.ID {
+		t.Fatal("independent instances", err)
+	}
+	if _, err := m.Create("owner", "x", "user/image"); err != ErrInvalid {
+		t.Fatal(err)
+	}
+	if err = m.Start(ctx, "other", a.ID); err != ErrUnknown {
+		t.Fatal(err)
+	}
+	if err = m.Stop(ctx, "owner", "../"+a.ID); err != ErrUnknown {
+		t.Fatal(err)
+	}
+	if _, err = m.Open(ctx, "owner", a.ID); err != ErrStopped {
+		t.Fatal(err)
+	}
+	driver.fail = ErrDocker
+	if err = m.Start(ctx, "owner", a.ID); err != ErrDocker {
+		t.Fatal(err)
+	}
+	driver.fail = nil
+	for _, id := range []string{a.ID, b.ID, a.ID} {
+		if err = m.Start(ctx, "owner", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := m.Open(ctx, "owner", a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.Open(ctx, "owner", a.ID); err != ErrBusy {
+		t.Fatal(err)
+	}
+	other, err := m.Open(ctx, "owner", b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	first.Close()
+	if !driver.running[a.ID] {
+		t.Fatal("closing the view stopped the application")
+	}
+	again, err := m.Open(ctx, "owner", a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Stop(ctx, "owner", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(again.Context.Err(), context.Canceled) || other.Context.Err() != nil {
+		t.Fatal("stop crossed instances")
+	}
+	again.Close()
+	m = New(dir, driver)
+	if list, err := m.List(ctx, "other"); err != nil || len(list) != 0 {
+		t.Fatal(list, err)
+	}
+	if list, err := m.List(ctx, "owner"); err != nil || len(list) != 2 {
+		t.Fatal(list, err)
+	}
+	if err = m.Start(ctx, "owner", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	delete(driver.running, a.ID)
+	delete(driver.volumes, a.ID)
+	if err = m.Start(ctx, "owner", a.ID); err != ErrConflict {
+		t.Fatal(err)
+	}
+}
+
+func TestDockerBoundary(t *testing.T) {
+	i := Instance{strings.Repeat("1", 32), "--privileged", "editor"}
+	args := runArgs(i, "sha256:test")
+	for _, bad := range []string{"--privileged", "--publish", "--volume", "--device", "--pid", "--env", "--security-opt=seccomp=unconfined"} {
+		if slices.Contains(args, bad) {
+			t.Fatal(bad)
+		}
+	}
+	for _, pair := range []string{"--network none", "--user 1000:1000", "--cap-drop ALL", "--security-opt no-new-privileges", "--read-only", "--mount type=volume,source=" + volume(i) + ",target=/home/app"} {
+		if !strings.Contains(strings.Join(args, " "), pair) {
+			t.Fatal(pair)
+		}
+	}
+	if _, err := buildContext(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFrameBoundary(t *testing.T) {
+	for _, dims := range [][2]int{{1280, 800}, {1920, 800}, {0, 0}} {
+		var src, packet bytes.Buffer
+		if dims[0] > 0 {
+			jpeg.Encode(&src, image.NewGray(image.Rect(0, 0, dims[0], dims[1])), nil)
+		} else {
+			src.WriteString("<html>")
+		}
+		binary.Write(&packet, binary.BigEndian, uint32(src.Len()))
+		packet.Write(src.Bytes())
+		if _, err := ReadFrame(&packet); (err == nil) != (dims[0] == 1280) {
+			t.Fatal(dims, err)
+		}
+	}
+	if _, err := ReadFrame(bytes.NewReader([]byte{255, 255, 255, 255})); err != ErrStream {
+		t.Fatal(err)
+	}
+}
