@@ -298,7 +298,8 @@ web/src/api.ts	POST	/api/v1/workspaces/${encodeURIComponent(id)}/takeover	1
 web/src/api.ts	GET/see-source	/api/v1/workspaces/${encodeURIComponent(workspace)}	1
 web/src/api.ts	POST	/api/v1/workspaces/${id}/detect	1
 web/src/app_resources.ts	POST	/api/v1/apps	1
-web/src/app_resources.ts	POST	"/api/v1/apps/${item.id}/${action === ""stop"" ? ""stop"" : ""start""}"	1
+web/src/app_resources.ts	POST	/api/v1/apps/${id}/${action}	1
+web/src/app_resources.ts	POST	/api/v1/apps/environments	1
 web/src/app_viewer.ts	GET/see-source	/api/v1/apps/${item.id}/stream	1
 web/src/browser_login.ts	GET/see-source	/api/v1/browser/profiles/${encodeURIComponent(profile)}/login/${encodeURIComponent(login)}	1
 web/src/channels.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/access	1

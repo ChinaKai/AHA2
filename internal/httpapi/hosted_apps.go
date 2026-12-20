@@ -44,17 +44,27 @@ func (s *Server) listHostedApps(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"instances": list, "location": s.hostedApps.Location(), "partial": err != nil})
 }
 
+func (s *Server) hostedEnvironments(w http.ResponseWriter, r *http.Request) {
+	var req struct{}
+	if decodeJSONLimit(r, &req, 64) != nil {
+		appError(w, hostedapp.ErrInvalid)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"environments": s.hostedApps.Environments(r.Context())})
+}
+
 func (s *Server) createHostedApp(w http.ResponseWriter, r *http.Request) {
 	login, _ := sessionFromContext(r.Context())
 	var req struct {
-		Name     string `json:"name"`
-		Template string `json:"template"`
+		Name        string `json:"name"`
+		Environment string `json:"environment"`
+		Template    string `json:"template"`
 	}
 	if decodeJSONLimit(r, &req, 2048) != nil {
 		appError(w, hostedapp.ErrInvalid)
 		return
 	}
-	i, err := s.hostedApps.Create(login.OwnerID, req.Name, req.Template)
+	i, err := s.hostedApps.CreateIn(r.Context(), login.OwnerID, req.Name, req.Template, req.Environment)
 	if err != nil {
 		appError(w, err)
 		return
@@ -64,13 +74,17 @@ func (s *Server) createHostedApp(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) changeHostedApp(w http.ResponseWriter, r *http.Request) {
 	login, _ := sessionFromContext(r.Context())
-	var req struct{}
-	if decodeJSONLimit(r, &req, 64) != nil {
+	var req struct {
+		Environment string `json:"environment"`
+	}
+	if decodeJSONLimit(r, &req, 256) != nil {
 		appError(w, hostedapp.ErrInvalid)
 		return
 	}
 	var err error
 	switch r.PathValue("action") {
+	case "bind":
+		err = s.hostedApps.Bind(r.Context(), login.OwnerID, r.PathValue("id"), req.Environment)
 	case "start":
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 		defer cancel()

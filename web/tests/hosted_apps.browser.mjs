@@ -41,6 +41,10 @@ async function verify(target) {
     if (path === "/api/v1/workspaces") return json({workspaces:[]});
     if (path === "/api/v1/tasks") return json({tasks:[], counts:{}});
     if (path === "/api/v1/assistant") return json({assistant:{enabled:false}, messages:[], models:[], tools:[]});
+    if (path === "/api/v1/apps/environments") return json({environments:[
+      {id:"one",name:"WSL · One",platform:"linux/arm64"},
+      {id:"two",name:"Docker Desktop",platform:"linux/amd64"},
+      {name:"Offline",problem:"app_wsl"}]});
     if (path === "/api/v1/apps") {
       if (request.method === "POST") {
         if (request.headers["x-csrf-token"] !== csrf) return response.writeHead(403).end();
@@ -95,6 +99,14 @@ async function verify(target) {
       await p.waitForSelector("[data-app-list] .empty-state");
       await p.click("[data-app-create]");
       await p.fill('dialog input[name="name"]',item.name);
+      const environments = p.locator('dialog select[name="environment"]');
+      await p.waitForSelector('dialog select[name="environment"]:enabled');
+      assert.equal(await environments.locator("option").count(),2);
+      await p.selectOption('dialog select[name="template"]',"wechat");
+      assert.equal(await environments.locator("option").count(),1);
+      assert.equal(await environments.inputValue(),"two");
+      await p.selectOption('dialog select[name="template"]',"editor");
+      assert.equal(await environments.inputValue(),"two");
       holdList=new Promise(done=>releaseList=done);
       await p.click('dialog button[type="submit"]');
       await p.waitForSelector("[data-app-loading]:visible");
@@ -351,7 +363,7 @@ async function verify(target) {
     item.problem="app_wsl";
     await page.click("[data-app-refresh]");
     await page.getByText("Unavailable",{exact:true}).waitFor();
-    assert.match(await page.locator("[data-app-id] .app-warning").innerText(),/default WSL distribution/);
+    assert.match(await page.locator("[data-app-id] .app-warning").innerText(),/selected WSL distribution/);
     await delay(2400);
     assert.equal(retries.length,2,"dependency errors must not trigger recovery");
     delete item.problem;

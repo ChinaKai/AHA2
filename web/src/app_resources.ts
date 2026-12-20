@@ -11,8 +11,9 @@ type Instance = {
   template: "editor" | "wechat";
   state: "running" | "stopped" | "busy" | "checking" | "error";
   problem?: string;
+  location?: string;
 };
-export type Inventory = {partial?: boolean; instances: Instance[]; location: "linux" | "wsl"};
+export type Inventory = {partial?: boolean; instances: Instance[]; location: "linux" | "wsl" | "darwin"};
 
 function escape(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -21,10 +22,12 @@ function escape(value: string): string {
 
 function problem(code?: string): string {
   const messages: Record<string, string> = {
+    app_legacy: local("旧实例尚未绑定。请选原环境核对专属数据卷。缺少归属证据时请先找回原卷。", "Select the original environment to verify this older instance. Restore its original volume if ownership cannot be verified."),
+    app_environment: local("引擎已变化或选择过期，请检查原环境并重新检测。", "The engine changed or the selection expired. Check the original environment and scan again."),
     app_timeout: local("状态检查超时，应用可能仍在运行。请稍后刷新，或检查 Docker 和 WSL 是否响应。", "Status check timed out. The app may still be running. Refresh later or check Docker and WSL."),
-    app_wsl: local("请检查 SystemRoot、WSL 默认发行版、/usr/bin/docker 和本机 Docker 服务权限。", "Check SystemRoot, the default WSL distribution, /usr/bin/docker and local Docker access."),
+    app_wsl: local("请检查 SystemRoot、所选 WSL 发行版、/usr/bin/docker 和本机 Docker 服务权限。", "Check SystemRoot, the selected WSL distribution, /usr/bin/docker and local Docker access."),
     app_integrity: local("腾讯安装包校验失败，已中止安装。请核对官网版本，等待更新模板。", "WeChat package checksum mismatch. Installation stopped. Verify the official release and update the template."),
-    app_docker: local("无法连接本机 Docker。请检查服务和访问权限。Windows 请检查默认 WSL 发行版。", "Check the local Docker service and permissions. On Windows, check the default WSL distribution."),
+    app_docker: local("无法连接本机 Docker。请检查服务和访问权限。Windows 请检查 Docker Desktop 或所选 WSL 发行版。", "Check the local Docker service and permissions. On Windows, check Docker Desktop or the selected WSL distribution."),
     app_arch: local("需要 Linux 容器。编辑器支持 amd64 和 arm64，微信仅支持 amd64。", "Use Linux containers. The editor supports amd64 and arm64. WeChat requires amd64."),
     app_busy: local("实例正忙，请稍后重试。", "The instance is busy. Try again shortly."),
     app_build: local("镜像构建失败。请检查 Docker 构建工具、网络、磁盘空间和安装包版本。", "Build failed. Check Docker build tools, connectivity, disk space and package version."),
@@ -65,10 +68,11 @@ function rows(data: Inventory, recovering = false): string {
   return data.instances.map(item => `
     <article class="hardware-resource-row" data-app-id="${escape(item.id)}">
       <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("monitor")}</span>
-        <div><strong>${escape(item.name)}</strong><small>${templateName(item.template)} · ${location} · Docker</small></div>
+        <div><strong>${escape(item.name)}</strong><small>${templateName(item.template)} · ${escape(item.location || location)} · Docker</small></div>
       </div>
       <div class="hardware-resource-meta"><span class="browser-state ${item.state === "running" ? "ready" : item.state}">${item.problem === "app_timeout" ? local("状态未确认", "Unknown") : states[item.state]}</span></div>
       <div class="hardware-resource-actions">
+        ${item.problem ? `<button type="button" data-act="bind">${local("核对环境","Verify environment")}</button>` : ""}
         <button type="button" data-act="start" ${item.state === "busy" || item.state === "running" ? "disabled" : ""}>${local("启动","Start")}</button>
         <button type="button" class="primary" data-act="open" ${item.state === "busy" ? "disabled" : ""}>${local("打开","Open")}</button>
         <button type="button" data-act="stop" ${item.state !== "running" && item.problem !== "app_launch" ? "disabled" : ""}>${local("停止","Stop")}</button>
@@ -80,41 +84,96 @@ function rows(data: Inventory, recovering = false): string {
       <span>${local("新建一个文本编辑器或微信实例。首次启动会下载依赖。","Create a text editor or WeChat instance. Dependencies download on first start.")}</span></div>`;
 }
 
-function createDialog(reload: () => void): void {
+function changeApp(id: string, action: string, data: Record<string, string> = {}) {
+  return api.request(`/api/v1/apps/${id}/${action}`, {method: "POST", body: JSON.stringify(data)});
+}
+
+type Environment = {id?: string; name: string; platform?: string; problem?: string};
+
+function createDialog(reload: () => void, existing?: Instance): void {
   const dialog = document.createElement("dialog");
   dialog.className = "browser-profile-dialog";
   dialog.innerHTML = `<form>
-    <div class="dialog-head"><h2>${local("新建应用","New app")}</h2></div>
+    <div class="dialog-head"><h2>${existing ? local("核对原环境","Verify original environment") : local("新建应用","New app")}</h2></div>
     <label>${local("名称","Name")}<input name="name" required maxlength="64" autocomplete="off" placeholder="${local("例如，工作笔记","e.g. Work notes")}"></label>
     <label>${local("模板","Template")}<select name="template"><option value="editor">${templateName("editor")}</option><option value="wechat">${templateName("wechat")}</option></select></label>
-    <p class="field-help"></p><div class="app-warning" role="alert"></div>
+    <p class="field-help"></p>
+    <label>${local("运行环境","Environment")}<select name="environment" required></select></label>
+    <div data-scan role="status" class="field-help"></div>
+    <button type="button" data-retry>${local("重新检测","Scan again")}</button><div class="app-warning" role="alert"></div>
     <div class="dialog-actions"><button type="button">${local("取消","Cancel")}</button><button type="submit" class="primary">${local("创建","Create")}</button></div>
   </form>`;
   const form = dialog.querySelector("form")!;
   const select = form.querySelector("select")!;
+  const target = form.querySelector<HTMLSelectElement>('[name="environment"]')!;
+  const retry = form.querySelector<HTMLButtonElement>("[data-retry]")!;
+  const status = form.querySelector<HTMLElement>("[data-scan]")!;
+  const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
+  let choices: Environment[] = [];
+  let previous = "";
+  try { previous = localStorage.getItem("aha.app.environment") || ""; } catch {}
+  if (existing) {
+    const name = form.querySelector("input")!;
+    name.value = existing.name;
+    name.disabled = select.disabled = true;
+    select.value = existing.template;
+    submit.textContent = local("核对并绑定", "Verify and bind");
+  }
   const explain = () => {
+    const preferred = target.value || previous;
+    const available = choices.filter(e => e.id && (select.value === "editor" || e.platform === "linux/amd64"));
+    target.replaceChildren(...available.map(e => new Option(e.name + " · " + e.platform, e.id)));
+    if (available.some(e => e.id === preferred)) target.value = preferred;
+    target.disabled = submit.disabled = !available.length;
+    const notices = choices.filter(e => e.problem).map(e => e.name + " — " + problem(e.problem));
+    if (!available.length) notices.unshift(choices.some(e => e.id) ? problem("app_arch") : local("未检测到可用的 Docker。","No compatible Docker detected."));
+    status.textContent = notices.join(" ");
+    if (existing) {
+      form.querySelector("p")!.textContent = local("选择原来的 Docker 环境。仅核对归属，不会创建或移动数据。", "Select the original Docker environment. Verification never creates or moves data.");
+      return;
+    }
     form.querySelector("p")!.textContent = select.value === "wechat"
       ? local("首次启动从腾讯官网下载 Linux 微信，运行时允许联网。请自行确认使用条款，重启后可能需要重新扫码。", "First start downloads WeChat for Linux from Tencent. It needs network access. Check its terms. You may need to scan again after restart.")
       : local("Mousepad 在断网容器中运行。文件请保存到主目录。", "Mousepad runs offline. Save files in the home directory.");
   };
+  const controller = new AbortController();
+  async function scan() {
+    retry.disabled = target.disabled = submit.disabled = select.disabled = true;
+    status.textContent = local("正在检测服务主机上的 Docker，可能会启动 WSL 发行版…","Checking Docker on the server. WSL distributions may start…");
+    try {
+      choices = (await api.request<{environments: Environment[]}>("/api/v1/apps/environments", {method:"POST", body:"{}", signal:controller.signal})).environments;
+      explain();
+    } catch (error) {
+      target.replaceChildren();
+      choices = [];
+      status.textContent = problem((error as {code?: string}).code);
+    } finally {
+      retry.disabled = false;
+      select.disabled = !!existing;
+    }
+  }
   select.onchange = explain;
-  explain();
-  form.querySelector("button")!.onclick = () => dialog.close();
+  retry.onclick = scan;
+  void scan();
+  form.querySelector<HTMLButtonElement>(".dialog-actions button")!.onclick = () => dialog.close();
   form.onsubmit = async event => {
     event.preventDefault();
-    const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
-    submit.disabled = true;
+    if (submit.disabled || !target.value) return;
+    submit.disabled = retry.disabled = true;
+    const environment = target.value;
     try {
-      await api.request("/api/v1/apps", {method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form)))});
+      if (existing) await changeApp(existing.id, "bind", {environment});
+      else await api.request("/api/v1/apps", {method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form)))});
+      if (!existing) try { localStorage.setItem("aha.app.environment",environment); } catch {}
       dialog.close();
       reload();
     } catch (error) {
       form.querySelector('[role="alert"]')!.textContent = problem((error as {code?: string}).code);
-      submit.disabled = false;
+      submit.disabled = retry.disabled = false;
     }
   };
   document.body.append(dialog);
-  dialog.onclose = () => dialog.remove();
+  dialog.onclose = () => { controller.abort(); dialog.remove(); };
   dialog.showModal();
 }
 
@@ -223,6 +282,7 @@ export function bindAppResources(): void {
     const item = inventory?.instances.find(app => app.id === row?.dataset.appId);
     if (!button || !item || !row) return;
     const action = button.dataset.act;
+    if (action === "bind") return createDialog(refreshCurrentApps, item);
     if (action === "stop" && !confirm(local("停止后会丢失未保存的内容。确认停止？", "Unsaved changes will be lost. Stop this app?"))) return;
     // A pending list may still describe the app before this operation.
     // Its response must not re-enable controls until the write settles.
@@ -241,7 +301,7 @@ export function bindAppResources(): void {
       row.append(progress);
     }
     try {
-      await api.request(`/api/v1/apps/${item.id}/${action === "stop" ? "stop" : "start"}`, {method: "POST", body: "{}"});
+      await changeApp(item.id, action === "stop" ? "stop" : "start");
       if (action === "open" && currentVisit === visit && currentVisit.openRequest === request && !document.querySelector("dialog[open]")) {
         openAppViewer(item, refreshCurrentApps);
       }

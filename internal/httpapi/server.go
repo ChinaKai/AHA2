@@ -581,6 +581,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("/api/v1/prompts/entries/{entry}/anchors/{anchor}", s.withAuth(http.HandlerFunc(s.rejectPromptReadOnly)))
 	mux.Handle("/api/v1/prompts/migration-preview", s.withAuth(http.HandlerFunc(s.rejectPromptReadOnly)))
 	mux.Handle("/api/v1/prompts/scenario-preview", s.withAuth(http.HandlerFunc(s.rejectPromptReadOnly)))
+	mux.Handle("POST /api/v1/apps/environments", s.withAuth(http.HandlerFunc(s.hostedEnvironments)))
 	mux.Handle("GET /api/v1/apps", s.withAuth(http.HandlerFunc(s.listHostedApps)))
 	mux.Handle("POST /api/v1/apps", s.withAuth(http.HandlerFunc(s.createHostedApp)))
 	mux.Handle("POST /api/v1/apps/{id}/{action}", s.withAuth(http.HandlerFunc(s.changeHostedApp)))

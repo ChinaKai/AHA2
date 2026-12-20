@@ -49,8 +49,9 @@ type Instance struct {
 
 type record struct {
 	Instance
-	Owner    string `json:"owner"`
-	Prepared bool   `json:"prepared"`
+	Target   Endpoint `json:"target,omitempty"`
+	Owner    string   `json:"owner"`
+	Prepared bool     `json:"prepared"`
 	// Only a newly created record proves no engine operation has been
 	// attempted. Legacy records and a failed start can also lack a volume.
 	Unstarted bool `json:"unstarted,omitempty"`
@@ -58,8 +59,9 @@ type record struct {
 
 type Status struct {
 	Instance
-	State   string `json:"state"`
-	Problem string `json:"problem,omitempty"`
+	Location string `json:"location,omitempty"`
+	State    string `json:"state"`
+	Problem  string `json:"problem,omitempty"`
 }
 
 // Close must interrupt both directions without waiting for the child process.
@@ -92,6 +94,7 @@ type Manager struct {
 	mu           sync.Mutex
 	files        sync.RWMutex
 	slots        map[string]*slot
+	targets      map[string]Endpoint
 	closed       bool
 	probes       singleflight.Group
 	probeSlots   chan struct{}
@@ -147,13 +150,25 @@ func (m *Manager) save(r record) error {
 }
 
 func (m *Manager) Create(owner, name, template string) (Instance, error) {
+	return m.CreateIn(context.Background(), owner, name, template, "")
+}
+func (m *Manager) CreateIn(ctx context.Context, owner, name, template, selection string) (Instance, error) {
 	var id [16]byte
 	rand.Read(id[:])
 	i := Instance{hex.EncodeToString(id[:]), strings.TrimSpace(name), template}
 	if owner == "" || !valid(i) {
 		return Instance{}, ErrInvalid
 	}
-	return i, m.save(record{Instance: i, Owner: owner, Unstarted: m.Location() == "wsl"})
+	r := record{Instance: i, Owner: owner, Unstarted: m.Location() == "wsl"}
+	if _, ok := m.runtime.(Docker); ok {
+		target, err := m.selectTarget(ctx, selection, template)
+		if err != nil {
+			return Instance{}, err
+		}
+		r.Target = target
+		r.Unstarted = true
+	}
+	return i, m.save(r)
 }
 
 func (m *Manager) lookup(owner, id string) (record, *slot, error) {
@@ -184,8 +199,8 @@ func (m *Manager) lookup(owner, id string) (record, *slot, error) {
 // Share only concurrent reads, never cached results. Each WSL status check
 // starts several processes. Tabs must share the same budget, and cancellation
 // of one HTTP request must not invalidate another tab's result.
-func (m *Manager) statusProbe(i Instance, s *slot, revision uint64, retry bool) <-chan singleflight.Result {
-	key := i.ID + ":" + strconv.FormatUint(revision, 10)
+func (m *Manager) statusProbe(r record, s *slot, revision uint64, retry bool) <-chan singleflight.Result {
+	key := r.ID + ":" + strconv.FormatUint(revision, 10)
 	return m.probes.DoChan(key, func() (any, error) {
 		total := 15 * time.Second
 		if retry {
@@ -211,7 +226,11 @@ func (m *Manager) statusProbe(i Instance, s *slot, revision uint64, retry bool) 
 			}
 			ctx, cancel := context.WithTimeout(queued, limit)
 			defer cancel()
-			running, err := m.runtime.Running(ctx, i)
+			driver, err := m.resolve(ctx, r)
+			if err != nil {
+				return false, err
+			}
+			running, err := driver.Running(ctx, r.Instance)
 			if ctx.Err() != nil {
 				return false, ErrTimeout
 			}
@@ -295,7 +314,7 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 			partial = ErrStorage
 			continue
 		}
-		out = append(out, Status{Instance: r.Instance, State: "stopped"})
+		out = append(out, Status{Instance: r.Instance, Location: r.Target.name(), State: "stopped"})
 		item := &out[len(out)-1]
 		revision := s.revision.Load()
 		snapshots = append(snapshots, snapshot{s, revision})
@@ -303,7 +322,11 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 			item.State = "busy"
 			continue
 		}
-		if r.Unstarted && !r.Prepared && revision == 0 {
+		if _, ok := m.runtime.(Docker); ok && r.Target.Engine == "" {
+			item.State, item.Problem = "error", ErrLegacy.Error()
+			continue
+		}
+		if r.Unstarted && !r.Prepared {
 			continue
 		}
 		if summary && m.Location() == "wsl" {
@@ -320,7 +343,7 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 			s.readers.Add(1)
 			defer s.readers.Add(-1)
 			select {
-			case result := <-m.statusProbe(r.Instance, s, revision, retry != nil):
+			case result := <-m.statusProbe(r, s, revision, retry != nil):
 				if result.Err != nil {
 					item.State, item.Problem = "error", result.Err.Error()
 				} else if result.Val == true {
@@ -344,7 +367,7 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 
 // Lock before consuming the fresh-record marker. Never write an older
 // unprepared snapshot over a volume prepared by an overlapping start.
-func (m *Manager) lockInstance(owner, id string, changing bool) (record, *slot, error) {
+func (m *Manager) lockRecord(owner, id string, changing bool) (record, *slot, error) {
 	r, s, err := m.lookup(owner, id)
 	if err != nil {
 		return record{}, nil, err
@@ -352,12 +375,23 @@ func (m *Manager) lockInstance(owner, id string, changing bool) (record, *slot, 
 	if !s.TryLock() {
 		return record{}, nil, ErrBusy
 	}
-	previous := s.revision.Load()
+	r, _, err = m.lookup(owner, id)
+	if err != nil {
+		s.Unlock()
+		return record{}, nil, err
+	}
 	if changing || r.Unstarted {
 		s.revision.Add(1)
 	}
-	if !r.Prepared && previous != 0 {
-		r, _, err = m.lookup(owner, id)
+	return r, s, nil
+}
+func (m *Manager) lockInstance(owner, id string, changing bool) (record, *slot, error) {
+	r, s, err := m.lockRecord(owner, id, changing)
+	if err != nil {
+		return record{}, nil, err
+	}
+	if _, ok := m.runtime.(Docker); ok && r.Target.Engine == "" {
+		err = ErrLegacy
 	}
 	if err == nil && r.Unstarted {
 		r.Unstarted = false
@@ -385,10 +419,18 @@ func (m *Manager) Start(ctx context.Context, owner, id string) error {
 	defer s.unlockInstance()
 	// The first explicit start can now be the call that wakes WSL.
 	// Retry only this read-only preflight, never Prepare or Start.
-	running, err := m.runtime.Running(ctx, r.Instance)
+	var driver Runtime
+	check := func(ctx context.Context) (bool, error) {
+		driver, err = m.resolve(ctx, r)
+		if err != nil {
+			return false, err
+		}
+		return driver.Running(ctx, r.Instance)
+	}
+	running, err := check(ctx)
 	if err == ErrTimeout && ctx.Err() == nil && m.Location() == "wsl" {
 		retry, cancel := context.WithTimeout(ctx, 10*time.Second)
-		running, err = m.runtime.Running(retry, r.Instance)
+		running, err = check(retry)
 		if retry.Err() != nil {
 			err = ErrTimeout
 		}
@@ -397,7 +439,7 @@ func (m *Manager) Start(ctx context.Context, owner, id string) error {
 	if err != nil || running {
 		return err
 	}
-	if err = m.runtime.Prepare(ctx, r.Instance, r.Prepared); err != nil {
+	if err = driver.Prepare(ctx, r.Instance, r.Prepared); err != nil {
 		return err
 	}
 	if !r.Prepared {
@@ -406,7 +448,7 @@ func (m *Manager) Start(ctx context.Context, owner, id string) error {
 			return err
 		}
 	}
-	return m.runtime.Start(ctx, r.Instance)
+	return driver.Start(ctx, r.Instance)
 }
 
 func (m *Manager) Stop(ctx context.Context, owner, id string) error {
@@ -421,7 +463,11 @@ func (m *Manager) Stop(ctx context.Context, owner, id string) error {
 	if view != nil {
 		view.Close()
 	}
-	return m.runtime.Stop(ctx, r.Instance)
+	driver, err := m.resolve(ctx, r)
+	if err != nil {
+		return err
+	}
+	return driver.Stop(ctx, r.Instance)
 }
 
 type View struct {
@@ -452,7 +498,12 @@ func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View
 		return nil, ErrBusy
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	pipe, err := m.runtime.Connect(ctx, r.Instance)
+	driver, err := m.resolve(ctx, r)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	pipe, err := driver.Connect(ctx, r.Instance)
 	if err != nil {
 		cancel()
 		return nil, err
