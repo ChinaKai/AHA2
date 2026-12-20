@@ -26,6 +26,7 @@ type handoffGate struct {
 	reached chan struct{}
 	open    chan struct{}
 	once    sync.Once
+	fired   atomic.Bool
 }
 
 func (g *handoffGate) wait(t *testing.T, what string) {
@@ -39,7 +40,7 @@ func (g *handoffGate) wait(t *testing.T, what string) {
 
 func (g *handoffGate) let() { g.once.Do(func() { close(g.open) }) }
 
-// handoffHoldClock stops the first Service clock read made directly by the
+// handoffHoldClock stops the first Service clock read made directly by each
 // named Service method. Three methods read the clock exactly where a
 // competing request matters, so no production seam is added:
 //
@@ -51,18 +52,21 @@ func (g *handoffGate) let() { g.once.Do(func() { close(g.open) }) }
 //
 // Install it before the Task's first Turn starts. Renaming the method makes
 // wait fail with "was not reached".
-func handoffHoldClock(t *testing.T, s *Service, method string) *handoffGate {
+func handoffHoldClock(t *testing.T, s *Service, methods ...string) map[string]*handoffGate {
 	t.Helper()
-	gate := &handoffGate{reached: make(chan struct{}), open: make(chan struct{})}
+	gates := make(map[string]*handoffGate, len(methods))
+	for _, method := range methods {
+		gate := &handoffGate{reached: make(chan struct{}), open: make(chan struct{})}
+		gates[method] = gate
+		t.Cleanup(gate.let)
+	}
 	base := s.now
-	var fired atomic.Bool
-	suffix := "(*Service)." + method
 	s.now = func() time.Time {
-		if !fired.Load() {
-			var pcs [1]uintptr
-			if runtime.Callers(2, pcs[:]) == 1 {
-				frame, _ := runtime.CallersFrames(pcs[:]).Next()
-				if strings.HasSuffix(frame.Function, suffix) && fired.CompareAndSwap(false, true) {
+		var pcs [1]uintptr
+		if runtime.Callers(2, pcs[:]) == 1 {
+			frame, _ := runtime.CallersFrames(pcs[:]).Next()
+			for method, gate := range gates {
+				if strings.HasSuffix(frame.Function, "(*Service)."+method) && gate.fired.CompareAndSwap(false, true) {
 					close(gate.reached)
 					<-gate.open
 				}
@@ -70,8 +74,7 @@ func handoffHoldClock(t *testing.T, s *Service, method string) *handoffGate {
 		}
 		return base()
 	}
-	t.Cleanup(gate.let)
-	return gate
+	return gates
 }
 
 // handoffState renders who owns what for one Task: the Task status, the Main
@@ -179,17 +182,19 @@ type handoffFixture struct {
 	first    domain.Turn
 	firstRun *handoffRun
 	gate     *handoffGate
+	clocks   map[string]*handoffGate
 	stage    *petWorkStageHold
 }
 
 // handoffStart runs "first input" on an ordinary, unwatched Task up to the
 // executor and installs the requested stop, if any, before that Turn starts.
-func handoffStart(t *testing.T, firstErr error, clockMethod, stage string) *handoffFixture {
+func handoffStart(t *testing.T, firstErr error, clockMethod, stage string, extraClocks ...string) *handoffFixture {
 	t.Helper()
 	f, ex := newPetWorkPollFixture(t)
 	h := &handoffFixture{petDeskFixture: f, ex: ex, task: f.task("handoff", domain.TaskWaitingUser, time.Hour)}
 	if clockMethod != "" {
-		h.gate = handoffHoldClock(t, f.service, clockMethod)
+		h.clocks = handoffHoldClock(t, f.service, append([]string{clockMethod}, extraClocks...)...)
+		h.gate = h.clocks[clockMethod]
 	}
 	if stage != "" {
 		h.stage = petWorkHoldStage(t, f, stage, 1)
@@ -389,6 +394,19 @@ func TestSchedulingHandoffInputOrder(t *testing.T) {
 	}
 }
 
+// Keep the interrupted Turn running until InterruptRound has checked its
+// status. Otherwise it can commit early and the synchronous close consumes
+// the pending "interrupt" receipt before the delayed callback is observed.
+func (h *handoffFixture) interruptBeforeCommit(t *testing.T) {
+	t.Helper()
+	if err := h.service.InterruptRound(h.ctx, h.first.RoundID); err != nil {
+		t.Fatal(err)
+	}
+	stop := h.clocks["interruptTurn"]
+	stop.wait(t, "the stopped Turn before its terminal write")
+	stop.let()
+}
+
 // The first Turn's terminal callback runs only after the same Agent's next
 // Turn was started. The Agent status then belongs to the newer Turn: the
 // late callback must not put idle, failed or interrupted over it, neither
@@ -402,7 +420,7 @@ func TestSchedulingHandoffLateCallbackKeepsAgentStatus(t *testing.T) {
 				if older == domain.TurnFailed {
 					firstErr = errors.New("first failure")
 				}
-				h := handoffStart(t, firstErr, "afterTurnTerminal", "")
+				h := handoffStart(t, firstErr, "afterTurnTerminal", "", "interruptTurn")
 				turn1 := fmt.Sprintf("turn1=%s round1", older)
 				// The Round the second Turn runs in, and the first Round's row
 				// once the first callback is over.
@@ -410,9 +428,7 @@ func TestSchedulingHandoffLateCallbackKeepsAgentStatus(t *testing.T) {
 				var rounds func(open bool, second domain.RoundStatus) []string
 				if older == domain.TurnInterrupted {
 					secondRound, firstInput, firstDone = 2, "cancelled", "cancelled"
-					if err := h.service.InterruptRound(h.ctx, h.first.RoundID); err != nil {
-						t.Fatal(err)
-					}
+					h.interruptBeforeCommit(t)
 					rounds = func(open bool, second domain.RoundStatus) []string {
 						first := `round1=interrupted pending=""`
 						if open {
@@ -869,7 +885,7 @@ func handoffHoldQueueRead(t *testing.T) (gate *handoffGate, arm func(), installe
 // first cancel never had the row to cancel.)
 func TestSchedulingHandoffLiveClaimReturnsBetweenCancels(t *testing.T) {
 	read, armRead, installed := handoffHoldQueueRead(t)
-	h := handoffStart(t, nil, "afterTurnTerminal", "")
+	h := handoffStart(t, nil, "afterTurnTerminal", "", "interruptTurn")
 	installed()
 	if queued := h.submit(t, "queued input"); queued.ID != "" {
 		t.Fatalf("queued input started Turn %s", queued.ID)
@@ -901,9 +917,7 @@ func TestSchedulingHandoffLiveClaimReturnsBetweenCancels(t *testing.T) {
 		`inbox "first input"=claimed round1 turn1`,
 		`inbox "queued input"=pending round1 turn0`)
 	h.handoffLiveClaim(t, "queued input")
-	if err := h.service.InterruptRound(h.ctx, h.first.RoundID); err != nil {
-		t.Fatal(err)
-	}
+	h.interruptBeforeCommit(t)
 	h.gate.wait(t, "the stopped Turn's callback")
 	nextRun := handoffNext(t, h.ex, "next reply", nil)
 	// The new message is stored at once; its own scheduler call then waits

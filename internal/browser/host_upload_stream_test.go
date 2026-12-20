@@ -18,9 +18,11 @@ import (
 )
 
 func TestHTTPHostUploadStreamAndDownloadsStatus(t *testing.T) {
-	var receivedFiles map[string][]byte
-	var receivedRef, receivedFence, receivedSession string
-	var sawCommit bool
+	type commit struct {
+		session, fence, ref string
+		files               map[string][]byte
+	}
+	commits := make(chan commit, 2) // At most one frame per request.
 
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch {
@@ -34,11 +36,10 @@ func TestHTTPHostUploadStreamAndDownloadsStatus(t *testing.T) {
 				"in_progress_count": 1,
 			})
 		case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/uploads/stream"):
-			receivedSession = request.Header.Get("X-AHA2-Session-Id")
-			receivedFence = request.Header.Get("X-AHA2-Fence")
-			receivedRef = request.Header.Get("X-AHA2-Upload-Ref")
-			receivedFiles = map[string][]byte{}
-			sawCommit = false
+			receivedSession := request.Header.Get("X-AHA2-Session-Id")
+			receivedFence := request.Header.Get("X-AHA2-Fence")
+			receivedRef := request.Header.Get("X-AHA2-Upload-Ref")
+			receivedFiles := map[string][]byte{}
 
 			var curName string
 			var curBuf bytes.Buffer
@@ -76,7 +77,7 @@ func TestHTTPHostUploadStreamAndDownloadsStatus(t *testing.T) {
 				case 0x03:
 					receivedFiles[curName] = append([]byte(nil), curBuf.Bytes()...)
 				case 0x04:
-					sawCommit = true
+					commits <- commit{receivedSession, receivedFence, receivedRef, receivedFiles}
 					writer.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(writer).Encode(map[string]any{
 						"upload": map[string]any{
@@ -118,9 +119,14 @@ func TestHTTPHostUploadStreamAndDownloadsStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UploadStream: %v", err)
 	}
-	if !sawCommit || receivedSession != "sess-1" || receivedFence != "fence-1" || receivedRef != "e1-4" ||
-		res.FileCount != 1 || res.TotalBytes != bigSize || !bytes.Equal(receivedFiles["big.zip"], bigPayload) {
-		t.Fatalf("upload mismatch: res=%+v commit=%v", res, sawCommit)
+	select {
+	case got := <-commits:
+		if got.session != "sess-1" || got.fence != "fence-1" || got.ref != "e1-4" ||
+			res.FileCount != 1 || res.TotalBytes != bigSize || !bytes.Equal(got.files["big.zip"], bigPayload) {
+			t.Fatalf("upload mismatch: res=%+v", res)
+		}
+	default:
+		t.Fatal("successful upload missing its commit frame")
 	}
 
 	// Oversize stream fails with browser_upload_too_large and never sends commit frame.
@@ -133,8 +139,11 @@ func TestHTTPHostUploadStreamAndDownloadsStatus(t *testing.T) {
 		},
 		"fence-1",
 	)
-	if browser.Code(err) != "browser_upload_too_large" || sawCommit {
-		t.Fatalf("oversize err=%v sawCommit=%v", err, sawCommit)
+	// The producer can reject the stream before the HTTP handler runs.
+	// Wait for every handler before ruling out a late commit.
+	server.Close()
+	if browser.Code(err) != "browser_upload_too_large" || len(commits) != 0 {
+		t.Fatalf("oversize err=%v unexpected commits=%d", err, len(commits))
 	}
 }
 
