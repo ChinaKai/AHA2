@@ -148,3 +148,34 @@ test("Task reads reject a failed 200 body for all waiters and release the shared
   globalThis.fetch = async () => new Response(null, {status: 204});
   assert.deepEqual(await api.request("/example"), {});
 });
+
+test("app list reads share a visit, outlast the server deadline and abort when leaving", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const deadlines = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", ms => {
+    deadlines.push(ms);
+    return timeout(ms);
+  });
+  const calls = [];
+  globalThis.fetch = (path, {signal}) => new Promise((resolve, reject) => {
+    calls.push({path, signal, resolve});
+    signal.addEventListener("abort", () => reject(signal.reason), {once:true});
+  });
+  const visit = new AbortController();
+  const first = api.hostedApps(visit.signal);
+  assert.equal(api.hostedApps(visit.signal), first);
+  const canceled = assert.rejects(first, {name:"AbortError"});
+  visit.abort();
+  const next = api.hostedApps(new AbortController().signal);
+  assert.equal(calls.length, 2, "a new visit joined an abandoned read");
+  assert.equal(calls[0].signal.aborted, true);
+  await canceled;
+  calls[1].resolve(Response.json({instances:[]}));
+  assert.deepEqual(await next, {instances:[]});
+  const task = api.task("sample");
+  calls[2].resolve(Response.json({ok:true}));
+  await task;
+  assert.deepEqual(deadlines, [20_000, 20_000, 15_000]);
+});

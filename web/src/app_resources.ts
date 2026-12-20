@@ -51,6 +51,7 @@ export function renderAppResources(): string {
     </div>
     <div data-app-partial class="app-warning" hidden></div>
     <div data-app-alert role="alert"></div>
+    <div data-app-loading role="status" hidden></div>
     <div class="hardware-resource-list" data-app-list>${local("正在读取应用…","Loading apps…")}</div>
   </section>`;
 }
@@ -66,7 +67,7 @@ function rows(data: Inventory): string {
       <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("monitor")}</span>
         <div><strong>${escape(item.name)}</strong><small>${templateName(item.template)} · ${location} · Docker</small></div>
       </div>
-      <div class="hardware-resource-meta"><span class="browser-state ${item.state === "running" ? "ready" : item.state}">${states[item.state]}</span></div>
+      <div class="hardware-resource-meta"><span class="browser-state ${item.state === "running" ? "ready" : item.state}">${item.problem === "app_timeout" ? local("状态未确认", "Unknown") : states[item.state]}</span></div>
       <div class="hardware-resource-actions">
         <button type="button" data-act="start" ${item.state === "busy" || item.state === "running" ? "disabled" : ""}>${local("启动","Start")}</button>
         <button type="button" class="primary" data-act="open" ${item.state === "busy" ? "disabled" : ""}>${local("打开","Open")}</button>
@@ -117,10 +118,11 @@ function createDialog(reload: () => void): void {
 
 // Preserve intent across ordinary shell rerenders, but never across visits.
 // In particular an old start may finish after a trip to another tab.
-let visit: {reload: () => void; timer: number; openRequest?: symbol} | undefined;
+let visit: {reload: () => void; timer: number; controller: AbortController; openRequest?: symbol} | undefined;
 
 export function leaveAppResources(): void {
   window.clearTimeout(visit?.timer);
+  visit?.controller.abort();
   visit = undefined;
 }
 
@@ -131,24 +133,39 @@ export function bindAppResources(): void {
   if (!panel) return;
   const list = panel.querySelector<HTMLElement>("[data-app-list]")!;
   const alert = panel.querySelector<HTMLElement>("[data-app-alert]")!;
-  const currentVisit = visit ??= {reload: () => {}, timer: 0};
+  const loading = panel.querySelector<HTMLElement>("[data-app-loading]")!;
+  const currentVisit = visit ??= {reload: () => {}, timer: 0, controller: new AbortController()};
   let inventory: Inventory;
   let generation = 0;
   const reload = async () => {
     if (!panel.isConnected || visit !== currentVisit || visit.reload !== reload) return;
     window.clearTimeout(visit.timer);
     const current = ++generation;
+    const active = () => panel.isConnected && current === generation && visit === currentVisit && currentVisit.reload === reload;
+    visit.timer = window.setTimeout(() => {
+      if (!active()) return;
+      if (!inventory) list.textContent = "";
+      loading.textContent = local("正在检查应用状态。Windows 上首次启动 WSL 可能需要几秒钟。", "Checking apps. Starting WSL on Windows can take a few seconds.");
+      loading.hidden = false;
+    }, 1500);
     try {
-      const result = await api.hostedApps();
-      if (!panel.isConnected || generation !== current || visit !== currentVisit || visit.reload !== reload) return;
+      const result = await api.hostedApps(currentVisit.controller.signal);
+      if (!active()) return;
+      window.clearTimeout(currentVisit.timer);
+      loading.hidden = true;
       const warning = panel.querySelector<HTMLElement>("[data-app-partial]")!;
       warning.hidden = !result.partial;
       warning.textContent = local("有应用配置损坏或无法读取，已跳过。请检查 AHA 数据目录。","Some app settings could not be read and were skipped. Check the AHA data directory.");
       inventory = result;
       list.innerHTML = rows(result);
-      if (result.instances.some(item => item.state === "busy")) visit.timer = window.setTimeout(reload, 3000);
+      if (result.instances.some(item => item.state === "busy")) currentVisit.timer = window.setTimeout(reload, 3000);
     } catch (error) {
-      if (current === generation) alert.textContent = problem((error as {code?: string}).code);
+      if (!active()) return;
+      window.clearTimeout(currentVisit.timer);
+      loading.hidden = true;
+      if (!inventory) list.textContent = "";
+      const failure = error as {name?: string; code?: string};
+      alert.textContent = problem(failure.name === "TimeoutError" || failure.name === "AbortError" ? "app_timeout" : failure.code);
     }
   };
   currentVisit.reload = reload;

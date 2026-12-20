@@ -434,3 +434,138 @@ func TestConcurrentAppListsShareWSLProbes(t *testing.T) {
 		}
 	})
 }
+
+type timedStatus struct {
+	*fakeRuntime
+	location string
+	delay    time.Duration
+	failure  error
+	calls    atomic.Int32
+}
+
+func (f *timedStatus) Location() string { return f.location }
+func (f *timedStatus) Running(ctx context.Context, i Instance) (bool, error) {
+	f.calls.Add(1)
+	select {
+	case <-time.After(f.delay):
+		return f.running[i.ID], f.failure
+	case <-ctx.Done():
+		return false, ErrWSL
+	}
+}
+
+func TestWSLColdList(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		const cold = 5720 * time.Millisecond
+		f := &timedStatus{fakeRuntime: &fakeRuntime{running: map[string]bool{}}, location: "wsl", delay: cold}
+		m := New(dir, f)
+		defer m.Shutdown()
+		for _, name := range []string{"A", "B"} {
+			if _, err := m.Create("owner", name, "editor"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A page leaving must not cancel the shared boot for the remaining pages.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		gone := make(chan struct{})
+		go func() { defer close(gone); m.List(ctx, "owner") }()
+		results := make(chan []Status, 6)
+		start := time.Now()
+		for range 6 {
+			go func() {
+				list, err := m.List(t.Context(), "owner")
+				if err != nil {
+					t.Error(err)
+				}
+				results <- list
+			}()
+		}
+		synctest.Wait()
+		cancel()
+		<-gone
+		if time.Since(start) != 0 {
+			t.Fatal("canceled page waited on WSL")
+		}
+		for range 6 {
+			got := <-results
+			if len(got) != 2 || got[0].State != "stopped" || got[1].State != "stopped" {
+				t.Fatalf("after %v, cold list = %+v, want two stopped editors", time.Since(start), got)
+			}
+		}
+		if time.Since(start) != cold || f.calls.Load() != 2 {
+			t.Fatal(time.Since(start), f.calls.Load())
+		}
+
+		// A new hot read must get a fresh result and keep the normal deadline.
+		f.delay = time.Minute
+		start = time.Now()
+		got, err := m.List(t.Context(), "owner")
+		if err != nil || len(got) != 2 || got[0].Problem != "app_timeout" || got[1].Problem != "app_timeout" || time.Since(start) != 5*time.Second {
+			t.Fatal(time.Since(start), got, err)
+		}
+		time.Sleep(time.Minute)
+		f.delay = cold
+		f.running[got[0].ID] = true
+		got, err = m.List(t.Context(), "owner")
+		if err != nil || len(got) != 2 || got[0].State != "running" || got[1].State != "stopped" || f.calls.Load() != 6 {
+			t.Fatal("after idle", got, err, f.calls.Load())
+		}
+	})
+}
+
+func TestStatusDeadlinesAndDependencyErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, location string
+		delay          time.Duration
+		err            error
+		want           string
+		elapsed        time.Duration
+	}{
+		{"wsl hung", "wsl", time.Minute, nil, "app_timeout", 10 * time.Second},
+		{"linux hung", "linux", time.Minute, nil, "app_timeout", 5 * time.Second},
+		{"missing WSL", "wsl", 847 * time.Millisecond, ErrWSL, "app_wsl", 847 * time.Millisecond},
+		{"missing Docker", "wsl", time.Second, ErrDocker, "app_docker", time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				f := &timedStatus{fakeRuntime: &fakeRuntime{}, location: tc.location, delay: tc.delay, failure: tc.err}
+				m := New(dir, f)
+				defer m.Shutdown()
+				if _, err := m.Create("owner", "sample", "editor"); err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				items, err := m.List(t.Context(), "owner")
+				if err != nil || len(items) != 1 || items[0].Problem != tc.want || time.Since(start) != tc.elapsed || f.calls.Load() != 1 {
+					t.Fatal(time.Since(start), items, err, f.calls.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestShutdownCancelsColdWSLProbes(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		f := &wslProbe{fakeRuntime: &fakeRuntime{}, gate: make(chan struct{})}
+		m := New(dir, f)
+		if _, err := m.Create("owner", "sample", "editor"); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.List(t.Context(), "owner")
+		}()
+		synctest.Wait()
+		m.Shutdown()
+		<-done
+		if time.Since(start) != 0 || f.calls.Load() != 1 {
+			t.Fatal("shutdown waited for the probe deadline or kicked off a retry")
+		}
+	})
+}

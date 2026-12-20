@@ -26,6 +26,7 @@ async function verify(target) {
   const csrf = randomUUID();
   const item = {id:"notes", name:"Test editor", template:"editor", state:"stopped"};
   const writes = [], input = [], failures = [];
+  let holdList, releaseList, abandoned = 0;
   let pending, release, listReads = 0, authenticated = 0, viewer;
   const directory = resolve(root, "web", target);
   const server = createServer(async (request, response) => {
@@ -40,6 +41,10 @@ async function verify(target) {
     if (path === "/api/v1/assistant") return json({assistant:{enabled:false}, messages:[], models:[], tools:[]});
     if (path === "/api/v1/apps") {
       listReads++;
+      if (holdList) {
+        response.on("close", () => { if (!response.writableEnded) abandoned++; });
+        await holdList;
+      }
       return json({instances:[item],location:"wsl"});
     }
     if (path.startsWith("/api/v1/apps/")) {
@@ -239,6 +244,35 @@ async function verify(target) {
     check(!await page.locator(".hosted-viewer").count(), "stale start opened a viewer");
     check(listReads>previous && await page.locator("[data-app-id] .ready").count()===1, "current panel missed refresh");
     if (await page.locator(".hosted-viewer").count()) await close(page);
+    // A slow refresh belongs to the current visit only. Returning while
+    // the old HTTP response is held must start a fresh read immediately.
+    holdList=new Promise(done=>releaseList=done);
+    const prior=listReads;
+    await page.click("[data-app-refresh]");
+    await until(()=>listReads>prior,"list refresh");
+    await page.click('[data-resources-tab="hardware"]');
+    await until(()=>abandoned===1,"the abandoned list request was not aborted");
+    holdList=delay(5720);
+    item.state="stopped";
+    await page.click('[data-resources-tab="apps"]');
+    await page.waitForSelector("[data-app-loading]:visible");
+    assert.match(await page.locator("[data-app-loading]").innerText(),/WSL/);
+    await page.waitForSelector("[data-app-id] .stopped");
+    assert.equal(await page.locator("[data-app-loading]:visible").count(),0);
+    assert.equal(await page.locator("[data-app-alert]").innerText(),"");
+    holdList=undefined;
+    releaseList();
+    assert.equal(listReads-prior,2,"extra requests during cold start");
+    item.state="error";
+    item.problem="app_timeout";
+    await page.click("[data-app-refresh]");
+    await page.getByText("Unknown",{exact:true}).waitFor();
+    assert.match(await page.locator("[data-app-id] .app-warning").innerText(),/timed out/);
+    item.problem="app_wsl";
+    await page.click("[data-app-refresh]");
+    await page.getByText("Unavailable",{exact:true}).waitFor();
+    assert.match(await page.locator("[data-app-id] .app-warning").innerText(),/default WSL distribution/);
+    delete item.problem;
     item.state="busy";
     for (let n=0; n<3; n++) {
       const before=listReads;
@@ -250,8 +284,9 @@ async function verify(target) {
     await delay(3300);
     check(listReads-reads===1,"busy refresh requests="+(listReads-reads));
     if (failures.length) throw new Error(failures.join(", "));
-    console.log(target+" passed: English, authenticated start, exclusive control, reconnect, touch, mouse, IME, stale callbacks, polling");
+    console.log(target+" passed: English, authenticated start, exclusive control, reconnect, touch, mouse, IME, stale callbacks, WSL cold list, cancellation, polling");
   } finally {
+    releaseList?.();
     release?.();
     await context.close();
     server.close();

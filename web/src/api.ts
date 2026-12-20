@@ -211,15 +211,23 @@ class APIClient {
     this.readGeneration++;
   }
 
-  private readOnce<T>(path: string): Promise<T> {
+  private readOnce<T>(path: string, timeoutMs = 15_000, visit?: AbortSignal): Promise<T> {
     const key = `${this.readGeneration}\n${path}`;
     const existing = this.inFlightReads.get(key) as Promise<T> | undefined;
     if (existing) return existing;
     // Task snapshots require a complete body. A timeout after the headers
     // must reject the shared read before either half of the snapshot is used.
-    const tracked = this.send<T>(path, {signal: AbortSignal.timeout(15_000)}, "GET", true).finally(() => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const signal = visit ? AbortSignal.any([visit, deadline]) : deadline;
+    const forget = () => {
       if (this.inFlightReads.get(key) === tracked) this.inFlightReads.delete(key);
+    };
+    const tracked = this.send<T>(path, {signal}, "GET", true).finally(() => {
+      visit?.removeEventListener("abort", forget);
+      forget();
     });
+    // A new visit can start before the canceled fetch settles.
+    visit?.addEventListener("abort", forget, {once:true});
     this.inFlightReads.set(key, tracked);
     return tracked;
   }
@@ -1102,8 +1110,9 @@ class APIClient {
     return this.request("/api/v1/hardware/serial-ports");
   }
 
-  hostedApps(): Promise<import("./app_resources.js").Inventory> {
-    return this.readOnce("/api/v1/apps");
+  hostedApps(visit: AbortSignal): Promise<import("./app_resources.js").Inventory> {
+    // Leave time for the server's 15s list deadline and per-instance errors.
+    return this.readOnce("/api/v1/apps", 20_000, visit);
   }
 
   hardwareResources(): Promise<{resources: HardwareResource[]}> {

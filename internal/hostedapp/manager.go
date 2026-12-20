@@ -92,6 +92,7 @@ type Manager struct {
 	probeSlots   chan struct{}
 	probeCtx     context.Context
 	cancelProbes context.CancelFunc
+	lastWSLProbe time.Time // last successful status check, protected by mu
 }
 
 func New(dataDir string, driver Runtime) *Manager {
@@ -188,11 +189,28 @@ func (m *Manager) statusProbe(i Instance) <-chan singleflight.Result {
 		case <-queued.Done():
 			return false, ErrTimeout
 		}
-		ctx, cancel := context.WithTimeout(queued, 5*time.Second)
+		// Starting the default WSL distro can take longer than an entire
+		// hot check. Allow one longer call on first use or after idle,
+		// without starting a separate WSL process to check for cold boots.
+		budget := 5 * time.Second
+		wsl := m.Location() == "wsl"
+		if wsl {
+			m.mu.Lock()
+			if time.Since(m.lastWSLProbe) >= 8*time.Second {
+				budget = 10 * time.Second
+			}
+			m.mu.Unlock()
+		}
+		ctx, cancel := context.WithTimeout(queued, budget)
 		defer cancel()
 		running, err := m.runtime.Running(ctx, i)
 		if ctx.Err() != nil {
 			return false, ErrTimeout
+		}
+		if wsl && err == nil {
+			m.mu.Lock()
+			m.lastWSLProbe = time.Now()
+			m.mu.Unlock()
 		}
 		return running, err
 	})
