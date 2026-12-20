@@ -168,7 +168,7 @@ func (s *Store) TurnHistoryForPrompt(ctx context.Context, current domain.Turn, c
 		return nil, err
 	}
 	if err := add(latestMainTurnsQuery, []any{current.TaskID}, func(item domain.Turn) (bool, bool) {
-		found := item.ID != current.ID && !item.FinishedAt.IsZero()
+		found := item.ID != current.ID && item.Status.Terminal() && !item.FinishedAt.IsZero()
 		return found, found
 	}); err != nil {
 		return nil, err

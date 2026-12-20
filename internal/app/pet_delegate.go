@@ -1138,8 +1138,10 @@ func (s *Service) petTaskDetail(ctx context.Context, taskID, turnID string, page
 	if workspace, workspaceErr := s.store.Workspace(ctx, task.WorkspaceID); workspaceErr == nil {
 		detail.Workspace = workspace.Name
 	}
-	if cards, cardErr := s.store.TaskStateCards(ctx, []string{task.ID}); cardErr == nil {
-		detail.StateCard = petTaskStateCard(cards[task.ID])
+	if remote.Task.ID == "" {
+		if card, cardErr := s.store.HandoffCard(ctx, task); cardErr == nil {
+			detail.StateCard = petTaskStateCard(card)
+		}
 	}
 	detail.RecentChannelDeliveries, err = s.store.RecentTaskChannelDeliveries(ctx, task.ID)
 	if err != nil {

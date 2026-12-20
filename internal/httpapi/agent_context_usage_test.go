@@ -305,7 +305,7 @@ func TestAgentContextReadsSessionUsageWithLargeHistory(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		var latestReads, roundReads, summaryReads, repairReads, activeInboxTurnReads int
+		var latestReads, roundReads, summaryReads, repairReads, activeInboxTurnReads, memoryReads int
 		for _, query := range statements {
 			switch {
 			case strings.Contains(query, "LEFT JOIN backend_session_usage"):
@@ -318,9 +318,14 @@ func TestAgentContextReadsSessionUsageWithLargeHistory(t *testing.T) {
 				repairReads++
 			case strings.Contains(query, "SELECT id,round_id,inbox_batch_id,status,backend_finished_at FROM turns"):
 				activeInboxTurnReads++
+			case strings.Contains(query, "FROM turns INDEXED BY idx_memory_finished") && strings.Count(query, "ORDER BY sequence DESC LIMIT 1") == 2 && strings.Count(query, "SELECT id,sequence,status,finished_at FROM turns") == 2:
+				memoryReads++
 			case strings.Contains(query, "FROM turns "):
 				t.Errorf("unexpected turn query: %s", query)
 			}
+		}
+		if memoryReads != 1 {
+			t.Errorf("expected one bounded memory read, got %d", memoryReads)
 		}
 		if latestReads != 1 || roundReads != 1 || summaryReads == 0 || (repairReads > 0) != wantRepair || activeInboxTurnReads != 1 {
 			t.Fatalf("turn reads: latest=%d round=%d summary=%d repair=%d (want repair=%v) inbox=%d", latestReads, roundReads, summaryReads, repairReads, wantRepair, activeInboxTurnReads)

@@ -155,9 +155,7 @@ func TestTaskLifecycleEndpointSourcesAndAccess(t *testing.T) {
 	if err := db.CompleteTaskWithReviewDecision(ctx, task.ID, current.Status, done.Format(time.RFC3339Nano), &decision); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateTaskGoalWithEvent(ctx, domain.TaskGoalChange{TaskID: task.ID, GoalAfter: goal.GoalAfter, ChangeType: "complete", Reason: "Completion recorded", CreatedAt: done}); err != nil {
-		t.Fatal(err)
-	}
+	// Completion now records the system goal event in the same transaction.
 	view := getLifecycle(t, f, task.ID, f.client, http.StatusOK)
 	if view.Task.ID != task.ID || view.Task.Project != "Detail" || view.Task.CurrentGoal != goal.GoalAfter || view.Task.Status != domain.TaskCompleted ||
 		view.Now.Status != "Current status" || view.Now.StuckOn != "" || !view.Now.LinesRecorded || len(view.Now.NextSteps) != 1 ||

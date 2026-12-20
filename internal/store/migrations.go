@@ -4545,6 +4545,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateAgySessionUsage(ctx); err != nil {
 		return fmt.Errorf("apply schema v209 agy session usage: %w", err)
 	}
+	if err := s.migrateMemoryWrites(ctx); err != nil {
+		return fmt.Errorf("apply schema v210 task memory writes: %w", err)
+	}
 	return nil
 }
 

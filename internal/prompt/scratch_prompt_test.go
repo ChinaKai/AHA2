@@ -157,12 +157,14 @@ func TestTaskStateCardRendersInTheTaskSection(t *testing.T) {
 		{ID: "turn-sub", AgentID: "sub-001", Sequence: 3, FinishedAt: finished},
 		{ID: "turn-3", AgentID: "main", Sequence: 4},
 	}
+	written := &domain.MemoryWrite{TurnID: "turn-2", Sequence: 2, At: finished}
 	fresh.Memory = domain.TaskMemory{
+		Writes: domain.MemoryWrites{Status: written, NextSteps: written, OpenQuestions: written},
 		Status: "Fix written; integration tests pending.", StatusTurnID: "turn-2",
 		NextSteps: []string{"Run integration tests"}, OpenQuestions: []string{"Fix the log leak too?"},
 		Constraints: []domain.TaskMemoryNote{{Text: "Do not change the public API"}},
 		Lines: []domain.TaskLine{
-			{ID: "lab-run", Title: "Device verification", Owner: "other", Who: "QA team", State: "waiting", Step: "Build is ready", Blocker: "Waiting for the bench", Plan: "QA will reserve the next slot"},
+			{ID: "lab-run", TurnID: "turn-2", UpdatedAt: finished, Title: "Device verification", Owner: "other", Who: "QA team", State: "waiting", Step: "Build is ready", Blocker: "Waiting for the bench", Plan: "QA will reserve the next slot"},
 			{ID: "done-line", Title: "Completed handoff", Owner: "self", State: "closed"},
 		},
 	}
@@ -216,7 +218,7 @@ func TestTaskStateCardRendersInTheTaskSection(t *testing.T) {
 	}
 	assertLinePlacement(zhPrompt, "## 任务状态卡", "- 未闭环分线：", "## 当前 Inbox 批次")
 
-	linesOnly := base
+	linesOnly := fresh
 	linesOnly.Memory = domain.TaskMemory{Lines: fresh.Memory.Lines}
 	if linesPrompt := build(linesOnly); !strings.Contains(linesPrompt, "## Task state card") || !strings.Contains(linesPrompt, "lab-run") {
 		t.Fatal("a state card containing only lines was omitted")

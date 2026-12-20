@@ -153,12 +153,12 @@ func (s *Service) AgentCoreTaskGet(ctx context.Context, claims agentapi.Claims, 
 	if err != nil {
 		return AgentCoreTaskView{}, err
 	}
-	cards, err := s.store.TaskStateCards(ctx, []string{item.ID})
+	card, err := s.store.HandoffCard(ctx, item)
 	if err != nil {
 		return AgentCoreTaskView{}, err
 	}
 	view := agentCoreTaskView(item)
-	view.StateCard = petTaskStateCard(cards[item.ID])
+	view.StateCard = petTaskStateCard(card)
 	view.Turns = make([]AgentCoreTurnView, 0, len(turns))
 	for _, turn := range turns {
 		view.Turns = append(view.Turns, agentCoreTurnView(turn))

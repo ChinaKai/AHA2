@@ -129,7 +129,31 @@ func updateTaskLines(ctx context.Context, tx *sql.Tx, memory domain.TaskMemory, 
 			return fmt.Errorf("lines[%d]: %w", patchIndex, err)
 		}
 		if kind == "" {
-			continue
+			// A new Turn may explicitly reaffirm a previous line, even
+			// when the text has not changed. An id alone changes nothing.
+			if before == nil || before.State == domain.TaskLineClosed || before.TurnID == turn.ID ||
+				(patch.State == nil && patch.Step == nil && patch.Blocker == nil && patch.Plan == nil) {
+				continue
+			}
+			kind, after.UpdatedAt = "updated", now
+		}
+		after.TurnID, after.TurnSequence, after.Epoch = turn.ID, turn.Sequence, memory.Epoch
+		if before != nil && before.Epoch != memory.Epoch && after.State != domain.TaskLineClosed {
+			// Renaming or reassigning an archived line does not reactivate
+			// its plan. A renewed line keeps only explicitly supplied work.
+			if patch.State == nil && patch.Step == nil && patch.Blocker == nil && patch.Plan == nil {
+				after.Epoch = before.Epoch
+			} else {
+				if patch.Step == nil {
+					after.Step = ""
+				}
+				if patch.Blocker == nil {
+					after.Blocker = ""
+				}
+				if patch.Plan == nil {
+					after.Plan = ""
+				}
+			}
 		}
 		switch {
 		case index < 0:
@@ -146,19 +170,25 @@ func updateTaskLines(ctx context.Context, tx *sql.Tx, memory domain.TaskMemory, 
 			TurnID: turn.ID, CreatedAt: now, Before: before, After: after,
 		})
 	}
-	closed := 0
+	closed, archived := 0, 0
 	for _, line := range lines {
 		if line.State == domain.TaskLineClosed {
 			closed++
+		} else if line.Epoch != memory.Epoch {
+			archived++
 		}
 	}
-	if len(lines)-closed > domain.TaskLineMaxActive {
+	if len(lines)-closed-archived > domain.TaskLineMaxActive {
 		return fmt.Errorf("a task can have at most %d lines that are not closed", domain.TaskLineMaxActive)
 	}
 	if len(events) == 0 {
 		return nil
 	}
 	lines = slices.DeleteFunc(lines, func(line domain.TaskLine) bool {
+		if line.State != domain.TaskLineClosed && line.Epoch != memory.Epoch && archived > domain.TaskLineMaxActive {
+			archived--
+			return true
+		}
 		if line.State == domain.TaskLineClosed && closed > taskLineMaxRecentClosed {
 			closed--
 			return true

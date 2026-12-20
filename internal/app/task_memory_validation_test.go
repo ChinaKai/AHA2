@@ -74,3 +74,37 @@ func TestApplyMemoryUpdateReplacesConstraintsOnAFullCard(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryPartialUpdatesSeparateFreshnessAndClear(t *testing.T) {
+	now := time.Now().UTC()
+	first := domain.Turn{ID: "first", AgentID: "main", Sequence: 1, Status: domain.TurnSucceeded, FinishedAt: now}
+	second := domain.Turn{ID: "current", AgentID: "main", Sequence: 2, Status: domain.TurnRunning}
+	turns := []domain.Turn{first, second}
+	var m domain.TaskMemory
+	write := func(turn domain.Turn, u MemoryUpdate) {
+		t.Helper()
+		now = now.Add(time.Minute)
+		if _, err := applyMemoryUpdate(&m, turn, now, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, empty := "old", ""
+	write(first, MemoryUpdate{Status: &status, NextSteps: &[]string{"first step"}, OpenQuestions: &[]string{"ask"}, AddConstraints: []string{"No devices", "Only S1"}})
+	old := m.StatusUpdatedAt
+	write(second, MemoryUpdate{Lines: []domain.TaskLinePatch{{ID: "a", Step: &status}}})
+	v := m.Project(domain.Task{}, turns, domain.MemoryFacts{}).View
+	if v.Stale || v.Status != "review" || v.NextSteps != "review" || v.OpenQuestions != "review" || m.StatusTurnID != first.ID || m.StatusUpdatedAt != old {
+		t.Fatalf("line patch redated other fields: %+v %+v", m, v)
+	}
+	write(second, MemoryUpdate{NextSteps: &[]string{}, RemoveConstraints: []string{"Only S1"}, AddConstraints: []string{"Only S2"}})
+	if len(m.NextSteps) != 0 || m.Writes.NextSteps.TurnID != second.ID || m.OpenQuestions[0] != "ask" || m.Writes.OpenQuestions.TurnID != first.ID || m.Status != status {
+		t.Fatalf("partial clear: %+v", m)
+	}
+	if len(m.Constraints) != 2 || m.Constraints[0].Text != "No devices" || m.Constraints[1].Text != "Only S2" || m.Constraints[1].TurnID != second.ID {
+		t.Fatalf("constraints: %+v", m.Constraints)
+	}
+	write(second, MemoryUpdate{Status: &empty, OpenQuestions: &[]string{}})
+	if m.Status != "" || len(m.OpenQuestions) != 0 || m.Writes.Status.At != now || m.Writes.OpenQuestions.At != now || m.Writes.NextSteps.At == now {
+		t.Fatalf("clear: %+v", m)
+	}
+}

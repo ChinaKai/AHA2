@@ -339,46 +339,6 @@ type templateData struct {
 	MemoryLines         []domain.TaskLine
 }
 
-// applyMemoryCard copies the Task state card into the template data. Only a
-// Task Agent keeps one: the pet has its core files and a channel host Task
-// answers one conversation at a time.
-//
-// The card is stale when an earlier Main Turn finished without writing it. A
-// stale card is still shown, with a warning, because an outdated note the
-// Agent knows to verify beats no note at all.
-func applyMemoryCard(data *templateData, input BuildInput) {
-	if data.Identity != identityTaskAgent {
-		return
-	}
-	memory := input.Memory
-	data.MemoryStatus = strings.TrimSpace(memory.Status)
-	data.MemoryNextSteps = memory.NextSteps
-	data.MemoryOpenQuestions = memory.OpenQuestions
-	for _, line := range memory.Lines {
-		if line.State != domain.TaskLineClosed {
-			data.MemoryLines = append(data.MemoryLines, line)
-		}
-	}
-	for _, note := range memory.Constraints {
-		if text := strings.TrimSpace(note.Text); text != "" {
-			data.MemoryConstraints = append(data.MemoryConstraints, text)
-		}
-	}
-	lastMainTurnID, lastSequence := "", -1
-	for _, turn := range input.Turns {
-		if turn.ID == input.CurrentTurnID || turn.AgentID != "main" || turn.FinishedAt.IsZero() {
-			continue
-		}
-		if turn.Sequence > lastSequence {
-			lastMainTurnID, lastSequence = turn.ID, turn.Sequence
-		}
-	}
-	data.MemoryStale = lastMainTurnID != "" && memory.StatusTurnID != lastMainTurnID
-	hasContent := data.MemoryStatus != "" || len(data.MemoryNextSteps) > 0 ||
-		len(data.MemoryConstraints) > 0 || len(data.MemoryOpenQuestions) > 0 || len(data.MemoryLines) > 0
-	data.MemoryCard = hasContent || data.MemoryStale
-}
-
 func NewEngine(repository Repository) *Engine {
 	return &Engine{repository: repository}
 }

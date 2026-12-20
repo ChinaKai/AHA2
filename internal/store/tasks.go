@@ -674,8 +674,11 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 	var result sql.Result
 	var err error
 	watched := listener != nil && change.mayNotifyPet()
-	if watched || projection != nil {
-		result, err = s.writeTaskStatus(ctx, &change, watched, projection, query, args...)
+	// Publish the memory boundary before a scheduler can see a reopened
+	// task. The status compare-and-set and boundary must succeed together.
+	lifecycle := guardNoActiveTurn && (to == domain.TaskCompleted || to == domain.TaskWaitingUser)
+	if watched || projection != nil || lifecycle {
+		result, err = s.writeTaskStatus(ctx, &change, watched, lifecycle, projection, query, args...)
 	} else {
 		result, err = s.db.ExecContext(ctx, query, args...)
 	}
@@ -1586,12 +1589,14 @@ func readTaskMemory(ctx context.Context, query interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, taskID string) (domain.TaskMemory, error) {
 	var item domain.TaskMemory
-	var nextSteps, constraints, openQuestions, lines, extra, statusUpdatedAt, updatedAt string
+	var nextSteps, constraints, openQuestions, lines, extra, statusUpdatedAt, updatedAt, writes string
 	err := query.QueryRowContext(ctx, `
-		SELECT task_id,current_goal,status,status_turn_id,status_updated_at,next_steps_json,constraints_json,open_questions_json,lines_json,extra_json,updated_at
+		SELECT task_id,current_goal,status,status_turn_id,status_updated_at,next_steps_json,constraints_json,open_questions_json,lines_json,extra_json,updated_at,writes_json,`+memoryEpochSQL+`
 		FROM task_memory WHERE task_id=?`, taskID).
 		Scan(&item.TaskID, &item.CurrentGoal, &item.Status, &item.StatusTurnID, &statusUpdatedAt,
-			&nextSteps, &constraints, &openQuestions, &lines, &extra, &updatedAt)
+			&nextSteps, &constraints, &openQuestions, &lines, &extra, &updatedAt, &writes, &item.Epoch)
+	item.Writes = decodeJSON(writes, domain.MemoryWrites{})
+	item.EpochKnown = err == nil
 	item.StatusUpdatedAt = parseTime(statusUpdatedAt)
 	item.NextSteps = decodeJSON(nextSteps, []string{})
 	item.Constraints = decodeJSON(constraints, []domain.TaskMemoryNote{})
@@ -1750,16 +1755,16 @@ func upsertTaskMemory(ctx context.Context, query interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, item domain.TaskMemory) error {
 	_, err := query.ExecContext(ctx, `
-		INSERT INTO task_memory(task_id,current_goal,status,status_turn_id,status_updated_at,next_steps_json,constraints_json,open_questions_json,extra_json,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?)
+		INSERT INTO task_memory(task_id,current_goal,status,status_turn_id,status_updated_at,next_steps_json,constraints_json,open_questions_json,extra_json,updated_at,writes_json)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(task_id) DO UPDATE SET current_goal=excluded.current_goal,status=excluded.status,
 			status_turn_id=excluded.status_turn_id,status_updated_at=excluded.status_updated_at,
 			next_steps_json=excluded.next_steps_json,constraints_json=excluded.constraints_json,
 			open_questions_json=excluded.open_questions_json,
-			extra_json=excluded.extra_json,updated_at=excluded.updated_at`,
+			extra_json=excluded.extra_json,updated_at=excluded.updated_at,writes_json=excluded.writes_json`,
 		item.TaskID, item.CurrentGoal, item.Status, item.StatusTurnID, memoryTimeString(item.StatusUpdatedAt),
 		encodeJSON(emptyIfNil(item.NextSteps)), encodeJSON(notesOrEmpty(item.Constraints)), encodeJSON(emptyIfNil(item.OpenQuestions)),
-		encodeJSON(item.Extra), timeString(item.UpdatedAt),
+		encodeJSON(item.Extra), timeString(item.UpdatedAt), encodeJSON(item.Writes),
 	)
 	return err
 }

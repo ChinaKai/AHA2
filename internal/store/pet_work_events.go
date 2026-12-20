@@ -62,7 +62,7 @@ func (change TaskStatusChange) mayNotifyPet() bool {
 // Commit the status, watch deduplication marker and event boundary together.
 // An inspection allocated before this transaction might see either state.
 // No observation numbered after the event may see the pre-commit state.
-func (s *Store) writeTaskStatus(ctx context.Context, change *TaskStatusChange, watched bool, projection *ChannelProjection, query string, args ...any) (sql.Result, error) {
+func (s *Store) writeTaskStatus(ctx context.Context, change *TaskStatusChange, watched, lifecycle bool, projection *ChannelProjection, query string, args ...any) (sql.Result, error) {
 	// Use the allocator-before-connection order of NextPetWorkSeq, including
 	// on a single-connection in-memory store during initial seeding.
 	s.petWorkSeq.mu.Lock()
@@ -78,6 +78,11 @@ func (s *Store) writeTaskStatus(ctx context.Context, change *TaskStatusChange, w
 	}
 	if count, _ := result.RowsAffected(); count != 1 {
 		return result, nil
+	}
+	if lifecycle {
+		if err := recordMemoryBoundaryTx(ctx, tx, change); err != nil {
+			return nil, err
+		}
 	}
 	if watched {
 		if err := s.recordWatchedStatusTx(ctx, tx, change, nil); err != nil {

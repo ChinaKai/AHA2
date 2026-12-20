@@ -125,7 +125,7 @@ func (s *Server) agentTaskStatus(writer http.ResponseWriter, request *http.Reque
 		writeAgentControlError(writer, err)
 		return
 	}
-	memory, err := s.store.TaskMemory(request.Context(), item.ID)
+	memory, err := app.TaskMemoryForRead(request.Context(), s.store, item, turns)
 	if err != nil {
 		writeAgentControlError(writer, err)
 		return

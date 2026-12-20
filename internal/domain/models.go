@@ -921,8 +921,11 @@ type TaskMemory struct {
 	CurrentGoal string `json:"current_goal"`
 	// Status is one short paragraph: where the work stands right now.
 	Status string `json:"status,omitempty"`
-	// StatusTurnID and StatusUpdatedAt record which Turn last wrote the "now"
-	// fields, so a reader can tell a fresh card from one a later Turn skipped.
+	// Legacy cards dated any "now" edit here. New writes date status only.
+	Writes          MemoryWrites     `json:"writes,omitzero"`
+	Epoch           int64            `json:"epoch,omitempty"`
+	EpochKnown      bool             `json:"epoch_known,omitempty"`
+	View            *MemoryView      `json:"view,omitempty"`
 	StatusTurnID    string           `json:"status_turn_id,omitempty"`
 	StatusUpdatedAt time.Time        `json:"status_updated_at"`
 	NextSteps       []string         `json:"next_steps,omitempty"`

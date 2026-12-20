@@ -1530,7 +1530,6 @@ func (s *Service) completeTask(ctx context.Context, taskID string, decision *dom
 	if err := s.store.CompleteTaskWithChannel(ctx, task.ID, task.Status, timeString(now), decision, source, projection); err != nil {
 		return err
 	}
-	s.recordTaskLifecycleGoalEvent(ctx, task, "complete", "Task 标记为完成（系统记录）")
 	s.publishCommittedEvent(ctx, event, projection)
 	// Scratch is temporary by contract. A failure here leaves only disposable
 	// files behind, so it must not turn a committed completion into an error.
@@ -1622,7 +1621,6 @@ func (s *Service) reopenTask(ctx context.Context, taskID string, source store.Ta
 	if err := s.store.ReopenTaskWithWorkspace(ctx, task, binding, timeString(now), source); err != nil {
 		return err
 	}
-	s.recordTaskLifecycleGoalEvent(ctx, task, "reopen", "Task 重新打开（系统记录）")
 	s.emit(ctx, task.ID, "task", task.ID, "task_reopened", map[string]any{"previous_status": task.Status})
 	return nil
 }
@@ -2020,7 +2018,7 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		}
 	}
 	// A Task without a memory row yet simply has an empty state card.
-	taskMemory, _ := s.store.TaskMemory(ctx, task.ID)
+	taskMemory, _ := TaskMemoryForRead(ctx, s.store, task, promptTurns)
 	preview, err := s.prompts.Build(ctx, prompt.BuildInput{
 		Memory:  taskMemory,
 		Project: project, Workspace: workspace, Task: task, Agent: agent, Snapshot: snapshot,
@@ -3074,14 +3072,19 @@ func cleanMemoryItems(field string, values []string, limit int) ([]string, error
 }
 
 func applyMemoryUpdate(memory *domain.TaskMemory, turn domain.Turn, now time.Time, update MemoryUpdate) (*domain.TaskGoalChange, error) {
-	touchedNow := len(update.Lines) > 0
+	stamp := &domain.MemoryWrite{TurnID: turn.ID, Sequence: turn.Sequence, At: now, Epoch: memory.Epoch}
+	if !update.Empty() {
+		memory.Writes.Last = stamp
+	}
 	if update.Status != nil {
 		status := strings.TrimSpace(*update.Status)
 		if len([]rune(status)) > domain.TaskMemoryStatusMaxRunes {
 			return nil, memoryUpdateInvalidf("status holds at most %d characters; describe where the work stands, not its history", domain.TaskMemoryStatusMaxRunes)
 		}
 		memory.Status = status
-		touchedNow = true
+		memory.StatusTurnID = turn.ID
+		memory.StatusUpdatedAt = now
+		memory.Writes.Status = stamp
 	}
 	if update.NextSteps != nil {
 		items, err := cleanMemoryItems("next_steps", *update.NextSteps, domain.TaskMemoryMaxNextSteps)
@@ -3089,7 +3092,7 @@ func applyMemoryUpdate(memory *domain.TaskMemory, turn domain.Turn, now time.Tim
 			return nil, err
 		}
 		memory.NextSteps = items
-		touchedNow = true
+		memory.Writes.NextSteps = stamp
 	}
 	if update.OpenQuestions != nil {
 		items, err := cleanMemoryItems("open_questions", *update.OpenQuestions, domain.TaskMemoryMaxOpenQuestion)
@@ -3097,7 +3100,7 @@ func applyMemoryUpdate(memory *domain.TaskMemory, turn domain.Turn, now time.Tim
 			return nil, err
 		}
 		memory.OpenQuestions = items
-		touchedNow = true
+		memory.Writes.OpenQuestions = stamp
 	}
 	if len(update.RemoveConstraints) > 0 {
 		remove := map[string]bool{}
@@ -3151,16 +3154,11 @@ func applyMemoryUpdate(memory *domain.TaskMemory, turn domain.Turn, now time.Tim
 			ChangeType: changeType, Reason: reason, CreatedAt: now,
 		}
 	}
-	if touchedNow {
-		memory.StatusTurnID = turn.ID
-		memory.StatusUpdatedAt = now
-	}
 	return goalEvent, nil
 }
 
-// recordTaskLifecycleGoalEvent puts a Task status change on the goal timeline.
-// The Agent used to be the only writer of "complete" and "reopen" events, so
-// the timeline rarely showed either; the server knows when they happen.
+// A retry of initial workspace preparation has no prior Turns or card
+// actions. Normal completion and reopen record their events in the status transaction.
 func (s *Service) recordTaskLifecycleGoalEvent(ctx context.Context, task domain.Task, changeType, reason string) {
 	if strings.TrimSpace(task.CurrentGoal) == "" {
 		return

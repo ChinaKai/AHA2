@@ -766,7 +766,7 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 		if s.app != nil {
 			mirrorActivity = s.app.TaskActivity(latest, turns)
 		}
-		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "task": mirror.Task, "latest_round": latest, "turns": turns, "activity": mirrorActivity, "agents": mirror.Agents, "memory": compactTaskMemory(mirror.Memory), "hardware": mirror.Hardware, "event_cursor": 0, "server_time_ms": time.Now().UTC().UnixMilli()})
+		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "task": mirror.Task, "latest_round": latest, "turns": turns, "activity": mirrorActivity, "agents": mirror.Agents, "memory": mirrorTaskMemory(mirror.Task, mirror.Memory, mirror.Turns), "hardware": mirror.Hardware, "event_cursor": 0, "server_time_ms": time.Now().UTC().UnixMilli()})
 		return
 	}
 	ctx := request.Context()
@@ -808,9 +808,10 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 		}
 		summary = &result
 	})
+	memoryTask := task
 	query("decorateChannelTask", func() { s.decorateChannelTask(ctx, &task) })
 	query("TaskAgents", func() { agents, _ = s.app.TaskAgents(ctx, taskID) })
-	query("TaskMemory", func() { memory, _ = s.store.TaskMemory(ctx, taskID) })
+	query("TaskMemory", func() { memory, _ = app.TaskMemoryForRead(ctx, s.store, memoryTask, nil) })
 	query("HardwareGroups", func() { hardwareGroups, _ = s.store.HardwareGroups(ctx, taskID) })
 	query("HardwareResources", func() { hardwareResources, _ = s.store.HardwareResources(ctx) })
 	query("TaskPermissionRequests", func() { permissionRequests, _ = s.app.TaskPermissionRequests(ctx, taskID, 50) })
@@ -1069,12 +1070,12 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 		if mirrorErr != nil {
 			return nil, mirrorErr
 		}
-		return map[string]any{"ok": true, "task": mirror.Task, "turns": mirror.Turns, "memory": compactTaskMemory(mirror.Memory), "context": map[string]any{"agent_id": agentID, "usage": map[string]any{}, "metrics": map[string]any{}}}, nil
+		return map[string]any{"ok": true, "task": mirror.Task, "turns": mirror.Turns, "memory": mirrorTaskMemory(mirror.Task, mirror.Memory, mirror.Turns), "context": map[string]any{"agent_id": agentID, "usage": map[string]any{}, "metrics": map[string]any{}}}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	memory, err := s.store.TaskMemory(ctx, taskID)
+	memory, err := app.TaskMemoryForRead(ctx, s.store, task, nil)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}

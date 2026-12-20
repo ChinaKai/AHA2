@@ -443,12 +443,12 @@ func (s *Service) UpdateAgentMemory(ctx context.Context, claims agentapi.Claims,
 		return domain.TaskMemory{}, fmt.Errorf("memory update is empty")
 	}
 	if call.Task.ID == petTaskID {
-		s.migratePetTaskGoal(ctx, call.Task)
+		call.Task = s.migratePetTaskGoal(ctx, call.Task)
 		// Keep the persistent mission (including an owner's custom goal).
 		// The pet can still report what it is working on in the state card.
 		update.CurrentGoal, update.GoalChangeType, update.GoalReason = nil, "", ""
 		if update.Empty() {
-			return s.store.TaskMemory(ctx, call.Task.ID)
+			return TaskMemoryForRead(ctx, s.store, call.Task, nil)
 		}
 	}
 	now := s.now().UTC()
@@ -458,7 +458,10 @@ func (s *Service) UpdateAgentMemory(ctx context.Context, claims agentapi.Claims,
 		}); err != nil {
 		return domain.TaskMemory{}, err
 	}
-	return s.store.TaskMemory(ctx, call.Task.ID)
+	if update.CurrentGoal != nil {
+		call.Task.CurrentGoal = strings.TrimSpace(*update.CurrentGoal)
+	}
+	return TaskMemoryForRead(ctx, s.store, call.Task, nil)
 }
 
 func (s *Service) AddAgentProgress(ctx context.Context, claims agentapi.Claims, message string, attachmentIDs []string) error {
