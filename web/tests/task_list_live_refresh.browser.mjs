@@ -110,6 +110,7 @@ window.fetch = async (input, init = {}) => {
     const rest = path.slice("/api/v1/tasks/".length);
     const [id, ...tail] = rest.split("/");
     if (!tail.length) return json(detail(id));
+    if (tail[0] === "channel-routes") return json({destinations: [], routes: [], contacts: [], members: []});
     if (tail[0] === "agents" && tail[2] === "conversation") return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
     return json({});
   }

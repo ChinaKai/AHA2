@@ -109,7 +109,7 @@ func (s *Service) WaitAgentInbox(
 		after = 0
 	}
 	if timeout <= 0 {
-		timeout = 20 * time.Second
+		timeout = time.Second
 	}
 	if timeout > 30*time.Second {
 		timeout = 30 * time.Second
@@ -118,6 +118,7 @@ func (s *Service) WaitAgentInbox(
 	defer timer.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	finalCheck := false
 	for {
 		items, claimErr := s.store.ClaimOwnerInboxForTurn(
 			ctx, call.Task.ID, call.Turn.AgentID, call.Turn.RoundID, call.Turn.ID, after, 100,
@@ -145,11 +146,15 @@ func (s *Service) WaitAgentInbox(
 			}
 			return messages, after, nil
 		}
+		if finalCheck {
+			return []domain.LiveInboxMessage{}, after, nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil, after, ctx.Err()
 		case <-timer.C:
-			return []domain.LiveInboxMessage{}, after, nil
+			// Close the gap since the last tick. Later arrivals stay queued.
+			finalCheck = true
 		case <-ticker.C:
 		}
 	}

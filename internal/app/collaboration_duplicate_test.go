@@ -568,3 +568,39 @@ func TestUnreadLiveCollaborationOutcomeFallsBackToNextTurn(t *testing.T) {
 		})
 	}
 }
+
+func TestInboxWaitDefaultAndBoundary(t *testing.T) {
+	f := newCollaborationDuplicateFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	empty, cursor, err := f.service.WaitAgentInbox(ctx, f.claims(), 0, 0)
+	if err != nil || len(empty) != 0 || cursor != 0 || time.Since(start) > 3*time.Second {
+		t.Fatalf("default poll %s: %v %d %v", time.Since(start), empty, cursor, err)
+	}
+	t.Logf("empty default poll %v", time.Since(start))
+	enqueue := func(delay time.Duration) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			time.Sleep(delay)
+			_, err := f.database.EnqueueAgentRoute(ctx, domain.AgentInboxItem{ID: domain.NewID("inbox"), TaskID: f.task.ID, RoundID: f.round.ID, TargetAgentID: "main", SourceAgentID: "owner", SourceKind: "owner_message", Content: "boundary", Status: "pending", CreatedAt: time.Now().UTC(), Payload: map[string]any{}})
+			done <- err
+		}()
+		return done
+	}
+	// Shorter than a ticker interval. A deadline needs its own final claim.
+	for _, tc := range []struct{ delay, wait time.Duration }{{10 * time.Millisecond, 85 * time.Millisecond}, {1100 * time.Millisecond, 2 * time.Second}} {
+		done := enqueue(tc.delay)
+		rows, next, err := f.service.WaitAgentInbox(ctx, f.claims(), cursor, tc.wait)
+		if insertErr := <-done; insertErr != nil {
+			t.Fatal(insertErr)
+		}
+		if err != nil || len(rows) != 1 || rows[0].Sequence != next || next <= cursor {
+			t.Fatalf("poll %s: %v %d %v", tc.wait, rows, next, err)
+		}
+		cursor = next
+		if rows, _, err := f.service.WaitAgentInbox(ctx, f.claims(), cursor, time.Millisecond); err != nil || len(rows) != 0 {
+			t.Fatalf("duplicate: %v %v", rows, err)
+		}
+	}
+}

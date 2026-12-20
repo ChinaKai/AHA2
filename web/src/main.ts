@@ -1396,34 +1396,62 @@ let taskSearchError = false;
 let taskSearchVersion = 0;
 const scheduleTaskSearch = createDebouncer(180, () => void refreshTaskSearch());
 
+// Keep the filtered cursor separate from the global palette and task band.
+let taskScope: Awaited<ReturnType<typeof api.tasks>>["scope"];
+function scopedTasks(): boolean {
+  return Boolean(taskSearchQuery.trim() || state.taskProjectFilters.size || state.taskDeviceFilters.size || state.taskStatusFilters.size);
+}
+
+function resetTaskSearch(): void {
+  taskSearchVersion++;
+  taskLoadMoreNoMatch = false;
+  taskSearchError = false;
+  taskScope = undefined;
+  taskSearchItems = [];
+  taskSearchPage = {cursor: "", hasMore: false, loadingMore: scopedTasks()};
+}
+
 async function refreshTaskSearch(append = false): Promise<void> {
-  const search = taskSearchQuery.trim();
-  if (!search || (append && taskSearchPage.loadingMore)) return;
+  if (!scopedTasks() || (append && (taskSearchPage.loadingMore || !taskSearchPage.cursor))) return;
   const version = ++taskSearchVersion;
+  const search = taskSearchQuery.trim();
   taskSearchPage.loadingMore = true;
   taskSearchError = false;
+  taskLoadMoreNoMatch = false;
   if (append) patchTaskList();
   try {
-    const result = await api.tasks("", {
-      search, order: taskListOrder,
-      searchProjects: state.taskProjectFilters,
-      searchStatuses: taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
-      searchDevices: state.taskDeviceFilters,
-      limit: append ? initialListPageSize : Math.min(Math.max(initialListPageSize, taskSearchItems.length), maxListPageSize),
-      cursor: append ? taskSearchPage.cursor : undefined,
-    });
-    if (version !== taskSearchVersion) return;
-    if (append) {
-      const before = filteredTasks().length;
-      taskSearchItems = mergeByID(taskSearchItems, result.tasks || []);
-      taskLoadMoreNoMatch = filteredTasks().length === before;
-    } else {
-      taskSearchItems = result.tasks || [];
+    const target = append ? taskSearchItems.length + initialListPageSize : Math.max(initialListPageSize, taskSearchItems.length);
+    let items = append ? taskSearchItems : [];
+    let cursor = append ? taskSearchPage.cursor : "";
+    // Live refresh can span multiple server pages. Only publish a complete
+    // replacement and its own continuation, even if a filter changes mid-read.
+    for (;;) {
+      const result = await api.tasks("", {
+        search, order: taskListOrder,
+        searchProjects: state.taskProjectFilters,
+        searchStatuses: taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
+        searchDevices: state.taskDeviceFilters,
+        limit: Math.min(target - items.length, maxListPageSize), cursor: cursor || undefined,
+      });
+      if (version !== taskSearchVersion) return;
+      const next = result.has_more ? result.next_cursor || "" : "";
+      const before = items.length;
+      items = mergeByID(items, result.tasks || []);
+      if (!next || next === cursor || items.length === before || items.length >= target || append) {
+        taskSearchItems = items;
+        taskScope = result.scope;
+        taskLoadMoreNoMatch = append && items.length === before && !result.scope;
+        taskSearchPage.cursor = next;
+        taskSearchPage.hasMore = Boolean(next && next !== cursor && (!taskScope || items.length < taskScope.matched));
+        break;
+      }
+      cursor = next;
     }
-    taskSearchPage.cursor = result.next_cursor || "";
-    taskSearchPage.hasMore = Boolean(result.has_more);
-  } catch {
-    if (version === taskSearchVersion) taskSearchError = true;
+  } catch (error) {
+    if (version !== taskSearchVersion) return;
+    if (append && (error as {code?: string}).code === "invalid_cursor") return refreshTaskSearch();
+    taskSearchError = true;
+    taskScope = undefined;
   } finally {
     if (version === taskSearchVersion) {
       taskSearchPage.loadingMore = false;
@@ -1433,16 +1461,12 @@ async function refreshTaskSearch(append = false): Promise<void> {
 }
 
 function taskListItems(): Task[] {
-  return taskSearchQuery.trim() ? taskSearchItems : state.tasks;
+  return scopedTasks() ? taskSearchItems : state.tasks;
 }
 
 function updateTaskFilters(): void {
-  taskLoadMoreNoMatch = false;
-  if (taskSearchQuery.trim()) {
-    taskSearchPage.hasMore = false;
-    taskSearchPage.cursor = "";
-    void refreshTaskSearch();
-  }
+  resetTaskSearch();
+  void refreshTaskSearch();
   render();
 }
 
@@ -2311,6 +2335,8 @@ function switchView(nextView: View): void {
 const recentTaskProjectKey = "aha2.recentTaskProject";
 
 function defaultTaskProject(projects: Project[]): string {
+  const filtered = state.taskProjectFilters.size === 1 && projects.find(item => state.taskProjectFilters.has(item.id));
+  if (filtered) return filtered.id;
   let recent: string | null | undefined;
   try {
     recent = safeLocalStorage()?.getItem(recentTaskProjectKey);
@@ -2726,7 +2752,7 @@ async function loadKnowledgeViewData(force = true): Promise<void> {
 }
 
 async function loadNextPage(kind: "projects" | "tasks" | "knowledge"): Promise<void> {
-  if (kind === "tasks" && taskSearchQuery.trim()) return refreshTaskSearch(true);
+  if (kind === "tasks" && scopedTasks()) return refreshTaskSearch(true);
   const page = listPages[kind];
   if (!page.hasMore || !page.cursor || page.loadingMore) return;
   page.loadingMore = true;
@@ -2770,7 +2796,7 @@ async function loadNextPage(kind: "projects" | "tasks" | "knowledge"): Promise<v
 }
 
 function loadMoreHTML(kind: "projects" | "tasks" | "knowledge"): string {
-  const page = kind === "tasks" && taskSearchQuery.trim() ? taskSearchPage : listPages[kind];
+  const page = kind === "tasks" && scopedTasks() ? taskSearchPage : listPages[kind];
   if (!page.hasMore) return "";
   return `<div class="list-load-more"><button type="button" data-load-more="${kind}" ${page.loadingMore ? "disabled" : ""}>${page.loadingMore ? `${icon("spinner", true)}加载中…` : "加载更多"}</button></div>`;
 }
@@ -2856,7 +2882,7 @@ async function ensureViewData(view: View, force = false): Promise<void> {
   }
   if (view === "knowledge") jobs.push(loadKnowledgeViewData(force));
   if (view === "projects") jobs.push(detectKnowledgeVault(true).then(() => {}));
-  if (view === "tasks" && taskSearchQuery.trim()) jobs.push(refreshTaskSearch());
+  if (view === "tasks" && scopedTasks()) jobs.push(refreshTaskSearch());
   if (view === "proxy") jobs.push(loadResource("proxy", force, async () => {
     const result = await api.proxySettings();
     if (result.proxy) state.proxySettings = result.proxy;
@@ -3489,6 +3515,7 @@ function closeTaskDetail(): void {
   resetTaskSharedControlState();
   clearTaskCardFocusReturn();
   closeEvents();
+  void refreshTaskSearch();
   render();
   focusTaskListReturnTarget(returnID);
 }
@@ -5628,27 +5655,34 @@ function tasksPageHTML(): string {
   const projectOptions = state.projects.map(item => ({
     value: item.id, label: item.name, count: counts?.project?.[item.id],
   }));
-  const groupedStatus = taskStatusGroupCounts(counts?.status || {});
+  const statusCounts = (scopedTasks() ? taskScope?.status : counts?.status) || {};
+  const groupedStatus = taskStatusGroupCounts(taskScope || !scopedTasks() ? statusCounts : counts?.status || {});
   const statusOptions = (Object.keys(TASK_STATUS_GROUP_LABELS) as TaskStatusGroup[]).map(group => ({
     value: group, label: t(`tasks.filter.status.${group}`), count: groupedStatus[group],
   }));
   const deviceOptions = taskDeviceFilterOptions(counts?.device || {});
   const filtered = filteredTasks();
   const rows = filtered.map(item => taskCardHtml(item)).join("");
-  const hiddenText = counts ? hiddenTaskStatusText(
-    hiddenTaskStatusGroups(groupedStatus, state.taskStatusFilters),
-    isDefaultTaskFilterSelection(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters)
-      ? (counts.status?.cancelled || 0)
-      : 0,
-  ) : "";
+  const hidden = hiddenTaskStatusGroups(taskStatusGroupCounts(statusCounts), state.taskStatusFilters);
+  const cancelled = isDefaultTaskFilterSelection(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters)
+    ? statusCounts.cancelled || 0 : 0;
+  const hiddenText = hiddenTaskStatusText(hidden, cancelled, (group, count) =>
+    t("tasks.hiddenGroup", {count, status: group === "cancelled" ? tr(statusLabel(group)) : t(`tasks.filter.status.${group}`)}));
+  const hits = (taskScope?.hidden || []).map(item =>
+    `<button type="button" data-task-hit="${escapeHTML(item.id)}">${escapeHTML(item.code)} · ${escapeHTML(tr(statusLabel(item.status)))} · ${t("tasks.viewHit")}</button>`).join("");
   const totalTasks = counts ? Object.values(counts.status || {}).reduce((sum, value) => sum + value, 0) : 0;
-  const countTitle = `符合筛选 ${filtered.length} 个 / 已加载 ${taskListItems().length} 个${counts ? ` / 全部 ${totalTasks} 个` : ""}；“加载更多”只增加已加载数量，筛选保持不变`;
   const searchActive = Boolean(taskSearchQuery.trim());
   const loaded = taskListItems().length;
-  const searchStatus = !searchActive ? "" : taskSearchError ? t("tasks.searchError")
-    : taskSearchPage.loadingMore ? t("tasks.searchLoading") : "";
+  const countTitle = taskScope ? t("tasks.matchCount", {matched: taskScope.matched, loaded})
+    : `匹配 ${filtered.length} / 已加载 ${loaded}`;
+  const searchStatus = taskSearchError ? t("tasks.searchError") : scopedTasks() && taskSearchPage.loadingMore ? t("tasks.searchLoading") : "";
+  const onlyProject = state.taskProjectFilters.size === 1 && [...state.taskProjectFilters][0];
+  const emptyProject = onlyProject && !searchActive && counts?.project && !counts.project[onlyProject] &&
+    taskCreationProjects(state.projects).some(item => item.id === onlyProject);
+  const empty = emptyProject ? `${t("tasks.emptyProject")} <button type="button" data-create-first-task>${t("tasks.createFirst")}</button>`
+    : hiddenText ? t("tasks.hiddenOnly") : searchActive || state.tasks.length ? tr("没有符合条件的任务") : tr("创建第一个任务开始执行。");
   const noMatchHint = taskLoadMoreNoMatch
-    ? `<div class="task-filter-hint" data-task-load-more-empty>${icon("filter")}<span>新加载的任务都不符合当前筛选${(searchActive ? taskSearchPage : listPages.tasks).hasMore ? "，可继续加载或显示全部" : "，可显示全部"}</span>${state.taskStatusFilters.size && !hiddenText ? `<button type="button" data-task-show-all>显示全部</button>` : ""}</div>`
+    ? `<div class="task-filter-hint" data-task-load-more-empty>${icon("filter")}<span>新加载的任务都不符合当前筛选${(scopedTasks() ? taskSearchPage : listPages.tasks).hasMore ? "，可继续加载或显示全部" : "，可显示全部"}</span>${state.taskStatusFilters.size && !hiddenText ? `<button type="button" data-task-show-all>显示全部</button>` : ""}</div>`
     : "";
   return `<section class="page">
     ${pageHead("任务", "Task 是长期目标，每条用户输入创建一个独立 Turn。", `<button data-dialog="task">${icon("plus")}创建任务</button>`)}
@@ -5658,10 +5692,10 @@ function tasksPageHTML(): string {
       ${taskFilterPopover("project", t("tasks.filter.project"), t("tasks.filter.project.all"), projectOptions)}
       ${taskFilterPopover("status", t("tasks.filter.status"), t("tasks.filter.status.all"), statusOptions)}
       ${taskFilterPopover("device", t("tasks.filter.device"), t("tasks.filter.device.all"), deviceOptions)}
-      <span class="task-count" title="${escapeHTML(countTitle)}">匹配 ${filtered.length} / 已加载 ${loaded}${counts ? ` / 全部 ${totalTasks}` : ""}</span>
+      <span class="task-count" title="${escapeHTML(countTitle)}">${escapeHTML(countTitle)}${counts ? " / "+t("tasks.globalCount", {count: totalTasks}) : ""}</span>
     </div>
-    ${hiddenText ? `<div class="task-filter-hint" data-task-hidden-status>${icon("filter")}<span>${escapeHTML(hiddenText)}</span><button type="button" data-task-show-all>显示全部</button></div>` : ""}
-    <div class="task-list" tabindex="-1">${rows || `<div class="empty">${searchStatus ? "" : searchActive || state.tasks.length ? "没有符合条件的任务" : "创建第一个任务开始执行。"}</div>`}${noMatchHint}${loadMoreHTML("tasks")}</div>
+    ${hiddenText ? `<div class="task-filter-hint" data-task-hidden-status>${icon("filter")}<span>${t("tasks.hidden", {groups: hiddenText})}</span>${hits}<button type="button" data-task-show-all>${t("tasks.showAll")}</button></div>` : ""}
+    <div class="task-list" tabindex="-1">${rows || `<div class="empty">${searchStatus ? "" : empty}</div>`}${noMatchHint}${loadMoreHTML("tasks")}</div>
     ${taskDialog()}
   </section>`;
 }
@@ -7709,11 +7743,7 @@ function bindTaskListControls(root: ParentNode = document): void {
     const update = () => {
       if (taskSearchQuery === input.value) return;
       taskSearchQuery = input.value;
-      taskSearchVersion++;
-      taskSearchItems = [];
-      taskSearchPage = {cursor: "", hasMore: false, loadingMore: Boolean(taskSearchQuery.trim())};
-      taskSearchError = false;
-      taskLoadMoreNoMatch = false;
+      resetTaskSearch();
       patchTaskList();
       scheduleTaskSearch.schedule(taskSearchQuery);
     };
@@ -7731,6 +7761,8 @@ function bindTaskListControls(root: ParentNode = document): void {
       render();
     });
   };
+  each("[data-task-hit]", button => button.addEventListener("click", () => openTaskFromCard(button.dataset.taskHit!)));
+  each("[data-create-first-task]", button => button.addEventListener("click", () => document.querySelector<HTMLButtonElement>('[data-dialog="task"]')?.click()));
   each("[data-task]", card => {
     card.addEventListener("pointerdown", () => {
       taskListPointerActive = true;
@@ -7762,7 +7794,7 @@ function bindTaskListControls(root: ParentNode = document): void {
       }
       state.tasks = state.tasks.filter(item => item.id !== id);
       taskSearchItems = taskSearchItems.filter(item => item.id !== id);
-      if (taskSearchQuery.trim()) void refreshTaskSearch();
+      if (scopedTasks()) void refreshTaskSearch();
       setMessage("notice", "任务已删除");
       render();
     });
@@ -8752,6 +8784,7 @@ function bindCommon(): void {
     });
   });
   bindMessageComposer();
+  bindTaskToolbar();
   bindTaskToolsAndPanels();
 }
 
@@ -8939,6 +8972,10 @@ function bindMessageComposer(): void {
     }, 0);
   });
   syncTaskComposerState(document.querySelector<HTMLTextAreaElement>("#message-form textarea"));
+}
+
+// The toolbar outlives the replaceable form, including frozen visits.
+function bindTaskToolbar(): void {
   document.querySelector(".conversation-filter-trigger")?.addEventListener("click", event => {
     if (!(event.currentTarget as Element).closest("details")?.open) dismissTaskSlashCommands();
   });
@@ -9647,6 +9684,7 @@ async function performListRefresh(): Promise<void> {
   try {
     const [tasks, projects, workspaces] = await Promise.all([api.tasks("", {limit: taskRefreshLimit(), order: taskListOrder}), api.projects({limit: projectRefreshLimit()}), api.workspaces()]);
     state.tasks = tasks.tasks || [];
+    taskLoadMoreNoMatch = false;
     if (tasks.counts) state.taskFacetCounts = tasks.counts;
     state.projects = projects.projects || [];
     projectActiveTaskCount = projects.active_task_count;
@@ -9654,7 +9692,7 @@ async function performListRefresh(): Promise<void> {
     listPages.projects = {cursor: projects.next_cursor || "", hasMore: Boolean(projects.has_more), loadingMore: false};
     listPages.tasks = {cursor: tasks.next_cursor || "", hasMore: Boolean(tasks.has_more), loadingMore: false};
     commandPalette.rebuildIfOpen();
-    if (state.view === "tasks" && taskSearchQuery.trim()) void refreshTaskSearch();
+    if (state.view === "tasks" && scopedTasks()) void refreshTaskSearch();
     const listPageVisible = state.view === "projects" || state.view === "tasks" || Boolean(state.selectedProject);
     if (state.selectedTask || openingTaskID) {
       // The list itself stays parked behind the detail; only the band follows

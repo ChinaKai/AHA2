@@ -162,6 +162,31 @@ func TestProjectCountsAndTaskSearchBeyondFirstPage(t *testing.T) {
 		filteredPayload.Tasks[0].ID != old.ID || filteredPayload.HasMore {
 		t.Fatalf("filtered search status=%d tasks=%d has_more=%t", response.StatusCode, len(filteredPayload.Tasks), filteredPayload.HasMore)
 	}
+	for _, tc := range []struct {
+		suffix                  string
+		matched, active, hidden int
+	}{
+		{"&search_status=draft", 56, 1, 0},
+		{"&search_status=draft&q=" + strings.ToUpper(current.Code), 0, 1, 1},
+		{"&search_status=draft&q=" + current.Code + "&search_device=remote:other", 0, 0, 0},
+		{"&search_status=draft&q=" + current.Code + "&search_project=" + emptyProject.ID, 0, 0, 0},
+	} {
+		response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/tasks?order=attention&limit=1&scope=1"+tc.suffix, nil, "")
+		var result struct {
+			Tasks   []domain.Task
+			HasMore bool `json:"has_more"`
+			Scope   struct {
+				Matched int
+				Status  map[string]int
+				Hidden  []struct{ ID string }
+			}
+		}
+		decodeResponse(t, response, &result)
+		if result.Scope.Matched != tc.matched || result.Scope.Status["active"] != tc.active || len(result.Scope.Hidden) != tc.hidden ||
+			result.HasMore != (tc.matched > 1) || len(result.Tasks) != min(tc.matched, 1) || tc.hidden > 0 && result.Scope.Hidden[0].ID != old.ID {
+			t.Errorf("task scope %s got %+v", tc.suffix, result.Scope)
+		}
+	}
 }
 
 func TestKnowledgePaginationIncludesGlobalNavigationContext(t *testing.T) {

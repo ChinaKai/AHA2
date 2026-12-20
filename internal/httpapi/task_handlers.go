@@ -37,8 +37,11 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 	query := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("q")))
 	mirrors, _ := s.store.RemoteTaskMirrors(request.Context(), projectID)
 	var page listPage[domain.Task]
-	if query != "" {
-		items, searchErr := s.searchTasks(request.Context(), projectID, query, request.URL.Query(), mirrors)
+	params := request.URL.Query()
+	var scope *taskSearchScope
+	if query != "" || params.Has("scope") || params.Has("search_project") || params.Has("search_status") || params.Has("search_device") {
+		scope = &taskSearchScope{Status: map[string]int{}}
+		items, searchErr := s.searchTasks(request.Context(), projectID, query, params, mirrors, scope)
 		if searchErr != nil {
 			writeError(writer, http.StatusInternalServerError, "list_tasks_failed")
 			return
@@ -51,6 +54,10 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 		}
 		if pageErr != nil {
 			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_cursor", "message": pageErr.Error()})
+			return
+		}
+		if err := s.store.FillTaskSearchPage(request.Context(), page.Items); err != nil {
+			writeError(writer, http.StatusInternalServerError, "list_tasks_failed")
 			return
 		}
 	} else if order == taskOrderAttention && options.Paged && len(mirrors) == 0 {
@@ -111,6 +118,9 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 	s.applyTaskTokenTotals(request.Context(), page.Items)
 	s.decorateChannelTasks(request.Context(), page.Items)
 	response := map[string]any{"ok": true}
+	if scope != nil {
+		response["scope"] = scope
+	}
 	if options.Summary {
 		response["tasks"] = summarizeTasks(page.Items)
 	} else {
@@ -128,18 +138,33 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 	writeJSON(writer, http.StatusOK, response)
 }
 
-func (s *Server) searchTasks(ctx context.Context, projectID, query string, filters url.Values, mirrors []store.RemoteTaskMirror) ([]domain.Task, error) {
-	tasks, err := s.store.ListTasks(ctx, projectID)
+type hiddenTaskHit struct {
+	ID     string            `json:"id"`
+	Code   string            `json:"code"`
+	Status domain.TaskStatus `json:"status"`
+}
+type taskSearchScope struct {
+	Status  map[string]int  `json:"status"`
+	Matched int             `json:"matched"`
+	Hidden  []hiddenTaskHit `json:"hidden,omitempty"`
+}
+
+// Scope counts and exact-code hints are based on the same visible catalog as
+// the page, after project, device and text restrictions, before status.
+func (s *Server) searchTasks(ctx context.Context, projectID, query string, filters url.Values, mirrors []store.RemoteTaskMirror, scope *taskSearchScope) ([]domain.Task, error) {
+	tasks, err := s.store.TaskSearchIndex(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
-	projects, err := s.store.ListProjects(ctx)
-	if err != nil {
-		return nil, err
-	}
-	names := make(map[string]string, len(projects))
-	for _, project := range projects {
-		names[project.ID] = project.Name
+	names := map[string]string{}
+	if query != "" {
+		projects, err := s.store.ListProjects(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, project := range projects {
+			names[project.ID] = project.Name
+		}
 	}
 	for _, mirror := range mirrors {
 		tasks = append(tasks, mirror.Task)
@@ -148,16 +173,26 @@ func (s *Server) searchTasks(ctx context.Context, projectID, query string, filte
 	selectedProjects, statuses, devices := filters["search_project"], filters["search_status"], filters["search_device"]
 	return slices.DeleteFunc(tasks, func(task domain.Task) bool {
 		if len(selectedProjects) > 0 && !slices.Contains(selectedProjects, task.ProjectID) ||
-			len(statuses) > 0 && !slices.Contains(statuses, string(task.Status)) ||
 			len(devices) > 0 && !slices.Contains(devices, store.TaskDeviceFilterKey(task.ReadOnly, task.OwnerDeviceID)) {
 			return true
 		}
-		fields := strings.ToLower(strings.Join([]string{task.Code, task.Title, names[task.ProjectID], task.ProjectID}, " "))
-		for _, term := range terms {
-			if !strings.Contains(fields, term) {
-				return true
+		exact := query != "" && (strings.EqualFold(task.Code, query) || strings.EqualFold(task.Code, "task-"+query))
+		if !exact && len(terms) > 0 {
+			fields := strings.ToLower(strings.Join([]string{task.Code, task.Title, names[task.ProjectID], task.ProjectID}, " "))
+			for _, term := range terms {
+				if !strings.Contains(fields, term) {
+					return true
+				}
 			}
 		}
+		scope.Status[string(task.Status)]++
+		if len(statuses) > 0 && !slices.Contains(statuses, string(task.Status)) {
+			if exact {
+				scope.Hidden = append(scope.Hidden, hiddenTaskHit{task.ID, task.Code, task.Status})
+			}
+			return true
+		}
+		scope.Matched++
 		return false
 	}), nil
 }

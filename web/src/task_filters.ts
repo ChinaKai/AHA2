@@ -102,7 +102,9 @@ export function hiddenTaskStatusGroups(
     .map(group => ({group, label: TASK_STATUS_GROUP_LABELS[group], count: grouped[group]}));
 }
 
-export function hiddenTaskStatusText(hidden: HiddenTaskStatusGroup[], cancelledCount = 0): string {
+export function hiddenTaskStatusText(hidden: HiddenTaskStatusGroup[], cancelledCount = 0,
+  format?: (group: TaskStatusGroup | "cancelled", count: number) => string): string {
+  if (format) return [...hidden.map(item => format(item.group, item.count)), ...(cancelledCount ? [format("cancelled", cancelledCount)] : [])].join(" · ");
   const parts = hidden.map(item => `${item.count} 个${item.label}`);
   // The default view hides cancelled Tasks even though their raw status is
   // still counted in the 异常 bucket; say so instead of under-reporting what

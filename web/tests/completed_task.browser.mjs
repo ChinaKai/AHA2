@@ -37,7 +37,7 @@ const detail = status => ({
 
 const bootstrap = `
 window.__reopened = 0;
-window.__phase = "active";
+window.__phase = location.search ? "completed" : "active";
 window.__calls = [];
 window.__sent = [];
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
@@ -65,7 +65,15 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/tasks/task-1" && method === "PATCH") return json({ok: true, task: taskOf(status)});
   if (path === "/api/v1/projects") return json({projects: [{id: "project-1", name: "Project", project_type: "folder", channel_retired: false}], has_more: false});
   if (path === "/api/v1/workspaces") return json({workspaces: [{id: "workspace-1", project_id: "project-1", name: "Workspace", root_path: "/tmp/workspace", transport: "native", health: "ready"}]});
-  if (path === "/api/v1/tasks") return json({tasks: [taskOf(status)], has_more: false});
+  if (path === "/api/v1/tasks") {
+    const query = url.searchParams;
+    const scoped = query.has("scope");
+    const hit = query.get("q") === "task-001";
+    const hidden = scoped && query.has("search_status") && !query.getAll("search_status").includes(status);
+    const items = hidden ? [] : [taskOf(status)];
+    return json({tasks: items, has_more: false, counts: {status: {[status]: 1}, device: {local: 1}, project: {"project-1": 1}},
+      scope: scoped ? {matched: items.length, status: {[status]: 1}, hidden: hit && hidden ? [{id: "task-1", code: "task-001", status}] : []} : undefined});
+  }
   if (path === "/api/v1/tasks/task-1/channel-routes") return json({ok: true, destinations: [], route: null, contacts: [], members: []});
   if (path === "/api/v1/models") return json({models: []});
   if (path === "/api/v1/skills") return json({skills: []});
@@ -79,7 +87,7 @@ window.fetch = async (input, init = {}) => {
 };
 window.EventSource = class { constructor() {} close() {} addEventListener() {} };
 window.__complete = () => { window.__phase = "completed"; };
-sessionStorage.setItem("aha2.navigation", JSON.stringify({view: "tasks", taskID: "task-1", task: taskOf("active"), agentID: "main"}));
+sessionStorage.setItem("aha2.navigation", JSON.stringify(location.search.includes("list") ? {view:"tasks"} : {view: "tasks", taskID: "task-1", task: taskOf(window.__phase), agentID: "main"}));
 `;
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"></head><body><main id="app"></main><script type="module" src="/fixture.js"></script><script type="module" src="/app.js"></script></body></html>`;
 const server = createServer(async (request, response) => {
@@ -175,9 +183,51 @@ try {
 
   // 5. Completing a second time must re-freeze without duplicating the dialog.
   await page.evaluate(() => window.__complete());
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.waitForSelector("#reopen-task", {timeout: 20000});
   assert.equal(await page.locator("#reopen-task-dialog").count(), 1, "re-freezing duplicated the reopen dialog");
   assert.deepEqual(errors, [], "the task screen threw during the live transitions");
+  // A fresh visit has no form and must not depend on a previous active render.
+  await page.goto(url + "?completed", {waitUntil: "networkidle"});
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({width, height: 850});
+    await page.reload({waitUntil: "networkidle"});
+    await page.waitForSelector("#reopen-task");
+    assert.equal(await page.locator("#message-form textarea").count(), 0);
+    await page.waitForSelector(".workspace-viewer-entry[href]");
+    for (const tool of ["memory", "context", "mail", "hardware", "channel", "browser"]) {
+      const selector = '[data-task-tool="' + tool + '"]';
+      await page.locator(selector).click({timeout: 3000});
+      await page.waitForSelector(selector + '[aria-expanded=true]', {timeout: 2500});
+      await page.waitForSelector("#task-tool-panel-body", {timeout: 2500});
+      await page.locator(selector).evaluate(button => button.click());
+      await page.waitForSelector(selector + '[aria-expanded=false]', {timeout: 2500});
+    }
+    const category = page.locator('[data-conversation-category="tool"]');
+    const pressed = await category.getAttribute("aria-pressed");
+    await page.click(".conversation-filter-trigger");
+    await category.click();
+    await page.waitForFunction(value => document.querySelector('[data-conversation-category="tool"]').getAttribute("aria-pressed") !== value, pressed, {timeout: 3000});
+    assert.equal(await sentCount(), 0);
+    assert.deepEqual(errors, []);
+  }
+  await page.setViewportSize({width: 1150,height: 800});
+  await page.evaluate(() => sessionStorage.clear());
+  await page.goto(url + "?list", {waitUntil: "networkidle"});
+  await page.locator("#task-list-search").fill("task-001");
+  await page.locator("[data-task-hit]").press("Enter", {timeout: 4000});
+  await page.waitForSelector("#reopen-task");
+  await page.click('[data-task-tool="memory"]');
+  await page.waitForSelector("#task-tool-panel-body");
+  await page.click("#back-tasks");
+  assert.equal(await page.inputValue("#task-list-search"), "task-001");
+  assert.equal(await page.isChecked('[data-task-filter="status"] input[value="done"]'), false);
+  await page.click("[data-task-show-all]");
+  await page.click('article[data-task="task-1"]');
+  await page.waitForSelector("#reopen-task");
+  await page.click('[data-task-tool="context"]');
+  await page.waitForSelector("#task-tool-panel-body");
+  assert.deepEqual(errors, []);
   console.log("completed task freeze/reopen verified in the built Web bundle");
 } finally {
   await browser?.close();

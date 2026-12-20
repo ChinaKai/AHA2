@@ -519,7 +519,7 @@ func coreMCPTools() []mcpTool {
 						"type": "integer", "minimum": 0, "description": "Default 0.",
 					},
 					"timeout_seconds": map[string]any{
-						"type": "integer", "minimum": 0, "maximum": 30, "description": "Default 20 seconds if zero.",
+						"type": "integer", "minimum": 0, "maximum": 30, "description": "Omitted or zero waits 1 second. Set 1–30 for an explicit wait.",
 					},
 				},
 				"required": []string{}, "additionalProperties": false,

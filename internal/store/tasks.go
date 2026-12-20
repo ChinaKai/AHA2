@@ -242,6 +242,62 @@ func (s *Store) ListTasks(ctx context.Context, projectID string) ([]domain.Task,
 	return s.listTasks(ctx, query, args...)
 }
 
+// TaskSearchIndex avoids decoding goals, permissions and snapshots for every
+// off-page task. Mirrors are supplied separately by the caller.
+func (s *Store) TaskSearchIndex(ctx context.Context, projectID string) ([]domain.Task, error) {
+	query := "SELECT id,code,project_id,title,status,created_at FROM tasks"
+	args := []any{}
+	if projectID != "" {
+		query += " WHERE project_id=?"
+		args = append(args, projectID)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []domain.Task{}
+	for rows.Next() {
+		var item domain.Task
+		var created string
+		if err := rows.Scan(&item.ID, &item.Code, &item.ProjectID, &item.Title, &item.Status, &created); err != nil {
+			return nil, err
+		}
+		item.CreatedAt = parseTime(created)
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}
+
+// FillTaskSearchPage preserves the cursor order and never overwrites a mirror.
+func (s *Store) FillTaskSearchPage(ctx context.Context, items []domain.Task) error {
+	for start := 0; start < len(items); start += 200 {
+		positions := map[string]int{}
+		var ids []any
+		for i := start; i < min(start+200, len(items)); i++ {
+			if items[i].ReadOnly {
+				continue
+			}
+			positions[items[i].ID] = i
+			ids = append(ids, items[i].ID)
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		full, err := s.listTasks(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id IN ("+placeholders(len(ids))+")", ids...)
+		if err != nil {
+			return err
+		}
+		if len(full) != len(ids) {
+			return sql.ErrNoRows
+		}
+		for _, item := range full {
+			items[positions[item.ID]] = item
+		}
+	}
+	return nil
+}
+
 // ListSyncGraphTasks skips Tasks attached to read-only workspace mirrors,
 // matching the eligibility check for the Sync history change queue.
 func (s *Store) ListSyncGraphTasks(ctx context.Context, projectID string) ([]domain.Task, error) {
