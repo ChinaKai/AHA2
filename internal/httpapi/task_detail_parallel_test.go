@@ -447,3 +447,33 @@ func TestTaskDetailIncludesAuthoritativeActivity(t *testing.T) {
 		t.Fatalf("activity = %+v, want a finished turn snapshot", activity)
 	}
 }
+
+// Opening a Task starts these two HTTP reads in parallel. A conversation read
+// that won the race must still leave intervening events available for replay.
+func TestTaskOpenConversationCursorPrecedesInterveningEvent(t *testing.T) {
+	fixture := newTaskDetailFixture(t, true)
+	ctx := context.Background()
+	id := fixture.task.ID
+	before := fixture.database.MaxEventSequence(ctx, id)
+	response := requestJSON(t, fixture.client, http.MethodGet, fixture.server.URL+"/api/v1/tasks/"+id+"/agents/main/conversation?limit=20", nil, "")
+	defer response.Body.Close()
+	var page struct {
+		Cursor *int64 `json:"event_cursor"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&page); err != nil {
+		t.Fatal(err)
+	}
+	seq, err := fixture.database.AppendEvent(ctx, domain.Event{
+		ID: domain.NewID("event"), AggregateType: "task", AggregateID: id, Type: "turn_succeeded", OccurredAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detailCursor int64
+	if err := json.Unmarshal(getTaskDetailSections(t, fixture)["event_cursor"], &detailCursor); err != nil {
+		t.Fatal(err)
+	}
+	if page.Cursor == nil || *page.Cursor != before || before >= seq || detailCursor != seq {
+		t.Fatalf("conversation cursor %v, before %d, event %d, detail cursor %d", page.Cursor, before, seq, detailCursor)
+	}
+}

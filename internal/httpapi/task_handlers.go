@@ -814,6 +814,9 @@ func (s *Server) recordTaskDetailPanic(taskID, query string, recovered any) {
 
 func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 	taskID := request.PathValue("id")
+	// Capture the replay boundary before any snapshot reads. An event committed
+	// during assembly may be replayed, but cannot be hidden by an older Turn.
+	eventCursor := s.store.MaxEventSequence(request.Context(), taskID)
 	task, err := s.store.Task(request.Context(), taskID)
 	if err != nil {
 		mirror, mirrorErr := s.store.RemoteTaskDetailMirror(request.Context(), taskID)
@@ -857,10 +860,9 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 		hardwareGroups     []domain.HardwareGroup
 		hardwareResources  []domain.HardwareResource
 		permissionRequests []domain.TaskPermissionRequest
-		eventCursor        int64
 	)
 	var pending sync.WaitGroup
-	pending.Add(9)
+	pending.Add(8)
 	// Each goroutine gets its own recovery: net/http only traps panics on the
 	// handler goroutine, so without this a panic here would take down the whole
 	// process instead of failing one section of one response.
@@ -886,7 +888,6 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 	query("HardwareGroups", func() { hardwareGroups, _ = s.store.HardwareGroups(ctx, taskID) })
 	query("HardwareResources", func() { hardwareResources, _ = s.store.HardwareResources(ctx) })
 	query("TaskPermissionRequests", func() { permissionRequests, _ = s.app.TaskPermissionRequests(ctx, taskID, 50) })
-	query("MaxEventSequence", func() { eventCursor = s.store.MaxEventSequence(ctx, taskID) })
 	query("applyTurnContextUsage", func() { s.applyTurnContextUsage(ctx, turns) })
 	pending.Wait()
 	now := time.Now().UTC()
@@ -1085,12 +1086,19 @@ func (s *Server) conversationForAgent(writer http.ResponseWriter, request *http.
 		writeError(writer, http.StatusNotFound, "agent_not_found")
 		return
 	}
+	// The opening page can precede even the first read in taskDetail. Give
+	// the client both replay boundaries without adding work to incremental reads.
+	before, after := queryInt(request, "before", 0), queryInt(request, "after", 0)
+	result := map[string]any{"ok": true}
+	if before == 0 && after == 0 {
+		result["event_cursor"] = s.store.MaxEventSequence(request.Context(), taskID)
+	}
 	page, err := s.store.OwnerConversationPageForAgent(
 		request.Context(),
 		taskID,
 		agentID,
-		queryInt(request, "before", 0),
-		queryInt(request, "after", 0),
+		before,
+		after,
 		int(queryInt(request, "limit", 50)),
 		categories,
 	)
@@ -1099,7 +1107,8 @@ func (s *Server) conversationForAgent(writer http.ResponseWriter, request *http.
 		return
 	}
 	_ = s.store.MarkAgentConversationRead(request.Context(), taskID, agentID)
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "conversation": page})
+	result["conversation"] = page
+	writeJSON(writer, http.StatusOK, result)
 }
 
 func (s *Server) taskContext(writer http.ResponseWriter, request *http.Request) {

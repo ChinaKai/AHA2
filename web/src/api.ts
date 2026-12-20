@@ -205,11 +205,17 @@ class APIClient {
     return this.csrf;
   }
 
+  // Reopening the same Task or switching away and back to an Agent must
+  // not join a snapshot that belongs to the previous view.
+  resetTaskReads(): void {
+    this.readGeneration++;
+  }
+
   private readOnce<T>(path: string): Promise<T> {
     const key = `${this.readGeneration}\n${path}`;
     const existing = this.inFlightReads.get(key) as Promise<T> | undefined;
     if (existing) return existing;
-    const tracked = this.request<T>(path).finally(() => {
+    const tracked = this.request<T>(path, {signal: AbortSignal.timeout(15_000)}).finally(() => {
       if (this.inFlightReads.get(key) === tracked) this.inFlightReads.delete(key);
     });
     this.inFlightReads.set(key, tracked);
@@ -963,7 +969,7 @@ class APIClient {
     id: string,
     agentID: string,
     options: {before?: number; after?: number; limit?: number; categories?: ConversationCategory[]} = {},
-  ): Promise<{conversation: ConversationPage}> {
+  ): Promise<{conversation: ConversationPage; event_cursor?: number}> {
     const query = new URLSearchParams();
     if (options.before) query.set("before", String(options.before));
     if (options.after) query.set("after", String(options.after));

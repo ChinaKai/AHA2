@@ -454,6 +454,22 @@ export function latestAgentTurns(turns: Turn[]): Turn[] {
   );
 }
 
+// A duration is a reason to re-read the authoritative detail. It cannot
+// decide the Round state, especially with retries or other Agents running.
+export function hasTurnConflict(detail: TaskDetail, items: ConversationItem[]): boolean {
+  const active = latestAgentTurns(detail.turns).filter(turn => isActiveTurn(turn.status));
+  return items.some(item => {
+    if (item.kind !== "turn_duration" || !item.turn_id || item.task_id !== detail.task.id) return false;
+    const data = item.payload || {};
+    return !isActiveTurn(String(data.status)) && active.some(turn =>
+      turn.id === item.turn_id && (!item.round_id || item.round_id === turn.round_id)
+      && (!item.stream_agent_id || item.stream_agent_id === turn.agent_id)
+      && (!data.agent_id || data.agent_id === turn.agent_id)
+      && (data.attempt == null || Number(data.attempt) === turn.attempt)
+      && (data.generation == null || Number(data.generation) === turn.generation));
+  });
+}
+
 export function shouldHideIdleRoundCard(
   detail: TaskDetail,
   conversationItems: ConversationItem[] = [],
