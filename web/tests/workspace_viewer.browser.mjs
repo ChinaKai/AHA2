@@ -265,7 +265,7 @@ try {
         const directory = url.searchParams.get("path");
         const entry = (path, kind, masked = false) => ({path, kind, masked, size: 12, mtime: "2026-01-01T00:00:00Z"});
         return answer({entries: viewingMain ? [entry("main-checkout.txt", "file")] : child ? [entry(childPath, "file")] : directory === "docs" ? [entry("docs/notes.md", "file")]
-          : [entry("docs", "directory"), entry("README.md", "file"), entry(".env", "file", true)]});
+          : [entry("docs", "directory"), entry("bundle.js.map", "file"), entry("README.md", "file"), entry(".env", "file", true)]});
       }
       if (view === "diff") {
         if (url.searchParams.get("scope") === "pair") {
@@ -307,6 +307,56 @@ try {
       failRemoteBranch: error => { remoteBranchError = error; }, failMainWorktree: unavailable => { mainUnavailable = unavailable; },
       allowTerminal: () => { allowTerminalLAN = true; },
       failTerminal: (method, error, status) => terminalFaults.set(method, {error, status}), clearTerminalFault: method => terminalFaults.delete(method)};
+  }
+
+  for (const locale of ["zh-CN", "en-US"]) {
+    const {ctx} = await context(1470, locale);
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    for (const id of [task.id, "plain"]) {
+      await page.goto(origin + "/workspace-viewer?task=" + id + "&tab=files");
+      await page.locator('[data-wv-mode="files"]').click();
+      const artifact = page.locator('[data-wv-path="bundle.js.map"]');
+      await artifact.waitFor();
+      assert.equal(await page.locator('[data-wv-mode="changes"]').count(), id === "plain" ? 0 : 1);
+      const label = page.locator(".wv-find label");
+      const checkbox = page.getByRole("checkbox", {name: locale === "zh-CN" ? "隐藏构建产物" : "Hide build artifacts"});
+      for (const width of [1470, 2100, 721, 390]) {
+        await page.setViewportSize({width, height: 850});
+        await page.evaluate(() => document.fonts.ready);
+        const result = await label.evaluate(el => {
+          const box = el.control.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(el.lastChild);
+          const text = range.getBoundingClientRect();
+          const quick = el.parentElement.querySelector("[data-wv-quick]").getBoundingClientRect();
+          const nav = el.closest(".wv-side").querySelector(".wv-navigator").getBoundingClientRect();
+          const style = getComputedStyle(el);
+          return {
+            compact: box.width >= 13 && box.width <= 20 && box.width === box.height && style.marginBottom === "0px",
+            aligned: Math.abs(box.left - quick.left) < 1 && text.left - box.right >= 4 && text.left - box.right <= 10 &&
+              Math.abs(box.top + box.height / 2 - text.top - text.height / 2) < 2 && range.getClientRects().length === 1,
+            fits: quick.width > 180 && quick.right <= innerWidth && text.right <= quick.right &&
+              quick.bottom <= box.top && text.bottom <= nav.top && nav.height > 0 && nav.top - quick.bottom <= 40,
+            size: [box.width, box.height],
+          };
+        });
+        assert.ok(result.compact && result.aligned && result.fits, JSON.stringify({locale, id, width, result}));
+        // Click the caption, outside the native checkbox.
+        await label.click({position: {x: 32, y: 10}});
+        assert.ok(await checkbox.isChecked());
+        await artifact.waitFor({state: "hidden"});
+        await checkbox.press("Space");
+        await artifact.waitFor();
+      }
+      await page.keyboard.press("Control+p");
+      const quick = page.locator("[data-wv-quick]");
+      assert.ok(await quick.evaluate(el => document.activeElement === el));
+      await quick.fill("README");
+      await quick.press("Enter");
+      await page.getByText("<script>literal only</script>", {exact: false}).waitFor();
+    }
+    await ctx.close();
   }
 
   const screenshotDir = process.env.AHA_BROWSER_SCREENSHOT_DIR;

@@ -39,9 +39,18 @@ const COUNTS = {
   device: {local: 6, "remote:device-b": 1},
 };
 
+// A single ready workspace per row keeps the four columns directly comparable.
+const layoutProjects = [
+  {id: "project-1", project_type: "git", name: "Atlas", task_count: 884, active_task_count: 0},
+  {id: "project-2", project_type: "folder", name: "Notes", task_count: 0, active_task_count: 0},
+  {id: "system", project_type: "system", name: "Assistant", task_count: 0, active_task_count: 0},
+  {id: "channel", project_type: "channel", name: "Channel · Design", task_count: 127, active_task_count: 3},
+];
+
 const bootstrap = `
 window.__created = null;
 window.__creates = [];
+const layoutProjects = new URLSearchParams(location.search).has("layout") ? ${JSON.stringify(layoutProjects)} : null;
 const flowFixture = new URLSearchParams(location.search).has("flow");
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASKS = ${JSON.stringify(TASKS)};
@@ -107,6 +116,11 @@ window.fetch = async (input, init = {}) => {
   }
   if (path === "/api/v1/tasks/t-draft") return json({task:{...TASKS[2],current_goal:"Fixture delivery"},agents:[{agent_id:"main",role:"main",model_name:"Stub model",filesystem:"read-only",approval:"auto",runtime_config_valid:true}],turns:[],memory:{}});
   if (path.endsWith("/channel-routes") && !path.includes("t-active")) return json({destinations:[],routes:[]});
+  if (layoutProjects && path === "/api/v1/projects") return json({projects: layoutProjects});
+  if (layoutProjects && path === "/api/v1/workspaces") return json({workspaces: layoutProjects.map(project => ({
+    id: project.id + "-ws", project_id: project.id, name: project.name + " workspace",
+    root_path: "/demo/" + project.id, transport: "native", health: "ready",
+  }))});
   if (path === "/api/v1/projects") return json({projects: [
     ...(window.__project ? [window.__project] : []),
     ...(flowFixture ? [{id:"system",name:"Managed project",project_type:"system"}, {id:"channel",name:"Managed channel",project_type:"channel"}] : []),
@@ -193,8 +207,128 @@ const toggleFilter = (page, filter, value, checked) => page.evaluate(([filter, v
   input.checked = checked;
   input.dispatchEvent(new Event("change", {bubbles: true}));
 }, [filter, value, checked]);
+// Measure the built page, including the sidebar at the first desktop width.
+async function checkProjectLayout(page, lang) {
+  const projects = url + "?flow&layout&lang=" + lang + "#projects";
+  const widths = [2100, 1470, 1040, 761, 390];
+  const resize = async width => {
+    await page.setViewportSize({width, height: 900});
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+  };
+  const openList = async () => {
+    await page.goto(projects, {waitUntil: "networkidle"});
+    await page.locator('[data-project="channel"] [data-workspace-entry][href]').waitFor();
+  };
+  const checkFocus = async locator => assert.ok(await locator.evaluate(el =>
+    el.matches(":focus-visible") && parseFloat(getComputedStyle(el).outlineWidth) > 0));
+  await openList();
+  const issues = [];
+  for (const width of widths) {
+    await resize(width);
+    const failures = await page.evaluate(expected => {
+      const errors = [];
+      const rows = [...document.querySelectorAll(".project-row")];
+      if (rows.length !== expected.length) return ["missing project rows"];
+      const desktop = innerWidth >= 1040;
+      const columns = getComputedStyle(rows[0]).gridTemplateColumns;
+      for (const row of rows) {
+        const id = row.dataset.project;
+        const project = expected.find(p => p.id === id);
+        const fail = message => errors.push(id + ": " + message);
+        const [title, chips, count, ready] = row.children;
+        const bounds = row.getBoundingClientRect();
+        const tracks = getComputedStyle(row).gridTemplateColumns;
+        if (tracks !== columns || tracks.split(" ").length !== (desktop ? 4 : 2)) fail("columns " + tracks);
+        const cells = [...row.children].filter(el => el.offsetWidth);
+        if (cells.length !== (desktop ? 4 : 3)) fail("missing cells");
+        for (const el of [...cells, ...row.querySelectorAll(".item-title strong, .item-title small, .row-actions > *, .chips button, .project-task-count > *")]) {
+          const r = el.getBoundingClientRect();
+          if (!r.width || !r.height || r.left < bounds.left || r.right > Math.min(bounds.right, innerWidth) ||
+              el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) fail("clipped " + el.outerHTML.slice(0, 60));
+        }
+        const [t, w, c, r] = cells.map(el => el.getBoundingClientRect());
+        if (w.right > c.left || (desktop
+          ? !r || t.right > w.left || c.right > r.left || c.bottom <= w.top || c.top >= w.bottom
+          : t.bottom > Math.min(w.top, c.top))) fail("misplaced cells");
+        const link = title.querySelector("[data-workspace-entry]");
+        if (link.getAttribute("href") !== "/workspace-viewer?workspace=" + id + "-ws" ||
+            !chips.querySelector("[data-workspace-focus]")) fail("workspace entry");
+        const number = count.querySelector("strong"), caption = count.querySelector("small");
+        if (number.textContent !== String(project.task_count) || number.getBoundingClientRect().bottom > caption.getBoundingClientRect().top ||
+            getComputedStyle(count).borderTopWidth !== "0px" || getComputedStyle(count).backgroundColor !== "rgba(0, 0, 0, 0)") fail("task count");
+        if (desktop) {
+          for (const tag of ["strong", "small"]) {
+            const a = count.querySelector(tag), b = ready.querySelector(tag);
+            const style = el => {
+              const s = getComputedStyle(el);
+              return [s.color, s.fontSize, s.fontWeight, s.lineHeight].join();
+            };
+            if (style(a) !== style(b) || Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) > 2) fail("unaligned " + tag);
+          }
+        }
+      }
+      return errors;
+    }, layoutProjects);
+    issues.push(...failures.map(issue => width + " " + issue));
+  }
+
+  const row = page.locator('.project-row[data-project="project-1"]');
+  await row.locator(".chips button").press("Tab");
+  await checkFocus(row.locator(".project-task-count"));
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".task-search-status")?.textContent === "");
+  assert.deepEqual(await visibleCodes(page), ["task-001", "task-002", "task-003", "task-004", "task-007"]);
+  await openList();
+  await row.locator(".item-title strong").click();
+  await page.locator("#back-projects").waitFor();
+  for (const width of widths) {
+    await resize(width);
+    const cards = await page.locator(".page > .metrics > *").evaluateAll(nodes => nodes.map(card => {
+      const rect = card.getBoundingClientRect();
+      const measure = selector => {
+        const el = card.querySelector(selector), s = getComputedStyle(el), r = el.getBoundingClientRect();
+        return [r.left - rect.left, r.top - rect.top, r.height, s.fontSize, s.fontWeight, s.color];
+      };
+      return {label: measure("small"), number: measure("strong"), border: getComputedStyle(card).borderTopWidth,
+        clipped: card.scrollWidth > card.clientWidth || rect.right > innerWidth,
+        nestedBorder: [...card.querySelectorAll("button")].some(el => getComputedStyle(el).borderTopWidth !== "0px")};
+    }));
+    assert.equal(cards.length, 4);
+    const [reference] = cards;
+    if (reference.label[1] + reference.label[2] > reference.number[1] || cards.some(card =>
+      card.clipped || card.nestedBorder || JSON.stringify(card) !== JSON.stringify(reference))) issues.push(width + " misaligned metrics");
+  }
+  assert.deepEqual(issues, [], lang);
+  const total = page.locator(".metrics [data-project-tasks]:not([data-active-only])");
+  const active = page.locator(".metrics [data-active-only]");
+  assert.equal(await total.locator("strong").innerText(), "884");
+  assert.equal(await active.locator("strong").innerText(), "0");
+  for (const button of [total, active]) {
+    const color = () => button.evaluate(el => getComputedStyle(el).backgroundColor);
+    const rest = await color();
+    await button.hover();
+    assert.notEqual(await color(), rest);
+  }
+  await active.press("Shift+Tab");
+  await checkFocus(total);
+  await page.keyboard.press("Tab");
+  await checkFocus(active);
+  await total.click();
+  await page.waitForFunction(() => document.querySelector(".task-search-status")?.textContent === "");
+  assert.deepEqual(await visibleCodes(page), ["task-001", "task-002", "task-003", "task-004", "task-007"]);
+}
+
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
+  for (const lang of ["zh-CN", "en-US"]) {
+    const layout = await browser.newPage({reducedMotion: "reduce"});
+    layout.setDefaultTimeout(8000);
+    await checkProjectLayout(layout, lang);
+    await layout.close();
+  }
   const page = await browser.newPage({viewport: {width: 1440, height: 1400}});
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));

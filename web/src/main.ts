@@ -4341,7 +4341,12 @@ function projectDetailView(project: Project): string {
   const rows = page.renderProjectWorkspaceRows(workspaces, archived, escapeHTML, canCreateInProject(project));
   return shell(`<section class="page">
     <header class="page-head"><div><button id="back-projects" class="back-link">← 返回项目列表</button><h1>${escapeHTML(project.name)}${archived ? ` <span class="status warn">已归档</span>` : system ? ` <span class="status warn">系统托管</span>` : ""}</h1><p>${projectTypeLabel(project.project_type)}${project.repository_identity ? ` · ${escapeHTML(project.repository_identity)}` : ""}${project.project_type === "git" && project.default_branch ? ` · 默认分支 ${escapeHTML(project.default_branch)}` : ""}${archived ? " · 渠道宿主历史只读" : ""}</p></div><div class="actions">${archived ? `<button type="button" data-channel-project-export="${escapeHTML(project.channel_instance_id || "")}">导出归档</button><button id="delete-project" class="danger">${icon("close")}永久删除</button>` : `<button data-dialog="workspace">${icon("plus")}添加 Workspace</button>${system ? "" : `<button type="button" data-edit-project-detail="${project.id}" class="icon-button" title="编辑项目">${icon("edit")}</button><button id="delete-project" class="danger">${icon("close")}删除项目</button>`}`}</div></header>
-    <div class="metrics"><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><button class="link-button" data-project-tasks="${escapeHTML(project.id)}"><small>${t("projects.taskLabel")}</small><strong>${counts.task_count ?? 0}</strong></button></div><div><button class="link-button" data-project-tasks="${escapeHTML(project.id)}" data-active-only><small>活动任务</small><strong>${counts.active_task_count ?? 0}</strong></button></div><div><small>Ready</small><strong>${workspaces.filter(item => item.health === "ready").length}</strong></div></div>
+    <div class="metrics">
+      <div><small>Workspace</small><strong>${workspaces.length}</strong></div>
+      <button type="button" data-project-tasks="${escapeHTML(project.id)}"><small>${t("projects.taskLabel")}</small><strong>${counts.task_count ?? 0}</strong></button>
+      <button type="button" data-project-tasks="${escapeHTML(project.id)}" data-active-only><small>活动任务</small><strong>${counts.active_task_count ?? 0}</strong></button>
+      <div><small>Ready</small><strong>${workspaces.filter(item => item.health === "ready").length}</strong></div>
+    </div>
     <div class="panel"><div class="panel-head"><strong>Workspaces</strong><span>${t("flow.ready")}</span></div>${rows || `<div class="empty">${archived ? tr("暂无 Workspace") : `<button type="button" data-dialog="workspace">${t("flow.first")}</button>`}</div>`}</div>
     ${workspaceDialog()}${workspaceTakeoverDialog()}${projectDialog()}
   </section>`);

@@ -179,14 +179,14 @@ export function renderProjectList({projects, workspaces, activeTaskCount, knowle
     return `<article class="list-row project-row" data-project="${escapeHTML(project.id)}">
       <div class="item-title"><span class="square-icon">${icon("projects")}</span><div><strong>${escapeHTML(project.name)}</strong><small>${projectTypeLabel(project.project_type)}${archived ? " · 渠道归档" : ""}</small></div><span class="row-actions">${projectWorkspaceAction(project, projectWorkspaces, entry)}${system ? `<span class="status warn">系统托管</span>` : ""}${archived ? `<span class="status warn">已归档</span><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button danger project-del" title="永久删除归档">${icon("close")}</button>` : system ? "" : `<button type="button" data-edit-project="${escapeHTML(project.id)}" class="icon-button" title="编辑项目">${icon("edit")}</button><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button project-del" title="删除项目">${icon("close")}</button>`}</span></div>
       <div class="chips">${projectWorkspaces.map(item => `<button type="button" class="link-button" data-workspace-focus="${escapeHTML(item.id)}">${item.locality === "remote" ? icon("server") : icon("monitor")}${escapeHTML([item.name, projectWorkspaceStatus(item), item.health === "error" ? label("health.error") : ""].filter(Boolean).join(" · "))}</button>`).join("") || (archived || system ? "<span>暂无 Workspace</span>" : `<button type="button" data-first-workspace>${t("flow.first")}</button>`)}</div>
-      <button type="button" class="project-task-count link-button" data-project-tasks="${escapeHTML(project.id)}" title="${t("flow.link")}"><strong>${project.task_count ?? 0}</strong><small>${t("projects.taskLabel")} · ${label("activeTasks", {count: project.active_task_count ?? 0})}</small></button>
+      <button type="button" class="project-task-count" data-project-tasks="${escapeHTML(project.id)}" title="${t("flow.link")}"><strong>${project.task_count ?? 0}</strong><small>${t("projects.taskLabel")} · ${label("activeTasks", {count: project.active_task_count ?? 0})}</small></button>
       ${projectWorkspaces.length ? `<div><strong>${projectWorkspaces.filter(item => item.health === "ready").length}/${projectWorkspaces.length}</strong><small>Workspace Ready</small></div>` : ""}
     </article>`;
   }).join("");
   const {business, system} = partitionAndSortProjects(projects, isSystemProject);
   const businessRows = renderRows(business);
   const systemSection = system.length
-    ? `<section class="panel spaced system-projects-panel" data-system-projects-panel><div class="panel-head"><strong>${t("projects.systemTitle")}</strong><span>${t("projects.systemSubtitle", {count: system.length})}</span></div>${renderRows(system)}</section>`
+    ? `<section class="panel system-projects-panel" data-system-projects-panel><div class="panel-head"><strong>${t("projects.systemTitle")}</strong><span>${t("projects.systemSubtitle", {count: system.length})}</span></div>${renderRows(system)}</section>`
     : "";
   return `<section class="page">
     ${header}

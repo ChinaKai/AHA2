@@ -19,7 +19,7 @@ const VIEWPORTS = [360, 375, 768, 1280, 1440];
 const DEFAULT_VIEWPORT = 1280;
 const CONTAINER_WIDTHS = [360, 900];
 const DEFAULT_CONTAINER_WIDTH = 900;
-const KNOWN_CONTAINERS = new Set(["shared-desktop", "hardware-area", "task-conversation"]);
+const KNOWN_CONTAINERS = new Set(["project-list", "shared-desktop", "hardware-area", "task-conversation"]);
 
 /* ------------------------------------------------------------------ *
  * CSS parser
