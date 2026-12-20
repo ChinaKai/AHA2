@@ -81,8 +81,12 @@ func (f *appFixture) Connect(ctx context.Context, _ hostedapp.Instance) (hosteda
 		jpeg.Encode(&frame, image.NewGray(image.Rect(0, 0, 1280, 800)), nil)
 		binary.Write(b, binary.BigEndian, uint32(frame.Len()))
 		b.Write(frame.Bytes())
-		var input appInput
-		if json.NewDecoder(b).Decode(&input) == nil {
+		decoder := json.NewDecoder(b)
+		for {
+			var input appInput
+			if decoder.Decode(&input) != nil {
+				return
+			}
 			f.input <- input
 		}
 	}()
@@ -200,16 +204,24 @@ func testHostedAppStream(t *testing.T, reason string) {
 		t.Fatal("expected image", err)
 	}
 	denied(dial(server.URL, first.ID, csrf))
-	if err = live.Write(ctx, websocket.MessageText, []byte(`{"type":"key","code":38,"down":true}`)); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case e := <-fixture.input:
-		if e.Code != 38 || !e.Down {
-			t.Fatal(e)
+	for _, event := range []struct {
+		raw  string
+		want appInput
+	}{
+		{`{"type":"text","text":"Case ABC xyZ 甲"}`, appInput{Type: "text", Text: "Case ABC xyZ 甲"}},
+		{`{"type":"key","code":38,"down":true}`, appInput{Type: "key", Code: 38, Down: true}},
+	} {
+		if err = live.Write(ctx, websocket.MessageText, []byte(event.raw)); err != nil {
+			t.Fatal(err)
 		}
-	case <-ctx.Done():
-		t.Fatal("input missing")
+		select {
+		case e := <-fixture.input:
+			if e != event.want {
+				t.Fatal(e)
+			}
+		case <-ctx.Done():
+			t.Fatal("input missing")
+		}
 	}
 	switch reason {
 	case "password":

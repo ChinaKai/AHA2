@@ -17,6 +17,44 @@ with patch.dict(sys.modules, {"Xlib": xlib, "Xlib.ext": Mock()}):
     import stream
 
 
+class TextInput(unittest.TestCase):
+    def setUp(self):
+        self.display = Mock()
+        self.xtest = Mock()
+        self.enterContext(patch.object(stream, "d", self.display, create=True))
+        self.enterContext(patch.object(stream, "xtest", self.xtest))
+        self.enterContext(patch.object(stream.time, "sleep"))
+        self.enterContext(patch.object(stream, "held", set()))
+
+    def test_committed_text_has_explicit_unshifted_and_shifted_levels(self):
+        text = "Case ABC xyZ 甲aZ09!@#_+?乙" * 2
+        for offset in range(0, len(text), 4):
+            stream.input_event({"type": "text", "text": text[offset:offset+4]}, offset)
+        rows = self.display.change_keyboard_mapping.call_args_list
+        events = self.xtest.fake_input.call_args_list
+        self.assertEqual(len(rows), len(text))
+        self.assertEqual(len(events), len(text) * 2)
+        for i, char in enumerate(text):
+            code = 220 + i % 32
+            sym = ord(char) if ord(char) < 256 else 0x01000000 | ord(char)
+            self.assertEqual(rows[i].args, (code, [[sym, sym]]))
+            self.assertEqual(events[2*i].args, (self.display, stream.X.KeyPress, code))
+            self.assertEqual(events[2*i+1].args, (self.display, stream.X.KeyRelease, code))
+        self.assertFalse(stream.held)
+
+    def test_interrupted_text_and_physical_shift_release(self):
+        stream.input_event({"type": "key", "code": 50, "down": True})
+        self.xtest.fake_input.side_effect = [None, InterruptedError()]
+        with self.assertRaises(InterruptedError):
+            stream.input_event({"type": "text", "text": "A"})
+        self.xtest.fake_input.side_effect = None
+        self.xtest.fake_input.reset_mock()
+        stream.input_event({"type": "release"})
+        self.assertCountEqual([call.args for call in self.xtest.fake_input.call_args_list],
+                              [(self.display, stream.X.KeyRelease, code) for code in (50, 220)])
+        self.assertFalse(stream.held)
+
+
 class WindowRecovery(unittest.TestCase):
     def setUp(self):
         stream.window_hint.cache_clear()

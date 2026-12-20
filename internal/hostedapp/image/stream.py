@@ -123,10 +123,16 @@ def input_event(event, text_offset=0):
         for i, char in enumerate(event["text"]):
             code = 220 + (i + text_offset) % 32
             sym = ord(char)
-            d.change_keyboard_mapping(code, [[sym if sym < 256 else 0x01000000 | sym]])
+            if sym >= 256:
+                sym |= 0x01000000
+            # XKB expands a lone uppercase keysym into a lower/upper pair.
+            # A committed character is already final, on both Shift levels.
+            d.change_keyboard_mapping(code, [[sym, sym]])
             d.sync()
+            held.add((code, True))
             xtest.fake_input(d, X.KeyPress, code)
             xtest.fake_input(d, X.KeyRelease, code)
+            held.discard((code, True))
             d.sync()
             time.sleep(.012)
     elif kind in ("key", "button", "move"):
