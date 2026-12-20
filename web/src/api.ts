@@ -821,7 +821,7 @@ class APIClient {
     // Totals for the filter popovers. The response is paged, so these count the
     // whole set and must not be re-derived from the loaded tasks.
     counts?: TaskFacetCounts;
-    scope?: {status: Record<string, number>; matched: number; hidden?: Pick<Task, "id" | "status" | "code">[]};
+    scope?: {status: Record<string, number>; matched: number; hidden?: Pick<Task, "id" | "status" | "code" | "owner_device_id" | "read_only">[]};
   }> {
     const query = new URLSearchParams();
     if (projectID) query.set("project_id", projectID);

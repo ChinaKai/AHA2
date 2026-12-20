@@ -3196,7 +3196,7 @@ test("task list filters combine multi-select project, status, and device choices
   assert.doesNotMatch(main, /statusCounts\.set\(task\.status/);
   // The count names both numbers instead of reading like a page indicator, and
   // the hidden-status line offers a one-click way back to every status.
-  assert.match(main, /匹配 \$\{filtered\.length\} \/ 已加载 \$\{loaded\}/);
+  assert.match(main, /t\("tasks\.matchCount", \{\s*matched: taskScope\?\.matched \?\? filtered\.length,\s*loaded\s*\}\)/);
   assert.match(main, /data-task-show-all/);
   assert.match(main, /state\.taskStatusFilters\.clear\(\)/);
   // "加载更多" merges the next page without touching the filters, and says so when

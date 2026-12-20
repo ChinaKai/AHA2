@@ -43,6 +43,11 @@ func TestAgentAPIReferenceTellsTheAgentToUseTheVariable(t *testing.T) {
 			reference = item.Content
 		}
 	}
+	short := strings.Index(reference, `{"after_cursor":0,"timeout_seconds":1}`)
+	long := strings.Index(reference, `{"after_cursor":0,"timeout_seconds":20}`)
+	if short < 0 || long <= short || !strings.Contains(reference[short:long], "POST /api/v1/agent/turn/inbox/wait") || !strings.Contains(reference[short:long], "next_cursor") || !strings.Contains(reference[:short], "1–30 seconds") {
+		t.Fatalf("ordinary poll and explicit collaboration wait examples missing or out of order: %d/%d", short, long)
+	}
 	if reference == "" {
 		t.Fatal("the agent-api reference is missing from the shared manifest")
 	}

@@ -162,11 +162,23 @@ func TestProjectCountsAndTaskSearchBeyondFirstPage(t *testing.T) {
 		filteredPayload.Tasks[0].ID != old.ID || filteredPayload.HasMore {
 		t.Fatalf("filtered search status=%d tasks=%d has_more=%t", response.StatusCode, len(filteredPayload.Tasks), filteredPayload.HasMore)
 	}
+	mirror := domain.Task{ID: "mirror-task", Code: current.Code, ReadOnly: true, OwnerDeviceID: "mirror-a", Status: domain.TaskCompleted}
+	scope := taskSearchScope{Status: map[string]int{}}
+	_, err = (&Server{store: database}).searchTasks(ctx, "", "task-1", map[string][]string{"search_status": {"draft"}}, []store.RemoteTaskMirror{{Task: mirror}}, &scope)
+	if err != nil || len(scope.Hidden) != 2 || scope.Hidden[0].ReadOnly || !scope.Hidden[1].ReadOnly || scope.Hidden[1].OwnerDeviceID != mirror.OwnerDeviceID || scope.Hidden[1].ID != mirror.ID {
+		t.Fatalf("mirror hits=%+v err=%v", scope.Hidden, err)
+	}
+	// Simulate deletion between the index scan and the full row read.
+	filled, err := database.FillTaskSearchPage(ctx, []domain.Task{{ID: "deleted-id"}, mirror, {ID: old.ID}})
+	if err != nil || len(filled) != 2 || filled[0].ID != mirror.ID || !filled[0].ReadOnly || filled[1].Title != old.Title {
+		t.Fatalf("hydration after delete %+v err=%v", filled, err)
+	}
 	for _, tc := range []struct {
 		suffix                  string
 		matched, active, hidden int
 	}{
 		{"&search_status=draft", 56, 1, 0},
+		{"&search_status=draft&q=task-1", 0, 1, 1},
 		{"&search_status=draft&q=" + strings.ToUpper(current.Code), 0, 1, 1},
 		{"&search_status=draft&q=" + current.Code + "&search_device=remote:other", 0, 0, 0},
 		{"&search_status=draft&q=" + current.Code + "&search_project=" + emptyProject.ID, 0, 0, 0},

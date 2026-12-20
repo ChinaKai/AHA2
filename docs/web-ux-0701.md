@@ -20,7 +20,7 @@
 |14|完成态只提示一次，能读历史|完成态查看已验证。提示待 4|
 |15|确认重开，不启动新轮|确认框明确发送才启动，取消无写入。completed_task|
 |16|旧目标与待办不复活|按生命周期边界保留历史，所有入口统一等待输入。MemoryBoundary、task_memory|
-|17|精确编号能定位状态隐藏项|只返回范围内精确命中的编号、状态与 ID。支持键盘直达。completed_task、TaskSearchBeyondFirstPage|
+|17|精确编号能定位状态隐藏项|精确编号含 task-1 短写，隐藏项显示来源及只读标识。completed_task、TaskSearchBeyondFirstPage、task_list_live_refresh|
 |18|返回保留搜索、筛选，手动显示全部状态|completed_task。重复徽标待 4|
 |19|完成后重进六面板、筛选与工作区|独立绑定工具栏，重建输入区不重绑工具。completed_task、task_readonly_filter|
 |20|刷新或直开也能读，评审有证据|仅同项目评审事实提供跳转，结论附版本，未证实或版本不符均提示。task_review_decision、completed_task|
@@ -31,7 +31,7 @@
 |25|设备输入目标与聊天区分|待 5|
 |26|区分邮箱未配置与未绑定|待 5|
 |27|浏览器候选、共享范围、登录复用|待 5|
-|28|短轮询、长等、窗口用量与最长等待|统一服务默认 1 秒，超时前补查，显式 1–30 秒保留。InboxWaitDefaultAndBoundary、LiveInbox、LiveCollaboration。模板显式示例待审批，界面待 5|
+|28|短轮询、长等、窗口用量与最长等待|MCP 与 HTTP 默认 1 秒，补查临界消息，保留显式 1–30 秒。普通示例已按限定审批改为 1 秒，协作仍为 20 秒。AgentAPIReference、InboxWait、LiveInbox、LiveCollaboration。界面待 5|
 |29|核对记忆来源和时间|保留字段写入时间与来源，用同一投影筛选工作台当前项。MemoryHandoff、task_memory|
 |30|生命周期重复目标折叠且时间可查|生命周期事件保留来源、原因和时间，同一目标正文折叠。task_memory_lines|
 |31|知识库长路径和长标题不横溢|待 5|
@@ -79,3 +79,9 @@ node "web/tests/$NAME.browser.mjs"
 - Go 包与第二阶段相同，PATTERN 为 `PetDesk|PetStuck|PetWorkState|TaskStall|TaskMemory|MemoryBoundary|PetReadsTask|PetPendingWork|TaskLifecycle|MemoryProjection|TaskStateCards|PetOpenTask|PetCodeReview|HandedBack|MemoryHandoff|TaskList|TaskSearch`。浏览器为 task_memory、completed_task、task_list_live_refresh、task_card_mobile、pet_desk。
 - 合成任务仅写入新一轮状态后，原工作台仍把旧问题当决策，回归先红后绿。旧测试中断轮要求继续催办，与新要求冲突，改为同时断言中断可见、原文保留在待复核区、重新确认后恢复决策。正例补齐主轮来源。批量查询次数断言保留。
 - 调整旧状态渲染函数断言和工作台过期的英文计数文案。浏览器实测周报与任务挤占空间，调整短屏高度。调试期间曾退出 1。旧脚本选中隐藏页签，改用当前可见列表定位，完整脚本复跑中。
+
+### 阶段 1 返修
+
+- M1、M2 在无 scope 的旧响应中复测 1 个活动任务与 99 个已完成任务。追加后按可见 ID 判断有无新增，全局计数仅在口径一致时用于隐藏提示，加载中、清除、失败都走翻译。S1 静默刷新保留空态。S2 显示镜像设备和只读标识。N1 归一短编号且保留普通搜索。N2 剔除索引读取后删除的行，沿用原游标，统计到下一次更新才完全一致。
+- 仅更新普通 inbox/wait 示例及短等说明。通过引擎构建的共享手册核对两个示例及游标说明。其余模板无改动。
+- Go 在第一阶段包后加 `./internal/prompt`，PATTERN 为 `LiveInbox|InboxWait|LiveCollaboration|AgentCore|ListPagination|TaskSearch|TaskFacet|TaskAttention|TaskList|ListTasks|AgentAPIReference|SharedSnapshot`。另跑 `go test -p 8 -parallel 8 ./internal/prompt -run TestAgentAPIReference -count=1`。浏览器为 task_list_live_refresh 中英文、completed_task、task_detail_band。旧版缺提示先退出 1，修正后全部通过，Web 单测 887 项。

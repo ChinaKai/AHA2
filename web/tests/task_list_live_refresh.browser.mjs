@@ -48,6 +48,10 @@ const TASKS = Array.from({length: 60}, (_, index) => ({
 }));
 const bootstrap = `
 const TASKS = ${JSON.stringify(TASKS)};
+if (location.search) {
+  while (TASKS.length < 100) TASKS.push({...TASKS[0],id:"old-"+TASKS.length});
+  TASKS.slice(1).forEach(item => item.status = "completed");
+}
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const counts = () => {
   const status = {};
@@ -91,9 +95,15 @@ window.fetch = async (input, init = {}) => {
   const path = url.pathname;
   const method = (init.method || "GET").toUpperCase();
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
-  if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
+  if (path === "/api/v1/settings/general") return json({ok: true, general: {language: location.search.includes("en") ? "en-US" : "zh-CN"}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks" && method === "GET") {
+    if (window.__hold && url.searchParams.has("scope")) await new Promise(resolve => {window.__release = resolve});
+    if (url.searchParams.get("q") === "fault") return json({error:"fixture"},500);
+    if (url.searchParams.get("q") === "task-1") return json({tasks:[],counts:counts(),scope:{matched:0,status:{completed:2},hidden:[
+      {status:"completed",code:"task-001",id:"task-001"},
+      {status:"completed",code:"task-001",id:"task-002",read_only:true,owner_device_id:"mirror-a"},
+    ]}});
     const limit = Number(url.searchParams.get("limit") || 50);
     const cursor = Number(url.searchParams.get("cursor") || 0);
     const slice = TASKS.slice(cursor, cursor + limit);
@@ -243,6 +253,50 @@ try {
   assert.deepEqual(errors, [], "the page reported errors");
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   assert.ok(overflow <= 0, `the page overflows horizontally by ${overflow}px`);
+  for (const lang of ["zh", "en"]) {
+    await page.goto(url + "?" + lang, {waitUntil:"networkidle"});
+    const checkCount = async () => {
+      const text = await page.locator(".task-count").innerText();
+      if (lang === "en") assert.doesNotMatch(text, /[\u4e00-\u9fff]/);
+      else assert.match(text, /匹配/);
+    };
+    assert.equal(await page.locator(".task-card").count(),1);
+    const hidden = page.locator("[data-task-hidden-status]");
+    assert.match(await hidden.textContent({timeout:2500}), /99/);
+    await checkCount();
+    await page.locator('[data-load-more="tasks"]').click();
+    await page.locator("[data-task-load-more-empty]").waitFor({timeout:3000});
+    assert.equal(await page.locator(".task-card").count(),1);
+    await checkCount();
+    const input = page.locator("#task-list-search");
+    const projectFilter = page.locator('[data-task-filter="project"]');
+    await projectFilter.locator("summary").click();
+    await projectFilter.locator('[value="project-1"]').check();
+    await page.waitForFunction(() => !document.querySelector(".task-search-status").textContent);
+    assert.equal(await hidden.count(), 0, "global status totals leaked into a project");
+    await projectFilter.locator("[data-task-filter-clear]").click();
+    await input.fill("fault");
+    await checkCount();
+    await page.waitForFunction(() => /失败|failed/i.test(document.querySelector(".task-search-status").textContent));
+    assert.equal(await hidden.count(),0);
+    await checkCount();
+    await input.fill("task-1");
+    await page.locator('[data-task-hit="task-002"]').waitFor({timeout:3000});
+    assert.match(await hidden.innerText(), /mirror-a/);
+    assert.doesNotMatch(await hidden.innerText(), /99/);
+    await page.evaluate(() => {window.__hold = true;});
+    await emit(page, "task_status", {task_id: "task-001", status:"completed"});
+    await page.waitForFunction(() => window.__release !== undefined, null, {timeout:5000});
+    assert.equal(await page.locator(".task-search-status").innerText(), "");
+    assert.equal(await page.locator("[data-task-hit]").count(),2);
+    await page.evaluate(() => {window.__hold = false; window.__release();});
+    await input.fill("");
+    for (const kind of ["status","device"]) {
+      await page.locator(`[data-task-filter="${kind}"] summary`).click();
+      await page.locator(`[data-task-filter-clear="${kind}"]`).click();
+    }
+    await checkCount();
+  }
   console.log("task_list_live_refresh.browser: ok");
 } finally {
   await browser?.close();

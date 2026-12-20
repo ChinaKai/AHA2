@@ -90,10 +90,10 @@ These live-inbox checkpoints are mandatory:
 - If a returned message changes the work, handle it before starting any unrelated action.
 - A silent timeout means no new message; continue the current work.
 
-Poll live messages queued for this active Turn:
+Use a short check before finishing. Omitting timeout_seconds or setting it to zero waits 1 second. To wait for a reply, explicitly choose 1–30 seconds. Poll live messages queued for this active Turn:
 
 ```json
-{"after_cursor":0,"timeout_seconds":20}
+{"after_cursor":0,"timeout_seconds":1}
 ```
 
 \`POST /api/v1/agent/turn/inbox/wait\` returns source metadata, content, and `next_cursor`. Process each delivered message according to its source authority. On Main, `agent_result` and `agent_error` carry terminal sub-agent outcomes with the `sub_agent` authority.

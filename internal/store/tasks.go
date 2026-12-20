@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -270,7 +271,7 @@ func (s *Store) TaskSearchIndex(ctx context.Context, projectID string) ([]domain
 }
 
 // FillTaskSearchPage preserves the cursor order and never overwrites a mirror.
-func (s *Store) FillTaskSearchPage(ctx context.Context, items []domain.Task) error {
+func (s *Store) FillTaskSearchPage(ctx context.Context, items []domain.Task) ([]domain.Task, error) {
 	for start := 0; start < len(items); start += 200 {
 		positions := map[string]int{}
 		var ids []any
@@ -286,16 +287,18 @@ func (s *Store) FillTaskSearchPage(ctx context.Context, items []domain.Task) err
 		}
 		full, err := s.listTasks(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id IN ("+placeholders(len(ids))+")", ids...)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if len(full) != len(ids) {
-			return sql.ErrNoRows
-		}
+
 		for _, item := range full {
 			items[positions[item.ID]] = item
+			delete(positions, item.ID)
+		}
+		for _, pos := range positions {
+			items[pos] = domain.Task{}
 		}
 	}
-	return nil
+	return slices.DeleteFunc(items, func(task domain.Task) bool { return task.ID == "" }), nil
 }
 
 // ListSyncGraphTasks skips Tasks attached to read-only workspace mirrors,

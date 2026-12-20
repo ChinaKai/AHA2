@@ -1393,6 +1393,7 @@ let taskSearchQuery = "";
 let taskSearchItems: Task[] = [];
 let taskSearchPage = {cursor: "", hasMore: false, loadingMore: false};
 let taskSearchError = false;
+let taskSearchSilent = false;
 let taskSearchVersion = 0;
 const scheduleTaskSearch = createDebouncer(180, () => void refreshTaskSearch());
 
@@ -1404,6 +1405,7 @@ function scopedTasks(): boolean {
 
 function resetTaskSearch(): void {
   taskSearchVersion++;
+  taskSearchSilent = false;
   taskLoadMoreNoMatch = false;
   taskSearchError = false;
   taskScope = undefined;
@@ -1411,10 +1413,11 @@ function resetTaskSearch(): void {
   taskSearchPage = {cursor: "", hasMore: false, loadingMore: scopedTasks()};
 }
 
-async function refreshTaskSearch(append = false): Promise<void> {
+async function refreshTaskSearch(append = false, silent = false): Promise<void> {
   if (!scopedTasks() || (append && (taskSearchPage.loadingMore || !taskSearchPage.cursor))) return;
   const version = ++taskSearchVersion;
   const search = taskSearchQuery.trim();
+  taskSearchSilent = silent;
   taskSearchPage.loadingMore = true;
   taskSearchError = false;
   taskLoadMoreNoMatch = false;
@@ -1438,9 +1441,11 @@ async function refreshTaskSearch(append = false): Promise<void> {
       const before = items.length;
       items = mergeByID(items, result.tasks || []);
       if (!next || next === cursor || items.length === before || items.length >= target || append) {
+        const visibleBefore = append ? new Set(filteredTasks().map(task => task.id)) : undefined;
         taskSearchItems = items;
         taskScope = result.scope;
-        taskLoadMoreNoMatch = append && items.length === before && !result.scope;
+        if (result.counts) state.taskFacetCounts = result.counts;
+        taskLoadMoreNoMatch = Boolean(visibleBefore && !result.scope && !filteredTasks().some(task => !visibleBefore.has(task.id)));
         taskSearchPage.cursor = next;
         taskSearchPage.hasMore = Boolean(next && next !== cursor && (!taskScope || items.length < taskScope.matched));
         break;
@@ -5664,7 +5669,10 @@ function tasksPageHTML(): string {
   const projectOptions = state.projects.map(item => ({
     value: item.id, label: item.name, count: counts?.project?.[item.id],
   }));
-  const statusCounts = (scopedTasks() ? taskScope?.status : counts?.status) || {};
+  const localOnly = state.taskDeviceFilters.size === 1 && state.taskDeviceFilters.has(LOCAL_TASK_DEVICE_FILTER);
+  const sameScope = !taskSearchQuery.trim() && !state.taskProjectFilters.size && (!state.taskDeviceFilters.size ||
+    (localOnly && !Object.entries(counts?.device || {}).some(([id, n]) => id !== LOCAL_TASK_DEVICE_FILTER && n > 0)));
+  const statusCounts = taskScope?.status || (sameScope ? counts?.status : undefined) || {};
   const groupedStatus = taskStatusGroupCounts(taskScope || !scopedTasks() ? statusCounts : counts?.status || {});
   const statusOptions = (Object.keys(TASK_STATUS_GROUP_LABELS) as TaskStatusGroup[]).map(group => ({
     value: group, label: t(`tasks.filter.status.${group}`), count: groupedStatus[group],
@@ -5677,21 +5685,22 @@ function tasksPageHTML(): string {
     ? statusCounts.cancelled || 0 : 0;
   const hiddenText = hiddenTaskStatusText(hidden, cancelled, (group, count) =>
     t("tasks.hiddenGroup", {count, status: group === "cancelled" ? tr(statusLabel(group)) : t(`tasks.filter.status.${group}`)}));
+  const sourceLabel = (item: {read_only?: boolean; owner_device_id?: string}) => item.read_only
+    ? t("tasks.mirrorHit", {device: item.owner_device_id || t("tasks.unknownDevice")}) : t("tasks.localHit");
   const hits = (taskScope?.hidden || []).map(item =>
-    `<button type="button" data-task-hit="${escapeHTML(item.id)}">${escapeHTML(item.code)} · ${escapeHTML(tr(statusLabel(item.status)))} · ${t("tasks.viewHit")}</button>`).join("");
+    `<button type="button" data-task-hit="${escapeHTML(item.id)}">${escapeHTML(item.code)} · ${escapeHTML(tr(statusLabel(item.status)))} · ${escapeHTML(sourceLabel(item))} · ${t("tasks.viewHit")}</button>`).join("");
   const totalTasks = counts ? Object.values(counts.status || {}).reduce((sum, value) => sum + value, 0) : 0;
   const searchActive = Boolean(taskSearchQuery.trim());
   const loaded = taskListItems().length;
-  const countTitle = taskScope ? t("tasks.matchCount", {matched: taskScope.matched, loaded})
-    : `匹配 ${filtered.length} / 已加载 ${loaded}`;
-  const searchStatus = taskSearchError ? t("tasks.searchError") : scopedTasks() && taskSearchPage.loadingMore ? t("tasks.searchLoading") : "";
+  const countTitle = t("tasks.matchCount", {matched: taskScope?.matched ?? filtered.length, loaded});
+  const searchStatus = taskSearchError ? t("tasks.searchError") : scopedTasks() && taskSearchPage.loadingMore && !taskSearchSilent ? t("tasks.searchLoading") : "";
   const onlyProject = state.taskProjectFilters.size === 1 && [...state.taskProjectFilters][0];
   const emptyProject = onlyProject && !searchActive && counts?.project && !counts.project[onlyProject] &&
     taskCreationProjects(state.projects).some(item => item.id === onlyProject);
   const empty = emptyProject ? `${t("tasks.emptyProject")} <button type="button" data-create-first-task>${t("tasks.createFirst")}</button>`
     : hiddenText ? t("tasks.hiddenOnly") : searchActive || state.tasks.length ? tr("没有符合条件的任务") : tr("创建第一个任务开始执行。");
   const noMatchHint = taskLoadMoreNoMatch
-    ? `<div class="task-filter-hint" data-task-load-more-empty>${icon("filter")}<span>新加载的任务都不符合当前筛选${(scopedTasks() ? taskSearchPage : listPages.tasks).hasMore ? "，可继续加载或显示全部" : "，可显示全部"}</span>${state.taskStatusFilters.size && !hiddenText ? `<button type="button" data-task-show-all>显示全部</button>` : ""}</div>`
+    ? `<div class="task-filter-hint" data-task-load-more-empty>${icon("filter")}<span>${t("tasks.noNewMatches")}</span>${state.taskStatusFilters.size && !hiddenText ? `<button type="button" data-task-show-all>${t("tasks.showAll")}</button>` : ""}</div>`
     : "";
   return `<section class="page">
     ${pageHead("任务", "Task 是长期目标，每条用户输入创建一个独立 Turn。", `<button data-dialog="task">${icon("plus")}创建任务</button>`)}
@@ -5704,7 +5713,7 @@ function tasksPageHTML(): string {
       <span class="task-count" title="${escapeHTML(countTitle)}">${escapeHTML(countTitle)}${counts ? " / "+t("tasks.globalCount", {count: totalTasks}) : ""}</span>
     </div>
     ${hiddenText ? `<div class="task-filter-hint" data-task-hidden-status>${icon("filter")}<span>${t("tasks.hidden", {groups: hiddenText})}</span>${hits}<button type="button" data-task-show-all>${t("tasks.showAll")}</button></div>` : ""}
-    <div class="task-list" tabindex="-1">${rows || `<div class="empty">${searchStatus ? "" : empty}</div>`}${noMatchHint}${loadMoreHTML("tasks")}</div>
+    <div class="task-list" tabindex="-1">${rows || `<div class="empty">${searchStatus ? "" : empty}</div>`}${noMatchHint}${emptyProject ? "" : loadMoreHTML("tasks")}</div>
     ${taskDialog()}
   </section>`;
 }
@@ -9709,7 +9718,7 @@ async function performListRefresh(): Promise<void> {
     listPages.projects = {cursor: projects.next_cursor || "", hasMore: Boolean(projects.has_more), loadingMore: false};
     listPages.tasks = {cursor: tasks.next_cursor || "", hasMore: Boolean(tasks.has_more), loadingMore: false};
     commandPalette.rebuildIfOpen();
-    if (state.view === "tasks" && scopedTasks()) void refreshTaskSearch();
+    if (state.view === "tasks" && scopedTasks()) void refreshTaskSearch(false, true);
     const listPageVisible = state.view === "projects" || state.view === "tasks" || Boolean(state.selectedProject);
     if (state.selectedTask || openingTaskID) {
       // The list itself stays parked behind the detail; only the band follows

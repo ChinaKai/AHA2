@@ -56,7 +56,11 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 			writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_cursor", "message": pageErr.Error()})
 			return
 		}
-		if err := s.store.FillTaskSearchPage(request.Context(), page.Items); err != nil {
+		// A concurrent delete can remove an indexed ID before hydration.
+		// Keep the original continuation and omit the missing row.
+		var hydrateErr error
+		page.Items, hydrateErr = s.store.FillTaskSearchPage(request.Context(), page.Items)
+		if hydrateErr != nil {
 			writeError(writer, http.StatusInternalServerError, "list_tasks_failed")
 			return
 		}
@@ -161,9 +165,11 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 }
 
 type hiddenTaskHit struct {
-	ID     string            `json:"id"`
-	Code   string            `json:"code"`
-	Status domain.TaskStatus `json:"status"`
+	ReadOnly      bool              `json:"read_only,omitempty"`
+	OwnerDeviceID string            `json:"owner_device_id,omitempty"`
+	ID            string            `json:"id"`
+	Code          string            `json:"code"`
+	Status        domain.TaskStatus `json:"status"`
 }
 type taskSearchScope struct {
 	Status  map[string]int  `json:"status"`
@@ -191,6 +197,12 @@ func (s *Server) searchTasks(ctx context.Context, projectID, query string, filte
 	for _, mirror := range mirrors {
 		tasks = append(tasks, mirror.Task)
 	}
+	canonical := ""
+	if digits, ok := strings.CutPrefix(query, "task-"); ok && strings.Trim(digits, "0123456789") == "" {
+		if n, err := strconv.ParseUint(digits, 10, 63); err == nil && n > 0 {
+			canonical = fmt.Sprintf("task-%03d", n)
+		}
+	}
 	terms := strings.Fields(query)
 	selectedProjects, statuses, devices := filters["search_project"], filters["search_status"], filters["search_device"]
 	return slices.DeleteFunc(tasks, func(task domain.Task) bool {
@@ -198,7 +210,7 @@ func (s *Server) searchTasks(ctx context.Context, projectID, query string, filte
 			len(devices) > 0 && !slices.Contains(devices, store.TaskDeviceFilterKey(task.ReadOnly, task.OwnerDeviceID)) {
 			return true
 		}
-		exact := query != "" && (strings.EqualFold(task.Code, query) || strings.EqualFold(task.Code, "task-"+query))
+		exact := query != "" && (strings.EqualFold(task.Code, query) || strings.EqualFold(task.Code, "task-"+query) || canonical != "" && strings.EqualFold(task.Code, canonical))
 		if !exact && len(terms) > 0 {
 			fields := strings.ToLower(strings.Join([]string{task.Code, task.Title, names[task.ProjectID], task.ProjectID}, " "))
 			for _, term := range terms {
@@ -210,7 +222,7 @@ func (s *Server) searchTasks(ctx context.Context, projectID, query string, filte
 		scope.Status[string(task.Status)]++
 		if len(statuses) > 0 && !slices.Contains(statuses, string(task.Status)) {
 			if exact {
-				scope.Hidden = append(scope.Hidden, hiddenTaskHit{task.ID, task.Code, task.Status})
+				scope.Hidden = append(scope.Hidden, hiddenTaskHit{ID: task.ID, Code: task.Code, Status: task.Status, ReadOnly: task.ReadOnly, OwnerDeviceID: task.OwnerDeviceID})
 			}
 			return true
 		}
