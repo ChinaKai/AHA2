@@ -1080,3 +1080,58 @@ func TestPetWorkItemThatReturnsAfterItWasForgottenWakesAgain(t *testing.T) {
 		t.Fatalf("a forgotten item that returns is new:\n%s", prompt)
 	}
 }
+
+// A Main Turn can supersede a confirmed wait without writing a replacement.
+// The change is still owed, but the old decision is no longer actionable.
+func TestPetWorkUnwrittenTurnDoesNotReissueOldWait(t *testing.T) {
+	for _, mode := range []string{"tracked", "poll-while-active", "never-tracked", "ignored", "handed-back"} {
+		t.Run(mode, func(t *testing.T) {
+			f, task, executor := newPetWorkWakeFixture(t)
+			advance := petWorkClock(f)
+			if mode != "never-tracked" {
+				petWorkWake(t, f, executor, "initial", "Saw the choice.")
+			}
+			advance(time.Minute)
+			var err error
+			switch mode {
+			case "ignored":
+				_, err = f.service.SetPetTaskWatchIgnored(f.ctx, task.ID, true)
+			case "handed-back":
+				_, err = f.service.SetPetTaskHandedBack(f.ctx, task.ID, true)
+			case "poll-while-active":
+				if err = f.database.UpdateTaskStatus(f.ctx, task.ID, domain.TaskWaitingUser, domain.TaskActive, timeString(f.now), ""); err != nil {
+					t.Fatal(err)
+				}
+				petWorkSilent(t, f, "active")
+				err = f.database.UpdateTaskStatus(f.ctx, task.ID, domain.TaskActive, domain.TaskWaitingUser, timeString(f.now), "")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.lifecycleTurn(task, "main", domain.TurnSucceeded, f.now.Add(-time.Hour))
+			state, err := f.service.PetWorkState(f.ctx)
+			if err != nil || len(state.StuckTasks)+len(state.StalledTasks) != 0 {
+				t.Fatalf("old wait became actionable: %+v %+v %v", state.StuckTasks, state.StalledTasks, err)
+			}
+			for _, item := range state.OpenTasks {
+				if item.ID == task.ID && item.OwnerQuestions != 0 {
+					t.Fatal("old question counted in the briefing")
+				}
+			}
+			view, err := f.service.TaskLifecycle(f.ctx, task)
+			if err != nil || len(view.Now.OpenQuestions) != 0 || view.Now.StuckOn == "owner" || len(view.Lines) != 1 {
+				t.Fatalf("lifecycle lost history or revived a decision: %+v %v", view.Now, err)
+			}
+			if mode == "tracked" || mode == "poll-while-active" {
+				petWorkWake(t, f, executor, "changed", "Saw the new Turn.")
+				wakes := petWorkAutonomousWakes(t, f)
+				if len(wakes) != 2 || len(wakes[1].Items) != 1 || wakes[1].Items[0].Key != "task:"+task.ID ||
+					wakes[1].Items[0].Detail != "waiting turn" || wakes[1].Items[0].RecheckSeconds != 0 {
+					t.Fatalf("expected one change without a nudge, got %+v", wakes)
+				}
+			}
+			advance(4 * time.Hour)
+			petWorkSilent(t, f, "no-reminder")
+		})
+	}
+}

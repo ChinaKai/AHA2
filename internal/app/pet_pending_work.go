@@ -135,8 +135,14 @@ func petTaskWorkClass(work petTaskWork) (class string, reasons []string) {
 			class = "advance"
 		}
 	case domain.TaskWaitingUser:
-		if petOpen && work.stuck == nil && work.stalled == nil {
-			reasons = append(reasons, "open")
+		if work.stuck == nil && work.stalled == nil && !work.open.pausedOrUnderReview {
+			switch {
+			case petOpen:
+				reasons = append(reasons, "open")
+			case work.open.turnWithoutHandoff:
+				// Keep the event observable without reviving the old wait.
+				reasons = append(reasons, "turn")
+			}
 		}
 	}
 	switch {

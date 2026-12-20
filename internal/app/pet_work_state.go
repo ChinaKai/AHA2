@@ -106,6 +106,7 @@ type PetOpenTask struct {
 	lastPetMessageMinutes *int
 	approvalUnresolved    bool
 	pausedOrUnderReview   bool
+	turnWithoutHandoff    bool
 	pendingState          *petPendingTaskState
 	*PetTurnResultMeta
 }
@@ -898,7 +899,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 	for id, linked := range links {
 		activeReviews[id] = petDeskActiveReview(linked)
 	}
-	cards, err := s.store.CurrentTaskStateCards(ctx, cardIDs, links)
+	cards, versions, err := s.store.PetWorkStateCards(ctx, cardIDs, links, opts.inspectionOnly)
 	if err != nil && opts.inspectionOnly {
 		return nil, nil, nil, err
 	}
@@ -956,7 +957,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		wait, turn, approval := taskCardWait(card), finishes[task.ID], approvals[task.ID]
 		var pendingState petPendingTaskState
 		if opts.inspectionOnly {
-			pendingState = newPetPendingTaskState(task.Task, card, turn)
+			pendingState = newPetPendingTaskState(task.Task, versions[task.ID].Stored, turn)
 		}
 		if task.handedBack {
 			// Its own Agent or the Owner moves it; the pet does not nudge it.
@@ -994,6 +995,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		item.Unwatched = task.createdByPet && !task.watched && !task.handedBack
 		if opts.inspectionOnly {
 			item.pendingState = &pendingState
+			item.turnWithoutHandoff = task.watched && turn.ID != "" && turn.ID == versions[task.ID].UnwrittenTurnID
 			item.Status = string(task.Status)
 			if canViewTasks || task.createdByPet {
 				item.Title = task.Title

@@ -141,8 +141,7 @@ func (s *Service) TaskLifecycle(ctx context.Context, task domain.Task) (TaskLife
 			Project: project.Name, CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt, CurrentGoal: task.CurrentGoal,
 		},
 		Now: lifecycleNow{
-			Status: card.Status, NextSteps: append([]string{}, card.NextSteps...),
-			OpenQuestions: append([]string{}, card.OpenQuestions...), UpdatedAt: card.StatusUpdatedAt,
+			Status: card.Status, UpdatedAt: card.StatusUpdatedAt,
 			StuckWho: []string{}, LinesRecorded: len(card.Lines) > 0,
 		},
 		Lines:    make([]lifecycleLine, 0, len(card.Lines)),
@@ -181,6 +180,8 @@ func (s *Service) TaskLifecycle(ctx context.Context, task domain.Task) (TaskLife
 			}
 		}
 	}
+	view.Now.NextSteps = append([]string{}, card.NextSteps...)
+	view.Now.OpenQuestions = append([]string{}, card.OpenQuestions...)
 	for index, turn := range turns {
 		var duration float64
 		if !turn.StartedAt.IsZero() && turn.FinishedAt.After(turn.StartedAt) {

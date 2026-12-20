@@ -331,6 +331,13 @@ func TestPetWorkReopenToAConfirmedVersionIsOwedUntilShown(t *testing.T) {
 			if noted.Fingerprint != v1.Fingerprint || noted.SeenSeq <= v1.SeenSeq {
 				t.Fatalf("the reopen note did not list the Task back at V1: %+v -> %+v", v1, noted)
 			}
+			// The stored content still identifies V1. Reopening must not
+			// present its archived question as a fresh request.
+			state, err := f.service.PetWorkState(f.ctx)
+			if err != nil || len(state.OpenTasks) != 1 || state.OpenTasks[0].ID != task.ID ||
+				state.OpenTasks[0].OwnerQuestions != 0 || len(state.StuckTasks)+len(state.StalledTasks) != 0 {
+				t.Fatalf("reopen revived the old handoff: %+v %v", state.OpenTasks, err)
+			}
 			advance(3 * time.Minute)
 			switch outcome {
 			case "succeeded":

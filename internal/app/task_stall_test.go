@@ -639,13 +639,33 @@ func TestStallListsUseLatestGoalEvent(t *testing.T) {
 		{"legacy-pause", "pause", "set", false},
 		{"no-goal-history", "", "", false},
 	}
+	// Use the same write stamps and lifecycle epoch as memory_update.
+	// A line case must stall on the line itself, not on a spare next step.
+	writeWork := func(task domain.Task, line bool, end time.Time) {
+		t.Helper()
+		f.lifecycleTurn(task, "main", domain.TurnSucceeded, end)
+		turn, err := f.database.LatestTurnForAgent(f.ctx, task.ID, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		update := MemoryUpdate{NextSteps: &[]string{"next action"}}
+		if line {
+			update = MemoryUpdate{Lines: []domain.TaskLinePatch{stallPatch("own-work", "self", "open", "")}}
+		}
+		at := end.Add(-time.Second)
+		if err := f.database.UpdateTaskMemory(f.ctx, task.ID, turn, at, update.Lines, func(m *domain.TaskMemory) (*domain.TaskGoalChange, error) {
+			return applyMemoryUpdate(m, turn, at, update)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, history := range histories {
 		task := f.task(history.taskID, domain.TaskWaitingUser, time.Hour)
-		f.lifecycleTurn(task, "main", domain.TurnSucceeded, finished)
-		f.card(task.ID, "plan", []string{"next action"}, nil, finished)
-		if history.line {
-			f.lines(task, stallPatch("own-work", "self", "open", ""))
+		end := finished.Add(-5 * time.Minute)
+		if history.stop == "" {
+			end = finished
 		}
+		writeWork(task, history.line, end)
 		if err := f.database.UpsertPetTaskWatch(f.ctx, task.ID, "manual", finished); err != nil {
 			t.Fatal(err)
 		}
@@ -663,7 +683,7 @@ func TestStallListsUseLatestGoalEvent(t *testing.T) {
 			continue
 		}
 		if err := f.database.UpdateTaskGoalWithEvent(f.ctx, domain.TaskGoalChange{
-			TaskID: task.ID, GoalAfter: task.CurrentGoal, ChangeType: history.stop, Reason: "stop", CreatedAt: f.now,
+			TaskID: task.ID, GoalAfter: task.CurrentGoal, ChangeType: history.stop, Reason: "stop", CreatedAt: finished.Add(-2 * time.Minute),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -678,9 +698,15 @@ func TestStallListsUseLatestGoalEvent(t *testing.T) {
 		var deskIDs, petIDs []string
 		for _, item := range desk.Stalled {
 			deskIDs = append(deskIDs, item.TaskID)
+			if !item.Since.Equal(finished) || strings.HasPrefix(item.TaskID, "line-") != (item.LineID == "own-work") {
+				t.Errorf("wrong stall source or finish: %+v", item)
+			}
 		}
 		for _, item := range state.StalledTasks {
 			petIDs = append(petIDs, item.ID)
+			if item.IdleMinutes != 30 {
+				t.Errorf("pet idle minutes = %d, want 30", item.IdleMinutes)
+			}
 		}
 		slices.Sort(deskIDs)
 		slices.Sort(petIDs)
@@ -715,6 +741,12 @@ func TestStallListsUseLatestGoalEvent(t *testing.T) {
 			}
 		}
 	}
+	// A current line is still suppressed while the goal is paused.
+	paused, err := f.database.Task(f.ctx, "line-pause")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWork(paused, true, finished)
 	read([]string{"no-goal-history"})
 	for _, history := range histories {
 		if history.start == "" {
@@ -722,10 +754,29 @@ func TestStallListsUseLatestGoalEvent(t *testing.T) {
 		}
 		// Sequence, not the event's timestamp, decides which event wins.
 		if err := f.database.UpdateTaskGoalWithEvent(f.ctx, domain.TaskGoalChange{
-			TaskID: history.taskID, GoalAfter: "New goal " + history.taskID, ChangeType: history.start, Reason: "continue", CreatedAt: finished,
+			TaskID: history.taskID, GoalAfter: "New goal " + history.taskID, ChangeType: history.start, Reason: "continue", CreatedAt: finished.Add(-3 * time.Minute),
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Only the renewed line was written after the pause. A system
+	// completion/reopen archives prior writes even with a backdated clock.
+	read([]string{"line-pause", "no-goal-history"})
+	for _, id := range []string{"legacy-complete", "line-complete", "legacy-pause"} {
+		task, err := f.database.Task(f.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := TaskMemoryForRead(f.ctx, f.database, task, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == "legacy-complete" && m.View.NextSteps != domain.MemoryHistory ||
+			id == "line-complete" && m.View.Lines["own-work"] != domain.MemoryHistory ||
+			id == "legacy-pause" && m.View.NextSteps != domain.MemoryReviewNeeded {
+			t.Fatalf("%s: old work should not be current: %+v", id, m.View)
+		}
+		writeWork(task, id == "line-complete", finished)
 	}
 	read([]string{"legacy-complete", "line-pause", "line-complete", "legacy-pause", "no-goal-history"})
 }

@@ -307,7 +307,29 @@ func (s *Store) latestTaskGoalChangeTypeBatch(ctx context.Context, args []any, r
 // CurrentTaskStateCards applies the detail memory projection before the desk
 // or scheduler infers who has to act. Keep the raw bulk reader for history.
 func (s *Store) CurrentTaskStateCards(ctx context.Context, ids []string, reviews map[string][]PetCodeReviewLink) (map[string]TaskStateCard, error) {
+	current, _, err := s.PetWorkStateCards(ctx, ids, reviews, false)
+	return current, err
+}
+
+// PetWorkVersion is private to work scheduling. The stored values identify
+// edits even when a field is awaiting review or the task was reopened.
+// Only the projected card may say who should act.
+type PetWorkVersion struct {
+	Stored          TaskStateCard
+	UnwrittenTurnID string
+}
+
+// PetWorkStateCards obtains both views from the same row and batch.
+func (s *Store) PetWorkStateCards(ctx context.Context, ids []string, reviews map[string][]PetCodeReviewLink, inspect bool) (map[string]TaskStateCard, map[string]PetWorkVersion, error) {
 	out := make(map[string]TaskStateCard, len(ids))
+	var versions map[string]PetWorkVersion
+	tracked := "0"
+	if inspect {
+		versions = make(map[string]PetWorkVersion, len(ids))
+		// The inspection may have marked the item absent while the Task
+		// was active. Keep it eligible until SyncPetWorkItems forgets it.
+		tracked = `EXISTS(SELECT 1 FROM pet_work_items WHERE item_key='task:'||tasks.id)`
+	}
 	err := petTaskIDBatches(ids, func(args []any) error {
 		rows, err := s.db.QueryContext(ctx, `
    SELECT task_memory.task_id, tasks.status, task_memory.status, status_turn_id,
@@ -315,10 +337,10 @@ func (s *Store) CurrentTaskStateCards(ctx context.Context, ids []string, reviews
      COALESCE((SELECT json_group_array(json_object('id',id,'sequence',sequence,'status',status,'finished_at',finished_at))
        FROM turns WHERE id IN (
         (SELECT id FROM turns WHERE task_id=tasks.id AND agent_id='main' ORDER BY sequence DESC LIMIT 1),
-        (SELECT id FROM turns WHERE task_id=tasks.id AND `+memoryFinishedPredicate+` ORDER BY sequence DESC LIMIT 1))), '[]'),
+        (SELECT id FROM turns INDEXED BY idx_memory_finished WHERE task_id=tasks.id AND `+memoryFinishedPredicate+` ORDER BY sequence DESC LIMIT 1))), '[]'),
      COALESCE((SELECT json_group_array(json_object('change_type',change_type,'created_at',created_at,'turn_id',turn_id,'sequence',sequence))
        FROM (SELECT change_type,created_at,turn_id,sequence FROM task_goal_events WHERE task_id=tasks.id ORDER BY sequence DESC LIMIT 20)), '[]'),
-     COALESCE(a.data_json,''),COALESCE(a.occurred_at,'')
+     COALESCE(a.data_json,''),COALESCE(a.occurred_at,''),`+tracked+`
    FROM (SELECT * FROM task_memory WHERE task_id IN (`+placeholders(len(args))+`)) task_memory
    JOIN tasks ON tasks.id=task_memory.task_id
    LEFT JOIN audit_events a ON a.sequence=(SELECT sequence FROM audit_events
@@ -331,9 +353,10 @@ func (s *Store) CurrentTaskStateCards(ctx context.Context, ids []string, reviews
 		for rows.Next() {
 			var task domain.Task
 			var m domain.TaskMemory
+			var seen bool
 			var at, next, questions, lines, writes, notes, turnRows, goals, merge, mergedAt string
 
-			if err := rows.Scan(&task.ID, &task.Status, &m.Status, &m.StatusTurnID, &at, &next, &questions, &lines, &writes, &notes, &m.Epoch, &turnRows, &goals, &merge, &mergedAt); err != nil {
+			if err := rows.Scan(&task.ID, &task.Status, &m.Status, &m.StatusTurnID, &at, &next, &questions, &lines, &writes, &notes, &m.Epoch, &turnRows, &goals, &merge, &mergedAt, &seen); err != nil {
 				return err
 			}
 			m.StatusUpdatedAt = parseTime(at)
@@ -366,11 +389,23 @@ func (s *Store) CurrentTaskStateCards(ctx context.Context, ids []string, reviews
 			if links := reviews[task.ID]; len(links) > 0 {
 				facts.Review = &domain.MemoryReview{At: links[len(links)-1].FinishedAt}
 			}
-			out[task.ID] = projectedStateCard(m.Project(task, turns, facts))
+			m = m.Project(task, turns, facts)
+			out[task.ID] = projectedStateCard(m)
+			if inspect {
+				v := PetWorkVersion{Stored: TaskStateCard{
+					TaskID: task.ID, Status: m.Status, NextSteps: m.NextSteps, OpenQuestions: m.OpenQuestions, Lines: m.Lines,
+				}}
+				// A new Main Turn may leave an existing watch without a fresh
+				// handoff. Report the Turn once, never create work from old lines.
+				if seen && m.View.Stale && m.View.LastMain != nil && m.Writes.Last != nil && m.Writes.Last.Epoch == m.Epoch {
+					v.UnwrittenTurnID = m.View.LastMain.ID
+				}
+				versions[task.ID] = v
+			}
 		}
 		return rows.Err()
 	})
-	return out, err
+	return out, versions, err
 }
 
 func (card TaskStateCard) NeedsDecision() bool {
