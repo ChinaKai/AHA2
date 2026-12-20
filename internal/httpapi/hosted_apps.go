@@ -36,11 +36,11 @@ func (s *Server) listHostedApps(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	list, err := s.hostedApps.List(ctx, login.OwnerID)
-	if err != nil {
+	if err != nil && list == nil {
 		appError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"instances": list, "location": s.hostedApps.Location()})
+	writeJSON(w, http.StatusOK, map[string]any{"instances": list, "location": s.hostedApps.Location(), "partial": err != nil})
 }
 
 func (s *Server) createHostedApp(w http.ResponseWriter, r *http.Request) {

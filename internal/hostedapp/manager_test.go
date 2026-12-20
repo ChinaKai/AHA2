@@ -8,6 +8,8 @@ import (
 	"image"
 	"image/jpeg"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -297,5 +299,52 @@ func TestStartRollbackUsesOnlyStartedID(t *testing.T) {
 				t.Fatal(got, ops)
 			}
 		})
+	}
+}
+
+func TestDamagedMetadataDoesNotHideOtherApps(t *testing.T) {
+	m := New(t.TempDir(), &fakeRuntime{})
+	item, err := m.Create("owner", "sample", "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(m.dir, strings.Repeat("a", 32)+".json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	list, err := m.List(t.Context(), "owner")
+	if err != ErrStorage || len(list) != 1 || list[0].ID != item.ID {
+		t.Fatal(list, err)
+	}
+}
+
+type slowProbe struct {
+	*fakeRuntime
+	slow string
+	fast chan struct{}
+}
+
+func (f *slowProbe) Running(ctx context.Context, i Instance) (bool, error) {
+	if i.ID == f.slow {
+		select {
+		case <-f.fast:
+			return false, ErrDocker
+		case <-ctx.Done():
+			return false, ErrLaunch
+		}
+	}
+	close(f.fast)
+	return true, nil
+}
+func TestSlowProbeDoesNotBlockAnotherInstance(t *testing.T) {
+	f := &slowProbe{fakeRuntime: &fakeRuntime{}, fast: make(chan struct{})}
+	m := New(t.TempDir(), f)
+	a, _ := m.Create("owner", "a", "editor")
+	b, _ := m.Create("owner", "b", "editor")
+	f.slow = min(a.ID, b.ID)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	list, err := m.List(ctx, "owner")
+	if err != nil || ctx.Err() != nil || len(list) != 2 || list[0].Problem != "app_docker" || list[1].State != "running" {
+		t.Fatal(list, err)
 	}
 }

@@ -80,6 +80,7 @@ type Manager struct {
 	dir     string
 	runtime Runtime
 	mu      sync.Mutex
+	files   sync.RWMutex
 	slots   map[string]*slot
 	closed  bool
 }
@@ -104,6 +105,9 @@ func valid(i Instance) bool {
 }
 
 func (m *Manager) save(r record) error {
+	// On Windows a concurrent ReadFile may deny delete sharing during Rename.
+	m.files.Lock()
+	defer m.files.Unlock()
 	if m.dir == "" || os.MkdirAll(m.dir, 0700) != nil {
 		return ErrStorage
 	}
@@ -137,7 +141,9 @@ func (m *Manager) lookup(owner, id string) (record, *slot, error) {
 		return record{}, nil, ErrUnknown
 	}
 	var r record
+	m.files.RLock()
 	data, err := os.ReadFile(filepath.Join(m.dir, id+".json"))
+	m.files.RUnlock()
 	if errors.Is(err, os.ErrNotExist) {
 		return record{}, nil, ErrUnknown
 	}
@@ -164,6 +170,10 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 	if err != nil {
 		return nil, ErrStorage
 	}
+	var partial error
+	var probes sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	out = make([]Status, 0, len(entries))
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -173,23 +183,33 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			// A damaged record cannot establish ownership. Do not reveal the
+			// file name or contents, and keep the other instances usable.
+			partial = ErrStorage
+			continue
 		}
-		item := Status{Instance: r.Instance, State: "stopped"}
+		out = append(out, Status{Instance: r.Instance, State: "stopped"})
+		item := &out[len(out)-1]
 		if s.changing.Load() {
 			item.State = "busy"
-		} else {
-			running, err := m.runtime.Running(ctx, r.Instance)
+			continue
+		}
+		slots <- struct{}{}
+		probes.Go(func() {
+			defer func() { <-slots }()
+			probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			running, err := m.runtime.Running(probe, r.Instance)
 			if err != nil {
 				item.State = "error"
 				item.Problem = err.Error()
 			} else if running {
 				item.State = "running"
 			}
-		}
-		out = append(out, item)
+		})
 	}
-	return out, nil
+	probes.Wait()
+	return out, partial
 }
 
 func (m *Manager) Start(ctx context.Context, owner, id string) error {

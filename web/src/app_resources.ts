@@ -12,7 +12,7 @@ type Instance = {
   state: "running" | "stopped" | "busy" | "error";
   problem?: string;
 };
-type Inventory = {instances: Instance[]; location: "linux" | "wsl"};
+type Inventory = {partial?: boolean; instances: Instance[]; location: "linux" | "wsl"};
 
 function escape(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -46,6 +46,7 @@ export function renderAppResources(): string {
         <button type="button" class="primary" data-app-create>${icon("plus")}${local("新建应用","New app")}</button>
       </div>
     </div>
+    <div data-app-partial class="app-warning" hidden></div>
     <div data-app-alert role="alert"></div>
     <div class="hardware-resource-list" data-app-list>${local("正在读取应用…","Loading apps…")}</div>
   </section>`;
@@ -124,6 +125,9 @@ export function bindAppResources(): void {
     try {
       const result = await api.request<Inventory>("/api/v1/apps");
       if (!panel.isConnected || generation !== current) return;
+      const warning = panel.querySelector<HTMLElement>("[data-app-partial]")!;
+      warning.hidden = !result.partial;
+      warning.textContent = local("有应用配置损坏或无法读取，已跳过。请检查 AHA 数据目录。","Some app settings could not be read and were skipped. Check the AHA data directory.");
       inventory = result;
       list.innerHTML = rows(result);
       if (result.instances.some(item => item.state === "busy")) window.setTimeout(reload, 3000);
