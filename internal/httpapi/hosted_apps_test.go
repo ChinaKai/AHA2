@@ -247,7 +247,12 @@ func testHostedAppStream(t *testing.T, reason string) {
 }
 
 func TestHostedAppInput(t *testing.T) {
-	for _, raw := range []string{`{"type":"move","x":1280}`, `{"type":"button","code":-1}`, `{"type":"clipboard"}`, `{"type":"view","port":80}`, `{"type":"key","code":32}{}`, `{"type":"text","text":"\n"}`} {
+	for _, raw := range []string{`{"type":"view","desktop":false}`, `{"type":"move","x":0,"y":0}`, `{"type":"key","code":13,"down":false}`, `{"type":"button","x":1279,"y":799,"down":true,"code":1}`, `{"type":"text","text":"文字"}`, `{"type":"release"}`} {
+		if _, ok := decodeAppInput([]byte(raw)); !ok {
+			t.Fatal(raw)
+		}
+	}
+	for _, raw := range []string{`{"type":"move","x":1280,"y":0}`, `{"type":"key","code":13}`, `{"type":"button","x":0,"down":true,"code":1}`, `{"type":"heartbeat","text":"x"}`, `{"type":"view","desktop":null}`, `{"type":"release","down":false}`, `{"type":"button","code":-1}`, `{"type":"clipboard"}`, `{"type":"view","port":80}`, `{"type":"key","code":32}{}`, `{"type":"text","text":"\n"}`} {
 		if _, ok := decodeAppInput([]byte(raw)); ok {
 			t.Fatal(raw)
 		}

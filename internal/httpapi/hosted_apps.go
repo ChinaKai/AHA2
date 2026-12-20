@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/hostedapp"
@@ -108,18 +109,37 @@ func decodeAppInput(raw []byte) (appInput, bool) {
 	if !strictAppJSON(raw, &input) {
 		return input, false
 	}
+	// Zero coordinates and button-up are meaningful. Reject missing, null
+	// and irrelevant fields rather than accepting their Go zero values.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return input, false
+	}
+	exact := func(keys ...string) bool {
+		if len(fields) != 1+len(keys) || fields["type"] == nil {
+			return false
+		}
+		for _, k := range keys {
+			if v := fields[k]; v == nil || string(v) == "null" {
+				return false
+			}
+		}
+		return true
+	}
 	inside := input.X >= 0 && input.X < 1280 && input.Y >= 0 && input.Y < 800
 	switch input.Type {
 	case "move":
-		return input, inside
+		return input, exact("x", "y") && inside
 	case "button":
-		return input, inside && input.Code >= 1 && input.Code <= 5
+		return input, exact("x", "y", "down", "code") && inside && input.Code >= 1 && input.Code <= 5
 	case "key":
-		return input, input.Code >= 9 && input.Code <= 135
+		return input, exact("code", "down") && input.Code >= 9 && input.Code <= 135
 	case "text":
-		return input, len(input.Text) > 0 && len(input.Text) <= 256 && strings.IndexFunc(input.Text, unicode.IsControl) < 0
-	case "view", "release", "heartbeat":
-		return input, true
+		return input, exact("text") && len(input.Text) > 0 && utf8.RuneCountInString(input.Text) <= 64 && strings.IndexFunc(input.Text, unicode.IsControl) < 0
+	case "view":
+		return input, exact("desktop")
+	case "release", "heartbeat":
+		return input, exact()
 	default:
 		return input, false
 	}
