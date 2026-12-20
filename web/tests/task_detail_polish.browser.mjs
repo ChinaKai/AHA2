@@ -37,13 +37,15 @@ const board = {id: "uart", resource_id: "uart", mode: "serial", description: "T3
   serial: {device: "/dev/ttyUSB0"}, network: {}};
 const sequence = {task_id: task.id, turn_id: turn.id, created_at: at};
 const longLink = "[media-link.mk](file:///srv/" + "segment/".repeat(35) + "artifact.mk)";
-const answer = "先看" + longLink + "这里。正文**加粗**之后查看 `__init__.py`。\n\n" + "长消息用于验证折叠和滚动。\n\n".repeat(390);
+const wideText = "A long paragraph that wraps across the conversation. ".repeat(12);
+const answer = "先看" + longLink + "这里。正文**加粗**之后查看 `__init__.py`。\n\n" + wideText + "\n\n" + "长消息用于验证折叠和滚动。\n\n".repeat(390);
 const conversation = [
-  {...sequence, id: "receipt", sequence: 1, agent_id: "aha", category: "update", kind: "agent_channel_route", summary: "回复",
+  {...sequence, id: "question", sequence: 1, category: "chat", kind: "user_message", summary: wideText},
+  {...sequence, id: "receipt", sequence: 2, agent_id: "aha", category: "update", kind: "agent_channel_route", summary: "回复",
     payload: {status_card: true, message_status: "replied", delivery_state: "provider_accepted",
       reply_message: answer, channel: {display_name: "设备联调群"}}},
-  {...sequence, id: "answer", sequence: 2, agent_id: "main", category: "chat", kind: "agent_message", summary: answer},
-  {...sequence, id: "duration", sequence: 3, agent_id: "main", category: "update", kind: "turn_duration", summary: "",
+  {...sequence, id: "answer", sequence: 3, agent_id: "main", category: "chat", kind: "agent_message", summary: answer},
+  {...sequence, id: "duration", sequence: 4, agent_id: "main", category: "update", kind: "turn_duration", summary: "",
     payload: {turn_sequence: 1, elapsed_ms: 23400, active_duration_ms: 21000, finalize_duration_ms: 2000}},
 ];
 const group = {conversation_id: "group", endpoint_kind: "group_digital_human",
@@ -90,10 +92,13 @@ function apiFixture(language) {
         if (pathInTask === "") json = detail;
         if (pathInTask.includes("/conversation")) {
           const params = new URL(route.request().url()).searchParams;
-          json = {conversation: {items: params.has("after") ? [] : conversation, latest_sequence: 3}};
+          json = {conversation: {items: params.has("after") ? [] : conversation, latest_sequence: conversation.length}};
         }
         if (pathInTask.includes("/context")) json = {context: {agent_id: "main", prompt: "Fixture prompt",
           metrics: {session_id: sessionID, session_active: true, total_tokens: 2000, cached_input_tokens: 1200}}};
+        if (pathInTask === "/attachments") {
+          json = {attachment: {id: "file", task_id: task.id, name: "note.txt", media_type: "text/plain", size: 4}};
+        }
         if (pathInTask === "/channel-routes") json = channel;
         if (pathInTask === "/mail") json = {accounts: [], messages: [], templates: []};
         if (pathInTask === "/desktop") json = {status: {supported: true, foreground_supported: true,
@@ -143,27 +148,48 @@ async function fitsInside(locator, container) {
   `${locator} is clipped: ${JSON.stringify({child, parent})}`);
 }
 
-async function checkDesktopLayout(page, split) {
-  const layout = await page.evaluate(() => {
+async function checkDesktopLayout(page, {split = false, collapsed = false} = {}) {
+  // Scroll the virtual list back to the first message before measuring its rows.
+  await page.locator(".messages").evaluate(node => { node.scrollTop = 0; });
+  await page.locator('[data-message-id="question"]').waitFor();
+  const layout = await page.evaluate(({split, collapsed}) => {
     const rect = selector => document.querySelector(selector).getBoundingClientRect();
-    const workspace = rect(".workspace"), head = rect(".task-head"), band = rect(".task-band-head");
-    const grid = rect(".task-grid");
-    const insets = [".messages", "#message-form"].map(selector => {
-      const style = getComputedStyle(document.querySelector(selector));
-      return [parseFloat(style.paddingLeft), parseFloat(style.paddingRight)];
+    const workspace = rect(".workspace"), head = rect(".task-head"), grid = rect(".task-grid");
+    const column = rect(".conversation"), messages = rect(".messages"), form = rect("#message-form");
+    const gaps = [head.top - workspace.top, head.left - rect(".task-band").right,
+      head.right - workspace.right, grid.top - head.bottom, grid.bottom - workspace.bottom,
+      column.left - grid.left, column.right - (split ? rect(".task-tool-panel.open").left : grid.right),
+      messages.left - column.left, messages.right - column.right, form.left - column.left, form.right - column.right];
+    if (!collapsed) {
+      const band = rect(".task-band-head");
+      gaps.push(head.bottom - band.bottom, head.height - band.height);
+    }
+    const send = rect("#message-send"), input = rect("#message-form textarea");
+    const left = rect(".composer-target-wrap").left, right = send.right;
+    const inputGaps = [input.left - rect("#message-attachment-pick").right, send.left - input.right];
+    gaps.push(rect(".conversation-filter-trigger").right - right);
+    const list = document.querySelector(".messages");
+    const scrollbar = list.offsetWidth - list.clientWidth;
+    // The panel checks run after testConversation has collapsed the reply.
+    const rows = ['[data-message-id="question"] .message-bubble', '[data-message-id="receipt"]'];
+    if (!split) rows.push('[data-message-id="answer"] .message-bubble');
+    const rowGaps = rows.map(selector => {
+      const row = rect(selector);
+      return {selector, left: row.left - left, right: right - scrollbar - row.right};
     });
-    return {gaps: [head.bottom - band.bottom, head.top - workspace.top, head.left - band.right,
-      head.right - workspace.right, grid.top - head.bottom, grid.bottom - workspace.bottom],
-      insets, conversationWidth: rect(".conversation").width};
-  });
+    return {gaps, rowGaps, inputGaps, height: head.height, insets: [left - column.left, column.right - right]};
+  }, {split, collapsed});
+  assert.equal(layout.height, 60);
   assert.ok(layout.gaps.every(gap => Math.abs(gap) <= 1), JSON.stringify(layout));
-  for (const [left, right] of layout.insets) {
-    assert.equal(left, right, "Reading area stays centered");
-    if (split || layout.conversationWidth < 1076) assert.ok(left <= 18, "Conversation uses its full column");
-    else assert.ok(Math.abs(layout.conversationWidth - left - right - 1040) <= 1, "Single-column reading width");
+  for (const row of layout.rowGaps) {
+    assert.ok(Math.abs(row.left) <= 1 && Math.abs(row.right) <= 1, JSON.stringify(row));
   }
-  await fitsWidth(page.locator(".task-grid"));
-  await fitsWidth(page.locator(".task-band-head small"));
+  assert.ok(layout.inputGaps.every(gap => gap >= 0 && gap <= 12), JSON.stringify(layout));
+  assert.ok(layout.insets.every(inset => inset >= 12 && inset <= 20), JSON.stringify(layout));
+  for (const selector of ["html", ".task-grid", ".conversation", ".messages", "#message-form"]) {
+    await fitsWidth(page.locator(selector));
+  }
+  if (!collapsed) await fitsWidth(page.locator(".task-band-head small"));
 }
 
 async function testHeader(page, viewport) {
@@ -174,9 +200,18 @@ async function testHeader(page, viewport) {
   assert.equal(await tools.locator('[data-task-tool="hardware"] svg').innerHTML(),
     await page.locator('.bottom-nav [data-view="resources"] svg').innerHTML());
 
-  if (viewport.width > 1100) await checkDesktopLayout(page, false);
+  if (viewport.width > 1100) {
+    await checkDesktopLayout(page);
+    await page.locator(".task-band-head [data-task-band-toggle]").click();
+    await page.locator(".task-band.collapsed").waitFor();
+    await checkDesktopLayout(page, {collapsed: true});
+    await page.locator(".task-band-rail[data-task-band-toggle]").click();
+    await page.locator(".task-band:not(.collapsed)").waitFor();
+  }
   if (viewport.width > 440) return;
   await fitsWidth(page.locator("body"));
+  await fitsWidth(page.locator(".messages"));
+  await fitsWidth(page.locator("#message-form"));
   await fitsWidth(head);
   await fitsWidth(tools);
   const {height, bottom} = await head.evaluate(node => node.getBoundingClientRect().toJSON());
@@ -200,6 +235,17 @@ async function testHeader(page, viewport) {
   assert.ok(Math.abs(grid.y + grid.height - (screen.y + screen.height)) <= 1, "Conversation fills the remaining height");
 }
 
+async function checkComposerEdges(page, overlay) {
+  await overlay.waitFor();
+  const box = await overlay.boundingBox();
+  // On phones, focusing the textarea hides the target selector.
+  const target = await page.locator(".composer-target-wrap").boundingBox()
+    || await page.locator("#message-form textarea").boundingBox();
+  const send = await page.locator("#message-send").boundingBox();
+  assert.ok(Math.abs(box.x - target.x) <= 1 && Math.abs(box.x + box.width - send.x - send.width) <= 1,
+    `${overlay} does not align with composer controls`);
+}
+
 async function testConversation(page, viewport) {
   const input = page.locator("#message-form textarea");
   const filter = page.locator(".conversation-filter-popover");
@@ -212,7 +258,7 @@ async function testConversation(page, viewport) {
   assert.equal(await filter.getAttribute("open"), "");
   await input.focus();
   await input.pressSequentially("/");
-  await slash.waitFor();
+  await checkComposerEdges(page, slash);
   assert.equal(await filter.getAttribute("open"), null);
   assert.deepEqual(await textareaSize(), {height: initial.height, overflow: "hidden"});
   await input.press("Escape");
@@ -235,6 +281,14 @@ async function testConversation(page, viewport) {
   assert.deepEqual(await textareaSize(), {height: 130, overflow: "auto"});
   await input.fill("");
   await input.blur();
+
+  await page.locator("#message-attachment-input").setInputFiles({
+    name: "note.txt", mimeType: "text/plain", buffer: Buffer.from("test"),
+  });
+  const tray = page.locator(".composer-attachment-tray");
+  await checkComposerEdges(page, tray);
+  await tray.locator("[data-remove-attachment]").click();
+  await tray.waitFor({state: "detached"});
 
   const message = page.locator('[data-message-id="answer"]');
   // The latest main reply starts expanded. Collapse it to check its preview.
@@ -382,7 +436,7 @@ async function testPanels(page, viewport) {
       assert.equal(await panel.locator("#desktop-monitor option").innerText(), "显示器 1 (主) · 2240 × 1400");
       await page.keyboard.press("Escape");
     } else if (tool === "context") {
-      if (viewport.width > 1100) await checkDesktopLayout(page, true);
+      if (viewport.width > 1100) await checkDesktopLayout(page, {split: true});
       const context = panel.locator(".ctx-view");
       await context.waitFor();
       assert.equal(await context.locator(".ctx-section-head small").innerText(), "会话内多轮累计，非单轮窗口占用");
