@@ -58,8 +58,16 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   const send = (event: object) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(event));
   };
-  const release = () => send({type: "release"});
+  // At actual size the browser owns panning. At a scroll boundary it may
+  // deliver pointerup instead of pointercancel, even after a long swipe.
+  let tap: {id:number; x:number; y:number; left:number; top:number; start:number} | undefined;
+  const cancelTap = () => { tap = undefined; };
+  const release = () => { cancelTap(); send({type: "release"}); };
+  screen.onscroll = cancelTap;
+  canvas.onlostpointercapture = cancelTap;
+  window.addEventListener("blur", release);
   const state = (message: string, failed = false) => {
+    cancelTap();
     status.hidden = !message;
     get(".hosted-status span").textContent = message;
     retry.hidden = !failed;
@@ -71,6 +79,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   };
   labelMode();
   mode.onclick = () => {
+    cancelTap();
     desktop = !desktop;
     send({type: "view", desktop});
     labelMode();
@@ -94,6 +103,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   document.addEventListener("fullscreenchange", setFull);
   const size = get("[data-size]");
   const setSize = (actual: boolean) => {
+    cancelTap();
     screen.classList.toggle("actual-size", actual);
     size.textContent = actual ? local("适应窗口","Fit") : local("原尺寸","Actual size");
   };
@@ -107,18 +117,43 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   canvas.oncontextmenu = event => event.preventDefault();
   const point = (event: MouseEvent) => {
     const rect = canvas.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return;
     return {
       x: Math.min(1279, Math.max(0, Math.floor((event.clientX - rect.left) * 1280 / rect.width))),
       y: Math.min(799, Math.max(0, Math.floor((event.clientY - rect.top) * 800 / rect.height))),
     };
   };
   canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = event => {
-    if (!event.isPrimary || !status.hidden) return;
-    const {x, y} = point(event);
+    if (!event.isPrimary || !status.hidden) { cancelTap(); return; }
+    const position = point(event);
+    if (!position) { cancelTap(); return; }
+    const {x, y} = position;
     if (event.pointerType === "touch" && screen.classList.contains("actual-size")) {
-      // Let the browser pan. Only a completed tap becomes a click.
+      if (event.type === "pointerdown") {
+        tap = event.button === 0 ? {
+          id:event.pointerId, x:event.clientX, y:event.clientY,
+          left:screen.scrollLeft, top:screen.scrollTop, start:event.timeStamp,
+        } : undefined;
+        return;
+      }
+      const start = tap;
+      if (!start || start.id !== event.pointerId ||
+          screen.scrollLeft !== start.left || screen.scrollTop !== start.top ||
+          event.timeStamp - start.start > 550) {
+        cancelTap();
+        return;
+      }
+      // Once it has crossed the slop, returning to the start is still a drag.
+      const moved = (p: PointerEvent) => Math.hypot(p.clientX-start.x, p.clientY-start.y) > 8;
+      if (moved(event) || event.getCoalescedEvents?.().some(moved)) {
+        cancelTap();
+        return;
+      }
       if (event.type === "pointerup") {
-        for (const down of [true,false]) send({type:"button",code:1,x,y,down});
+        cancelTap();
+        if (event.button === 0) {
+          for (const down of [true,false]) send({type:"button",code:1,x,y,down});
+        }
       }
       return;
     }
@@ -135,9 +170,11 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   };
   canvas.onpointercancel = release;
   canvas.onwheel = event => {
-    if (screen.classList.contains("actual-size")) return;
+    if (!event.deltaY || !status.hidden || screen.classList.contains("actual-size")) return;
+    const position = point(event);
+    if (!position) return;
     event.preventDefault();
-    const {x, y} = point(event);
+    const {x, y} = position;
     for (const down of [true,false]) send({type:"button",code:event.deltaY<0?4:5,down,x,y});
   };
   canvas.onkeydown = canvas.onkeyup = event => {
@@ -153,8 +190,11 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   get("[data-back]").onclick = () => press(keys.Backspace);
   get<HTMLFormElement>("form").onsubmit = event => {
     event.preventDefault();
-    if (field.value && status.hidden) {
-      send({type:"text",text:field.value});
+    // Keep printable content from a pasted IME commit. Control characters
+    // are not valid text messages and must never become remote key presses.
+    const text = field.value.replace(/[\r\n\t]/g, " ").replace(/\p{Cc}/gu, "");
+    if (text && status.hidden) {
+      send({type:"text",text});
       field.value = "";
       canvas.focus({preventScroll:true});
     }
@@ -167,6 +207,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     const ws = socket = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
+      if (socket !== ws || !dialog.open) { ws.close(); return; }
       ws.send(JSON.stringify({id:item.id,csrf:api.csrfToken()}));
       if (desktop) send({type:"view",desktop});
       heartbeat = window.setInterval(() => send({type:"heartbeat"}), 5000);
@@ -205,6 +246,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   window.addEventListener("pagehide", leave);
   dialog.onclose = () => {
     window.removeEventListener("pagehide", leave);
+    window.removeEventListener("blur", release);
     document.removeEventListener("fullscreenchange", setFull);
     clearTimeout(reconnect);
     clearInterval(heartbeat);
