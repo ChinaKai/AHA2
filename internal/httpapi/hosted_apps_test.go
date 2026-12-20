@@ -13,10 +13,12 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/hostedapp"
 	"github.com/coder/websocket"
 )
@@ -268,5 +270,126 @@ func TestHostedAppInput(t *testing.T) {
 		if _, ok := decodeAppInput([]byte(raw)); ok {
 			t.Fatal(raw)
 		}
+	}
+}
+
+// Model the observed durations, without assuming which WSL command stalled.
+// The driver reports stopped only after the last check actually completes.
+type wslInventoryFixture struct {
+	*appFixture
+	armed      bool
+	calls      atomic.Int32
+	finalDelay time.Duration
+	finalError error
+}
+
+func (*wslInventoryFixture) Location() string { return "wsl" }
+
+func (f *wslInventoryFixture) Running(ctx context.Context, i hostedapp.Instance) (bool, error) {
+	if !f.armed {
+		return false, nil
+	}
+	delay, failure := f.finalDelay, f.finalError
+	switch f.calls.Add(1) {
+	case 1:
+		delay, failure = 7*time.Second, nil
+	case 2, 3:
+		delay = time.Minute
+	}
+	select {
+	case <-ctx.Done():
+		return false, hostedapp.ErrTimeout
+	case <-time.After(delay):
+		return false, failure
+	}
+}
+
+func TestHostedAppWSLReturnAfterCancellation(t *testing.T) {
+	for _, outcome := range []string{"recovered", "persistent", "dependency"} {
+		t.Run(outcome, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				f := &wslInventoryFixture{appFixture: &appFixture{}, finalDelay: 818 * time.Millisecond}
+				want, problem := "stopped", ""
+				switch outcome {
+				case "persistent":
+					f.finalDelay = time.Minute
+					want, problem = "error", "app_timeout"
+				case "dependency":
+					f.finalError = hostedapp.ErrWSL
+					want, problem = "error", "app_wsl"
+				}
+				m := hostedapp.New(dir, f)
+				defer m.Shutdown()
+				s := &Server{hostedApps: m}
+				ctx := context.WithValue(t.Context(), sessionContextKey{}, domain.Session{OwnerID: "owner"})
+				editor := func(owner string) string {
+					i, err := m.Create(owner, "sample", "editor")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = m.Start(ctx, owner, i.ID); err != nil {
+						t.Fatal(err)
+					}
+					if err = m.Stop(ctx, owner, i.ID); err != nil {
+						t.Fatal(err)
+					}
+					return i.ID
+				}
+				id := editor("owner")
+				other := editor("other")
+				f.armed = true
+				read := func(ctx context.Context, query string) hostedapp.Status {
+					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/apps"+query, nil)
+					w := httptest.NewRecorder()
+					s.listHostedApps(w, r)
+					var body struct{ Instances []hostedapp.Status }
+					if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Instances) != 1 || body.Instances[0].ID != id {
+						t.Errorf("unexpected inventory: %d %+v", w.Code, body.Instances)
+						return hostedapp.Status{}
+					}
+					return body.Instances[0]
+				}
+				departing, cancel := context.WithCancel(ctx)
+				defer cancel()
+				left, kept := make(chan hostedapp.Status, 1), make(chan hostedapp.Status, 1)
+				go func() { left <- read(departing, "") }()
+				go func() { kept <- read(ctx, "") }()
+				synctest.Wait()
+				time.Sleep(2633 * time.Millisecond)
+				cancel()
+				if item := <-left; item.Problem != "app_timeout" {
+					t.Fatal(item)
+				}
+				if item := <-kept; item.State != "stopped" || f.calls.Load() != 1 {
+					t.Fatal(item, f.calls.Load())
+				}
+				time.Sleep(16 * time.Second)
+				start := time.Now()
+				if item := read(ctx, "?summary=1"); item.State != "checking" || item.Problem != "" || f.calls.Load() != 1 || time.Since(start) != 0 {
+					t.Fatalf("metadata waited %v or claimed status: %+v, calls=%d", time.Since(start), item, f.calls.Load())
+				}
+				if item := read(ctx, ""); item.Problem != "app_timeout" || time.Since(start) != 14*time.Second || f.calls.Load() != 3 {
+					t.Fatal(item, time.Since(start), f.calls.Load())
+				}
+				time.Sleep(2 * time.Second)
+				f.armed = false
+				editor("owner") // outside the requested retry set
+				f.armed = true
+				results := make(chan hostedapp.Status, 6)
+				start = time.Now()
+				for range 6 {
+					go func() { results <- read(ctx, "?retry="+id+"&retry="+other) }()
+				}
+				for range 6 {
+					if item := <-results; item.State != want || item.Problem != problem {
+						t.Fatal(item)
+					}
+				}
+				if elapsed := time.Since(start); elapsed != min(f.finalDelay, 10*time.Second) || f.calls.Load() != 4 {
+					t.Fatal("retry exceeded one shared check", elapsed, f.calls.Load())
+				}
+			})
+		})
 	}
 }

@@ -762,3 +762,30 @@ func TestWSLQueueAndRecoveryShareDeadline(t *testing.T) {
 		}
 	})
 }
+
+func TestWSLPageReadsKeepFreshAppsLocal(t *testing.T) {
+	f := &timedStatus{fakeRuntime: &fakeRuntime{}, location: "wsl", failure: ErrDocker}
+	m := New(t.TempDir(), f)
+	defer m.Shutdown()
+	i, err := m.Create("owner", "local", "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []struct {
+		summary bool
+		retry   []string
+	}{
+		{true, nil}, {false, []string{i.ID, i.ID}},
+	} {
+		items, err := m.ListForPage(t.Context(), "owner", query.summary, query.retry)
+		if err != nil || len(items) != 1 || items[0].State != "stopped" || f.calls.Load() != 0 {
+			t.Fatal(items, err, f.calls.Load())
+		}
+	}
+	if _, err := m.ListForPage(t.Context(), "owner", false, []string{"../" + i.ID}); err != ErrInvalid {
+		t.Fatal("bad retry id", err)
+	}
+	if _, err := m.ListForPage(t.Context(), "owner", true, []string{i.ID}); err != ErrInvalid {
+		t.Fatal("ambiguous mode", err)
+	}
+}

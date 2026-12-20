@@ -179,3 +179,20 @@ test("app list reads share a visit, outlast the server deadline and abort when l
   await task;
   assert.deepEqual(deadlines, [20_000, 20_000, 15_000]);
 });
+
+test("app summary, live list and scoped recovery use separate in-flight reads", async t => {
+  const original = globalThis.fetch;
+  const {calls, fetch} = controlledFetch({instances:[]});
+  globalThis.fetch = fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const visit = new AbortController();
+  const summary = api.hostedApps(visit.signal, "summary");
+  const live = api.hostedApps(visit.signal);
+  const retry = api.hostedApps(visit.signal, ["a","b"]);
+  assert.equal(api.hostedApps(visit.signal, ["a","b"]), retry);
+  assert.deepEqual(calls.map(c=>c.path),[
+    "/api/v1/apps?summary=1", "/api/v1/apps", "/api/v1/apps?retry=a&retry=b",
+  ]);
+  for (const call of calls) call.release();
+  await Promise.all([summary, live, retry]);
+});

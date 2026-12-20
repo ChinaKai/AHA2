@@ -35,7 +35,8 @@ func (s *Server) listHostedApps(w http.ResponseWriter, r *http.Request) {
 	login, _ := sessionFromContext(r.Context())
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	list, err := s.hostedApps.List(ctx, login.OwnerID)
+	query := r.URL.Query()
+	list, err := s.hostedApps.ListForPage(ctx, login.OwnerID, query.Get("summary") == "1", query["retry"])
 	if err != nil && list == nil {
 		appError(w, err)
 		return

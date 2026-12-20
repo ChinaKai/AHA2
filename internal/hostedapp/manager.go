@@ -184,10 +184,14 @@ func (m *Manager) lookup(owner, id string) (record, *slot, error) {
 // Share only concurrent reads, never cached results. Each WSL status check
 // starts several processes. Tabs must share the same budget, and cancellation
 // of one HTTP request must not invalidate another tab's result.
-func (m *Manager) statusProbe(i Instance, s *slot, revision uint64) <-chan singleflight.Result {
+func (m *Manager) statusProbe(i Instance, s *slot, revision uint64, retry bool) <-chan singleflight.Result {
 	key := i.ID + ":" + strconv.FormatUint(revision, 10)
 	return m.probes.DoChan(key, func() (any, error) {
-		queued, done := context.WithTimeout(m.probeCtx, 15*time.Second)
+		total := 15 * time.Second
+		if retry {
+			total = 10 * time.Second
+		}
+		queued, done := context.WithTimeout(m.probeCtx, total)
 		defer done()
 		select {
 		case m.probeSlots <- struct{}{}:
@@ -218,7 +222,7 @@ func (m *Manager) statusProbe(i Instance, s *slot, revision uint64) <-chan singl
 			budget = 10 * time.Second
 		}
 		running, err := check(budget)
-		if cold && err == ErrTimeout {
+		if cold && !retry && err == ErrTimeout {
 			// docker.short can expire while WSL is still starting. Leave
 			// some headroom for the HTTP handler to return per-app results.
 			running, err = check(4 * time.Second)
@@ -233,6 +237,29 @@ func (m *Manager) statusProbe(i Instance, s *slot, revision uint64) <-chan singl
 }
 
 func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
+	return m.ListForPage(ctx, owner, false, nil)
+}
+
+// ListForPage lets the Web client render WSL rows before touching Docker.
+// A delayed retry is a single read of the affected instances only. It shares
+// any in-flight check for the same revision, including checks by other tabs.
+func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, retryIDs []string) ([]Status, error) {
+	var retry map[string]bool
+	if len(retryIDs) != 0 {
+		if summary {
+			return nil, ErrInvalid
+		}
+		retry = make(map[string]bool, len(retryIDs))
+		for _, id := range retryIDs {
+			if !validID.MatchString(id) {
+				return nil, ErrInvalid
+			}
+			retry[id] = true
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
 	out := []Status{}
 	entries, err := os.ReadDir(m.dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -254,7 +281,11 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		r, s, err := m.lookup(owner, strings.TrimSuffix(e.Name(), ".json"))
+		id := strings.TrimSuffix(e.Name(), ".json")
+		if retry != nil && !retry[id] {
+			continue
+		}
+		r, s, err := m.lookup(owner, id)
 		if err == ErrUnknown {
 			continue
 		}
@@ -275,6 +306,10 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 		if r.Unstarted && !r.Prepared && revision == 0 {
 			continue
 		}
+		if summary && m.Location() == "wsl" {
+			item.State = "checking"
+			continue
+		}
 		slots <- struct{}{}
 		probes.Go(func() {
 			defer func() { <-slots }()
@@ -285,7 +320,7 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 			s.readers.Add(1)
 			defer s.readers.Add(-1)
 			select {
-			case result := <-m.statusProbe(r.Instance, s, revision):
+			case result := <-m.statusProbe(r.Instance, s, revision, retry != nil):
 				if result.Err != nil {
 					item.State, item.Problem = "error", result.Err.Error()
 				} else if result.Val == true {

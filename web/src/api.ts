@@ -1110,9 +1110,12 @@ class APIClient {
     return this.request("/api/v1/hardware/serial-ports");
   }
 
-  hostedApps(visit: AbortSignal): Promise<import("./app_resources.js").Inventory> {
+  hostedApps(visit: AbortSignal, mode?: "summary" | string[]): Promise<import("./app_resources.js").Inventory> {
+    const query = new URLSearchParams();
+    if (mode === "summary") query.set("summary", "1");
+    if (Array.isArray(mode)) for (const id of mode) query.append("retry", id);
     // Leave time for the server's 15s list deadline and per-instance errors.
-    return this.readOnce("/api/v1/apps", 20_000, visit);
+    return this.readOnce("/api/v1/apps" + (query.size ? "?" + query : ""), 20_000, visit);
   }
 
   hardwareResources(): Promise<{resources: HardwareResource[]}> {

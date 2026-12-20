@@ -222,7 +222,7 @@ try {
     const item = {name: "draft <one>", template:"editor", id: "app-one", state: "stopped"};
     window.appChanges = [];
     window.fetch = async (path, options = {}) => {
-      if (path === "/api/v1/apps") return Response.json({location: "wsl", instances: [item]});
+      if (String(path).split("?")[0] === "/api/v1/apps") return Response.json({location: "wsl", instances: [item]});
       if (String(path).startsWith("/api/v1/apps/")) {
         if (!options.headers.get("X-CSRF-Token")) throw new Error("missing app write proof");
         window.appChanges.push(path);

@@ -9,7 +9,7 @@ type Instance = {
   id: string;
   name: string;
   template: "editor" | "wechat";
-  state: "running" | "stopped" | "busy" | "error";
+  state: "running" | "stopped" | "busy" | "checking" | "error";
   problem?: string;
 };
 export type Inventory = {partial?: boolean; instances: Instance[]; location: "linux" | "wsl"};
@@ -56,11 +56,11 @@ export function renderAppResources(): string {
   </section>`;
 }
 
-function rows(data: Inventory): string {
+function rows(data: Inventory, recovering = false): string {
   const location = data.location === "wsl" ? local("本机 WSL", "Local WSL") : local("本机 Linux","Local Linux");
   const states = {
     running: local("运行中", "Running"), stopped: local("已停止", "Stopped"),
-    busy: local("处理中", "Working"), error: local("不可用", "Unavailable"),
+    checking: local("正在确认", "Checking"), busy: local("处理中", "Working"), error: local("不可用", "Unavailable"),
   };
   return data.instances.map(item => `
     <article class="hardware-resource-row" data-app-id="${escape(item.id)}">
@@ -73,7 +73,9 @@ function rows(data: Inventory): string {
         <button type="button" class="primary" data-act="open" ${item.state === "busy" ? "disabled" : ""}>${local("打开","Open")}</button>
         <button type="button" data-act="stop" ${item.state !== "running" && item.problem !== "app_launch" ? "disabled" : ""}>${local("停止","Stop")}</button>
       </div>
-      ${item.problem ? `<div class="app-warning">${problem(item.problem)}</div>` : ""}
+      ${item.problem ? `<div class="app-warning">${recovering && item.problem === "app_timeout"
+        ? local("暂时无法确认状态，将自动再检查一次。", "Status not confirmed. Checking again automatically.")
+        : problem(item.problem)}</div>` : ""}
     </article>`).join("") || `<div class="empty-state hardware-resource-empty">${icon("monitor")}<strong>${local("还没有应用","No apps yet")}</strong>
       <span>${local("新建一个文本编辑器或微信实例。首次启动会下载依赖。","Create a text editor or WeChat instance. Dependencies download on first start.")}</span></div>`;
 }
@@ -118,7 +120,15 @@ function createDialog(reload: () => void): void {
 
 // Preserve intent across ordinary shell rerenders, but never across visits.
 // In particular an old start may finish after a trip to another tab.
-let visit: {reload: () => void; timer: number; controller: AbortController; openRequest?: symbol} | undefined;
+type AppVisit = {
+  panel: HTMLElement;
+  locale: string;
+  reload: () => void;
+  timer: number;
+  controller: AbortController;
+  openRequest?: symbol;
+};
+let visit: AppVisit | undefined;
 
 export function leaveAppResources(): void {
   window.clearTimeout(visit?.timer);
@@ -131,13 +141,21 @@ function refreshCurrentApps(): void { visit?.reload(); }
 export function bindAppResources(): void {
   const panel = document.querySelector<HTMLElement>(".app-resources");
   if (!panel) return;
+  // A shell rerender is still the same visit. Keep its timer, request
+  // and controls instead of restarting a cold WSL read.
+  if (visit?.locale === currentLocale()) {
+    if (visit.panel !== panel) panel.replaceWith(visit.panel);
+    return;
+  }
+  leaveAppResources();
   const list = panel.querySelector<HTMLElement>("[data-app-list]")!;
   const alert = panel.querySelector<HTMLElement>("[data-app-alert]")!;
   const loading = panel.querySelector<HTMLElement>("[data-app-loading]")!;
-  const currentVisit = visit ??= {reload: () => {}, timer: 0, controller: new AbortController()};
-  let inventory: Inventory;
+  const currentVisit: AppVisit = {panel, locale: currentLocale(), reload: () => {}, timer: 0, controller: new AbortController()};
+  visit = currentVisit;
+  let inventory: Inventory | undefined;
   let generation = 0;
-  const reload = async () => {
+  const reload = async (mode?: "summary" | string[]) => {
     if (!panel.isConnected || visit !== currentVisit || visit.reload !== reload) return;
     window.clearTimeout(visit.timer);
     const current = ++generation;
@@ -150,23 +168,50 @@ export function bindAppResources(): void {
       loading.hidden = false;
     }, 1500);
     try {
-      const result = await api.hostedApps(currentVisit.controller.signal);
+      let result = await api.hostedApps(currentVisit.controller.signal, mode);
       if (!active()) return;
       window.clearTimeout(currentVisit.timer);
       loading.hidden = true;
+      if (Array.isArray(mode) && inventory) {
+        // Never replace unaffected rows with the partial retry response.
+        const updated = new Map(result.instances.map(item => [item.id, item]));
+        const requested = new Set(mode);
+        const instances = inventory.instances.flatMap(item =>
+          requested.has(item.id) ? updated.get(item.id) ?? [] : item);
+        result = {...result, instances, partial: result.partial || inventory.partial};
+      }
       const warning = panel.querySelector<HTMLElement>("[data-app-partial]")!;
       warning.hidden = !result.partial;
       warning.textContent = local("有应用配置损坏或无法读取，已跳过。请检查 AHA 数据目录。","Some app settings could not be read and were skipped. Check the AHA data directory.");
       inventory = result;
-      list.innerHTML = rows(result);
-      if (result.instances.some(item => item.state === "busy")) currentVisit.timer = window.setTimeout(reload, 3000);
+      const busy = result.instances.filter(item => item.state === "busy").map(item => item.id);
+      const timedOut = !Array.isArray(mode) && result.location === "wsl"
+        ? result.instances.filter(item => item.problem === "app_timeout").map(item => item.id) : [];
+      list.innerHTML = rows(result, timedOut.length > 0);
+      if (mode === "summary" && result.instances.some(item => item.state === "checking")) {
+        // A brief visit that immediately switches tabs need not wake WSL.
+        currentVisit.timer = window.setTimeout(() => reload(), 350);
+      } else if (timedOut.length) {
+        currentVisit.timer = window.setTimeout(() => reload([...timedOut, ...busy]), 2000);
+      } else if (busy.length) {
+        currentVisit.timer = window.setTimeout(() => reload(busy), 3000);
+      }
     } catch (error) {
       if (!active()) return;
       window.clearTimeout(currentVisit.timer);
       loading.hidden = true;
-      if (!inventory?.instances.length) list.textContent = "";
       const failure = error as {name?: string; code?: string};
-      alert.textContent = problem(failure.name === "TimeoutError" || failure.name === "AbortError" ? "app_timeout" : failure.code);
+      const code = failure.name === "TimeoutError" || failure.name === "AbortError" ? "app_timeout" : failure.code;
+      if (!inventory?.instances.length) list.textContent = "";
+      else {
+        // A failed read cannot leave a "Checking" label or the promise
+        // of a retry on screen after the request has ended.
+        const affected = Array.isArray(mode) ? new Set(mode) : undefined;
+        inventory.instances = inventory.instances.map(item =>
+          affected && !affected.has(item.id) ? item : {...item, state: "error", problem: code});
+        list.innerHTML = rows(inventory);
+      }
+      alert.textContent = problem(code);
     }
   };
   currentVisit.reload = reload;
@@ -206,5 +251,5 @@ export function bindAppResources(): void {
       refreshCurrentApps();
     }
   };
-  void reload();
+  void reload("summary");
 }

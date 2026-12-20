@@ -27,6 +27,8 @@ async function verify(target) {
   const item = {id:"notes", name:"Test editor", template:"editor", state:"stopped"};
   const writes = [], input = [], failures = [];
   let created = false, holdList, releaseList, abandoned = 0;
+  let simulateWSL = false;
+  const retries = [];
   let pending, release, listReads = 0, authenticated = 0, viewer;
   const directory = resolve(root, "web", target);
   const server = createServer(async (request, response) => {
@@ -46,7 +48,13 @@ async function verify(target) {
         return json(item);
       }
       listReads++;
+      const query = new URL(request.url,"http://localhost").searchParams;
       const instances = created ? [{...item}] : [];
+      if (simulateWSL && query.get("summary")==="1") {
+        return json({instances:[{...item,state:"checking",problem:undefined}],location:"wsl"});
+      }
+      if (query.has("retry")) retries.push(query.getAll("retry"));
+      else if (simulateWSL) instances.push({...item, id:"other", name:"Other editor",state:"running",problem:undefined});
       if (holdList) {
         response.on("close", () => { if (!response.writableEnded) abandoned++; });
         await holdList;
@@ -299,15 +307,53 @@ async function verify(target) {
     holdList=undefined;
     releaseList();
     assert.equal(listReads-prior,2,"extra requests during cold start");
+    // Return to a prepared editor. Serve its metadata immediately, then
+    // model a timeout of both WSL reads followed by one successful read.
+    await page.click('[data-resources-tab="hardware"]');
+    simulateWSL=true;
+    item.state="error";
+    item.problem="app_timeout";
+    holdList=new Promise(done=>releaseList=done);
+    const skipped=listReads;
+    await page.click('[data-resources-tab="apps"]');
+    await page.waitForSelector("[data-app-id] .checking");
+    await page.click('[data-resources-tab="hardware"]');
+    await delay(500);
+    assert.equal(listReads,skipped+1,"quick tab switch should only read metadata");
+    const first=listReads;
+    await page.click('[data-resources-tab="apps"]');
+    await page.waitForSelector("[data-app-id] .checking",{timeout:3000});
+    await until(()=>listReads===first+2,"expected summary and one engine read");
+    holdList=undefined;
+    releaseList();
+    await page.getByText("Unknown",{exact:true}).waitFor();
+    assert.match(await page.locator("[data-app-id] .app-warning").innerText(),/automatically/);
+    item.state="stopped";
+    delete item.problem;
+    await page.waitForSelector("[data-app-id] .stopped");
+    assert.deepEqual(retries,[["notes"]],"automatic recovery must only check timed-out apps");
+    assert.equal(await page.locator('[data-app-id="other"] .ready').count(),1,"recovery lost the other editor");
+    assert.equal(await page.locator("[data-app-id] .app-warning").count(),0);
     item.state="error";
     item.problem="app_timeout";
     await page.click("[data-app-refresh]");
     await page.getByText("Unknown",{exact:true}).waitFor();
-    assert.match(await page.locator("[data-app-id] .app-warning").innerText(),/timed out/);
+    await page.click('[data-resources-tab="hardware"]');
+    await delay(2400);
+    assert.equal(retries.length,1,"delayed recovery escaped the apps visit");
+    await page.click('[data-resources-tab="apps"]');
+    await until(()=>retries.length===2,"new visit did not get its own recovery");
+    await page.locator("[data-app-id] .app-warning").filter({hasText:/Refresh later/}).waitFor();
+    const exhausted=listReads;
+    await delay(2400);
+    assert.equal(listReads,exhausted,"persistent timeout caused polling");
+    assert.equal(await page.locator('[data-app-id="notes"] .browser-state').innerText(),"Unknown");
     item.problem="app_wsl";
     await page.click("[data-app-refresh]");
     await page.getByText("Unavailable",{exact:true}).waitFor();
     assert.match(await page.locator("[data-app-id] .app-warning").innerText(),/default WSL distribution/);
+    await delay(2400);
+    assert.equal(retries.length,2,"dependency errors must not trigger recovery");
     delete item.problem;
     item.state="busy";
     for (let n=0; n<3; n++) {
@@ -320,7 +366,7 @@ async function verify(target) {
     await delay(3300);
     check(listReads-reads===1,"busy refresh requests="+(listReads-reads));
     if (failures.length) throw new Error(failures.join(", "));
-    console.log(target+" passed: English, authenticated start, exclusive control, reconnect, touch, mouse, IME, stale callbacks, WSL cold list, cancellation, polling");
+    console.log(target+" passed: English, authenticated start, exclusive control, reconnect, touch, mouse, IME, stale callbacks, WSL summary, timeout recovery, cancellation, bounded retries, polling");
   } finally {
     releaseList?.();
     release?.();
