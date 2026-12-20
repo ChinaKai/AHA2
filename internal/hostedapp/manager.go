@@ -30,6 +30,7 @@ var (
 	ErrArch     = errors.New("app_arch")
 	ErrBuild    = errors.New("app_build")
 	ErrConflict = errors.New("app_ownership")
+	ErrCleanup  = errors.New("app_cleanup")
 	ErrLaunch   = errors.New("app_launch")
 	ErrStream   = errors.New("app_stream")
 )

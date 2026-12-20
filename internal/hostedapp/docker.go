@@ -99,8 +99,11 @@ func container(ctx context.Context, i Instance) (string, bool, error) {
 }
 
 func (Docker) Running(ctx context.Context, i Instance) (bool, error) {
-	_, running, err := container(ctx, i)
-	return running, err
+	id, running, err := container(ctx, i)
+	if err != nil || !running {
+		return false, err
+	}
+	return true, probe(ctx, id)
 }
 
 func (Docker) Prepare(ctx context.Context, i Instance, prepared bool) error {
@@ -163,7 +166,7 @@ func runArgs(i Instance, image string) []string {
 	if i.Template == "wechat" {
 		net = network(i)
 	}
-	return []string{"run", "--detach", "--pull=never", "--init", "--name", name(i), "--label", tag(i),
+	return []string{"create", "--pull=never", "--init", "--name", name(i), "--label", tag(i),
 		"--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--network", net, "--cpus", "2", "--memory", "2g", "--pids-limit", "512", "--shm-size", "256m",
 		"--log-driver", "none", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
@@ -172,8 +175,11 @@ func runArgs(i Instance, image string) []string {
 
 func (Docker) Start(ctx context.Context, i Instance) error {
 	id, running, err := container(ctx, i)
-	if err != nil || running {
+	if err != nil {
 		return err
+	}
+	if running {
+		return probe(ctx, id)
 	}
 	if id == "" {
 		archive, err := buildContext()
@@ -188,17 +194,39 @@ func (Docker) Start(ctx context.Context, i Instance) error {
 		if err != nil || !containerID.MatchString(id) {
 			return ErrLaunch
 		}
-	} else if _, err = short(ctx, "start", id); err != nil {
-		return ErrLaunch
 	}
-	// X startup is asynchronous. Wait for a mapped application window, not
-	// just a running PID. The probe prints no window titles or user data.
-	ready, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
-	if _, err = output(ready, nil, "exec", id, "python3", "-I", "-B", "/opt/aha/stream.py", "--ready"); err != nil {
+	return startAndWait(ctx, id, func(ctx context.Context, args ...string) error {
+		_, err := output(ctx, nil, args...)
+		return err
+	})
+}
+
+// A running container can outlive a failed window launch or lose its display.
+// Check the same condition for list, retry and connect, without stealing focus.
+func probe(ctx context.Context, id string) error {
+	if _, err := short(ctx, "exec", id, "python3", "-I", "-B", "/opt/aha/stream.py", "--check"); err != nil {
 		return ErrLaunch
 	}
 	return nil
+}
+
+// Create first, so even a canceled start has a known immutable ID. Only the
+// stopped container selected above is eligible for rollback. Keep its home.
+func startAndWait(ctx context.Context, id string, run func(context.Context, ...string) error) error {
+	if ctx.Err() != nil {
+		return ErrLaunch
+	}
+	ready, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	if run(ready, "start", id) == nil && run(ready, "exec", id, "python3", "-I", "-B", "/opt/aha/stream.py", "--ready") == nil && ready.Err() == nil {
+		return nil
+	}
+	cleanup, done := context.WithTimeout(context.Background(), 8*time.Second)
+	defer done()
+	if run(cleanup, "stop", "--time", "3", id) != nil {
+		return ErrCleanup
+	}
+	return ErrLaunch
 }
 
 func (Docker) Stop(ctx context.Context, i Instance) error {
@@ -230,6 +258,9 @@ func (Docker) Connect(ctx context.Context, i Instance) (Pipe, error) {
 	}
 	if !running {
 		return nil, ErrStopped
+	}
+	if err := probe(ctx, id); err != nil {
+		return nil, err
 	}
 	cmd := command(ctx, "exec", "-i", id, "python3", "-I", "-B", "/opt/aha/stream.py")
 	in, err := cmd.StdinPipe()

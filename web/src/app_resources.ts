@@ -26,6 +26,7 @@ function problem(code?: string): string {
     app_busy: local("实例正忙，请稍后重试。", "The instance is busy. Try again shortly."),
     app_build: local("镜像构建失败。请检查 Docker 构建工具、网络、磁盘空间和安装包版本。", "Build failed. Check Docker build tools, connectivity, disk space and package version."),
     app_ownership: local("无法确认容器或数据卷归属。请检查原来的 Docker 环境和数据卷。", "Container or volume ownership could not be verified. Check the original Docker environment and volume."),
+    app_cleanup: local("启动失败，未能确认容器已停止。请刷新状态并重试停止。", "Launch failed and cleanup was not confirmed. Refresh and retry Stop."),
     app_launch: local("没有检测到应用窗口。请检查容器资源和依赖，停止后重试。", "No application window detected. Check resources and dependencies, then stop and retry."),
     app_storage: local("无法读写应用配置，请检查 AHA 数据目录。", "Cannot access app settings. Check the AHA data directory."),
   };
@@ -65,7 +66,7 @@ function rows(data: Inventory): string {
       <div class="hardware-resource-actions">
         <button type="button" data-act="start" ${item.state === "busy" || item.state === "running" ? "disabled" : ""}>${local("启动","Start")}</button>
         <button type="button" class="primary" data-act="open" ${item.state === "busy" ? "disabled" : ""}>${local("打开","Open")}</button>
-        <button type="button" data-act="stop" ${item.state !== "running" ? "disabled" : ""}>${local("停止","Stop")}</button>
+        <button type="button" data-act="stop" ${item.state !== "running" && item.problem !== "app_launch" ? "disabled" : ""}>${local("停止","Stop")}</button>
       </div>
       ${item.problem ? `<div class="app-warning">${problem(item.problem)}</div>` : ""}
     </article>`).join("") || `<div class="empty-state hardware-resource-empty">${icon("monitor")}<strong>${local("还没有应用","No apps yet")}</strong>

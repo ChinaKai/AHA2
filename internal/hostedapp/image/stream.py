@@ -13,6 +13,7 @@ from Xlib.ext import xtest
 
 WIDTH, HEIGHT = 1280, 800
 checking = sys.argv[1:] == ["--ready"]
+was_ready = "/tmp/runtime/window-ready"
 for attempt in range(100):
     try:
         d = display.Display()
@@ -168,10 +169,17 @@ def stream():
                     input_event(event)
 
 
+if sys.argv[1:] == ["--check"]:
+    # Minimized clients are still managed. WeChat can withdraw its last
+    # window into the system tray after its first successful launch.
+    sys.exit(0 if windows()[1] or (program == "wechat" and os.path.isfile(was_ready)) else 1)
+
 if checking:
     for _ in range(200):
         try:
             if windows()[2]:
+                with open(was_ready, "w"):
+                    pass
                 sys.exit(0)
         except error.BadWindow:
             pass

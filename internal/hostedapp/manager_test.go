@@ -248,3 +248,54 @@ func TestStopDrainsBeforeReopen(t *testing.T) {
 		t.Fatal("late close lost new lease", err)
 	}
 }
+
+func TestStartRollbackUsesOnlyStartedID(t *testing.T) {
+	for _, reason := range []string{"ok", "start", "ready", "cancel", "cleanup"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			id := strings.Repeat("a", 64)
+			var ops []string
+			got := startAndWait(ctx, id, func(c context.Context, args ...string) error {
+				ops = append(ops, args[0])
+				if !slices.Contains(args, id) {
+					t.Fatal("unexpected target", args)
+				}
+				switch args[0] {
+				case "start":
+					if reason == "start" {
+						cancel()
+						return ErrDocker
+					}
+				case "exec":
+					if reason == "cancel" {
+						cancel()
+					}
+					if reason == "ready" || reason == "cleanup" {
+						return ErrDocker
+					}
+				case "stop":
+					if deadline, ok := c.Deadline(); !ok || time.Until(deadline) > 9*time.Second || c.Err() != nil {
+						t.Fatal("cleanup must be bounded and independent")
+					}
+					if reason == "cleanup" {
+						return ErrDocker
+					}
+				default:
+					t.Fatal(args)
+				}
+				return nil
+			})
+			want := ErrLaunch
+			if reason == "ok" {
+				want = nil
+			}
+			if reason == "cleanup" {
+				want = ErrCleanup
+			}
+			if got != want || slices.Contains(ops, "stop") != (reason != "ok") {
+				t.Fatal(got, ops)
+			}
+		})
+	}
+}
