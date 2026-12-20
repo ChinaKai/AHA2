@@ -1401,7 +1401,8 @@ const scheduleTaskSearch = createDebouncer(180, () => void refreshTaskSearch());
 // Keep the filtered cursor separate from the global palette and task band.
 let taskScope: Awaited<ReturnType<typeof api.tasks>>["scope"];
 function scopedTasks(): boolean {
-  return Boolean((projectTaskVisit?.restoreFilters && projectTaskVisit.source.workspace) || taskSearchQuery.trim() || state.taskProjectFilters.size || state.taskDeviceFilters.size || state.taskStatusFilters.size);
+  // Even with all filters cleared, the temporary list keeps its own cursor.
+  return Boolean(projectTaskVisit?.restoreFilters || taskSearchQuery.trim() || state.taskProjectFilters.size || state.taskDeviceFilters.size || state.taskStatusFilters.size);
 }
 
 function resetTaskSearch(): void {
@@ -1434,7 +1435,7 @@ async function refreshTaskSearch(append = false, silent = false): Promise<void> 
       const result = await api.tasks("", {
         search, order: taskListOrder,
         searchProjects: state.taskProjectFilters,
-        searchWorkspace: projectTaskVisit?.restoreFilters ? projectTaskVisit.source.workspace?.id : undefined,
+        searchWorkspace: projectTaskVisit?.workspaceFilterID,
         searchStatuses: taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
         searchDevices: state.taskDeviceFilters,
         limit: Math.min(target - items.length, maxListPageSize), cursor: cursor || undefined,
@@ -1473,6 +1474,12 @@ function taskListItems(): Task[] {
 }
 
 function updateTaskFilters(): void {
+  // The drawer remains the return destination. Only a new visit may reapply
+  // its workspace once the user has broadened or changed the project filter.
+  const visit = projectTaskVisit;
+  if (visit?.workspaceFilterID && (state.taskProjectFilters.size !== 1 || !state.taskProjectFilters.has(visit.source.project.id))) {
+    visit.workspaceFilterID = undefined;
+  }
   resetTaskSearch();
   void refreshTaskSearch();
   render();
@@ -4359,6 +4366,7 @@ function temporarilyFilterTasks(source: ProjectTaskSource, active: boolean): () 
 interface ProjectTaskVisit {
   id: number;
   source: ProjectTaskSource;
+  workspaceFilterID?: string;
   resume: () => void;
   restoreFilters?: () => void;
   returning?: "drawer" | "tasks";
@@ -4456,6 +4464,7 @@ function previewProjectTasks(button: HTMLElement): void {
           returnFromProjectVisit();
         });
       } else {
+        visit.workspaceFilterID = source.workspace?.id;
         visit.restoreFilters = temporarilyFilterTasks(source, activeOnly);
         state.view = "tasks";
         state.selectedProject = null;
@@ -4469,8 +4478,21 @@ function previewProjectTasks(button: HTMLElement): void {
 function temporaryTaskBanner(): string {
   if (!projectTaskVisit?.restoreFilters) return "";
   const {project, workspace, title} = projectTaskVisit.source;
+  const origin = workspace ? project.name + " / " + title : project.name;
+  let scope = t("projects.workspaceOnly");
+  if (!projectTaskVisit.workspaceFilterID) {
+    const selected = state.taskProjectFilters;
+    let projects = t("tasks.filter.project.all");
+    if (selected.size === 1) {
+      const [id] = selected;
+      projects = state.projects.find(item => item.id === id)?.name || id;
+    } else if (selected.size > 1) {
+      projects = t("projects.selectedProjects", {count: selected.size});
+    }
+    scope = t("projects.anyWorkspace", {projects});
+  }
   return `<div class="task-filter-hint project-task-return">
-    <span>${t("projects.temporary")} · ${escapeHTML(project.name)}${workspace ? " / " + escapeHTML(title) : ""}</span>
+    <span data-i18n-ignore>${escapeHTML(t("projects.temporary", {origin}))}<br>${escapeHTML(scope)}</span>
     <button type="button" data-project-return>${t("projects.return")}</button>
     <button type="button" data-project-restore>${t("projects.restore")}</button>
   </div>`;

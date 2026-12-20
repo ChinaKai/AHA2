@@ -10,6 +10,8 @@ import {pathToFileURL} from "node:url";
 
 const root = resolve(import.meta.dirname, "../..");
 const tools = resolve(root, ".tools/web-validation");
+const production = process.env.AHA_BROWSER_PRODUCTION === "1";
+const assets = resolve(root, production ? "web/dist" : "web/build");
 const playwrightModule = process.env.AHA_PLAYWRIGHT_MODULE || resolve(tools, "node_modules/playwright/index.mjs");
 const {chromium} = await import(pathToFileURL(playwrightModule));
 const launchOptions = process.env.AHA_BROWSER_EXECUTABLE
@@ -53,6 +55,7 @@ window.__creates = [];
 const layoutProjects = new URLSearchParams(location.search).has("layout") ? ${JSON.stringify(layoutProjects)} : null;
 const flowFixture = new URLSearchParams(location.search).has("flow");
 const drawerFixture = new URLSearchParams(location.search).has("drawer");
+window.__taskSearches = [];
 const sampleTitles = location.search.includes("en-US")
   ? ["Check project filters on mobile", "Review the layout for very long workspace and repository names in the file viewer", "Test keyboard focus after closing the drawer",
     "Align project statistics", "Check the quick open shortcut", "Test workspace switching", "Verify the empty project view", "Review the task status labels", "Check remote workspace links"]
@@ -109,6 +112,7 @@ window.fetch = async (input, init = {}) => {
     if (path === "/api/v1/tasks") {
       const query = url.searchParams;
       if (!query.has("scope")) return json({tasks: previousTasks.slice(0, 50), counts: demoCounts});
+      if (!query.has("summary")) window.__taskSearches.push(url.search);
       const projects = query.getAll("search_project"), devices = query.getAll("search_device");
       const statuses = query.getAll("search_status"), workspace = query.get("search_workspace");
       const scoped = demoTasks.concat(previousTasks).filter(t =>
@@ -241,7 +245,9 @@ localStorage.setItem("aha2.sidebar-memo", JSON.stringify([
 ]));
 `;
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"></head><body><main id="app"></main><script type="module" src="/fixture.js"></script><script type="module" src="/app.js"></script></body></html>`;
+const html = production
+  ? (await readFile(resolve(assets, "index.html"), "utf8")).replace('<script type="module"', '<script type="module" src="/fixture.js"></script><script type="module"')
+  : `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/styles.css"></head><body><main id="app"></main><script type="module" src="/fixture.js"></script><script type="module" src="/app.js"></script></body></html>`;
 const server = createServer(async (request, response) => {
   const name = new URL(request.url, "http://localhost").pathname;
   try {
@@ -251,14 +257,14 @@ const server = createServer(async (request, response) => {
       response.end(html);
     } else if (name === "/assets/aha-logo.svg" || /^\/assets\/assistant\/[a-z0-9-]+\.png$/.test(name)) {
       response.setHeader("Content-Type", name.endsWith(".svg") ? "image/svg+xml" : "image/png");
-      response.end(await readFile(resolve(root, "web/build", name.slice(1))));
+      response.end(await readFile(resolve(assets, name.slice(1))));
     } else if (name === "/fixture.js") {
       response.setHeader("Content-Type", "text/javascript");
       response.end(bootstrap);
     } else {
-      if (!/^\/[a-z0-9_]+\.(?:js|css)$/.test(name)) { response.writeHead(404).end(); return; }
+      if (!/^\/(?:assets\/assistant\/ui-scale|[a-zA-Z0-9_]+(?:\.[A-Za-z0-9]+)?)\.(?:js|css)$/.test(name)) { response.writeHead(404).end(); return; }
       response.setHeader("Content-Type", name.endsWith(".css") ? "text/css" : "text/javascript");
-      response.end(await readFile(resolve(root, "web/build", name.slice(1))));
+      response.end(await readFile(resolve(assets, name.slice(1))));
     }
   } catch { response.writeHead(404).end(); }
 });
@@ -541,6 +547,81 @@ async function checkDrawer(browser, width, lang) {
   assert.deepEqual(await visibleCodes(page), ["task-1000","task-1002"]);
   assert.match(await page.locator(".project-task-return").innerText(), /Studio.*peer/);
   await shot("temporary");
+  // Inspect the actual list URL, separately from the drawer's summary calls.
+  const banner = page.locator(".project-task-return span");
+  const projectFilter = page.locator('[data-task-filter="project"]');
+  assert.match(await banner.innerText(), /当前仅限此工作区|This workspace only/);
+  const expectScope = async (workspace, projects, matched, loaded = Math.min(50, matched), cursor = null) => {
+    await stable();
+    const query = new URLSearchParams(await page.evaluate(() => window.__taskSearches.at(-1)));
+    assert.equal(query.get("search_workspace"), workspace, query.toString());
+    assert.deepEqual(query.getAll("search_project").sort(), projects, query.toString());
+    assert.deepEqual(await projectFilter.locator("input:checked").evaluateAll(nodes => nodes.map(n => n.value).sort()), projects);
+    assert.equal(query.get("cursor"), cursor);
+    assert.equal((await visibleCodes(page)).length, loaded);
+    const title = await page.locator(".task-count").getAttribute("title");
+    assert.equal(title, lang === "en-US" ? matched + " matches / " + loaded + " loaded" : "匹配 " + matched + " / 已加载 " + loaded);
+    return query;
+  };
+  const more = page.locator('[data-load-more="tasks"]');
+  const remoteScope = "remote-id";
+  assert.deepEqual((await expectScope(remoteScope, ["atlas"], 2)).getAll("search_status"), ["active"]);
+  await click(page.locator(".task-filters [data-task-show-all]"));
+  await expectScope(remoteScope, ["atlas"], 442);
+  const search = page.locator("#task-list-search");
+  await search.fill("Review layout 101");
+  assert.equal((await expectScope(remoteScope, ["atlas"], 1)).get("q"), "Review layout 101");
+  assert.deepEqual(await visibleCodes(page), ["task-1100"]);
+  await search.fill("");
+  await expectScope(remoteScope, ["atlas"], 442);
+  await click(more);
+  await expectScope(remoteScope, ["atlas"], 442, 100, "50");
+  assert.equal((await visibleCodes(page)).at(-1), "task-1198");
+  await click(page.locator('[data-task="demo-100"] [data-task-open]'));
+  await page.locator(".remote-readonly").waitFor();
+  await click(page.locator("#back-tasks"));
+  await expectScope(remoteScope, ["atlas"], 442, 100);
+  const previousReads = await page.evaluate(() => {
+    const reads = window.__taskSearches.length;
+    window.__events.dispatchEvent(new MessageEvent("update", {data: JSON.stringify({type:"task_changed"})}));
+    return reads;
+  });
+  await page.waitForFunction(n => window.__taskSearches.length > n, previousReads);
+  await expectScope(remoteScope, ["atlas"], 442, 100);
+
+  // Hold a page from the old workspace until Lens is already on screen.
+  await page.evaluate(() => { window.__releaseSlow = null; window.__holdOnce = true; });
+  await click(more);
+  await page.waitForFunction(() => !!window.__releaseSlow);
+  const pending = new URLSearchParams(await page.evaluate(() => window.__taskSearches.at(-1)));
+  assert.equal(pending.get("search_workspace"), remoteScope);
+  assert.equal(pending.get("cursor"), "100");
+  await click(projectFilter.locator("summary"));
+  await click(projectFilter.locator("[data-task-filter-clear]"));
+  await expectScope(null, [], 944);
+  assert.equal((await visibleCodes(page))[1], "task-1001");
+  assert.match(await banner.innerText(), /全部项目.*不限工作区|All projects.*All workspaces/);
+  await click(projectFilter.locator('input[value="lens"]'));
+  await expectScope(null, ["lens"], 60);
+  assert.equal((await visibleCodes(page))[0], "task-2000");
+  await page.evaluate(async () => {
+    window.__releaseSlow();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await expectScope(null, ["lens"], 60);
+  assert.match(await banner.innerText(), /Atlas.*Studio.*peer/);
+  assert.match(await banner.innerText(), /Lens.*(不限工作区|All workspaces)/);
+  await page.keyboard.press("Escape");
+  await shot("changed-project");
+  await click(more);
+  await expectScope(null, ["lens"], 60, 60, "50");
+  assert.equal((await visibleCodes(page)).at(-1), "task-2059");
+  assert.equal(await more.count(), 0);
+  await toggleFilter(page, "project", "atlas", true);
+  await toggleFilter(page, "project", "lens", false);
+  await expectScope(null, ["atlas"], 884);
+  assert.equal((await visibleCodes(page))[1], "task-1001");
+  await page.keyboard.press("Escape");
   await click(page.locator("[data-project-return]"));
   await count(2);
   await page.keyboard.press("Escape");
@@ -548,8 +629,29 @@ async function checkDrawer(browser, width, lang) {
   await click(page.locator('[data-workspace-tasks="local-id"]'));
   await count(50);
   assert.equal(await drawer.locator('[data-drawer-filter="active"] span').innerText(), "1");
+  await click(drawer.locator("[data-drawer-more]"));
+  await count(100);
+  const localScroll = await results.evaluate(el => el.scrollTop);
+  assert.ok(localScroll > 0);
   await click(drawer.locator("[data-drawer-all]"));
-  await stable();
+  await expectScope("local-id", ["atlas"], 442);
+  assert.equal((await visibleCodes(page))[0], "task-1001");
+  await toggleFilter(page, "project", "lens", true);
+  await expectScope(null, ["atlas", "lens"], 944);
+  assert.match(await banner.innerText(), /已选 2 个项目.*不限工作区|2 selected projects.*All workspaces/);
+  assert.equal((await visibleCodes(page))[0], "task-1000");
+  await toggleFilter(page, "project", "atlas", false);
+  await expectScope(null, ["lens"], 60);
+  await page.keyboard.press("Escape");
+  await click(page.locator("[data-project-return]"));
+  await count(100);
+  assert.equal(await results.evaluate(el => el.scrollTop), localScroll);
+  assert.equal(await items.first().getAttribute("data-drawer-task"), "demo-1");
+  await click(drawer.locator("[data-drawer-all]"));
+  await expectScope("local-id", ["atlas"], 442);
+  await toggleFilter(page, "project", "atlas", false);
+  await expectScope(null, [], 944);
+  await page.keyboard.press("Escape");
   await click(page.locator("[data-project-restore]"));
   await page.locator("[data-project-restore]").waitFor({state:"detached"});
   await original();
@@ -559,7 +661,7 @@ async function checkDrawer(browser, width, lang) {
 
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
-  for (const [width, lang] of [[1470,"zh-CN"], [390,"zh-CN"], [761,"en-US"], [2100,"en-US"]]) {
+  for (const [width, lang] of [[1470,"zh-CN"], [390,"zh-CN"], [390,"en-US"], [761,"en-US"], [2100,"en-US"]]) {
     await checkDrawer(browser, width, lang);
   }
   for (const lang of ["zh-CN", "en-US"]) {
@@ -858,7 +960,7 @@ try {
   // proves the button navigates there rather than assuming it is already open.
   const delayed = process.env.AHA_TEST_DELAY_PROJECTS === "1";
   const chunk = Promise.withResolvers();
-  const projectModule = /\/project_list\.js(?:\?|$)/;
+  const projectModule = /\/project_list(?:\.[A-Za-z0-9]+)?\.js(?:\?|$)/;
   if (delayed) await page.route(projectModule, async route => {
     await chunk.promise;
     await route.continue();
