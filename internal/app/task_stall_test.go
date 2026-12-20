@@ -92,8 +92,8 @@ func TestPetDeskAndWorkStateShareStalledSelfLines(t *testing.T) {
 		task := f.task(test.id, domain.TaskWaitingUser, time.Hour)
 		line := stallPatch("line-"+test.id, domain.TaskLineOwnerSelf, test.state, "")
 		line.Blocker = &test.blocker
-		f.lines(task, line)
 		f.lifecycleTurn(task, "main", domain.TurnSucceeded, f.now.Add(-20*time.Minute))
+		f.lines(task, line)
 		if err := f.database.UpsertPetTaskWatch(f.ctx, task.ID, "manual", f.now); err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +149,8 @@ func stallPatch(id, owner, state, who string) domain.TaskLinePatch {
 
 func (f *petDeskFixture) lines(task domain.Task, patches ...domain.TaskLinePatch) {
 	f.t.Helper()
-	if err := f.database.UpdateTaskMemory(f.ctx, task.ID, domain.Turn{}, f.now, patches,
+	turn, _ := f.database.LatestTurnForAgent(f.ctx, task.ID, "main")
+	if err := f.database.UpdateTaskMemory(f.ctx, task.ID, turn, f.now, patches,
 		func(*domain.TaskMemory) (*domain.TaskGoalChange, error) { return nil, nil }); err != nil {
 		f.t.Fatal(err)
 	}
@@ -224,7 +225,7 @@ func TestPetDeskStalledAndLineClassification(t *testing.T) {
 	for _, row := range desk.WaitingOthers {
 		waiting[row.TaskID] = row
 	}
-	for id, expected := range map[string]string{edge.ID: "self", none.ID: "none", legacyLater.ID: "unknown", noTurn.ID: "self", executing.ID: "self"} {
+	for id, expected := range map[string]string{edge.ID: "self", none.ID: "none", legacyLater.ID: "unknown", noTurn.ID: "none", executing.ID: "self"} {
 		if got := later[id]; got.Kind != PetDeskLaterNextStep || got.StuckOn != expected {
 			t.Fatalf("later %s = %+v", id, got)
 		}
@@ -509,9 +510,23 @@ func TestPetDeskLinesNeverHideQuestionsOrBrokenRounds(t *testing.T) {
 			t.Fatalf("a round that broke off must show as stopped whatever the lines say: %s = %+v", id, got)
 		}
 	}
-	if got := needs[brokenOwner.ID]; got.Kind != PetDeskNeedQuestion || len(got.Lines) != 1 || got.Lines[0].ID != "ask" {
-		t.Fatalf("owner lines stay visible after a broken round: %+v", got)
+	// The interruption remains visible. Its owner line remains available in
+	// memory for review, but must not request a decision before reaffirmation.
+	if got := needs[brokenOwner.ID]; got.Kind != PetDeskNeedStopped || len(got.Lines) != 0 || len(got.Questions) != 0 {
+		t.Fatalf("interrupted line became actionable: %+v", got)
 	}
+	m, err := TaskMemoryForRead(f.ctx, f.database, brokenOwner, nil)
+	if err != nil || len(m.Lines) != 1 || m.Lines[0].ID != "ask" || m.View.Lines["ask"] != domain.MemoryReviewNeeded {
+		t.Fatalf("missing previous line: %+v, %v", m, err)
+	}
+	f.lifecycleTurn(brokenOwner, "main", domain.TurnSucceeded, f.now)
+	f.lines(brokenOwner, stallPatch("ask", "owner", "waiting", ""))
+	for _, got := range f.desk().NeedsOwner {
+		if got.TaskID == brokenOwner.ID && got.Kind == PetDeskNeedQuestion && len(got.Lines) == 1 && got.Lines[0].ID == "ask" {
+			return
+		}
+	}
+	t.Fatal("reaffirmed owner line missing")
 }
 
 func TestTaskLifecycleClosingEventAndTurnSummary(t *testing.T) {

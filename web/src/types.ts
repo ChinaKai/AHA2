@@ -773,6 +773,7 @@ export interface EnvGroup {
 }
 
 export interface Task {
+  needs_decision?: boolean;
   review_decision?: "required" | "skipped";
   review_reason?: string;
   review_task_id?: string;

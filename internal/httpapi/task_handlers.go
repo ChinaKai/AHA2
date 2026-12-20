@@ -115,6 +115,28 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
+	if !options.Summary {
+		var ids []string
+		for i := range page.Items {
+			task := &page.Items[i]
+			task.NeedsDecision = false
+			if !task.ReadOnly && task.Status == domain.TaskWaitingUser {
+				ids = append(ids, task.ID)
+			}
+		}
+		if len(ids) > 0 {
+			if links, err := s.store.PetCodeReviewLinksBySource(request.Context(), ids); err == nil {
+				if cards, err := s.store.CurrentTaskStateCards(request.Context(), ids, links); err == nil {
+					for i := range page.Items {
+						task := &page.Items[i]
+						if !task.ReadOnly {
+							task.NeedsDecision = cards[task.ID].NeedsDecision()
+						}
+					}
+				}
+			}
+		}
+	}
 	s.applyTaskTokenTotals(request.Context(), page.Items)
 	s.decorateChannelTasks(request.Context(), page.Items)
 	response := map[string]any{"ok": true}

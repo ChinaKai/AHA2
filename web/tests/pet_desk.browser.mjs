@@ -1959,7 +1959,7 @@ try {
   assert.match(week, /\d{4}-\d\d-\d\d to today/, "the range shows dates only");
   assert.doesNotMatch(week, /\d\d:\d\d:\d\d/);
   assert.match(week, /Put to you: 5\s+approved 2 · rejected 1 · cancelled 1 · still waiting 1/);
-  assert.match(week, /Wake-ups: 40, 31 with nothing to move\s+Tokens in these 7 days: 123,456/);
+  assert.match(week, /Model wake-ups: 40, 31 with no action\s+Tokens in these 7 days: 123,456/);
   // Item 5: the pet's own waiting note shows with its next step.
   const loopRow = body.locator("#pet-desk-waiting .pet-desk-item.kind-loop");
   assert.match(await loopRow.innerText(), /等合作方答复接口格式[\s\S]*Waiting \(pet's notes\)[\s\S]*core\/loops\.md[\s\S]*Next: 周五再问一次/);
@@ -3038,9 +3038,9 @@ try {
   }
   assert.match(await progress.locator('[data-progress-state="stalled"]').innerText(), /No workstreams recorded/);
   assert.match(await progress.locator('[data-progress-state="blocked"]').innerText(), /Failure <img src=x>/);
-  assert.equal(await progress.locator(".pet-progress-list").getAttribute("tabindex"), "0");
+  assert.equal(await progress.locator(".pet-progress-list:visible").getAttribute("tabindex"), "0");
   assert.deepEqual(await untranslated(progress), []);
-  await progress.locator('.pet-progress-table [data-pet-task-lifecycle="t-813"]').click();
+  await progress.locator('#pet-progress-pane-all [data-pet-task-lifecycle="t-813"]').click();
   const modal = progress.locator("dialog.pet-lifecycle-dialog");
   await modal.getByText("Message from the pet").waitFor();
   assert.match(await modal.innerText(), /How to unblock[\s\S]*Reserve a bench/);
@@ -3070,7 +3070,7 @@ try {
   });
   await progress.waitForFunction(() => !document.querySelector("#pet-progress-table[data-progress-probe]"));
   assert.equal(await progress.locator("#pet-progress-footer").getAttribute("open"), "");
-  assert.equal(await progress.locator(".pet-progress-list").evaluate(el => el.scrollTop), 200);
+  assert.equal(await progress.locator(".pet-progress-list:visible").evaluate(el => el.scrollTop), 200);
   assert.equal(await standalone.locator("[data-pet-desk-reject-reason]:focus").inputValue(), "wait for owner input");
   await standalone.locator("[data-pet-desk-reject-confirm]").click();
   await progress.waitForFunction(() => window.__resolves.some(row => row.decision === "reject" && row.note === "wait for owner input"));
@@ -3081,9 +3081,10 @@ try {
   await progress.waitForFunction(() => window.__continueWrites.length === 1);
   await progress.locator('[data-pet-desk-stalled="t-790"]').waitFor({state:"detached"});
   await progress.locator("#pet-progress-toggle").click();
-  assert.equal(await progress.locator(".pet-progress-table [data-pet-watch-task]").count(), 0);
-  for (const [section, control, method] of [["unfollowed", "follow", "POST"], ["follows", "ignore","PATCH"]]) {
-    await progress.locator(`#pet-overview-${section} [data-pet-watch-${control}][data-pet-watch-task="t-813"]`).click();
+  assert.equal(await progress.locator(".pet-progress-list:visible").count(), 1);
+  for (const [section, control, method] of [["unfollowed", "follow", "POST"], ["followed", "ignore","PATCH"]]) {
+    await progress.locator(`[data-pet-progress-filter="${section}"]`).click();
+    await progress.locator(`#pet-progress-pane-${section} [data-pet-watch-${control}][data-pet-watch-task="t-813"]`).click();
     await progress.waitForFunction(expected => window.__watchWrites?.some(([verb,id]) => verb === expected && id === "t-813"), method);
   }
   await progress.locator('[data-pet-workbench-tab="records"]').click();
@@ -3186,7 +3187,7 @@ try {
   assert.equal(await weekSide.locator(".pet-week-extras").innerText(),"Ideas: 1");
   assert.equal(await weekSide.locator(".pet-week-wake-tokens").innerText(),"About 50k tokens");
   assert.match(await weekSide.locator(".pet-week-outcomes").textContent(),/approved 29 · rejected 22 · cancelled 9 · still waiting 1/);
-  assert.match(await weekSide.locator(".pet-week-grid li").nth(3).innerText(),/273 with nothing to move/);
+  assert.match(await weekSide.locator(".pet-week-grid li").nth(3).innerText(),/273 with no action/);
   assert.equal(await weekSide.locator("header .pet-desk-insights-range").count(),1);
   await footerToggle.focus();
   // Header jump, both scroll regions, and the ledger link are reachable.

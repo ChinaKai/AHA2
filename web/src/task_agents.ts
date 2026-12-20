@@ -12,9 +12,24 @@ export function renderTaskReviewDecision(task: TaskDetail["task"], translate: (t
   if (task.review_decision !== "required" && task.review_decision !== "skipped") return "";
   const skipped = task.review_decision === "skipped";
   const label = translate(skipped ? "已跳过评审" : "需要评审");
-  const detail = skipped ? task.review_reason : task.review_task_id;
-  const audit = [detail, task.review_decided_by, task.review_decided_at].filter(Boolean).join(" · ");
+  const detail = skipped ? task.review_reason : "";
+  const audit = [skipped ? detail : task.review_task_id, task.review_decided_by, task.review_decided_at].filter(Boolean).join(" · ");
   return `<span class="task-review-decision" title="${escapeHTML(audit)}"><span class="status ${skipped ? "warn" : "info"}">${escapeHTML(label)}</span>${detail ? ` <span class="task-review-detail" data-i18n-ignore>${escapeHTML(detail)}</span>` : ""}</span>`;
+}
+
+export function renderReviewEvidence(detail: TaskDetail): string {
+  if (detail.task.read_only) return "";
+  const view = detail.memory?.view;
+  const review = view?.review;
+  const required = detail.task.review_decision === "required";
+  const expected = detail.task.review_task_id;
+  if (!review || expected && expected !== review.task_id) return required ? t("task.memory.unconfirmed") : "";
+  const version = review.head?.slice(0, 10) || t("task.memory.headMissing");
+  const verdict = review.verdict === "APPROVE" ? t("task.memory.approve")
+    : review.verdict === "REQUEST_CHANGES" ? t("task.memory.changes") : t("task.memory.unconfirmed");
+  const mismatch = review.head && view?.merge && review.head !== view.merge.source_head;
+  const title = [verdict, review.code, version, mismatch ? t("task.memory.different") : ""].filter(Boolean).join(" · ");
+  return `<button type="button" data-review-task="${escapeHTML(review.task_id)}" title="${escapeHTML(title)}">${escapeHTML(title)}</button>`;
 }
 
 // Local full date and minute (YYYY-MM-DD HH:MM): a multi-day cooldown must not
@@ -635,13 +650,13 @@ function renderTaskLines(lines: TaskLine[]): string {
 }
 
 function renderMemoryFacts(view: MemoryView): string {
-  const state = (value: string) => tr(({draft: "草稿", cancelled: "已取消", waiting_user: "等待用户"} as Record<string, string>)[value] || statusLabel(value));
+  const state = (value: string) => tr(({draft: "草稿", cancelled: "已取消", waiting_user: "等待输入"} as Record<string, string>)[value] || statusLabel(value));
   const facts = [memoryMeta(t("task.memory.system"), state(view.task_status), memoryTime(view.task_at))];
   const {last_main: last, current_main: current, review, merge} = view;
   if (current) facts.push(memoryMeta(t("task.memory.now"), `Main #${current.sequence}`, state(current.status)));
   if (last) facts.push(memoryMeta(t("task.memory.last"), `Main #${last.sequence}`, state(last.status), memoryTime(last.finished_at)));
   if (view.review_decision) {
-    facts.push(memoryMeta(tr(view.review_decision === "skipped" ? "已跳过评审" : "需要评审"), view.review_task_id, memoryTime(view.review_decided_at)));
+    facts.push(memoryMeta(tr(view.review_decision === "skipped" ? "已跳过评审" : "需要评审"), review?.task_id === view.review_task_id ? review?.code : "", memoryTime(view.review_decided_at)));
   }
   const evidence = (heading: string, detail: string) =>
     `<details class="memory-evidence"><summary>${heading}</summary><div>${detail}</div></details>`;
@@ -704,14 +719,16 @@ export function renderTaskMemory(memory: TaskMemory = {task_id: "", current_goal
   const labels: Record<string, string> = {set: "设定", revise: "调整", pause: "暂停", resume: "恢复", complete: "完成", reopen: "重新打开"};
   const source = (event: TaskGoalChange) => event.turn_id ? t("task.memory.agentNote") :
     ["complete", "reopen"].includes(event.change_type) ? t("task.memory.system") : t("task.memory.source");
-  const timeline = history.map(group => {
+  const timeline = history.map((group, i) => {
     const event = group[0];
     const before = event.goal_before && event.goal_before !== event.goal_after
       ? `<details class="memory-goal-before"><summary>${tr("调整前的目标")}</summary><p>${escapeHTML(event.goal_before)}</p></details>` : "";
+    const repeated = event.goal_after && (event.goal_before === event.goal_after || history[i + 1]?.[0].goal_after === event.goal_after);
+    const goal = `<div class="memory-goal-transition"><strong>${escapeHTML(event.goal_after || "-")}</strong></div>`;
     return `<li class="memory-goal-event">
       <div class="memory-goal-event-head">${escapeHTML(tr(labels[event.change_type] || event.change_type))}</div>
       ${group.map(item => `<p class="memory-goal-reason">${memoryMeta(source(item), memoryTime(item.created_at) || t("task.memory.unknown"), item.reason)}</p>`).join("")}
-      <div class="memory-goal-transition"><strong>${escapeHTML(event.goal_after || "-")}</strong></div>${before}
+      ${repeated ? `<details><summary>${t("task.memory.unchanged")}</summary>${goal}</details>` : goal}${before}
     </li>`;
   }).join("");
   const goalText = (task?.current_goal ?? memory.current_goal) || "-";

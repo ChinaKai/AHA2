@@ -17,6 +17,7 @@ const petDeskBatchSize = 400
 // Agent wrote, what comes next and what waits on the Owner. It leaves out the
 // goal history and constraints, which a list view never shows.
 type TaskStateCard struct {
+	LinesRecorded   bool
 	TaskID          string
 	Status          string
 	StatusUpdatedAt time.Time
@@ -301,4 +302,98 @@ func (s *Store) latestTaskGoalChangeTypeBatch(ctx context.Context, args []any, r
 		}
 	}
 	return rows.Err()
+}
+
+// CurrentTaskStateCards applies the detail memory projection before the desk
+// or scheduler infers who has to act. Keep the raw bulk reader for history.
+func (s *Store) CurrentTaskStateCards(ctx context.Context, ids []string, reviews map[string][]PetCodeReviewLink) (map[string]TaskStateCard, error) {
+	out := make(map[string]TaskStateCard, len(ids))
+	err := petTaskIDBatches(ids, func(args []any) error {
+		rows, err := s.db.QueryContext(ctx, `
+   SELECT task_memory.task_id, tasks.status, task_memory.status, status_turn_id,
+     status_updated_at,next_steps_json,open_questions_json,lines_json,writes_json,constraints_json,`+memoryEpochSQL+`,
+     COALESCE((SELECT json_group_array(json_object('id',id,'sequence',sequence,'status',status,'finished_at',finished_at))
+       FROM turns WHERE id IN (
+        (SELECT id FROM turns WHERE task_id=tasks.id AND agent_id='main' ORDER BY sequence DESC LIMIT 1),
+        (SELECT id FROM turns WHERE task_id=tasks.id AND `+memoryFinishedPredicate+` ORDER BY sequence DESC LIMIT 1))), '[]'),
+     COALESCE((SELECT json_group_array(json_object('change_type',change_type,'created_at',created_at,'turn_id',turn_id,'sequence',sequence))
+       FROM (SELECT change_type,created_at,turn_id,sequence FROM task_goal_events WHERE task_id=tasks.id ORDER BY sequence DESC LIMIT 20)), '[]'),
+     COALESCE(a.data_json,''),COALESCE(a.occurred_at,'')
+   FROM (SELECT * FROM task_memory WHERE task_id IN (`+placeholders(len(args))+`)) task_memory
+   JOIN tasks ON tasks.id=task_memory.task_id
+   LEFT JOIN audit_events a ON a.sequence=(SELECT sequence FROM audit_events
+     WHERE resource_type='task' AND action='pet.worktree.finalize' AND resource_id=tasks.id ORDER BY sequence DESC LIMIT 1)
+   `, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var task domain.Task
+			var m domain.TaskMemory
+			var at, next, questions, lines, writes, notes, turnRows, goals, merge, mergedAt string
+
+			if err := rows.Scan(&task.ID, &task.Status, &m.Status, &m.StatusTurnID, &at, &next, &questions, &lines, &writes, &notes, &m.Epoch, &turnRows, &goals, &merge, &mergedAt); err != nil {
+				return err
+			}
+			m.StatusUpdatedAt = parseTime(at)
+			m.EpochKnown = true
+			m.Lines = decodeJSON[[]domain.TaskLine](lines, nil)
+			m.NextSteps = decodeJSON[[]string](next, nil)
+			m.OpenQuestions = decodeJSON[[]string](questions, nil)
+			m.Writes = decodeJSON(writes, domain.MemoryWrites{})
+			m.Constraints = decodeJSON[[]domain.TaskMemoryNote](notes, nil)
+			m.GoalHistory = decodeJSON[[]domain.TaskGoalChange](goals, nil)
+			var turns []domain.Turn
+			for _, t := range decodeJSON[[]struct {
+				ID       string
+				Sequence int
+				Status   domain.TurnStatus
+				Finished string `json:"finished_at"`
+			}](turnRows, nil) {
+				turns = append(turns, domain.Turn{ID: t.ID, AgentID: "main", Sequence: t.Sequence, Status: t.Status, FinishedAt: parseTime(t.Finished)})
+			}
+			facts := domain.MemoryFacts{Merge: memoryMergeFact(merge, mergedAt)}
+			if links := reviews[task.ID]; len(links) > 0 {
+				facts.Review = &domain.MemoryReview{At: links[len(links)-1].FinishedAt}
+			}
+			out[task.ID] = projectedStateCard(m.Project(task, turns, facts))
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (card TaskStateCard) NeedsDecision() bool {
+	for _, q := range card.OpenQuestions {
+		if strings.TrimSpace(q) != "" {
+			return true
+		}
+	}
+	for _, line := range card.Lines {
+		if line.Owner == domain.TaskLineOwnerOwner && line.State != domain.TaskLineClosed {
+			return true
+		}
+	}
+	return false
+}
+
+func projectedStateCard(m domain.TaskMemory) TaskStateCard {
+	c := TaskStateCard{TaskID: m.TaskID, LinesRecorded: len(m.Lines) > 0}
+	if m.View.Status == domain.MemoryCurrent {
+		c.Status = m.Status
+		c.StatusUpdatedAt = m.StatusUpdatedAt
+	}
+	if m.View.NextSteps == domain.MemoryCurrent {
+		c.NextSteps = m.NextSteps
+	}
+	if m.View.OpenQuestions == domain.MemoryCurrent {
+		c.OpenQuestions = m.OpenQuestions
+	}
+	for _, line := range m.Lines {
+		if m.View.Lines[line.ID] == domain.MemoryCurrent {
+			c.Lines = append(c.Lines, line)
+		}
+	}
+	return c
 }

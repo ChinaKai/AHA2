@@ -14,6 +14,7 @@ import (
 // Review Task's current identity. CreatedAt lets callers order several reviews
 // of the same source without trusting SQLite's text collation of RFC3339Nano.
 type PetCodeReviewLink struct {
+	FinishedAt   time.Time
 	SourceTaskID string
 	ReviewTaskID string
 	Code         string
@@ -100,7 +101,9 @@ func (s *Store) PetCodeReviewLinksBySource(ctx context.Context, sourceTaskIDs []
 		args[i] = id
 		placeholders[i] = "?"
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT link.source_task_id,review.id,review.code,review.status,review.created_at,review.rowid
+	rows, err := s.db.QueryContext(ctx, `SELECT link.source_task_id,review.id,review.code,review.status,review.created_at,review.rowid,
+         COALESCE((SELECT CASE WHEN status='succeeded' THEN finished_at ELSE '' END FROM turns
+          WHERE task_id=review.id AND agent_id='main' ORDER BY sequence DESC LIMIT 1),'')
 		FROM pet_code_reviews link
 		JOIN tasks review ON review.id=link.review_task_id
 		JOIN tasks source ON source.id=link.source_task_id AND source.project_id=review.project_id
@@ -111,14 +114,15 @@ func (s *Store) PetCodeReviewLinksBySource(ctx context.Context, sourceTaskIDs []
 	defer rows.Close()
 	for rows.Next() {
 		var link PetCodeReviewLink
-		var createdAt string
-		if err := rows.Scan(&link.SourceTaskID, &link.ReviewTaskID, &link.Code, &link.Status, &createdAt, &link.rowid); err != nil {
+		var createdAt, finishedAt string
+		if err := rows.Scan(&link.SourceTaskID, &link.ReviewTaskID, &link.Code, &link.Status, &createdAt, &link.rowid, &finishedAt); err != nil {
 			return nil, err
 		}
 		at, err := time.Parse(time.RFC3339Nano, createdAt)
 		if err != nil {
 			return nil, fmt.Errorf("invalid review creation time: %w", err)
 		}
+		link.FinishedAt = parseTime(finishedAt)
 		link.CreatedAt = at
 		grouped[link.SourceTaskID] = append(grouped[link.SourceTaskID], link)
 	}

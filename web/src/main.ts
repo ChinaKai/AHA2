@@ -55,7 +55,7 @@ import {
   renderAgentTurnCard,
   renderMCPOptions,
   renderTaskSkills,
-  renderTaskReviewDecision,
+  renderTaskReviewDecision, renderReviewEvidence,
   renderTaskModelSlot,
   renderContextMetrics,
   renderTaskUsage,
@@ -4012,7 +4012,7 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
     patchTaskBand();
   }
   if (taskStatusNeedsAnnouncement(previousStatus, detail.task.status)) {
-    announceStatus(tr(statusLabel(detail.task.status)), detail.task.code || detail.task.title);
+    announceStatus(tr(taskStatusText(detail.task, detail.memory)), detail.task.code || detail.task.title);
   }
   let changed = taskRuntimeSignature(detail) !== previousSignature;
   if (applyPetSilentInspectionUpdate(state.taskConversation, page.conversation.updated_silent_inspection)) changed = true;
@@ -5468,6 +5468,15 @@ function taskFilterPopover(
   </details>`;
 }
 
+function taskStatusText(task: Task, memory?: TaskDetail["memory"]): string {
+  const view = memory?.view;
+  const needs = view ? view.task_status === task.status && (
+    (view.open_questions === "current" && memory?.open_questions?.some(q => q.trim())) ||
+    memory?.lines?.some(line => view.lines?.[line.id] === "current" && line.owner === "owner" && line.state !== "closed")
+  ) : task.needs_decision;
+  return task.status === "waiting_user" && !task.read_only && needs ? t("tasks.decision") : tr(statusLabel(task.status));
+}
+
 function taskCardSignature(task: Task, project?: Project, workspace?: Workspace): string {
   // A stable signature lets a list refresh keep every unchanged row as the
   // same DOM node, so focus, text selection and in-row state survive.
@@ -5498,10 +5507,10 @@ function taskCardHtml(task: Task): string {
       ? t("tasks.lastActiveWithCreated", {updated: updatedFull, created: createdFull})
       : t("tasks.lastActive", {updated: updatedFull}))
     : (createdFull ? t("tasks.createdAt", {created: createdFull}) : "");
-  const openLabel = [task.code, task.title, tr(statusLabel(task.status))].filter(Boolean).join(" ");
+  const openLabel = [task.code, task.title, tr(taskStatusText(task))].filter(Boolean).join(" ");
   return `<article class="task-card" data-task="${task.id}" data-task-signature="${taskCardSignature(task, project, ws)}">
     <div class="task-card-main" role="button" tabindex="0" data-task-open aria-label="${escapeHTML(openLabel)}">
-      <div class="task-card-title"><span class="task-code">${escapeHTML(task.code || "")}</span><h3 data-task-title="${task.id}">${escapeHTML(task.title)}</h3><span class="status task-card-title-status ${statusClass(task.status)}">${statusLabel(task.status)}</span></div>
+      <div class="task-card-title"><span class="task-code">${escapeHTML(task.code || "")}</span><h3 data-task-title="${task.id}">${escapeHTML(task.title)}</h3><span class="status task-card-title-status ${statusClass(task.status)}">${taskStatusText(task)}</span></div>
       ${goal && goal !== task.title ? `<p class="task-goal">${escapeHTML(goal)}</p>` : ""}
       <div class="task-meta">
         <span title="所属项目">${icon("projects")}<span>${escapeHTML(project?.name || task.project_id)}</span></span>
@@ -5512,7 +5521,7 @@ function taskCardHtml(task: Task): string {
       </div>
     </div>
     <div class="task-card-actions${readonlyBadge ? "" : " has-status"}">
-      ${readonlyBadge ? "" : `<span class="status task-card-actions-status ${statusClass(task.status)}"><span class="task-card-actions-status-text">${statusLabel(task.status)}</span></span>`}
+      ${readonlyBadge ? "" : `<span class="status task-card-actions-status ${statusClass(task.status)}"><span class="task-card-actions-status-text">${taskStatusText(task)}</span></span>`}
       ${archived ? `<span class="status warn">归档只读</span>` : task.read_only ? `<button type="button" data-retire-remote-task="${task.id}" class="icon-button danger" title="移除孤立只读任务">${icon("close")}</button><span class="status warn" title="所属设备：${escapeHTML(task.owner_device_id || "未知")}">只读</span>` : task.status === "completed" ? `<span class="status warn" title="任务已完成，需先重新打开才能编辑">已完成只读</span><button type="button" data-delete-task="${task.id}" class="icon-button" title="删除任务">${icon("close")}</button>` : `<button type="button" data-edit-task-title="${task.id}" class="icon-button" title="编辑标题">${icon("edit")}</button><button type="button" data-delete-task="${task.id}" class="icon-button" title="删除任务">${icon("close")}</button>`}
     </div>
   </article>`;
@@ -5571,9 +5580,9 @@ function taskBandCardHTML(task: Task): string {
   const project = state.projects.find(item => item.id === task.project_id);
   const workspace = state.workspaces.find(item => item.id === task.workspace_id);
   const active = state.selectedTask?.task.id === task.id;
-  const label = [task.code, task.title, statusLabel(task.status)].filter(Boolean).join(" ");
+  const label = [task.code, task.title, taskStatusText(task)].filter(Boolean).join(" ");
   return `<button type="button" class="task-band-card${active ? " active" : ""}" data-task-band-open="${escapeHTML(task.id)}" ${active ? 'aria-current="true"' : ""} aria-label="${escapeHTML(label)}">
-    <span class="task-band-card-top"><span class="status ${statusClass(task.status)}">${escapeHTML(statusLabel(task.status))}</span><span class="task-code">${escapeHTML(task.code || "")}</span></span>
+    <span class="task-band-card-top"><span class="status ${statusClass(task.status)}">${escapeHTML(taskStatusText(task))}</span><span class="task-code">${escapeHTML(task.code || "")}</span></span>
     <strong class="task-band-card-title">${escapeHTML(task.title)}</strong>
     <span class="task-band-card-meta"><span title="所属项目">${icon("projects")}${escapeHTML(task.project_id === "project_pet" ? t("pet.settings.pet") : project?.name || t("task.projectUnknown"))}</span><span title="所属 Workspace">${icon("monitor")}${escapeHTML(workspace?.name || task.workspace_id)}</span></span>
   </button>`;
@@ -6760,7 +6769,7 @@ function syncCompletedTaskFrozen(detail: TaskDetail): void {
 }
 
 function reopenTaskDialog(detail: TaskDetail): string {
-  return `<dialog id="reopen-task-dialog"><form id="reopen-task-form"><div class="dialog-head"><h2>重新打开任务</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><p class="field-help">${escapeHTML(detail.task.code || detail.task.title)}</p><p>重新打开后 Task 回到「等待处理」状态，可以继续编辑配置和发送消息。</p><p class="dialog-warning">已完成的记录不会被删除，但新消息会开启新的 Round。</p></div><div class="dialog-actions"><button type="button" data-close>取消</button><button type="submit" class="primary">确认重新打开</button></div></form></dialog>`;
+  return `<dialog id="reopen-task-dialog"><form id="reopen-task-form"><div class="dialog-head"><h2>重新打开任务</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><p class="field-help">${escapeHTML(detail.task.code || detail.task.title)}</p><p>${t("tasks.reopenHint")}</p></div><div class="dialog-actions"><button type="button" data-close>取消</button><button type="submit" class="primary">确认重新打开</button></div></form></dialog>`;
 }
 
 // Explains in the frozen state why input is gone and what the way forward is.
@@ -7024,7 +7033,7 @@ function taskDetailView(detail: TaskDetail): string {
     ? `<button type="button" class="task-tool-backdrop" data-task-tool-backdrop aria-label="${escapeHTML(tr("关闭面板"))}"></button>`
     : "";
   return shell(`<section class="task-screen">
-    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${statusLabel(detail.task.status)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: isTaskHardwareActive(detail.hardware), mailActive: isTaskMailActive(state.taskMailOptions), browserActive: state.taskSharedControlActive, pinned: toolPinned})}</div></header>
+    <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1><div class="task-head-subline"><span class="task-head-meta" title="${escapeHTML(taskMeta)}">${escapeHTML(taskMeta)}</span><span id="task-detail-status" class="status ${statusClass(detail.task.status)}">${taskStatusText(detail.task, detail.memory)}</span><span id="task-model-slot" class="task-model-slot">${renderTaskModelSlot(detail)}</span><span class="task-branch">${escapeHTML(detail.task.task_branch || "")}</span><span id="task-review-slot">${renderTaskReviewDecision(detail.task, tr)}</span><span id="review-evidence">${renderReviewEvidence(detail)}</span></div></div><div class="actions task-tool-actions">${workspaceToolbarEntry}<span class="task-tool-divider" data-tool-divider="workspace" aria-hidden="true"></span>${renderTaskToolButtons(state.taskTool, {includeChannel: channelVisible, channelConnected: Boolean(state.taskChannelDestination), channelLabel: taskChannelButtonLabel(state.taskChannelDestination), pendingPermissions: taskPermissionPendingCount(detail), pendingMail: taskMailPendingCount(), hardwareActive: isTaskHardwareActive(detail.hardware), mailActive: isTaskMailActive(state.taskMailOptions), browserActive: state.taskSharedControlActive, pinned: toolPinned})}</div></header>
     <div class="task-grid${toolLayout}" style="--task-tool-width:${state.taskToolWidth}%">
       ${chat}
       ${toolBackdrop}
@@ -7361,10 +7370,12 @@ function updateTaskLiveRegions(): void {
   }
   const reviewSlot = document.querySelector<HTMLElement>("#task-review-slot");
   if (reviewSlot) replaceRegionHTML(reviewSlot, renderTaskReviewDecision(detail.task, tr));
+  const evidence = document.querySelector<HTMLElement>("#review-evidence");
+  if (evidence) replaceRegionHTML(evidence, renderReviewEvidence(detail));
   const taskStatus = document.querySelector<HTMLElement>("#task-detail-status");
   if (taskStatus) {
     taskStatus.className = `status ${statusClass(detail.task.status)}`;
-    taskStatus.textContent = statusLabel(detail.task.status);
+    taskStatus.textContent = taskStatusText(detail.task, detail.memory);
   }
   const toolBody = document.querySelector<HTMLElement>("#task-tool-panel-body");
   if (toolBody && state.taskTool === "hardware") {
@@ -8976,6 +8987,12 @@ function bindMessageComposer(): void {
 
 // The toolbar outlives the replaceable form, including frozen visits.
 function bindTaskToolbar(): void {
+  document.querySelector("#review-evidence")?.addEventListener("click", event => {
+    const id = (event.target as HTMLElement).closest<HTMLElement>("[data-review-task]")?.dataset.reviewTask;
+    if (id && id === state.selectedTask?.memory?.view?.review?.task_id && !state.selectedTask.task.read_only) {
+      void openTask(id).catch(error => setMessage("error", String(error)));
+    }
+  });
   document.querySelector(".conversation-filter-trigger")?.addEventListener("click", event => {
     if (!(event.currentTarget as Element).closest("details")?.open) dismissTaskSlashCommands();
   });

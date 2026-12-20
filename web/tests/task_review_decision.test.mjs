@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
-import {renderTaskReviewDecision} from "../build/task_agents.js";
+import {renderTaskReviewDecision, renderReviewEvidence} from "../build/task_agents.js";
 import {applyLocale, tr} from "../build/i18n.js";
 
 test("historical Tasks have no fabricated review decision", () => {
@@ -41,4 +41,19 @@ test("Task detail renders and refreshes review decisions", async () => {
   const main = await readFile(new URL("../src/main.ts", import.meta.url), "utf8");
   assert.match(main, /id="task-review-slot">\$\{renderTaskReviewDecision\(detail.task, tr\)\}/);
   assert.match(main, /replaceRegionHTML\(reviewSlot, renderTaskReviewDecision\(detail.task, tr\)\)/);
+});
+
+test("review evidence only opens a verified matching local review and scopes the verdict to its version", () => {
+  const task = {status: "completed", review_decision: "required", review_task_id: "linked"};
+  const review = {task_id: "linked", code: "task-123", verdict: "APPROVE", head: "a".repeat(40)};
+  const memory = {view: {review, merge: {source_head: "b".repeat(40)}}};
+  const text = renderReviewEvidence({task, memory});
+  assert.match(text, /data-review-task="linked"/);
+  for (const expected of ["task-123", "aaaaaaaaaa", "通过", "源提交不同"]) assert.ok(text.includes(expected));
+  assert.equal(renderReviewEvidence({task: {...task, read_only: true}, memory}), "");
+  for (const other of [undefined, {...review, task_id: "different"}]) {
+    const missing = renderReviewEvidence({task, memory: {view: {review: other}}});
+    assert.match(missing, /未确认/);
+    assert.doesNotMatch(missing, /data-review-task|通过/);
+  }
 });

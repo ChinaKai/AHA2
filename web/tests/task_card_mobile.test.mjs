@@ -34,7 +34,7 @@ test("mobile task cards move the status badge above the row actions", async () =
   );
   assert.match(
     main,
-    /readonlyBadge \? "" : `<span class="status task-card-actions-status \$\{statusClass\(task\.status\)\}"><span class="task-card-actions-status-text">\$\{statusLabel\(task\.status\)\}<\/span><\/span>`/,
+    /readonlyBadge \? "" : `<span class="status task-card-actions-status \$\{statusClass\(task\.status\)\}"><span class="task-card-actions-status-text">\$\{taskStatusText\(task\)\}<\/span><\/span>`/,
     "the mobile action-column status is rendered for read-only rows too",
   );
 

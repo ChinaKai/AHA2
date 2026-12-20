@@ -21,7 +21,7 @@ func TestPetDeskProgressProjectsLegacyClassifications(t *testing.T) {
 		return row
 	}
 	approval := task("approval", domain.TaskWaitingUser, time.Hour, "")
-	question := task("question", domain.TaskWaitingUser, time.Hour, "")
+	question := task("question", domain.TaskWaitingUser, time.Hour, domain.TurnSucceeded)
 	f.card(question.ID, "Working on it", []string{"First step"}, []string{"May I continue?"}, old)
 	f.lines(question, stallPatch("finished", "self", "open", ""))
 	closed := "closed"
@@ -31,7 +31,7 @@ func TestPetDeskProgressProjectsLegacyClassifications(t *testing.T) {
 	blocked := task("blocked", domain.TaskBlocked, time.Hour, domain.TurnInterrupted)
 	failed := task("failed", domain.TaskFailed, time.Hour, domain.TurnFailed)
 	stopped := task("stopped", domain.TaskWaitingUser, time.Hour, domain.TurnInterrupted)
-	other := task("other", domain.TaskWaitingUser, time.Hour, "")
+	other := task("other", domain.TaskWaitingUser, time.Hour, domain.TurnSucceeded)
 	patch := stallPatch("qa", "other", "waiting", "Lab")
 	plan := "Ask Lab to reserve the next bench"
 	patch.Plan = &plan

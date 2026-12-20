@@ -771,6 +771,7 @@ type TaskReviewDecision struct {
 
 type Task struct {
 	TaskReviewDecision
+	NeedsDecision           bool            `json:"needs_decision,omitempty"`
 	ID                      string          `json:"id"`
 	Code                    string          `json:"code,omitempty"`
 	ProjectID               string          `json:"project_id"`

@@ -4,10 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
-	"errors"
-	"slices"
 	"strings"
-	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -101,6 +98,10 @@ func (s *Store) MemoryMerge(ctx context.Context, id string) *domain.MemoryMerge 
 	if err := s.db.QueryRowContext(ctx, memoryFinalizeSQL, id).Scan(&raw, &at); err != nil {
 		return nil
 	}
+	return memoryMergeFact(raw, at)
+}
+
+func memoryMergeFact(raw, at string) *domain.MemoryMerge {
 	var audit struct {
 		Strategy string `json:"merge_strategy"`
 		Source   string `json:"source_head"`
@@ -170,33 +171,16 @@ func recordMemoryBoundaryTx(ctx context.Context, tx *sql.Tx, change *TaskStatusC
 	return err
 }
 
-// HandoffCard serves single-task lookups. The pet scheduler separately uses
-// the stored batch snapshot to deduplicate its notifications.
+// HandoffCard shares the desk's current-only projection. Remote mirrors
+// cannot borrow a local task's handoff through a matching identifier.
 func (s *Store) HandoffCard(ctx context.Context, task domain.Task) (TaskStateCard, error) {
-	m, err := readTaskMemory(ctx, s.db, task.ID)
-	if errors.Is(err, sql.ErrNoRows) {
+	if task.ReadOnly || task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled {
 		return TaskStateCard{}, nil
 	}
+	links, err := s.PetCodeReviewLinksBySource(ctx, []string{task.ID})
 	if err != nil {
 		return TaskStateCard{}, err
 	}
-	archived := func(w *domain.MemoryWrite) bool {
-		var epoch int64
-		if w != nil {
-			epoch = w.Epoch
-		}
-		return m.Archived(task.Status, epoch)
-	}
-	if archived(m.Writes.NextSteps) {
-		m.NextSteps = nil
-	}
-	if archived(m.Writes.OpenQuestions) {
-		m.OpenQuestions = nil
-	}
-	if archived(m.Writes.Status) {
-		m.Status = ""
-		m.StatusUpdatedAt = time.Time{}
-	}
-	m.Lines = slices.DeleteFunc(m.Lines, func(l domain.TaskLine) bool { return m.Archived(task.Status, l.Epoch) })
-	return TaskStateCard{TaskID: task.ID, Status: m.Status, StatusUpdatedAt: m.StatusUpdatedAt, NextSteps: m.NextSteps, OpenQuestions: m.OpenQuestions, Lines: m.Lines}, nil
+	cards, err := s.CurrentTaskStateCards(ctx, []string{task.ID}, links)
+	return cards[task.ID], err
 }

@@ -1417,6 +1417,7 @@ function renderProgressTask(item: PetDeskProgress, options: PetOverviewOptions, 
     <header class="pet-progress-task-head">
       <h4><button class="pet-desk-item-main" id="${label}" type="button" ${deskLifecycleTarget(item.task_id)}>${progressText([item.task_code || item.task_id, item.title].filter(Boolean).join(" · "))}</button></h4>
       <span class="pet-progress-chip">${escapeHTML(progressCopy(state))}${state === "waiting_others" && item.who ? `: ${progressText(item.who)}` : ""}</span>
+      ${state === "stalled" && !item.lines_recorded && !lines.length ? `<small>${escapeHTML(deskCopy("noLines"))}</small>` : ""}
       ${elapsed ? `<small class="pet-progress-age">${elapsed}</small>` : ""}
       <div class="pet-progress-actions pet-desk-item-actions">
         <span class="pet-progress-watch-tag" data-pet-progress-watch-tag="${watchState}">${escapeHTML(handedBack ? watchCopy("handedBackTag") : watchCopy(watchState))}</span>

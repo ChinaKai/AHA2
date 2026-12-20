@@ -15,15 +15,15 @@
 |09|区分启动与草稿，保留关键配置|待 4|
 |10|草稿只有启动前摘要，能编辑启动|待 4|
 |11|返回列表无过期提示，标明侧栏范围|筛选和刷新使旧提示失效。task_list_live_refresh。侧栏待 4|
-|12|一次成功与等待输入含义分明|待 3|
+|12|一次成功与等待输入含义分明|本轮结论保留，列表、详情、记忆区分等待输入与当前决策。task_memory、task_card_mobile、PetDesk|
 |13|保留命令，详情直接完成|待 4|
 |14|完成态只提示一次，能读历史|完成态查看已验证。提示待 4|
-|15|确认重开，不启动新轮|completed_task。文案待 3|
-|16|旧目标与待办不复活|待 3|
+|15|确认重开，不启动新轮|确认框明确发送才启动，取消无写入。completed_task|
+|16|旧目标与待办不复活|按生命周期边界保留历史，所有入口统一等待输入。MemoryBoundary、task_memory|
 |17|精确编号能定位状态隐藏项|只返回范围内精确命中的编号、状态与 ID。支持键盘直达。completed_task、TaskSearchBeyondFirstPage|
 |18|返回保留搜索、筛选，手动显示全部状态|completed_task。重复徽标待 4|
 |19|完成后重进六面板、筛选与工作区|独立绑定工具栏，重建输入区不重绑工具。completed_task、task_readonly_filter|
-|20|刷新或直开也能读，评审有证据|宽窄窗口直开完成态可切换面板。completed_task。评审待 3|
+|20|刷新或直开也能读，评审有证据|仅同项目评审事实提供跳转，结论附版本，未证实或版本不符均提示。task_review_decision、completed_task|
 |21|空目录提示与路径、刷新|普通目录仅显示文件入口，空目录提示带刷新。workspace_viewer|
 |22|有文件的工作区，首次终端动作明确|区分新建与展开，可切回源码。workspace_viewer|
 |23|渠道无默认选择，接管明确来源|待 5|
@@ -32,10 +32,10 @@
 |26|区分邮箱未配置与未绑定|待 5|
 |27|浏览器候选、共享范围、登录复用|待 5|
 |28|短轮询、长等、窗口用量与最长等待|统一服务默认 1 秒，超时前补查，显式 1–30 秒保留。InboxWaitDefaultAndBoundary、LiveInbox、LiveCollaboration。模板显式示例待审批，界面待 5|
-|29|核对记忆来源和时间|待 3|
-|30|生命周期重复目标折叠且时间可查|待 3|
+|29|核对记忆来源和时间|保留字段写入时间与来源，用同一投影筛选工作台当前项。MemoryHandoff、task_memory|
+|30|生命周期重复目标折叠且时间可查|生命周期事件保留来源、原因和时间，同一目标正文折叠。task_memory_lines|
 |31|知识库长路径和长标题不横溢|待 5|
-|32|工作台与记忆只将明确有效的决策列入等你|待 3|
+|32|工作台与记忆只将明确有效的决策列入等你|批量读取字段来源和生命周期，复用 TaskMemory.Project，旧问题和分线不进入等你。PetDeskIgnoresOldOwnerLineAfterPartialWrite、pet_desk、task_memory|
 |33|从任务数或工作区名进入对应位置|待 4|
 |34|硬件切换保留位置、焦点并支持搜索|待 5|
 |35|USB ADB、SSH、串口、断开历史|待 5|
@@ -73,3 +73,9 @@ node "web/tests/$NAME.browser.mjs"
 - Go 命令追加 `./internal/workspace ./internal/workspaceterminal`，PATTERN 为 `WorkspaceViewer|WorkspaceTerminal|TestTerminal|TestManager`。浏览器为 workspace_viewer。
 - 旧浏览器脚本预期无文字的 36px 图标，与基线现有带标签工具条冲突。按桌面和手机现有标签、实际相邻按钮及高度重测。等待异步设置读取后校验原值。补齐 channel-routes 夹具。修正前脚本退出 1，最终六种宽度通过。
 - 路径查找按现有树接口最多扫描 80 个目录，最多展示 100 条，仍可输入完整路径。语法着色只覆盖常见语言词法。子仓比较要求两个提交均可从子仓 HEAD 到达。终端记录的是启动目录，用户后续 cd 不跟踪。Linux 使用真实本机 PTY，SSH 使用隔离服务与启动命令测试，未连现场。Windows SSH 保留根目录入口。
+
+### 3 记忆、评审和等待状态
+
+- Go 包与第二阶段相同，PATTERN 为 `PetDesk|PetStuck|PetWorkState|TaskStall|TaskMemory|MemoryBoundary|PetReadsTask|PetPendingWork|TaskLifecycle|MemoryProjection|TaskStateCards|PetOpenTask|PetCodeReview|HandedBack|MemoryHandoff|TaskList|TaskSearch`。浏览器为 task_memory、completed_task、task_list_live_refresh、task_card_mobile、pet_desk。
+- 合成任务仅写入新一轮状态后，原工作台仍把旧问题当决策，回归先红后绿。旧测试中断轮要求继续催办，与新要求冲突，改为同时断言中断可见、原文保留在待复核区、重新确认后恢复决策。正例补齐主轮来源。批量查询次数断言保留。
+- 调整旧状态渲染函数断言和工作台过期的英文计数文案。浏览器实测周报与任务挤占空间，调整短屏高度。调试期间曾退出 1。旧脚本选中隐藏页签，改用当前可见列表定位，完整脚本复跑中。

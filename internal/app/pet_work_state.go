@@ -878,10 +878,6 @@ func petOpenTaskCandidates(ids []string, tasks []domain.Task, watches map[string
 }
 
 func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate, opts PetWorkStateOptions, canViewTasks bool, snapshot *domain.Turn) ([]PetOpenTask, []PetStalledTask, []PetStuckTask, error) {
-	activeReviews, err := s.petActiveReviewLabels(ctx, tasks, opts.inspectionOnly)
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	// Private watched Tasks may be classified, but the response only includes
 	// their identifiers and age. A missing card never qualifies as stalled.
 	cardIDs, goalIDs := make([]string, 0, len(tasks)), make([]string, 0, len(tasks))
@@ -894,7 +890,15 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 			goalIDs = append(goalIDs, task.ID)
 		}
 	}
-	cards, err := s.store.TaskStateCards(ctx, cardIDs)
+	links, err := s.store.PetCodeReviewLinksBySource(ctx, cardIDs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	activeReviews := make(map[string]string, len(links))
+	for id, linked := range links {
+		activeReviews[id] = petDeskActiveReview(linked)
+	}
+	cards, err := s.store.CurrentTaskStateCards(ctx, cardIDs, links)
 	if err != nil && opts.inspectionOnly {
 		return nil, nil, nil, err
 	}
@@ -949,7 +953,7 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 	stuck := []PetStuckTask{}
 	for _, task := range tasks {
 		card := cards[task.ID]
-		wait, turn, approval := taskStuckOn(card.Lines), finishes[task.ID], approvals[task.ID]
+		wait, turn, approval := taskCardWait(card), finishes[task.ID], approvals[task.ID]
 		var pendingState petPendingTaskState
 		if opts.inspectionOnly {
 			pendingState = newPetPendingTaskState(task.Task, card, turn)
@@ -1022,6 +1026,12 @@ func (s *Service) petOpenTasks(ctx context.Context, tasks []petOpenTaskCandidate
 		}
 		if task.createdByPet && !task.handedBack {
 			item.AttentionReason = petOpenTaskAttentionReason(task.Status, domain.TurnStatus(item.LastTurnStatus), activeReviews[task.ID])
+			if task.Status == domain.TaskWaitingUser && activeReviews[task.ID] == "" {
+				item.AttentionReason = "waiting_user：等待下一步指令"
+				if wait.on == taskStuckOwner || item.OwnerQuestions > 0 {
+					item.AttentionReason = "waiting_user：等待 owner 决定或补充信息"
+				}
+			}
 			if item.AttentionReason != "" && item.PendingApprovalID != "" {
 				item.AttentionReason = "已提交待审批 " + item.PendingApprovalID
 			}
@@ -1054,35 +1064,6 @@ func petPendingApprovalTaskMap(pendingApprovals []domain.PetApproval) map[string
 		}
 	}
 	return pendingByTask
-}
-
-// petActiveReviewLabels returns, for each relevant source Task, the newest
-// linked Review Task that is still in flight. One store read serves every
-// source, so the query count does not grow with the number of waiting Tasks;
-// the newest preparing/active review is selected in memory. The link comes
-// from the durable pet_code_reviews relation written by the review creation
-// flow, never from titles or prompts. A review that already stopped running is
-// not progress: only preparing/active reviews describe an implementation Task
-// as under review.
-func (s *Service) petActiveReviewLabels(ctx context.Context, tasks []petOpenTaskCandidate, inspectionOnly bool) (map[string]string, error) {
-	sourceIDs := make([]string, 0, len(tasks))
-	for _, task := range tasks {
-		if task.Status == domain.TaskWaitingUser || (inspectionOnly && task.needsAttention("")) {
-			sourceIDs = append(sourceIDs, task.ID)
-		}
-	}
-	if len(sourceIDs) == 0 {
-		return nil, nil
-	}
-	linked, err := s.store.PetCodeReviewLinksBySource(ctx, sourceIDs)
-	if err != nil {
-		return nil, err
-	}
-	labels := make(map[string]string, len(linked))
-	for sourceTaskID, reviews := range linked {
-		labels[sourceTaskID] = petDeskActiveReview(reviews)
-	}
-	return labels, nil
 }
 
 func petCodeReviewInFlight(status domain.TaskStatus) bool {

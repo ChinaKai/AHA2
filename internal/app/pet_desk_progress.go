@@ -98,7 +98,7 @@ func (s *Service) fillDeskProgress(ctx context.Context, desk *PetDesk, eligible 
 			Now:       truncateAssistantText(card.Status, petDeskDetailRunes),
 			Next:      truncateAssistantText(petDeskFirst(card.NextSteps), petDeskDetailRunes),
 			Questions: append([]string{}, petDeskQuestions(card.OpenQuestions)...),
-			Lines:     []PetDeskProgressLine{}, LinesRecorded: len(card.Lines) != 0,
+			Lines:     []PetDeskProgressLine{}, LinesRecorded: card.LinesRecorded || len(card.Lines) != 0,
 		}
 		for _, line := range card.Lines {
 			if line.State != domain.TaskLineClosed {

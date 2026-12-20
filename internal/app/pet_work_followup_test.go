@@ -397,8 +397,8 @@ func TestPetDeskHandedBackTaskIsNotStalled(t *testing.T) {
 	task := f.task("resident", domain.TaskWaitingUser, time.Hour)
 	line, noBlocker := stallPatch("intake", domain.TaskLineOwnerSelf, domain.TaskLineWaiting, ""), ""
 	line.Blocker = &noBlocker
-	f.lines(task, line)
 	f.lifecycleTurn(task, "main", domain.TurnSucceeded, f.now.Add(-20*time.Minute))
+	f.lines(task, line)
 	if err := f.database.UpsertPetTaskWatch(f.ctx, task.ID, "manual", f.now); err != nil {
 		t.Fatal(err)
 	}

@@ -48,7 +48,7 @@ const taskOf = status => ({
   runtime_config_snapshot_id: "runtime-1", total_tokens: 0,
   created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
 });
-const detailOf = status => ({task: taskOf(status), turns: [], agents: [{agent_id: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}], latest_round: null, hardware: [], memory: {current_goal: "do the thing"}});
+const detailOf = status => ({task: {...taskOf(status), ...(status === "completed" ? {review_decision: "required", review_task_id: "task-review"} : {})}, turns: [], agents: [{agent_id: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}], latest_round: null, hardware: [], memory: {current_goal: "do the thing", view: {task_status:status, review: status === "completed" ? {task_id:"task-review", code:"task-002", status:"completed", verdict:"APPROVE",head:"a".repeat(40)} : null}}});
 const real = window.fetch;
 window.fetch = async (input, init = {}) => {
   const url = new URL(typeof input === "string" ? input : input.url, location.origin);
@@ -61,6 +61,8 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks/task-1/reopen" && method === "POST") { window.__reopened++; window.__phase = "reopened"; return json({ok: true}); }
   if (path === "/api/v1/tasks/task-1/agents/main/messages" && method === "POST") { window.__sent.push(JSON.parse(init.body || "{}").content || ""); return json({ok: true, started: false, queued: true}); }
+  if (path === "/api/v1/tasks/task-review") return json({...detailOf("waiting_user"),task:{...taskOf("waiting_user"),id:"task-review",title:"Review fixture",code:"task-002"}});
+  if (path === "/api/v1/tasks/task-review/channel-routes") return json({destinations:[],routes:[]});
   if (path === "/api/v1/tasks/task-1" && method === "GET") return json(detailOf(status));
   if (path === "/api/v1/tasks/task-1" && method === "PATCH") return json({ok: true, task: taskOf(status)});
   if (path === "/api/v1/projects") return json({projects: [{id: "project-1", name: "Project", project_type: "folder", channel_retired: false}], has_more: false});
@@ -227,6 +229,11 @@ try {
   await page.waitForSelector("#reopen-task");
   await page.click('[data-task-tool="context"]');
   await page.waitForSelector("#task-tool-panel-body");
+  assert.deepEqual(errors, []);
+  const evidence = page.locator("[data-review-task]");
+  assert.match(await evidence.textContent(), /通过 · task-002 · a{10}/);
+  await evidence.press("Enter");
+  await page.getByRole("heading", {name:/Review fixture/}).waitFor({timeout: 5000});
   assert.deepEqual(errors, []);
   console.log("completed task freeze/reopen verified in the built Web bundle");
 } finally {

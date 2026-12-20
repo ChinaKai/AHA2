@@ -168,7 +168,12 @@ func (s *Service) TaskLifecycle(ctx context.Context, task domain.Task) (TaskLife
 		}
 	})
 	if task.Status == domain.TaskWaitingUser {
-		wait := taskStuckOn(card.Lines)
+		current, err := s.store.HandoffCard(ctx, task)
+		if err != nil {
+			return TaskLifecycle{}, err
+		}
+		wait := taskCardWait(current)
+		card.NextSteps, card.OpenQuestions = current.NextSteps, current.OpenQuestions
 		view.Now.StuckOn, view.Now.StuckWho = wait.on, append(view.Now.StuckWho, wait.who...)
 		if len(turns) > 0 {
 			if err := s.setLifecycleIdleSince(ctx, &view, task, card, wait, turns[0], approvals, reviews); err != nil {

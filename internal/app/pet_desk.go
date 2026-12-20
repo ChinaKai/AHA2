@@ -198,7 +198,7 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	}
 	taskByID := make(map[string]domain.Task, len(input.tasks))
 	var open []domain.Task
-	var waitingIDs, stallIDs, turnIDs, recentIDs []string
+	var stallIDs, turnIDs, recentIDs []string
 	for _, task := range input.tasks {
 		taskByID[task.ID] = task
 		watch, hasWatch := input.watches[task.ID]
@@ -220,9 +220,7 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 			stallIDs = append(stallIDs, task.ID)
 		}
 		switch task.Status {
-		case domain.TaskWaitingUser, domain.TaskBlocked, domain.TaskFailed:
-			waitingIDs = append(waitingIDs, task.ID)
-		case domain.TaskActive, domain.TaskPreparing:
+		case domain.TaskWaitingUser, domain.TaskBlocked, domain.TaskFailed, domain.TaskActive, domain.TaskPreparing:
 		default:
 			// Drafts were never started; nothing is waiting on anyone yet.
 			continue
@@ -249,7 +247,6 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	}
 	reads, readCtx := errgroup.WithContext(ctx)
 	reads.SetLimit(2)
-	reads.Go(func() error { var err error; cards, err = s.store.TaskStateCards(readCtx, turnIDs); return err })
 	reads.Go(func() error { var err error; turns, err = s.store.LatestMainTurnBriefs(readCtx, turnIDs); return err })
 	reads.Go(func() error {
 		var err error
@@ -258,7 +255,10 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 	})
 	reads.Go(func() error {
 		var err error
-		reviews, err = s.store.PetCodeReviewLinksBySource(readCtx, waitingIDs)
+		reviews, err = s.store.PetCodeReviewLinksBySource(readCtx, turnIDs)
+		if err == nil {
+			cards, err = s.store.CurrentTaskStateCards(readCtx, turnIDs, reviews)
+		}
 		return err
 	})
 	reads.Go(func() error {
@@ -359,7 +359,7 @@ func (s *Service) petDesk(ctx context.Context, input petDeskInput) (PetDesk, err
 			Questions: petDeskQuestions(card.OpenQuestions), Since: task.UpdatedAt,
 		}
 		if task.Status == domain.TaskWaitingUser {
-			wait := taskStuckOn(card.Lines)
+			wait := taskCardWait(card)
 			need.StuckOn = wait.on
 			if _, handedBack := handbacks[task.ID]; handedBack {
 				// Fall through to the ordinary waiting lists.

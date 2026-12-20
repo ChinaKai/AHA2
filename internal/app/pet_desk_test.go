@@ -78,7 +78,10 @@ func (fixture *petDeskFixture) task(id string, status domain.TaskStatus, age tim
 
 func (fixture *petDeskFixture) card(taskID, status string, nextSteps, openQuestions []string, at time.Time) {
 	fixture.t.Helper()
+	turn, _ := fixture.database.LatestTurnForAgent(fixture.ctx, taskID, "main")
+	write := &domain.MemoryWrite{TurnID: turn.ID, Sequence: turn.Sequence, At: at}
 	if err := fixture.database.UpsertTaskMemory(fixture.ctx, domain.TaskMemory{
+		Writes: domain.MemoryWrites{Status: write, NextSteps: write, OpenQuestions: write, Last: write},
 		TaskID: taskID, CurrentGoal: taskID, Status: status, StatusUpdatedAt: at,
 		NextSteps: nextSteps, OpenQuestions: openQuestions, UpdatedAt: at,
 	}); err != nil {
@@ -265,6 +268,11 @@ func TestPetDeskFinishedReviewReturnsTheTaskToTheOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if desk := fixture.desk(); len(desk.NeedsOwner) > 0 {
+		t.Fatal("pre-review decision became current")
+	}
+	// Only a renewed question after the review is actionable.
+	fixture.card(source.ID, "candidate reviewed", nil, []string{"merge it?"}, fixture.now)
 	desk := fixture.desk()
 	if len(desk.WaitingOthers) != 0 {
 		t.Fatalf("a finished review must not count as waiting on others: %+v", desk.WaitingOthers)
@@ -477,7 +485,12 @@ func TestPetReadsTaskWithOnlyLinesInStateCard(t *testing.T) {
 	}
 	task := fixture.task("task-only-lines", domain.TaskWaitingUser, time.Minute)
 	title, who, owner, state := "Test device", "Lab team", "other", "waiting"
-	if err := fixture.database.UpdateTaskMemory(fixture.ctx, task.ID, domain.Turn{}, fixture.now,
+	fixture.turn(task, domain.TurnSucceeded, "")
+	turn, err := fixture.database.LatestTurnForAgent(fixture.ctx, task.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.database.UpdateTaskMemory(fixture.ctx, task.ID, turn, fixture.now,
 		[]domain.TaskLinePatch{{ID: "device", Title: &title, Owner: &owner, Who: &who, State: &state}},
 		func(*domain.TaskMemory) (*domain.TaskGoalChange, error) { return nil, nil }); err != nil {
 		t.Fatal(err)
@@ -497,5 +510,45 @@ func TestPetReadsTaskWithOnlyLinesInStateCard(t *testing.T) {
 	if card := result.StateCard; card == nil || len(card.Lines) != 1 || card.Lines[0].Who != who ||
 		card.Lines[0].Title != title || !card.Lines[0].OpenedAt.Equal(fixture.now) {
 		t.Fatalf("pet state card omitted or changed the line: %s", body)
+	}
+}
+
+func TestPetDeskIgnoresOldOwnerLineAfterPartialWrite(t *testing.T) {
+	f := newPetDeskFixture(t)
+	task := f.task("fixture-partial", domain.TaskWaitingUser, time.Hour)
+	f.turn(task, domain.TurnSucceeded, "")
+	old, err := f.database.LatestTurnForAgent(f.ctx, task.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpdateTaskMemory(f.ctx, task.ID, old, f.now.Add(-time.Minute), []domain.TaskLinePatch{stallPatch("choice", "owner", "waiting", "")}, func(m *domain.TaskMemory) (*domain.TaskGoalChange, error) {
+		m.OpenQuestions = []string{"obsolete?"}
+		m.Writes.OpenQuestions = &domain.MemoryWrite{TurnID: old.ID, At: f.now.Add(-time.Minute)}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.desk().NeedsOwner) != 1 {
+		t.Fatal("current decision missing")
+	}
+	f.turn(task, domain.TurnSucceeded, "")
+	newer, err := f.database.LatestTurnForAgent(f.ctx, task.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.UpdateTaskMemory(f.ctx, task.ID, newer, f.now, nil, func(m *domain.TaskMemory) (*domain.TaskGoalChange, error) {
+		m.Status = "ready"
+		m.Writes.Last = &domain.MemoryWrite{TurnID: newer.ID, At: f.now}
+		m.Writes.Status = m.Writes.Last
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := TaskMemoryForRead(f.ctx, f.database, task, nil)
+	if err != nil || m.View.Lines["choice"] != domain.MemoryReviewNeeded || m.View.OpenQuestions != domain.MemoryReviewNeeded {
+		t.Fatalf("memory=%+v %v", m.View, err)
+	}
+	if desk := f.desk(); len(desk.NeedsOwner) > 0 {
+		t.Errorf("old line returned as decision: %+v", desk.NeedsOwner)
 	}
 }

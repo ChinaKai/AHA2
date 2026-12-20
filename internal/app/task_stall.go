@@ -37,6 +37,13 @@ type taskLineWait struct {
 	unclosed int
 }
 
+func taskCardWait(card store.TaskStateCard) taskLineWait {
+	if card.LinesRecorded && len(card.Lines) == 0 {
+		return taskLineWait{on: taskStuckNone}
+	}
+	return taskStuckOn(card.Lines)
+}
+
 func taskStuckOn(lines []domain.TaskLine) taskLineWait {
 	if len(lines) == 0 {
 		return taskLineWait{on: taskStuckUnknown}

@@ -830,6 +830,9 @@ td small { margin-top: 3px; color: var(--muted); }
 .task-head-subline .status { flex: 0 0 auto; white-space: nowrap; }
 .page-head > .actions button { white-space: nowrap; }
 #task-review-slot { min-width: 0; }
+#review-evidence { min-width: 0; font-size: 11px; }
+#review-evidence:empty { display: none; }
+#review-evidence button { display: block; max-width: 100%; min-height: 22px; padding: 0 4px; font-size: inherit; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .task-review-decision { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; vertical-align: middle; }
 .task-review-decision .status { flex-shrink: 0; }
 .task-review-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
@@ -3629,10 +3632,10 @@ button.pet-desk-item-main:hover strong { color: var(--color-accent-hover); }
   .pet-desk-col-main > .pet-desk-needs { flex-grow: 1; }
   /* The week is a handful of lines: a long running list gives way first. */
   .pet-desk-col > .pet-desk-insights { flex-shrink: .05; }
-  /* Below 720px of height the follow strip takes its share; the week block
+  /* Below 821px of height the follow strip takes its share; the week block
      then gives way like the others (down to its title and two lines) so the
      running list above it also keeps two rows. */
-  @container ui-viewport (max-height: 719px) { .pet-desk-col > .pet-desk-insights { flex-shrink: 1; min-height: 150px; } }
+  @container ui-viewport (max-height: 820px) { .pet-desk-col > .pet-desk-insights { flex-shrink: 1; min-height: 150px; } }
   @container ui-viewport (max-width: 1279px) {
     .pet-desk-item-actions .pet-desk-open-task { width: 28px; padding: 0; font-size: var(--font-size-16); }
     .pet-desk-open-label { display: none; }
@@ -4824,6 +4827,9 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
 }
 .pet-progress-foot-body > .pet-desk-section { grid-area: auto; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .pet-progress-foot-body > .pet-desk-insights { align-self: start; max-height: 100%; }
+@container ui-viewport (min-width: 1024px) {
+  .pet-progress-foot-body > .pet-desk-insights { max-height: calc(100% - var(--space-2)); }
+}
 .pet-progress-foot-body > .pet-desk-section > .pet-desk-scroll { overflow-y: auto; overscroll-behavior: contain; flex: 1 1 auto; min-height: 0; }
 .pet-side-sweep { display: grid; padding: 0 0 var(--space-2); border: 0; border-bottom: 1px solid var(--color-border-subtle); border-radius: 0; }
 .pet-side-sweep h4, .pet-side-sweep p { margin: 0; }
@@ -4879,6 +4885,7 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
 }
 @container ui-viewport (min-width: 1100px) and (min-height: 640px) and (max-height: 699px) {
   .pet-progress-desk:has(> .pet-progress-approvals) { gap: var(--space-1); }
+  .pet-progress-desk:has(> .pet-progress-approvals) { --pet-progress-footer-max: calc(30 * var(--layout-dvh) - 74px); }
 }
 @container ui-viewport (max-width: 1099px) or (max-height: 639px) {
   .pet-progress-task-head, .pet-progress-actions, .pet-progress-footer summary { flex-wrap: wrap; }
