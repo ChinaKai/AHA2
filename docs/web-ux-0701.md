@@ -39,15 +39,15 @@
 |33|从任务数或工作区名进入对应位置|任务数进入项目筛选，活动任务数限定 active。工作区名称定位并聚焦对应行。task_panels、构建检查|
 |34|硬件切换保留位置、焦点并支持搜索|待 5|
 |35|USB ADB、SSH、串口、断开历史|待 5|
-|36|区分子模块指针与源码，分支尾部可见|按 gitlink 独立统计，分支保留尾部。WorkspaceViewerGitlinkChanges、workspace_viewer|
-|37|保留指针差异，跳转子仓比较提交|显示原指针，跳子仓并比较可达的两提交。内外仓 HEAD 未变，越界及非法版本测试通过。WorkspaceViewerGitlinkChanges|
-|38|快速找文件、跳行、高亮、预览和产物筛选|Ctrl+P 快速打开，按路径查找、行号、高亮、Markdown 惰性解析并移除图片。可切换隐藏构建产物。workspace_viewer|
-|39|仅新终端选择根或子仓|终端按所选仓库新建，已有会话目录不变。WorkspaceTerminalNativeChild、WorkspaceTerminalSSHChildBoundary、workspace_viewer|
-|40|长路径、当前输入分屏、历史范围|文件名和分支末尾优先，分屏提示当前输入目标，区分已加载历史。workspace_viewer|
-|41|差异序号和恢复视区|定位上一处、下一处，显示序号，放大后 Esc 恢复。workspace_viewer|
-|42|区分历史和基线比较|内容标记历史或基线，比对分支与当前检出分开。workspace_viewer|
-|43|各仓独立基线，未比较有提示|各仓分别记住选择，回退时说明未比较。workspace_viewer|
-|44|恢复仓库标签及滚动，失效可重试|恢复仓库活动标签、目录与滚动位置，失效内容移除并提供重试。workspace_viewer|
+|36|区分子模块指针与源码，分支尾部可见|独立统计指针与文件，保留分支后缀。WorkspaceViewerGitlinkChanges、workspace_viewer|
+|37|保留指针差异，跳转子仓比较提交|比较意图优先于旧标签。测试两种返回顺序、失败重试成功和快速切仓。workspace_viewer、WorkspaceViewerGitlinkChanges|
+|38|快速找文件、跳行、高亮、预览和产物筛选|快速打开支持 Ctrl+P、跳行与词法着色，预览去远程图，只有产物时说明如何恢复。workspace_viewer|
+|39|仅新终端选择根或子仓|新终端区分根和子仓，启动路径 LTR，长路径显示尾部。WorkspaceTerminalNativeChild、WorkspaceTerminalSSHChildBoundary、workspace_viewer|
+|40|长路径、当前输入分屏、历史范围|分屏标记输入目标，方向与路径末尾独立处理。workspace_viewer|
+|41|差异序号和恢复视区|放大提供名称和按下状态，Ctrl+P 先恢复，焦点在正文时 Esc 可恢复。workspace_viewer|
+|42|区分历史和基线比较|历史提交与当前比较有独立标识，基线含 & 和单引号只转义一次。workspace_viewer|
+|43|各仓独立基线，未比较有提示|各仓分别保留基线，未与分支比较时提示。workspace_viewer|
+|44|恢复仓库标签及滚动，失效可重试|普通切仓恢复标签和滚动。比较失败保留原因，失效文件可重新加载。workspace_viewer|
 
 ## 实跑记录
 
@@ -90,3 +90,8 @@ node "web/tests/$NAME.browser.mjs"
 
 - Go 包与阶段 2 相同，PATTERN 为 `CreateTask|CreateProject|CreateWorkspace|TaskDraft|ReopenTask|CompleteTask|DetectWorkspace`。浏览器为 task_panels、completed_task、onboarding_task_create_targets、task_detail_band、task_card_mobile。基线创建后找不到项目返回按钮，退出 1。复测通过，Web 单测 887 项。
 - 检测由用户点击发起，不会自动信任主机。目录选择复用已配置工作区的读取范围。草稿编辑入口打开原 Agent 配置。task_channel_handoff 曾与重建并行超时，改用隔离副本复验。
+
+### 阶段 2 返修
+
+- Go 命令与阶段 2 相同。workspace_viewer 用旧活动标签和延迟的状态、比较响应验证两种完成顺序。重试、切走、含特殊字符基线、正文焦点 Esc 和窄屏 Ctrl+P 均通过。六种宽度，中文和英文，Web 单测 887 项。
+- 阶段 4 的 task_channel_handoff 在独立构建副本下跑完 1280px、390px 和英文场景，退出 0。

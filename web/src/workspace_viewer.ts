@@ -128,7 +128,7 @@ interface Tab {
 const copy: Record<string, Record<string, string>> = {
   "zh-CN": {
     title: "工作区查看器",
-    quick: "快速打开文件或路径", hide: "隐藏构建产物", jump: "跳到行", source: "源码", md: "预览 Markdown",
+    artifactsOnly: "已隐藏此目录中的构建产物，取消勾选即可查看。", quick: "快速打开文件或路径", hide: "隐藏构建产物", jump: "跳到行", source: "源码", md: "预览 Markdown",
     wide: "放大代码区", restoreView: "恢复布局", historyLabel: "历史提交差异", relative: "相对 {base}",
     noBase: "未与分支比较，可在顶部选择基线。", historyCount: "已加载历史",
     compare: "比较这两个提交", into: "进入子仓", splitCount: "{files} 个文件 · {links} 个子模块指针",
@@ -226,7 +226,7 @@ const copy: Record<string, Record<string, string>> = {
   },
   "en-US": {
     title: "Workspace viewer",
-    quick: "Quick open by file or path", hide: "Hide build artifacts", jump: "Go to line", source: "Source", md: "Markdown preview",
+    artifactsOnly: "Only hidden build artifacts here. Uncheck the filter to see them.", quick: "Quick open by file or path", hide: "Hide build artifacts", jump: "Go to line", source: "Source", md: "Markdown preview",
     wide: "Enlarge code", restoreView: "Restore layout", historyLabel: "Historical commit diff", relative: "Against {base}",
     noBase: "Choose a base above to compare branches.", historyCount: "Loaded history",
     compare: "Compare these commits", into: "Open repository", splitCount: "{files} files · {links} submodule pointers",
@@ -568,7 +568,9 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
   const hide = root.querySelector<HTMLInputElement>("[data-wv-hide]")!;
   const savedTabs = new Map<string, Tab>();
   const savedNavigation = new Map<string, {scroll: number; mode: Mode; folders: string[]}>();
-  let pair: {repo: string; base: string; commit: string; files: Change[]; truncated?: boolean} | undefined;
+  type Comparison = {repo: string; base: string; commit: string; files?: Change[]; truncated?: boolean; error?: string};
+  let pair: Comparison | undefined;
+  let repositoryNotice = "";
   const repositoryBases = new Map<string, string>();
   const repositoryBranches = new Map<string, string>();
   if (initialFileRepo !== null && initialFileBranch !== null) repositoryBranches.set(initialFileRepo, initialFileBranch);
@@ -602,9 +604,10 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     return api.request<T>(`${target.view}/${view}?${query}`, {signal});
   }
 
-  function showNotice(message = ""): void {
-    notice.textContent = message;
-    notice.hidden = !message;
+  function showNotice(message = repositoryNotice): void {
+    repositoryNotice = message;
+    notice.textContent = [pair?.error, message].filter(Boolean).join(" ");
+    notice.hidden = !notice.textContent;
   }
 
   function saveLocation(): void {
@@ -765,7 +768,9 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
         ${opened ? `<div class="wv-commit-files">${changeList(commit.files, "commit", commit.id)}${commit.truncated ? `<p class="wv-hint">${label("truncatedList")}</p>` : ""}</div>` : ""}
       </section>`;
     }).join("") : "";
-    return `${pair?.repo === repo ? `<section class="wv-group"><strong class="wv-hint">${html(pair.base.slice(0,8))} → ${html(pair.commit.slice(0,8))}</strong>${changeList(pair.files, "pair", pair.commit)}${pair.truncated ? label("truncatedList") : ""}</section>` : ""}
+    return `${pair?.repo === repo ? `<section class="wv-group"><strong class="wv-hint">${html(pair.base.slice(0,8))} → ${html(pair.commit.slice(0,8))}</strong>${pair.files ? changeList(pair.files, "pair", pair.commit) : pair.error
+      ? `<button type="button" data-wv-retry-pair>${label("retryRead")}</button>`
+      : `<p role="status">${t("common.loading")}</p>`}${pair.truncated ? label("truncatedList") : ""}</section>` : ""}
     ${branch ? `<p class="wv-hint">${label("checked")} · ${html(state?.checkedOutBranch || "HEAD")}</p>` : ""}
     ${branch ? "" : `<section class="wv-group">
       <button type="button" class="wv-group-title" data-wv-action="uncommitted" aria-expanded="${groupOpen}">
@@ -805,7 +810,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     if (!query) return;
     const hits = [...tree.values()].flatMap(group => group.entries).filter(entry => entry.kind === "file" && !entry.masked &&
       visibleEntry(entry) && entry.path.toLowerCase().includes(query));
-    return hits.slice(0, 100).map(({path}) => `<button class="wv-row" data-wv-path="${encodeURIComponent(path)}" title="${html(path)}">${html(fileName(path))} <small>${html(path)}</small></button>`).join("")
+    return hits.slice(0, 100).map(({path}) => `<button type="button" class="wv-row" data-wv-path="${encodeURIComponent(path)}" title="${html(path)}">${html(fileName(path))} <small>${html(path)}</small></button>`).join("")
       + (limited || hits.length > 100 ? `<p class="wv-hint">${label("findMore")}</p>` : "");
   }
   async function scanFiles(version: number): Promise<void> {
@@ -843,13 +848,16 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     }
     if (event.key === "Escape") {quick.value = ""; searchFiles();}
   };
-  root.addEventListener("keydown", event => {
-    if (event.key === "Escape" && root.classList.contains("wv-wide")) toggleWide();
-  });
   window.addEventListener("keydown", event => {
+    if (root.isConnected && event.key === "Escape" && root.classList.contains("wv-wide")) {
+      toggleWide();
+      content.querySelector<HTMLButtonElement>('[data-wv-action="wide"]')?.focus();
+      return;
+    }
     if (!root.isConnected || !state || (event.target as HTMLElement)?.closest(".wv-terminal")) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "p") {
       event.preventDefault();
+      if (root.classList.contains("wv-wide")) toggleWide();
       mode = "files";
       if (root.querySelector(".side-collapsed")) root.querySelector<HTMLButtonElement>(".wv-side-toggle")?.click();
       renderNavigation();
@@ -862,7 +870,9 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     const listing = tree.get(path);
     if (!listing) return `<p class="wv-hint">${t("common.loading")}</p>`;
     if (!listing.entries.length) return !path && !state?.isGit ? "" : `<p class="wv-hint">${label("emptyFolder")}</p>`;
-    const entries = listing.entries.filter(visibleEntry).map(entry => {
+    const visible = listing.entries.filter(visibleEntry);
+    if (!visible.length) return `<p role="status" class="wv-hint">${label("artifactsOnly")}</p>`;
+    const entries = visible.map(entry => {
       const directory = entry.kind === "directory" && !entry.masked;
       const opened = expandedFolders.has(entry.path);
       const disabled = entry.kind !== "file" && !directory && !entry.masked;
@@ -937,7 +947,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     if (!selected) root.classList.remove("wv-wide");
     if (state?.repositoryUnavailable || !selected) {
       content.innerHTML = `<div class="wv-empty">${icon("file")}<p>${state?.isGit || state?.repositoryUnavailable ? label(state.repositoryUnavailable ? "repositoryUnavailable" : "empty") :
-        label(tree.get("")?.entries.length === 0 ? "emptyFolder" : "pickFile")}${state && !state.isGit ? `<br>${html(state.name)} / <button data-wv-action="reload">${t("common.refresh")}</button>` : ""}</p></div>`;
+        label(tree.get("")?.entries.length === 0 ? "emptyFolder" : "pickFile")}${state && !state.isGit ? `<br>${html(state.name)} / <button type="button" data-wv-action="reload">${t("common.refresh")}</button>` : ""}</p></div>`;
       return;
     }
     const tab = selected;
@@ -951,23 +961,23 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     else if (info && tab.preview && !diff) body = `<article class="wv-code markdown-body wv-md" tabindex="0">${markdownPreview(info.text)}</article>`;
     else if (info) body = `<pre class="wv-code ${wrap ? "wv-wrap" : ""}" tabindex="0"><code>${diff ? diffHTML(info.text) : fileHTML(info.text, tab.path)}</code></pre>`;
     const source = tab.scope === "file" ? label("worktree") : tab.scope === "uncommitted" ? label("uncommitted")
-      : tab.scope === "base" ? label("relative", {base: html(tab.base || state?.base || "")})
-      : tab.scope === "pair" ? html(tab.base.slice(0,7) + " → " + tab.commit.slice(0,7))
-      : label("historyLabel") + " · " + html(tab.commit.slice(0, 7));
+      : tab.scope === "base" ? label("relative", {base: tab.base || state?.base || ""})
+      : tab.scope === "pair" ? tab.base.slice(0,7) + " → " + tab.commit.slice(0,7)
+      : label("historyLabel") + " · " + tab.commit.slice(0, 7);
     content.innerHTML = `<div class="wv-content-head"><strong dir="rtl" title="${html(tab.path)}"><bdi dir="ltr">${html(tab.path)}</bdi></strong>
       ${diff ? '<small data-wv-index role="status"></small>' : ""}
-      <button data-wv-action="wide" title="${label(root.classList.contains("wv-wide") ? "restoreView" : "wide")}">⛶</button>
+      <button type="button" data-wv-action="wide" aria-pressed="${root.classList.contains("wv-wide")}" aria-label="${label(root.classList.contains("wv-wide") ? "restoreView" : "wide")}" title="${label(root.classList.contains("wv-wide") ? "restoreView" : "wide")}">⛶</button>
       ${source ? `<span class="wv-badge">${html(source)}</span>` : ""}
     </div>
     <div class="wv-toolbar">
-      ${!diff && !placeholder && info?.text && /\.md(?:own|x)?$|\.markdown$/i.test(tab.path) ? `<button data-wv-action="md">${label(tab.preview ? "source" : "md")}</button>` : ""}
-      ${!diff && !tab.preview && !placeholder ? `<label>${label("jump")} <input data-wv-line type="number" min="1" value="1"></label><button data-wv-action="line" aria-label="${label("jump")}">↵</button>` : ""}
+      ${!diff && !placeholder && info?.text && /\.md(?:own|x)?$|\.markdown$/i.test(tab.path) ? `<button type="button" data-wv-action="md">${label(tab.preview ? "source" : "md")}</button>` : ""}
+      ${!diff && !tab.preview && !placeholder ? `<label>${label("jump")} <input data-wv-line type="number" min="1" value="1"></label><button type="button" data-wv-action="line" aria-label="${label("jump")}">↵</button>` : ""}
       ${diff ? `<label title="${label("ignoreWhitespace")}"><input type="checkbox" data-wv-ignore aria-label="${label("ignoreWhitespace")}" title="${label("ignoreWhitespace")}" ${ignoreWhitespace ? "checked" : ""}> ${label("ignoreWhitespace")}</label>` : ""}
       <label title="${label("wrap")}"><input type="checkbox" data-wv-wrap aria-label="${label("wrap")}" title="${label("wrap")}" ${wrap ? "checked" : ""}> ${label("wrap")}</label>
       ${diff ? `<button type="button" data-wv-action="previous" ${info && /^@@/m.test(info.text) ? "" : "disabled"} aria-label="${label("previous")}" title="${label("previous")}">↑ <span>${label("previous")}</span></button>
       <button type="button" data-wv-action="next" ${info && /^@@/m.test(info.text) ? "" : "disabled"} aria-label="${label("next")}" title="${label("next")}">↓ <span>${label("next")}</span></button>` : ""}
     </div>
-    ${tab.error ? `<p class="wv-hint" role="alert">${html(tab.error)} <button data-wv-action="reload">${label("retryRead")}</button></p>` : ""}
+    ${tab.error ? `<p class="wv-hint" role="alert">${html(tab.error)} <button type="button" data-wv-action="reload">${label("retryRead")}</button></p>` : ""}
     ${info?.truncated ? `<p class="wv-truncated" role="status">${label("truncatedDiff")}</p>` : ""}
     ${body}`;
     const scroll = content.querySelector(".wv-code");
@@ -1107,9 +1117,31 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     renderContent();
   }
 
-  function switchRepository(nextRepo: string, recoveryNotice = ""): void {
+  async function compareChild(target: Comparison): Promise<void> {
+    const signal = treeSession.signal;
+    const {repo: child, base, commit} = target;
+    // A retry and a later switch must both invalidate the older response.
+    const pending: Comparison = {repo: child, base, commit};
+    pair = pending;
+    showNotice();
+    renderNavigation();
+    try {
+      const result = await read<{files: Change[]; truncated: boolean}>("diff", {scope: "pair", base, commit}, signal, child);
+      if (signal.aborted || pair !== pending) return;
+      pending.files = result.files;
+      pending.truncated = result.truncated;
+    } catch (reason) {
+      if (signal.aborted || pair !== pending) return;
+      pending.error = errorText(reason);
+    }
+    showNotice();
+    renderNavigation();
+    navigation.scrollTop = 0;
+  }
+
+  function switchRepository(nextRepo: string, recoveryNotice = "", comparison?: Comparison): void {
     if (selected?.repo === repo) savedTabs.set(repo, selected);
-    else savedTabs.delete(repo);
+    else if (!pair) savedTabs.delete(repo);
     savedNavigation.set(repo, {scroll: navigation.scrollTop, mode, folders: [...expandedFolders]});
     repositoryBases.set(repo, base);
     repositoryBranches.set(repo, branch);
@@ -1121,7 +1153,8 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     state = undefined;
     resetNavigation();
     const prior = savedNavigation.get(repo);
-    if (prior) {
+    if (comparison) mode = "changes";
+    else if (prior) {
       mode = prior.mode;
       prior.folders.forEach(path => expandedFolders.add(path));
     }
@@ -1130,8 +1163,9 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     renderNavigation();
     showNotice(t("common.loading"));
     const session = treeSession;
+    if (comparison) void compareChild(comparison);
     void refresh({recoveryNotice}).then(async () => {
-      if (session !== treeSession || !state || state.repositoryUnavailable) return;
+      if (session !== treeSession || comparison || !state || state.repositoryUnavailable) return;
       const last = savedTabs.get(repo);
       if (!selected && last && tabs.includes(last)) select(last);
       if (mode === "files") await Promise.all([...treeRequests.values()]);
@@ -1141,6 +1175,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
 
   function switchBranch(nextBranch: string): void {
     branch = nextBranch;
+    pair = undefined;
     mode = "changes";
     initialFile = null;
     state = undefined;
@@ -1325,18 +1360,14 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     const button = (event.target as Element).closest<HTMLButtonElement>("button");
     if (!button || !state) return;
     const {wvFolder, wvPath, wvScope, wvCommit, wvToggleCommit, wvCopyCommit, wvAction, wvOpenRepo} = button.dataset;
+    if (button.hasAttribute("data-wv-retry-pair") && pair) {
+      void compareChild(pair);
+      return;
+    }
     if (button.dataset.wvPair) {
       const {wvPair: child, old, next} = button.dataset;
       if (!old || !next) return;
-      switchRepository(child);
-      mode = "changes";
-      const signal = treeSession.signal;
-      void read<{files: Change[]; truncated: boolean}>("diff", {scope: "pair", base: old, commit: next}, signal).then(result => {
-        if (signal.aborted) return;
-        pair = {...result, repo: child, base: old, commit: next};
-        renderNavigation();
-        navigation.scrollTop = 0;
-      }).catch(error => { if (!signal.aborted) showNotice(errorText(error)); });
+      switchRepository(child, "", {repo: child, base: old, commit: next});
       return;
     }
     if (wvOpenRepo) {
@@ -1488,7 +1519,11 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
   function toggleWide(): void {
     const enlarged = root.classList.toggle("wv-wide");
     const button = content.querySelector<HTMLButtonElement>('[data-wv-action="wide"]');
-    if (button) button.title = label(enlarged ? "restoreView" : "wide");
+    if (button) {
+      button.title = label(enlarged ? "restoreView" : "wide");
+      button.setAttribute("aria-label", button.title);
+      button.setAttribute("aria-pressed", String(enlarged));
+    }
   }
   function goToLine(): void {
     const number = content.querySelector<HTMLInputElement>("[data-wv-line]")?.valueAsNumber;
@@ -1504,7 +1539,13 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     const action = (event.target as Element).closest<HTMLElement>("[data-wv-action]")?.dataset.wvAction;
     if (action === "line") goToLine();
     if (action === "wide") toggleWide();
-    if (action === "reload") void (selected ? readTab(selected) : readTree(""));
+    if (action === "reload") {
+      if (selected) {
+        delete selected.error;
+        renderContent();
+        void readTab(selected);
+      } else void readTree("");
+    }
     if (action === "md" && selected) {selected.preview = !selected.preview; renderContent();}
     if (action !== "previous" && action !== "next") return;
     const code = content.querySelector<HTMLElement>(".wv-code");

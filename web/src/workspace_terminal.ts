@@ -224,6 +224,7 @@ function makeTerminalView(endpoint: string, session: SessionInfo, cwd: string, s
   terminal.onBinary(data => send(Uint8Array.from(data, value => value.charCodeAt(0))));
 
   function fit(): void {
+    directory.scrollLeft = directory.scrollWidth;
     if (!opened || screen.clientWidth === 0 || screen.clientHeight === 0) return;
     const rendered = screen.querySelector<HTMLElement>(".xterm-screen")?.getBoundingClientRect();
     const cellWidth = rendered?.width ? rendered.width / terminal.cols : 8;

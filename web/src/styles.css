@@ -4755,7 +4755,7 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
 .wv-term-pane.focused { box-shadow: inset 0 0 0 2px #58a6ff; }
 .wv-term-pane.focused .wv-term-pane-head { background: #183552; }
 .wv-term-pane[data-target]:not([data-target=""])::after { content: attr(data-target); position: absolute; bottom: 2px; right: 8px; background: #204b77; color: white; font-size: 10px; padding: 1px 4px; pointer-events: none; }
-.wv-term-cwd { color: #e6edf3; direction: rtl; text-align: left; }
+.wv-term-cwd { color: #e6edf3; direction: ltr; text-align: left; text-overflow: clip; unicode-bidi: isolate; }
 /* workspace-terminal:end */
 
 /* Pet workbench progress table */

@@ -95,6 +95,7 @@ try {
       window.EventSource = class { addEventListener() {} close() {} };
     });
     const queries = [];
+    let comparisonMode = "";
     let childDiscovered = true;
     let remoteBranchError = "";
     let mainUnavailable = false;
@@ -209,6 +210,7 @@ try {
       const checkout = url.searchParams.get("worktree");
       const viewingMain = checkout === mainWorktree.id;
       const child = repo === childRepository || repo === mainOnlyRepository;
+      if (child && view === "state" && comparisonMode === "pairFirst") await new Promise(done => setTimeout(done, 300));
       const activeRepositories = repositories.filter(item => childDiscovered || item.id !== childRepository);
       if (viewingMain) activeRepositories.push({id: mainOnlyRepository, path: mainOnlyRepository, name: "cellfdk", readable: true});
       const filter = url.searchParams.get("baseline_commits") === "1";
@@ -265,6 +267,10 @@ try {
       }
       if (view === "diff") {
         if (url.searchParams.get("scope") === "pair") {
+          if (comparisonMode) {
+            if (comparisonMode !== "pairFirst") await new Promise(done => setTimeout(done, 400));
+            return answer({error:"workspace_viewer_invalid_revision"}, 400);
+          }
           assert.equal(url.searchParams.get("repo"), childRepository);
           assert.equal(url.searchParams.get("commit"), head);
           assert.equal(url.searchParams.get("base"), older);
@@ -280,7 +286,7 @@ try {
       return answer(file === ".env" ? {text: "", placeholder: "masked"}
         : {text: child && file === childPath ? "Child source" : file === "README.md" ? "<script>literal only</script>\n" + "long".repeat(300) : "Working notes"});
     });
-    return {ctx, queries, terminalRequests, terminalMessages, forgetChild: () => { childDiscovered = false; }, restoreChild: () => { childDiscovered = true; },
+    return {ctx, queries, terminalRequests, terminalMessages, setPairMode: value => {comparisonMode = value;}, forgetChild: () => { childDiscovered = false; }, restoreChild: () => { childDiscovered = true; },
       failRemoteBranch: error => { remoteBranchError = error; }, failMainWorktree: unavailable => { mainUnavailable = unavailable; },
       allowTerminal: () => { allowTerminalLAN = true; },
       failTerminal: (method, error, status) => terminalFaults.set(method, {error, status}), clearTerminalFault: method => terminalFaults.delete(method)};
@@ -728,6 +734,12 @@ try {
   await viewer.locator('[data-wv-action="md"]').click();
   await viewer.locator('[data-wv-action="wide"]').click();
   await viewer.locator(".wv-wide").waitFor();
+  assert.equal(await viewer.locator('[data-wv-action="wide"]').getAttribute("aria-pressed"),"true");
+  await viewer.keyboard.press("Control+p");
+  assert.equal(await viewer.locator(".wv-wide").count(),0);
+  assert.equal(await viewer.locator("[data-wv-quick]:focus").count(),1);
+  await viewer.locator('[data-wv-action="wide"]').click();
+  await viewer.evaluate(() => document.activeElement.blur());
   await viewer.keyboard.press("Escape");
   assert.equal(await viewer.locator(".wv-wide").count(), 0);
   await viewer.locator("[data-wv-quick]").fill("");
@@ -876,7 +888,34 @@ try {
   assert.equal(await branchSelect.inputValue(), orphanRef);
   assert.ok(desktop.queries.every(({method}) => method === "GET"));
   await viewer.goto(origin + "/workspace-viewer?task=" + task.id);
+  await repositorySelect.selectOption(childRepository);
+  await viewer.locator('[data-wv-scope="commit"]').first().click();
+  await viewer.locator(".wv-code").waitFor();
+  for (const order of ["stateFirst","pairFirst"]) {
+    await repositorySelect.selectOption("");
+    desktop.setPairMode(order);
+    const stateDone = viewer.waitForResponse(res => res.url().includes("/state?") && new URL(res.url()).searchParams.get("repo") === childRepository);
+    const failed = viewer.waitForResponse(res => res.url().includes("scope=pair") && res.status() === 400);
+    await viewer.locator("[data-wv-pair]").first().click();
+    await Promise.all([stateDone,failed]);
+    await viewer.locator('[data-wv-toggle-commit]').first().waitFor();
+    await viewer.locator(".wv-notice").getByText(/base or commit is unavailable/).waitFor({timeout:2500});
+    assert.equal(await viewer.locator(".wv-code").count(),0, "an old tab replaced a comparison");
+    assert.equal(await viewer.locator("[data-wv-select][aria-pressed=true]").count(),0);
+  }
+  await repositorySelect.selectOption("");
+  const pending = viewer.waitForRequest(req => req.url().includes("scope=pair"));
+  desktop.setPairMode("stateFirst");
   await viewer.locator("[data-wv-pair]").first().click();
+  await pending;
+  await repositorySelect.selectOption("");
+  await viewer.locator("[data-wv-pair]").first().waitFor();
+  await viewer.waitForTimeout(500);
+  assert.doesNotMatch(await viewer.locator(".wv-notice").textContent(),/base or commit is unavailable/);
+  await viewer.locator("[data-wv-pair]").first().click();
+  await viewer.locator("[data-wv-retry-pair]").waitFor();
+  desktop.setPairMode("");
+  await viewer.locator("[data-wv-retry-pair]").click();
   await viewer.locator('[data-wv-scope="pair"]').click();
   await viewer.getByText("+pair change", {exact: true}).waitFor();
   assert.equal(await repositorySelect.inputValue(), childRepository);
@@ -929,6 +968,13 @@ try {
   assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await narrow.goto(origin + "/workspace-viewer?task=missing");
   await narrow.getByText("该任务的工作区或工作树不可用。").waitFor();
+  await narrow.goto(origin + "/workspace-viewer?task=" + task.id + "&base=" + encodeURIComponent("feature/a&b'c"));
+  await narrow.locator('[data-wv-action="baseChanges"]').click();
+  await narrow.locator('[data-wv-scope="base"]').first().click();
+  assert.match(await narrow.locator(".wv-content-head .wv-badge").textContent(), /feature\/a&b'c/);
+  await narrow.locator('[data-wv-action="wide"]').click();
+  await narrow.keyboard.press("Control+p");
+  assert.equal(await narrow.locator("[data-wv-quick]:focus").count(), 1);
   await mobile.ctx.close();
   const terminalLocales = {
     "en-US": {
@@ -1064,6 +1110,7 @@ try {
     await page.keyboard.press("Control+Backquote");
     await left.getByText(/PTY fixture for pty-1/).waitFor();
     assert.equal(await left.locator(".wv-term-cwd").textContent(), "/resolved/worktree");
+    assert.equal(await left.locator(".wv-term-cwd").evaluate(el => getComputedStyle(el).direction), "ltr");
     await drawer.getByRole("button", {name: labels.new}).click();
     await left.getByText(/PTY fixture for pty-2/).waitFor();
     assert.equal(await drawer.getByRole("tab").count(), 2);
