@@ -36,11 +36,20 @@ func TestPetDomainRuntimeUsesCurrentBindingsPermissionsAndMode(t *testing.T) {
 		t.Fatal("single pet received collaboration tools")
 	}
 	coreTools := mcpDomainTools(allowed, coreMCPName)
-	if len(mcpDomainTools(allowed, hardwareMCPName)) != 10 || len(coreTools) != 9 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
+	if len(mcpDomainTools(allowed, hardwareMCPName)) != 10 || len(coreTools) != 15 || len(mcpDomainTools(allowed, knowledgeMCPName)) != 2 {
 		t.Fatalf("unexpected tools: %v", allowed)
 	}
 	if !slices.Contains(coreTools, "mcp__aha2_core__attachment_upload") || slices.Contains(coreTools, "mcp__aha2_core__task_message") {
 		t.Fatalf("unexpected pet core tools: %v", coreTools)
+	}
+	readTools := CoreMCPToolNames(false)
+	for _, name := range []string{"app_list", "app_open", "app_observe", "app_action", "app_status", "app_close"} {
+		if !slices.Contains(coreTools, "mcp__aha2_core__"+name) {
+			t.Errorf("writable pet Main missing %s", name)
+		}
+		if !CoreMCPToolIsWrite(name) || slices.Contains(readTools, name) {
+			t.Errorf("%s must require a writable Main turn", name)
+		}
 	}
 	set(true, false)
 	_, allowed = f.service.mcpRuntimeForTurn(f.ctx, task, "main", "http://127.0.0.1:8766", "")

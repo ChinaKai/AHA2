@@ -45,7 +45,11 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		count    int
 		required []string
 	}{
-		"aha2_core":      {10, []string{"inbox_wait", "memory_update", "attachment_upload"}},
+		"aha2_core": {16, []string{
+			"inbox_wait", "task_get", "task_list", "capabilities", "attachment_materialize",
+			"memory_update", "progress", "task_message", "attachment_upload", "attachment_bind",
+			"app_list", "app_open", "app_observe", "app_action", "app_status", "app_close",
+		}},
 		"aha2_knowledge": {7, []string{"knowledge_guide", "knowledge_submit"}},
 		"aha2_workspace": {6, []string{"workspace_process_list"}},
 		"aha2_browser":   {19, []string{"browser_status", "browser_open", "browser_download_materialize", "browser_upload_file"}},
@@ -103,8 +107,8 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 
 // Budget the whole active, writable pet tool set, including the optional
 // browser and mail domains and Feishu topic revocation in the heaviest case.
-// Keep headroom against the observed 139 tools and 61,057 cache bytes, whose
-// estimated load is 100,672 B including the per-tool summary. These limits are
+// Keep the estimated load below the observed 100,672 B (139 tools,
+// 61,057 cache bytes plus per-tool summaries). These limits are
 // regression limits; ACP measures its own budget in tokens. task-1218 added
 // hardware_exec and hardware_file_materialize: +2 tools, +1,773 B schema and
 // +2,343 B including summaries in both scenarios (measured on top of
@@ -121,6 +125,9 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 // aha_task_config and channel_outreach: five_servers measures 84 tools /
 // 50,794 B / 74,734 B and full_resources measures 110 tools / 61,198 B /
 // 92,548 B (every tool <= 1,450 B in both agy cache and tools/list formats).
+// Compared with 6c142c38, task-1260 adds six app tools in both scenarios.
+// Raise each limit by just that delta: 6 tools, 2,882 B schema and 4,592 B
+// including summaries. The 1,450 B per-tool cap stays unchanged.
 func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 	const estimatedSummaryBytes = 285
 	catalog := builtinMCPTools()
@@ -129,8 +136,8 @@ func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 		maximal                    bool
 		tools, schema, withSummary int
 	}{
-		{"five_servers", false, 87, 51_300, 75_300},
-		{"full_resources", true, 110, 61_400, 92_800},
+		{"five_servers", false, 93, 54_182, 79_892},
+		{"full_resources", true, 116, 64_282, 97_392},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			count, schema := 0, 0
