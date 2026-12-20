@@ -189,7 +189,7 @@ GET /api/v1/system/data/hardware-io/purge/progress	httpapi	internal/httpapi/serv
 GET /api/v1/system/update	httpapi	internal/httpapi/server.go	systemUpdate	owner_session	v2:341fac14c998	none	Owner Web session; update POSTs also require CSRF and same origin	Owner Web operations; apply requires explicit confirmation when active Tasks would be interrupted	internal/httpapi/system_update_test.go:TestSystemUpdateOwnerAuthentication	implemented
 GET /api/v1/system/update/changes	httpapi	internal/httpapi/server.go	systemUpdateChanges	owner_session	v2:d53d9e571f54	none	Owner Web session; update POSTs also require CSRF and same origin	Owner Web operations; apply requires explicit confirmation when active Tasks would be interrupted	internal/httpapi/system_update_test.go:TestSystemUpdateOwnerAuthentication	implemented
 GET /api/v1/task-clone-sources	httpapi	internal/httpapi/server.go	listTaskCloneSources	owner_session	v2:64a8ee1d77b5	pending	pending	pending	pending	pending
-GET /api/v1/tasks	httpapi	internal/httpapi/server.go	listTasks	owner_session	v2:2301b4f45924	pending	pending	pending	pending	pending
+GET /api/v1/tasks	httpapi	internal/httpapi/server.go	listTasks	owner_session	v2:c1198f3442b0	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	taskDetail	owner_session	v2:d561fc76916b	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/agents	httpapi	internal/httpapi/server.go	taskAgents	owner_session	v2:cfa37b0ac113	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/agents/{agent}/context	httpapi	internal/httpapi/server.go	agentContext	owner_session	v2:a069666bf827	pending	pending	pending	pending	pending
@@ -198,7 +198,7 @@ GET /api/v1/tasks/{id}/attachments/{attachment}	httpapi	internal/httpapi/server.
 GET /api/v1/tasks/{id}/browser	httpapi	internal/httpapi/browser_handlers.go	taskBrowser	owner_session	v2:318d6d95a563	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	listTaskBrowserGrants	owner_session	v2:6156b6b3694a	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	listTaskBrowserGrants	owner_session	v2:6156b6b3694a	pending	pending	pending	pending	pending
-GET /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	taskChannelRoutes	owner_session	v2:b2e0d1e63c8e	pending	pending	pending	pending	pending
+GET /api/v1/tasks/{id}/channel-routes	httpapi	internal/httpapi/server.go	taskChannelRoutes	owner_session	v2:716d64353397	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/context	httpapi	internal/httpapi/server.go	taskContext	owner_session	v2:45f299be3572	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/conversation	httpapi	internal/httpapi/server.go	taskConversation	owner_session	v2:2b3310c5e593	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop	httpapi	internal/httpapi/desktop_handlers.go	desktopStatus	owner_session	v2:52b4d609669a	pending	pending	pending	pending	pending
@@ -458,13 +458,13 @@ POST /api/v1/tasks/{id}/permission-requests/{request}/resolve	httpapi	internal/h
 POST /api/v1/tasks/{id}/reopen	httpapi	internal/httpapi/server.go	reopenTask	owner_session	v2:8f44b90a6867	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/start	httpapi	internal/httpapi/server.go	startTask	owner_session	v2:6c070d1bb6ad	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/takeover	httpapi	internal/httpapi/server.go	takeoverTask	owner_session	v2:9d30bb0a0bc5	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalCreate	owner_session	v2:b5f6ba324a53	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalCreate	owner_session	v2:04ee5a24b9e5	pending	pending	pending	pending	pending
 POST /api/v1/turns/{id}/interrupt	httpapi	internal/httpapi/server.go	interruptTurn	owner_session	v2:b3de00331c1d	pending	pending	pending	pending	pending
 POST /api/v1/workspaces	httpapi	internal/httpapi/server.go	createWorkspace	owner_session	v2:0309d7f5b1a9	pending	pending	pending	pending	pending
 POST /api/v1/workspaces/{id}/detect	httpapi	internal/httpapi/server.go	detectWorkspaceHandler	owner_session	v2:42749d08e597	pending	pending	pending	pending	pending
 POST /api/v1/workspaces/{id}/host-key/trust	httpapi	internal/httpapi/server.go	trustWorkspaceSSHHostKey	owner_session	v2:923a6e14d534	pending	pending	pending	pending	pending
 POST /api/v1/workspaces/{id}/takeover	httpapi	internal/httpapi/server.go	takeoverWorkspace	owner_session	v2:7cf10ff15e82	pending	pending	pending	pending	pending
-POST /api/v1/workspaces/{workspace}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalCreate	owner_session	v2:b5f6ba324a53	pending	pending	pending	pending	pending
+POST /api/v1/workspaces/{workspace}/workspace-terminal	httpapi	internal/httpapi/workspace_terminal.go	workspaceTerminalCreate	owner_session	v2:04ee5a24b9e5	pending	pending	pending	pending	pending
 POST /d/{token}/confirm	mail-download	internal/httpapi/mail_download_handlers.go	mailDownloadConfirm	transport_auth	v2:af12369097fc	pending	pending	pending	pending	pending
 POST /v1/devices/bootstrap-code	centersync	internal/centersync/service.go	inline	transport_auth	v2:a7acb0125559	none	device token (or one-time bootstrap code) of the separate aha-sync center service	device-to-center sync protocol served by cmd/aha-sync, not the owner Web listener; owner sync management is the httpapi settings/sync rows	internal/centersync/service_test.go:TestOneTimeDeviceRegistrationStoresOnlyHashes	transport_na
 POST /v1/devices/register	centersync	internal/centersync/service.go	inline	transport_auth	v2:aecd86e5f144	none	device token (or one-time bootstrap code) of the separate aha-sync center service	device-to-center sync protocol served by cmd/aha-sync, not the owner Web listener; owner sync management is the httpapi settings/sync rows	internal/centersync/service_test.go:TestOneTimeDeviceRegistrationStoresOnlyHashes	transport_na
