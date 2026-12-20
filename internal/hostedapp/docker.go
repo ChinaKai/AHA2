@@ -68,6 +68,9 @@ func output(ctx context.Context, in io.Reader, args ...string) (string, error) {
 	}
 	out, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", ErrTimeout
+		}
 		if diagnostic.integrity {
 			return "", ErrIntegrity
 		}
@@ -240,6 +243,9 @@ func (Docker) Start(ctx context.Context, i Instance) error {
 // Check the same condition for list, retry and connect, without stealing focus.
 func probe(ctx context.Context, id string) error {
 	if _, err := short(ctx, "exec", id, "python3", "-I", "-B", "/opt/aha/stream.py", "--check"); err != nil {
+		if err == ErrTimeout || err == ErrWSL {
+			return err
+		}
 		return ErrLaunch
 	}
 	return nil

@@ -21,6 +21,7 @@ function escape(value: string): string {
 
 function problem(code?: string): string {
   const messages: Record<string, string> = {
+    app_timeout: local("状态检查超时，应用可能仍在运行。请稍后刷新，或检查 Docker 和 WSL 是否响应。", "Status check timed out. The app may still be running. Refresh later or check Docker and WSL."),
     app_wsl: local("请检查 SystemRoot、WSL 默认发行版、/usr/bin/docker 和本机 Docker 服务权限。", "Check SystemRoot, the default WSL distribution, /usr/bin/docker and local Docker access."),
     app_integrity: local("腾讯安装包校验失败，已中止安装。请核对官网版本，等待更新模板。", "WeChat package checksum mismatch. Installation stopped. Verify the official release and update the template."),
     app_docker: local("无法连接本机 Docker。请检查服务和访问权限。Windows 请检查默认 WSL 发行版。", "Check the local Docker service and permissions. On Windows, check the default WSL distribution."),

@@ -18,9 +18,12 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/sync/singleflight"
 )
 
 var (
+	ErrTimeout   = errors.New("app_timeout")
 	ErrWSL       = errors.New("app_wsl")
 	ErrIntegrity = errors.New("app_integrity")
 	ErrInvalid   = errors.New("app_invalid")
@@ -79,12 +82,16 @@ type slot struct {
 }
 
 type Manager struct {
-	dir     string
-	runtime Runtime
-	mu      sync.Mutex
-	files   sync.RWMutex
-	slots   map[string]*slot
-	closed  bool
+	dir          string
+	runtime      Runtime
+	mu           sync.Mutex
+	files        sync.RWMutex
+	slots        map[string]*slot
+	closed       bool
+	probes       singleflight.Group
+	probeSlots   chan struct{}
+	probeCtx     context.Context
+	cancelProbes context.CancelFunc
 }
 
 func New(dataDir string, driver Runtime) *Manager {
@@ -94,7 +101,12 @@ func New(dataDir string, driver Runtime) *Manager {
 	if dataDir != "" {
 		dataDir = filepath.Join(dataDir, "hosted-apps")
 	}
-	return &Manager{dir: dataDir, runtime: driver, slots: make(map[string]*slot)}
+	limit := 4
+	if driver.Location() == "wsl" {
+		limit = 2
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{dir: dataDir, runtime: driver, slots: make(map[string]*slot), probeSlots: make(chan struct{}, limit), probeCtx: ctx, cancelProbes: cancel}
 }
 
 func (m *Manager) Location() string { return m.runtime.Location() }
@@ -163,6 +175,29 @@ func (m *Manager) lookup(owner, id string) (record, *slot, error) {
 	return r, m.slots[id], nil
 }
 
+// Share only concurrent reads, never cached results. Each WSL status check
+// starts several processes. Tabs must share the same budget, and cancellation
+// of one HTTP request must not invalidate another tab's result.
+func (m *Manager) statusProbe(i Instance) <-chan singleflight.Result {
+	return m.probes.DoChan(i.ID, func() (any, error) {
+		queued, done := context.WithTimeout(m.probeCtx, 15*time.Second)
+		defer done()
+		select {
+		case m.probeSlots <- struct{}{}:
+			defer func() { <-m.probeSlots }()
+		case <-queued.Done():
+			return false, ErrTimeout
+		}
+		ctx, cancel := context.WithTimeout(queued, 5*time.Second)
+		defer cancel()
+		running, err := m.runtime.Running(ctx, i)
+		if ctx.Err() != nil {
+			return false, ErrTimeout
+		}
+		return running, err
+	})
+}
+
 func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 	out := []Status{}
 	entries, err := os.ReadDir(m.dir)
@@ -199,14 +234,19 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 		slots <- struct{}{}
 		probes.Go(func() {
 			defer func() { <-slots }()
-			probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			running, err := m.runtime.Running(probe, r.Instance)
-			if err != nil {
-				item.State = "error"
-				item.Problem = err.Error()
-			} else if running {
-				item.State = "running"
+			if ctx.Err() != nil {
+				item.State, item.Problem = "error", ErrTimeout.Error()
+				return
+			}
+			select {
+			case result := <-m.statusProbe(r.Instance):
+				if result.Err != nil {
+					item.State, item.Problem = "error", result.Err.Error()
+				} else if result.Val == true {
+					item.State = "running"
+				}
+			case <-ctx.Done():
+				item.State, item.Problem = "error", ErrTimeout.Error()
 			}
 		})
 	}
@@ -225,6 +265,7 @@ func (m *Manager) Start(ctx context.Context, owner, id string) error {
 	defer s.Unlock()
 	s.changing.Store(true)
 	defer s.changing.Store(false)
+	defer m.probes.Forget(id)
 	running, err := m.runtime.Running(ctx, r.Instance)
 	if err != nil || running {
 		return err
@@ -252,6 +293,7 @@ func (m *Manager) Stop(ctx context.Context, owner, id string) error {
 	defer s.Unlock()
 	s.changing.Store(true)
 	defer s.changing.Store(false)
+	defer m.probes.Forget(id)
 	m.mu.Lock()
 	view := s.view
 	m.mu.Unlock()
@@ -355,6 +397,9 @@ func (m *Manager) drain(owner, login string, shutdown bool) {
 	}
 	m.mu.Lock()
 	m.closed = m.closed || shutdown
+	if shutdown {
+		m.cancelProbes()
+	}
 	var views []*View
 	for _, s := range m.slots {
 		if v := s.view; v != nil && (shutdown || v.owner == owner && (login == "" || login == v.login)) {

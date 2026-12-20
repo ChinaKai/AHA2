@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -359,4 +361,76 @@ func TestBuildFailureClassification(t *testing.T) {
 			t.Fatal(msg)
 		}
 	}
+}
+
+type wslProbe struct {
+	*fakeRuntime
+	calls atomic.Int32
+	gate  chan struct{}
+}
+
+func (*wslProbe) Location() string { return "wsl" }
+func (w *wslProbe) Running(ctx context.Context, _ Instance) (bool, error) {
+	w.calls.Add(1)
+	select {
+	case <-w.gate:
+		return true, nil
+	case <-ctx.Done():
+		return false, ErrWSL
+	}
+}
+
+func TestConcurrentAppListsShareWSLProbes(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		f := &wslProbe{fakeRuntime: &fakeRuntime{}, gate: make(chan struct{})}
+		m := New(dir, f)
+		for _, name := range []string{"a", "b", "c"} {
+			if _, err := m.Create("owner", name, "editor"); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		results := make(chan []Status, 5)
+		for range 5 {
+			go func() {
+				items, err := m.List(t.Context(), "owner")
+				if err != nil {
+					t.Error(err)
+				}
+				results <- items
+			}()
+		}
+		synctest.Wait()
+		if n := f.calls.Load(); n != 2 {
+			t.Fatalf("concurrent WSL checks = %d, want 2", n)
+		}
+		close(f.gate)
+		for range 5 {
+			items := <-results
+			if len(items) != 3 {
+				t.Fatal(items)
+			}
+			for _, item := range items {
+				if item.State != "running" {
+					t.Fatal(item)
+				}
+			}
+		}
+		if n := f.calls.Load(); n != 3 {
+			t.Fatalf("five pages made %d checks, want 3", n)
+		}
+		// No stale cache on a later request. A stalled WSL command has a distinct
+		// diagnosis from a missing installation.
+		f.gate = make(chan struct{})
+		items, err := m.List(t.Context(), "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range items {
+			if item.Problem != "app_timeout" {
+				t.Fatal(item)
+			}
+		}
+	})
 }
