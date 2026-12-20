@@ -348,3 +348,15 @@ func TestSlowProbeDoesNotBlockAnotherInstance(t *testing.T) {
 		t.Fatal(list, err)
 	}
 }
+
+func TestBuildFailureClassification(t *testing.T) {
+	for _, msg := range []string{"exit code: 42", "returned a non-zero code: 42", "AHA2_WECHAT_DIGEST_CHANGED", "connection refused"} {
+		var d buildDiagnostic
+		for i := 0; i < len(msg); i++ {
+			d.Write([]byte(msg[i : i+1]))
+		}
+		if d.integrity != (msg != "connection refused") {
+			t.Fatal(msg)
+		}
+	}
+}

@@ -21,7 +21,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-cursor0 \
     libgl1 libegl1 libpulse0 libsecret-1-0 libnotify4 && rm -rf /var/lib/apt/lists/* && \
     curl --fail --proto '=https' --output /tmp/wechat.deb https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb && \
-    echo 'd5b21c6e21186a58b2c2fd41712a4ef90f9452735931a6b8500e85c5b0913b0b  /tmp/wechat.deb' | sha256sum -c - && \
+    (echo 'd5b21c6e21186a58b2c2fd41712a4ef90f9452735931a6b8500e85c5b0913b0b  /tmp/wechat.deb' | sha256sum -c - || { printf '%s%s\n' AHA2_WECHAT_ DIGEST_CHANGED >&2; exit 42; }) && \
     dpkg-deb -x /tmp/wechat.deb / && rm /tmp/wechat.deb
 ENV AHA_PROGRAM=wechat
 USER 1000:1000

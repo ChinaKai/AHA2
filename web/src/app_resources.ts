@@ -21,6 +21,8 @@ function escape(value: string): string {
 
 function problem(code?: string): string {
   const messages: Record<string, string> = {
+    app_wsl: local("请检查 SystemRoot、WSL 默认发行版、/usr/bin/docker 和本机 Docker 服务权限。", "Check SystemRoot, the default WSL distribution, /usr/bin/docker and local Docker access."),
+    app_integrity: local("腾讯安装包校验失败，已中止安装。请核对官网版本，等待更新模板。", "WeChat package checksum mismatch. Installation stopped. Verify the official release and update the template."),
     app_docker: local("无法连接本机 Docker。请检查服务和访问权限。Windows 请检查默认 WSL 发行版。", "Check the local Docker service and permissions. On Windows, check the default WSL distribution."),
     app_arch: local("需要 Linux 容器。编辑器支持 amd64 和 arm64，微信仅支持 amd64。", "Use Linux containers. The editor supports amd64 and arm64. WeChat requires amd64."),
     app_busy: local("实例正忙，请稍后重试。", "The instance is busy. Try again shortly."),

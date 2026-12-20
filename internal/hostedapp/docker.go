@@ -33,11 +33,14 @@ func (Docker) Location() string {
 
 // Do not inherit DOCKER_HOST, a remote context, or WSLENV. No shell, workspace
 // directory, user-supplied arguments or host mounts enter the guest.
-func command(ctx context.Context, args ...string) *exec.Cmd {
+func command(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	args = append([]string{"--host=unix:///var/run/docker.sock"}, args...)
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
 		root := os.Getenv("SystemRoot")
+		if !filepath.IsAbs(root) {
+			return nil, ErrWSL
+		}
 		cmd = exec.CommandContext(ctx, filepath.Join(root, "System32", "wsl.exe"), append([]string{"--cd", "/", "--exec", "/usr/bin/docker"}, args...)...)
 		cmd.Env = []string{"SystemRoot=" + root}
 	} else {
@@ -45,22 +48,51 @@ func command(ctx context.Context, args ...string) *exec.Cmd {
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
 	}
 	cmd.WaitDelay = 2 * time.Second
-	return cmd
+	return cmd, nil
 }
 
 func output(ctx context.Context, in io.Reader, args ...string) (string, error) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
 		return "", ErrDocker
 	}
-	cmd := command(ctx, args...)
+	cmd, err := command(ctx, args...)
+	if err != nil {
+		return "", err
+	}
 	cmd.Stdin = in
 	// Never forward stderr, container logs or CLI diagnostics to the browser.
+	var diagnostic buildDiagnostic
 	cmd.Stderr = io.Discard
+	if args[0] == "build" {
+		cmd.Stderr = &diagnostic
+	}
 	out, err := cmd.Output()
 	if err != nil {
+		if diagnostic.integrity {
+			return "", ErrIntegrity
+		}
+		if runtime.GOOS == "windows" && (args[0] == "version" || args[0] == "container") {
+			return "", ErrWSL
+		}
 		return "", ErrDocker
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// Match the dedicated checksum failure exit status from BuildKit or the
+// legacy builder. Do not retain or send raw Docker logs to the client.
+type buildDiagnostic struct {
+	tail      string
+	integrity bool
+}
+
+func (d *buildDiagnostic) Write(data []byte) (int, error) {
+	text := d.tail + string(data)
+	if strings.Contains(text, "exit code: 42") || strings.Contains(text, "non-zero code: 42") || strings.Contains(text, "AHA2_WECHAT_DIGEST_CHANGED") {
+		d.integrity = true
+	}
+	d.tail = text[max(0, len(text)-64):]
+	return len(data), nil
 }
 
 func short(ctx context.Context, args ...string) (string, error) {
@@ -187,6 +219,9 @@ func (Docker) Start(ctx context.Context, i Instance) error {
 			return ErrBuild
 		}
 		image, err := output(ctx, archive, "build", "--quiet", "--target", i.Template, "-")
+		if err == ErrIntegrity && i.Template == "wechat" {
+			return err
+		}
 		if err != nil || !strings.HasPrefix(image, "sha256:") || !containerID.MatchString(strings.TrimPrefix(image, "sha256:")) {
 			return ErrBuild
 		}
@@ -262,7 +297,10 @@ func (Docker) Connect(ctx context.Context, i Instance) (Pipe, error) {
 	if err := probe(ctx, id); err != nil {
 		return nil, err
 	}
-	cmd := command(ctx, "exec", "-i", id, "python3", "-I", "-B", "/opt/aha/stream.py")
+	cmd, err := command(ctx, "exec", "-i", id, "python3", "-I", "-B", "/opt/aha/stream.py")
+	if err != nil {
+		return nil, err
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, ErrStream
