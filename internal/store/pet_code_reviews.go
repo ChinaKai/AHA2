@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -92,41 +91,45 @@ func (s *Store) PetCodeReviewsForSource(ctx context.Context, sourceTaskID string
 // neither a full link scan nor a temporary ORDER BY sort.
 func (s *Store) PetCodeReviewLinksBySource(ctx context.Context, sourceTaskIDs []string) (map[string][]PetCodeReviewLink, error) {
 	grouped := map[string][]PetCodeReviewLink{}
-	if len(sourceTaskIDs) == 0 {
-		return grouped, nil
+	// A watched task can also be in the recent set. Avoid appending the
+	// same review twice when duplicate source IDs span two batches.
+	ids := make([]string, 0, len(sourceTaskIDs))
+	seen := make(map[string]bool, len(sourceTaskIDs))
+	for _, id := range sourceTaskIDs {
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
 	}
-	args := make([]any, len(sourceTaskIDs))
-	placeholders := make([]string, len(sourceTaskIDs))
-	for i, id := range sourceTaskIDs {
-		args[i] = id
-		placeholders[i] = "?"
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT link.source_task_id,review.id,review.code,review.status,review.created_at,review.rowid,
+	err := petTaskIDBatches(ids, func(args []any) error {
+		rows, err := s.db.QueryContext(ctx, `SELECT link.source_task_id,review.id,review.code,review.status,review.created_at,review.rowid,
          COALESCE((SELECT CASE WHEN status='succeeded' THEN finished_at ELSE '' END FROM turns
           WHERE task_id=review.id AND agent_id='main' ORDER BY sequence DESC LIMIT 1),'')
 		FROM pet_code_reviews link
 		JOIN tasks review ON review.id=link.review_task_id
 		JOIN tasks source ON source.id=link.source_task_id AND source.project_id=review.project_id
-		WHERE link.source_task_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var link PetCodeReviewLink
-		var createdAt, finishedAt string
-		if err := rows.Scan(&link.SourceTaskID, &link.ReviewTaskID, &link.Code, &link.Status, &createdAt, &link.rowid, &finishedAt); err != nil {
-			return nil, err
-		}
-		at, err := time.Parse(time.RFC3339Nano, createdAt)
+		WHERE link.source_task_id IN (`+placeholders(len(args))+`)`, args...)
 		if err != nil {
-			return nil, fmt.Errorf("invalid review creation time: %w", err)
+			return err
 		}
-		link.FinishedAt = parseTime(finishedAt)
-		link.CreatedAt = at
-		grouped[link.SourceTaskID] = append(grouped[link.SourceTaskID], link)
-	}
-	if err := rows.Err(); err != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var link PetCodeReviewLink
+			var createdAt, finishedAt string
+			if err := rows.Scan(&link.SourceTaskID, &link.ReviewTaskID, &link.Code, &link.Status, &createdAt, &link.rowid, &finishedAt); err != nil {
+				return err
+			}
+			at, err := time.Parse(time.RFC3339Nano, createdAt)
+			if err != nil {
+				return fmt.Errorf("invalid review creation time: %w", err)
+			}
+			link.FinishedAt = parseTime(finishedAt)
+			link.CreatedAt = at
+			grouped[link.SourceTaskID] = append(grouped[link.SourceTaskID], link)
+		}
+		return rows.Err()
+	})
+	if err != nil {
 		return nil, err
 	}
 	for source, links := range grouped {

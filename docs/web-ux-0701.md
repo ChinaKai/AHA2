@@ -11,11 +11,11 @@
 |05|连接检测与同步绑定分别呈现|同步单列，明确检测按钮及进行中反馈，沿用检测与信任确认。task_panels、DetectWorkspace|
 |06|就绪工作区带入项目和工作区，任务数跳转|就绪工作区直达创建，按目标填入项目和工作区。task_panels|
 |07|空项目无全局隐藏提示，可创建首项|按项目、设备、文本统计状态，使用对应项目预选。TaskSearchBeyondFirstPage|
-|08|加载更多只取当前条件，显示匹配总数|先筛选再排序分页，刷新超过 200 条续读游标。TaskSearchBeyondFirstPage、task_list_live_refresh|
+|08|加载更多只取当前条件，显示匹配总数|服务端筛选后分页并显示匹配总数，超过 200 条的刷新分次续读。静默刷新保留翻页文字，主动翻页才显示加载状态。TaskSearchBeyondFirstPage、task_list_live_refresh|
 |09|区分启动与草稿，保留关键配置|保存草稿与创建并启动分开，保留模型、文件权限和审批，折叠协作设置。task_panels、onboarding_task_create_targets|
 |10|草稿只有启动前摘要，能编辑启动|草稿摘要显示目标、工作区、模型、权限，提供编辑配置和启动。task_panels|
 |11|返回列表无过期提示，标明侧栏范围|保留搜索、筛选，任务带注明固定范围。completed_task、task_detail_band|
-|12|一次成功与等待输入含义分明|本轮结论保留，列表、详情、记忆区分等待输入与当前决策。task_memory、task_card_mobile、PetDesk|
+|12|一次成功与等待输入含义分明|本轮结论与等待输入分开，带有效决策时列表、详情与任务带同步，延迟返回的快照不覆盖详情。task_memory、task_card_mobile、task_detail_band、task_readonly_filter|
 |13|保留命令，详情直接完成|等待输入时提供标记完成按钮，确认后复用 /complete。completed_task|
 |14|完成态只提示一次，能读历史|合并为一处只读提示与重开入口。completed_task|
 |15|确认重开，不启动新轮|确认框明确发送才启动，取消无写入。completed_task|
@@ -35,7 +35,7 @@
 |29|核对记忆来源和时间|保留字段写入时间与来源，用同一投影筛选工作台当前项。MemoryHandoff、task_memory|
 |30|生命周期重复目标折叠且时间可查|生命周期事件保留来源、原因和时间，同一目标正文折叠。task_memory_lines|
 |31|知识库长路径和长标题不横溢|搜索优先显示项目名，标题和路径可换行。knowledge_vault 长中文及长路径测至 390px|
-|32|工作台与记忆只将明确有效的决策列入等你|批量读取字段来源和生命周期，复用 TaskMemory.Project，旧问题和分线不进入等你。PetDeskIgnoresOldOwnerLineAfterPartialWrite、pet_desk、task_memory|
+|32|工作台与记忆只将明确有效的决策列入等你|工作台与单任务同用 TaskMemory.Project，按 400 条批量读取，去重并保留各来源完整映射，空时间戳逐条处理。PetDeskIgnoresOldOwnerLineAfterPartialWrite、CurrentTaskStateCardsEmptyLegacyGoalTime、PetCodeReviewLinksBySourceGroupsOldestFirst、pet_desk|
 |33|从任务数或工作区名进入对应位置|任务数进入项目筛选，活动任务数限定 active。工作区名称定位并聚焦对应行。task_panels、构建检查|
 |34|硬件切换保留位置、焦点并支持搜索|按名称或协议筛选，重绘恢复操作行焦点和滚动，忽略旧轮询。hardware_adb_panel、hardware_panel_layout|
 |35|USB ADB、SSH、串口、断开历史|切换菜单提示协议及最近状态，USB ADB 独立标记，断开且有输出标明历史。hardware_adb_panel、hardware_copy|
@@ -101,3 +101,8 @@ node "web/tests/$NAME.browser.mjs"
 - Go 在阶段 1 包后加 `./internal/domain ./internal/channel`，PATTERN 为 `GenerationCounts|TurnGeneration|TaskUsage|MultiGroup|FeishuWebhook|ChannelOutreach|TaskChannel|HardwarePanel|MailBinding|BrowserGrant|Activity`。浏览器脚本为 hardware_adb_panel、hardware_panel_layout、task_channel_multi_group、task_channel_permissions、browser_task_panel、mail_resources、task_round_activity、knowledge_vault、hardware_copy。Web 单测 890 项。
 - 先复现未选渠道时默认占用目标和硬件无搜索框。首轮退出 1，后续按当前 Turn 标识、单滚动区与新协议名称校准断言，保留原有布局、目标与审批验证。模拟请求仅在隔离夹具内处理。
 - 最长等待来自工具开始、结束事件的单次时长，累计等待仍取并集。旧数据缺少单次时间时不推断，不记录工具参数。月限提示只依据本月已确认的额度信号，后续投递结果看渠道记录。未验证真实设备、真实发信或现场登录。
+
+### 独立增量验证
+
+- 阶段 5 后修正任务带决策标志和静默刷新。先在 3f3dd5fe 复现任务带仍显示等待输入、后台刷新改写翻页按钮，两套浏览器用例退出 1。改后 task_detail_band、task_list_live_refresh、task_card_mobile、completed_task、task_readonly_filter 均通过，含只读镜像、同状态问题变化和延迟返回。
+- Go 包同阶段 2，PATTERN 为 `PetCodeReview|PetWorkState|TaskStateCards|MemoryBoundary|TaskMemory|PetDesk|TaskSearch|ListTasks|ListPagination|LiveInbox|TaskLifecycle|PetStuck`。跨批测试包含重复 ID，旧数据测试混用空时间和正常时间。Web build 和 890 项单测均通过。

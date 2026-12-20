@@ -261,6 +261,14 @@ try {
       else assert.match(text, /匹配/);
     };
     assert.equal(await page.locator(".task-card").count(),1);
+    const more = page.locator('[data-load-more="tasks"]');
+    const restingLabel = await more.innerText();
+    await page.evaluate(() => {window.__hold = true;});
+    await emit(page, "task_status", {task_id: "task-001", status:"completed"});
+    await page.waitForFunction(() => !!window.__release, null, {timeout:5000});
+    assert.equal(await more.innerText(), restingLabel, "a silent refresh flashed a loading label");
+    await page.evaluate(() => {window.__hold = false; window.__release(); delete window.__release;});
+    await page.waitForFunction(() => !document.querySelector('[data-load-more="tasks"]').disabled);
     const hidden = page.locator("[data-task-hidden-status]");
     assert.match(await hidden.textContent({timeout:2500}), /99/);
     await checkCount();

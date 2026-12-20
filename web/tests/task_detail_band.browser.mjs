@@ -76,7 +76,13 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
   if (path === "/api/v1/system") return json({system: {web_version: "v0.0.0.test", version: "v0.0.0.test", started_at: new Date().toISOString()}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
-  if (path === "/api/v1/tasks" && method === "GET") return json({tasks: window.__taskList, has_more: false, counts: COUNTS});
+  if (path === "/api/v1/tasks" && method === "GET") {
+    const response = json({tasks: window.__taskList, has_more: false, counts: COUNTS});
+    if (window.__holdList && !url.searchParams.has("scope")) {
+      await new Promise(resolve => {window.__releaseList = resolve;});
+    }
+    return response;
+  }
   if (path === "/api/v1/projects") return json({projects: [{id: "project-1", name: "Project One", project_type: "folder", channel_retired: false}]});
   if (path === "/api/v1/workspaces") return json({workspaces: [{id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready"}]});
   if (path === "/api/v1/skills") return json({skills: []});
@@ -87,7 +93,7 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/mcp-servers") return json({servers: []});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
   const task = findTask(path.split("/")[4]);
-  if (task && path === \`/api/v1/tasks/\${task.id}\` && method === "GET") return json({task: {...task, collaboration_mode: "auto", max_agents: 3}, turns: [], agents: [{task_id: task.id, agent_id: "main", role: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}, {task_id: task.id, agent_id: "helper", role: "sub", status: "idle", title: "Helper", runtime_config_valid: true, unread_count: 0}], latest_round: null, hardware: [], memory: {}});
+  if (task && path === \`/api/v1/tasks/\${task.id}\` && method === "GET") return json({task: {...task, collaboration_mode: "auto", max_agents: 3}, turns: [], agents: [{task_id: task.id, agent_id: "main", role: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}, {task_id: task.id, agent_id: "helper", role: "sub", status: "idle", title: "Helper", runtime_config_valid: true, unread_count: 0}], latest_round: null, hardware: [], memory: task.id === "t-alpha" ? window.__decision || {} : {}});
   if (path.includes("/conversation")) return json({conversation: {items: [], has_more: false, next_before: 0, latest_sequence: 0}});
   if (method === "POST" && /\\/attachments$/.test(path)) {
     const taskID = path.split("/")[4];
@@ -241,6 +247,33 @@ try {
   assert.match(firstCard, /Project One/);
   assert.match(firstCard, /WS One/);
   assert.match(firstCard, /等待确认/);
+
+  // Deliver a current owner question while an older global list read is parked.
+  await page.evaluate(() => {
+    window.__holdList = true;
+    window.__emitTaskEvent("task_updated", {task_id:"t-alpha"});
+  });
+  await page.waitForFunction(() => !!window.__releaseList, null, {timeout:6000});
+  const decision = async (status, validity, expected) => {
+    await page.evaluate(([status, validity]) => {
+      window.__allTasks.find(task => task.id === "t-alpha").status = status;
+      window.__decision = {view:{task_status:status, open_questions:validity},open_questions:["Choose a plan"]};
+      window.__eventSources.at(-1).listeners.update.forEach(fn => fn({data:JSON.stringify({type:"task_updated"})}));
+    }, [status, validity]);
+    await page.waitForFunction(text => document.querySelector("#task-detail-status")?.innerText === text, expected, {timeout:5000});
+    assert.equal(await page.locator('[data-task-band-open="t-alpha"] .status').innerText(),expected);
+  };
+  await decision("waiting_user","current","等你决定");
+  await page.evaluate(() => {
+    window.__holdList = false;
+    window.__releaseList();
+  });
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('[data-task-band-open="t-alpha"] .status').innerText(), "等你决定");
+  await decision("waiting_user","review","等待输入");
+  await decision("waiting_user","current","等你决定");
+  await decision("waiting_user","history","等待输入");
+  await decision("active","missing","执行中");
 
   // A5: drafts survive switching and sending only clears the current Task.
   await page.locator("#message-form textarea").fill("alpha draft");

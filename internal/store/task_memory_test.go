@@ -111,3 +111,30 @@ func TestMemoryTurnIndexAndMergeEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestCurrentTaskStateCardsEmptyLegacyGoalTime(t *testing.T) {
+	f := newHistoryFixture(t)
+	db, ctx := f.database, f.ctx
+	turn := f.turn("current", "main", "round", domain.TurnSucceeded, nil)
+	now := time.Now().UTC()
+	if err := db.UpdateTaskMemory(ctx, f.task.ID, turn, now, nil, func(m *domain.TaskMemory) (*domain.TaskGoalChange, error) {
+		m.OpenQuestions = []string{"A decision before the edit"}
+		m.Writes.OpenQuestions = &domain.MemoryWrite{TurnID: turn.ID, At: now}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, created := range []string{timeString(now.Add(time.Minute)), ""} {
+		if _, err := db.db.ExecContext(ctx, `INSERT INTO task_goal_events(id,task_id,turn_id,goal_after,change_type,reason,created_at) VALUES(?,?,?,?,?,?,?)`, domain.NewID("goal"), f.task.ID, turn.ID, "revision", "revise", "fixture", created); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full, err := db.TaskMemory(ctx, f.task.ID)
+	if err != nil || full.Project(f.task, []domain.Turn{turn}, domain.MemoryFacts{}).View.OpenQuestions != domain.MemoryReviewNeeded {
+		t.Fatal("expected review", err)
+	}
+	cards, err := db.CurrentTaskStateCards(ctx, []string{f.task.ID}, nil)
+	if err != nil || len(cards) != 1 || cards[f.task.ID].NeedsDecision() {
+		t.Fatalf("lost valid revision: %+v %v", cards, err)
+	}
+}

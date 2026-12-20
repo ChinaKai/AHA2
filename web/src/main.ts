@@ -1415,7 +1415,8 @@ function resetTaskSearch(): void {
 }
 
 async function refreshTaskSearch(append = false, silent = false): Promise<void> {
-  if (!scopedTasks() || (append && (taskSearchPage.loadingMore || !taskSearchPage.cursor))) return;
+  if (!scopedTasks() || (append && !taskSearchPage.cursor)) return;
+  if ((append || silent) && taskSearchPage.loadingMore && !taskSearchSilent) return;
   const version = ++taskSearchVersion;
   const search = taskSearchQuery.trim();
   taskSearchSilent = silent;
@@ -2864,7 +2865,8 @@ async function loadNextPage(kind: "projects" | "tasks" | "knowledge"): Promise<v
 function loadMoreHTML(kind: "projects" | "tasks" | "knowledge"): string {
   const page = kind === "tasks" && scopedTasks() ? taskSearchPage : listPages[kind];
   if (!page.hasMore) return "";
-  return `<div class="list-load-more"><button type="button" data-load-more="${kind}" ${page.loadingMore ? "disabled" : ""}>${page.loadingMore ? `${icon("spinner", true)}加载中…` : "加载更多"}</button></div>`;
+  const busy = page.loadingMore && !(page === taskSearchPage && taskSearchSilent);
+  return `<div class="list-load-more"><button type="button" data-load-more="${kind}" ${busy ? "disabled" : ""}>${busy ? `${icon("spinner", true)}加载中…` : "加载更多"}</button></div>`;
 }
 
 async function ensureViewData(view: View, force = false): Promise<void> {
@@ -3735,7 +3737,9 @@ async function openTask(taskID: string): Promise<void> {
     const [page] = await Promise.all([pagePromise, attachmentDrop]);
     if (version !== taskOpenVersion) return;
     detail.agents ||= [];
+    detail.task.needs_decision = needsTaskDecision(detail.task, detail.memory);
     state.selectedTask = detail;
+    syncTaskListTask(detail.task);
     state.selectedTaskAgent = detail.agents.some(agent => agent.agent_id === "main")
       ? "main"
       : (detail.agents[0]?.agent_id || "main");
@@ -3988,7 +3992,7 @@ async function reloadConversation(): Promise<void> {
 function taskRuntimeSignature(detail: TaskDetail | null): string {
   if (!detail) return "";
   return JSON.stringify({
-    task: [detail.task.status, detail.task.updated_at],
+    task: [detail.task.status, detail.task.updated_at, detail.task.needs_decision],
     usage: state.taskTool === "context" ? detail.usage_summary : undefined,
     round: detail.latest_round ? [
       detail.latest_round.id, detail.latest_round.status, detail.latest_round.started_at, detail.latest_round.finished_at,
@@ -4061,6 +4065,7 @@ async function refreshTaskRuntime(taskID: string): Promise<boolean> {
   ]);
   if (version !== taskOpenVersion || state.selectedTask?.task.id !== taskID || state.selectedTaskAgent !== agentID) return false;
   detail.agents ||= [];
+  detail.task.needs_decision = needsTaskDecision(detail.task, detail.memory);
   state.selectedTask = detail;
   syncTaskHardwareIndicator(detail);
   if (!detail.task.read_only && detail.task.status !== "draft"
@@ -5537,13 +5542,17 @@ function taskFilterPopover(
   </details>`;
 }
 
-function taskStatusText(task: Task, memory?: TaskDetail["memory"]): string {
+function needsTaskDecision(task: Task, memory?: TaskDetail["memory"]): boolean {
   const view = memory?.view;
   const needs = view ? view.task_status === task.status && (
     (view.open_questions === "current" && memory?.open_questions?.some(q => q.trim())) ||
     memory?.lines?.some(line => view.lines?.[line.id] === "current" && line.owner === "owner" && line.state !== "closed")
   ) : task.needs_decision;
-  return task.status === "waiting_user" && !task.read_only && needs ? t("tasks.decision") : tr(statusLabel(task.status));
+  return task.status === "waiting_user" && !task.read_only && Boolean(needs);
+}
+
+function taskStatusText(task: Task, memory?: TaskDetail["memory"]): string {
+  return needsTaskDecision(task, memory) ? t("tasks.decision") : tr(statusLabel(task.status));
 }
 
 function taskCardSignature(task: Task, project?: Project, workspace?: Workspace): string {
@@ -5614,11 +5623,13 @@ function taskBandTasks(): Task[] {
 
 // Only the fields the band renders; token counters and timestamps change
 // constantly and must not redraw the band on every runtime refresh.
+let bandRevision = 0;
 function taskBandSignature(task: Task): string {
-  return stableTextSignature([task.id, task.code || "", task.title, task.status, task.project_id, task.workspace_id]);
+  return stableTextSignature([task.id, task.code || "", task.title, task.status, task.project_id, task.workspace_id, task.needs_decision, task.read_only]);
 }
 
 function syncTaskListTask(task: Task): void {
+  bandRevision++;
   const index = state.tasks.findIndex(item => item.id === task.id);
   if (index >= 0) state.tasks[index] = task;
 }
@@ -9825,11 +9836,21 @@ function flushDeferredListRefresh(): void {
 // silently drop a pending refresh.
 async function performListRefresh(): Promise<void> {
   listRefreshInFlight = true;
+  const requestedBandRevision = bandRevision;
   perfMetrics.listRefreshRequests++;
   const startedAt = performance.now();
   try {
     const [tasks, projects, workspaces] = await Promise.all([api.tasks("", {limit: taskRefreshLimit(), order: taskListOrder}), api.projects({limit: projectRefreshLimit()}), api.workspaces()]);
     state.tasks = tasks.tasks || [];
+    const selected = state.selectedTask;
+    if (selected && !state.taskDetailLoading) {
+      const row = state.tasks.find(item => item.id === selected.task.id);
+      // The detail may have moved on while this global snapshot was in flight.
+      if (row && !row.read_only && !selected.task.read_only) {
+        if (requestedBandRevision !== bandRevision) Object.assign(row, selected.task);
+        else if (row.status === selected.task.status && selected.memory?.view) row.needs_decision = selected.task.needs_decision;
+      }
+    }
     taskLoadMoreNoMatch = false;
     if (tasks.counts) state.taskFacetCounts = tasks.counts;
     state.projects = projects.projects || [];

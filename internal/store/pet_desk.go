@@ -343,7 +343,16 @@ func (s *Store) CurrentTaskStateCards(ctx context.Context, ids []string, reviews
 			m.OpenQuestions = decodeJSON[[]string](questions, nil)
 			m.Writes = decodeJSON(writes, domain.MemoryWrites{})
 			m.Constraints = decodeJSON[[]domain.TaskMemoryNote](notes, nil)
-			m.GoalHistory = decodeJSON[[]domain.TaskGoalChange](goals, nil)
+			// Older rows may have an empty timestamp. Parse each timestamp
+			// independently, just as TaskGoalHistory does for a single task.
+			for _, row := range decodeJSON[[]struct {
+				Sequence int64  `json:"sequence"`
+				Type     string `json:"change_type"`
+				TurnID   string `json:"turn_id"`
+				Created  string `json:"created_at"`
+			}](goals, nil) {
+				m.GoalHistory = append(m.GoalHistory, domain.TaskGoalChange{Sequence: row.Sequence, ChangeType: row.Type, TurnID: row.TurnID, CreatedAt: parseTime(row.Created)})
+			}
 			var turns []domain.Turn
 			for _, t := range decodeJSON[[]struct {
 				ID       string

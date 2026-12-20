@@ -236,6 +236,15 @@ func TestPetCodeReviewLinksBySourceGroupsOldestFirst(t *testing.T) {
 	if got := ids(grouped[secondSource.ID]); !slices.Equal(got, []string{"review-second"}) {
 		t.Fatalf("second source=%v", got)
 	}
+	many := make([]string, 2*petDeskBatchSize+1)
+	for i := range many {
+		many[i] = domain.NewID("missing")
+	}
+	many[0], many[petDeskBatchSize], many[len(many)-1] = firstSource.ID, secondSource.ID, firstSource.ID
+	across, err := database.PetCodeReviewLinksBySource(ctx, many)
+	if err != nil || len(across) != 2 || !slices.Equal(grouped[firstSource.ID], across[firstSource.ID]) || !slices.Equal(grouped[secondSource.ID], across[secondSource.ID]) {
+		t.Fatalf("cross-batch links: %+v, %v", across, err)
+	}
 	onlyFirst, err := database.PetCodeReviewLinksBySource(ctx, []string{firstSource.ID})
 	if err != nil || len(onlyFirst) != 1 || len(onlyFirst[firstSource.ID]) != 4 {
 		t.Fatalf("unrequested source leaked: %#v %v", onlyFirst, err)

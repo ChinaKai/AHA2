@@ -30,7 +30,7 @@ const csp = (await readFile(resolve(root, "internal/httpapi/server.go"), "utf8")
   .match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
 
 const TASK = {
-  id: "task-ro", code: "task-391", title: "Read-only mirror", status: "active", read_only: true,
+  id: "task-ro", code: "task-391", title: "Read-only mirror", status: "waiting_user", read_only: true, needs_decision: true,
   owner_device_id: "device-a", project_id: "project-1", workspace_id: "workspace-1",
   collaboration_mode: "single", max_agents: 1, original_request: "work", current_goal: "work",
   task_branch: "", runtime_config_snapshot_id: "runtime-1", total_tokens: 0,
@@ -53,7 +53,7 @@ window.__requests = [];
 const detail = () => ({
   task: TASK, turns: [], latest_round: null,
   agents: [{agent_id: "main", status: "idle", title: "Main", runtime_config_valid: true, unread_count: 0}],
-  memory: {}, hardware: [], event_cursor: 0, server_time_ms: Date.now(),
+  memory: {open_questions:["Mirror item"],view:{task_status:"waiting_user",open_questions:"current"}}, hardware: [], event_cursor: 0, server_time_ms: Date.now(),
 });
 window.fetch = async (input, init = {}) => {
   const url = new URL(typeof input === "string" ? input : input.url, location.origin);
@@ -165,6 +165,8 @@ try {
   await page.waitForSelector(".conversation-filter-trigger", {timeout: 20000});
   await page.waitForFunction(() => window.__requests.length > 0 && document.querySelectorAll("#conversation-list [data-message-id]").length === 3, null, {timeout: 20000});
 
+  assert.equal(await page.locator("#task-detail-status").innerText(), "等待输入", "a mirror must not request a local decision");
+  assert.equal(await page.locator('[data-task-band-open="task-ro"]').count(), 0);
   // Read-only default is the same chat+error+update filter the control
   // displays. No thinking or tool row may slip in.
   const initial = await filterState(page);
