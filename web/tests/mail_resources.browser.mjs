@@ -40,6 +40,11 @@ const bootstrap = `
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const NOW = ${JSON.stringify(now)};
 const TASK = ${JSON.stringify(task)};
+if (location.search.includes("mirror")) {
+  Object.assign(TASK, {read_only:true, owner_device_id:"other-device"});
+  sessionStorage.setItem("aha2.navigation", JSON.stringify({view:"tasks", taskID:TASK.id, task:TASK}));
+}
+window.__mailWrites = [];
 const TEMPLATE = ${JSON.stringify(template)};
 const ACCOUNT = ${JSON.stringify(account)};
 let MAIL_ACCOUNTS = [ACCOUNT];
@@ -52,6 +57,7 @@ window.fetch = async (input, init = {}) => {
   const path = url.pathname;
   const method = (init.method || "GET").toUpperCase();
   const body = init.body ? JSON.parse(init.body) : {};
+  if (method !== "GET" && path.includes("mail")) window.__mailWrites.push(method + " " + path);
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
@@ -179,6 +185,25 @@ try {
   assert.equal(await templateForm.locator("[data-mail-render-only]").first().isHidden(), true);
   await templateForm.locator("[data-close]").first().click();
   assert.deepEqual(errors, []);
+
+  // A mirror can receive the same configured account as a normal task.
+  // Wait for its row so the disabled loading state cannot satisfy this check.
+  const mirror = await browser.newPage({viewport:{width:1280, height:900}});
+  mirror.on("pageerror", error => errors.push(error.message));
+  await mirror.goto(base + "/?mirror", {waitUntil:"networkidle"});
+  await mirror.locator('[data-task-tool="mail"]').click();
+  await mirror.locator('[data-task-mail-binding="mail_binding_1"]').waitFor({timeout: 8000});
+  const mirrorCompose = mirror.locator("#task-mail-compose");
+  const blocked = await mirrorCompose.isDisabled();
+  assert.equal(await mirror.locator("#task-mail-binding-form, [data-task-mail-unbind]").count(), 0);
+  await mirrorCompose.evaluate(el => el.click());
+  await mirrorCompose.dispatchEvent("click");
+  assert.deepEqual({
+    disabled: blocked,
+    forms: await mirror.locator("#task-mail-compose-dialog").count(),
+    writes: await mirror.evaluate(() => window.__mailWrites),
+  }, {disabled:true, forms:0, writes:[]});
+  await mirror.close();
 
   // Task view: the toolbar mail entry is the only entry point. Submitting
   // produces a pending approval; the timeline stays informational while the

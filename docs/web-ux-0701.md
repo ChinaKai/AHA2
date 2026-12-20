@@ -29,7 +29,7 @@
 |23|渠道无默认选择，接管明确来源|选择为空，按钮禁用。选已有绑定才显示接管来源及后续收信影响。task_channel_multi_group、task_channel_panel|
 |24|区分私聊、群聊、主动发送与错误|区分可收信、凭来信回复与群聊主动发信。已绑定私聊不报未绑定。按原有飞书月限记录提示额度，未承诺备用投递成功。MultiGroup、FeishuWebhook、task_channel_permissions|
 |25|设备输入目标与聊天区分|硬件发送改为发到设备，旁列目标和协议，切换清除旧设备输入。hardware_adb_panel、hardware_panel_layout|
-|26|区分邮箱未配置与未绑定|未配置和未绑定分别提示，未绑定时要求主动选账号，保留审批。mail_resources、view_links|
+|26|区分邮箱未配置与未绑定|未配置与未绑定分别提示，未绑定时须主动选账号。只读镜像不能新建、绑定或解绑，普通任务仍逐封审批。mail_resources、view_links|
 |27|浏览器候选、共享范围、登录复用|完整配置名、候选和共享状态、登录与 Cookie 复用说明。browser_task_panel|
 |28|短轮询、长等、窗口用量与最长等待|MCP 与 HTTP 默认 1 秒。普通示例按限定审批改为 1 秒，协作示例仍 20 秒。活动及累计用量展开显示最长工具等待。AgentAPIReference、InboxWait、GenerationCounts、TaskUsage、task_round_activity|
 |29|核对记忆来源和时间|保留字段写入时间与来源，用同一投影筛选工作台当前项。MemoryHandoff、task_memory|
@@ -37,7 +37,7 @@
 |31|知识库长路径和长标题不横溢|搜索优先显示项目名，标题和路径可换行。knowledge_vault 长中文及长路径测至 390px|
 |32|工作台与记忆只将明确有效的决策列入等你|工作台与单任务同用 TaskMemory.Project，按 400 条批量读取，去重并保留各来源完整映射，空时间戳逐条处理。PetDeskIgnoresOldOwnerLineAfterPartialWrite、CurrentTaskStateCardsEmptyLegacyGoalTime、PetCodeReviewLinksBySourceGroupsOldestFirst、pet_desk|
 |33|从任务数或工作区名进入对应位置|活动任务入口显示仅执行中，单独统计 active，不纳入草稿或等待输入，空结果可清除。项目名称在窄屏占一整行，工作区名称仍可定位对应行。task_panels、task_band_drafts|
-|34|硬件切换保留位置、焦点并支持搜索|按名称或协议筛选，重绘恢复操作行焦点和滚动，忽略旧轮询。hardware_adb_panel、hardware_panel_layout|
+|34|硬件切换保留位置、焦点并支持搜索|按名称或协议筛选，重绘恢复滚动和原搜索选区，主动切设备或移走焦点后不抢回。忽略旧轮询。hardware_adb_panel、hardware_panel_layout|
 |35|USB ADB、SSH、串口、断开历史|切换菜单提示协议及最近状态，USB ADB 独立标记，断开且有输出标明历史。hardware_adb_panel、hardware_copy|
 |36|区分子模块指针与源码，分支尾部可见|独立统计指针与文件，保留分支后缀。WorkspaceViewerGitlinkChanges、workspace_viewer|
 |37|保留指针差异，跳转子仓比较提交|保留指针差异。子仓状态和提交比较首读都失败时仍能重试，切仓后丢弃旧结果。workspace_viewer、WorkspaceViewerGitlinkChanges|
@@ -129,3 +129,12 @@ done
 ```
 
 前两项最终退出 0，单测 891 项通过。初次单测有两条断言仍要求内联的项目过滤表达式，退出 1。现同时检查共用判断、项目过滤、入口渲染和点击守卫，另有实际渲染与交互回归。按上文 node 命令执行 workspace_viewer、completed_task、onboarding_task_create_targets、task_list_live_refresh、task_card_mobile 及独立执行的 task_channel_handoff，最终各退出 0。含初次单测失败的组合脚本保留退出 1，修正后在相同构建内容的独立副本单测退出 0。只用模拟接口；输入法测试覆盖浏览器合成事件，未接入系统输入法。
+
+### 第四轮追加 · 只读邮件和硬件搜索
+
+基于 `36aa40c9` 的独立归档，沿用第四轮临时目录。先在旧代码上运行新增浏览器断言，两个脚本均退出 1。
+
+- 26 邮件。只读镜像加载有效的模拟账号后，按钮仍可点击并打开写信窗口。修复后等待账号行实际显示，确认按钮禁用，普通点击和派发点击事件都打不开窗口，模拟写请求为 0。普通任务仍能打开写信窗口并提交到模拟审批队列，预览审批流程正常。
+- 34 硬件。后台刷新前反向选择第 2 至 6 位，刷新后原先会变成 0 至 0。修复后正向、反向选区和中间光标均保持，主动选另一台设备或把焦点移到面板外不会被拉回。
+
+再次执行 `npm run build --prefix web`、`(cd web && node --test --test-concurrency=8 tests/*.test.mjs)` 及上文 node 浏览器命令，全部退出 0。单测 891 项全过，首屏 gzip 325,658 字节，预算 409,600 字节。浏览器覆盖 mail_resources、hardware_adb_panel、hardware_panel_layout、hardware_copy、completed_task 和开启受控延迟的 task_panels。未连接真实设备或发送邮件。

@@ -119,6 +119,7 @@ test("mail separates configured accounts from task bindings without a default", 
   assert.match(candidate, /<select name="account_id" required><option value="">选择邮箱账号/);
   for (const task of [{status:"completed"}, {status:"active",read_only:true}]) {
     const locked = mailTask.renderTaskMailPanel({task}, options([binding()]), [account()], false);
+    assert.match(locked, /id="task-mail-compose"[^>]*disabled/);
     assert.doesNotMatch(locked, /data-task-mail-unbind|id="task-mail-binding-form"/);
   }
 });

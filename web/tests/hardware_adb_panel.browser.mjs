@@ -173,6 +173,38 @@ try {
   assert.equal(await page.locator("#hardware-config").evaluate(node => node.scrollTop), top);
   assert.equal(await down.evaluate(node => node === document.activeElement), true);
   assert.match(await page.locator("[data-hardware-target]").textContent(), /Fixture 25/);
+  // Simulate resource metadata changing while editing in the middle of a query.
+  const refresh = () => page.evaluate(() => {
+    const detail = window.__detail;
+    detail.hardware_resources = detail.hardware_resources.map((item, i) =>
+      i === 0 ? {...item, description:item.description + "!"} : item);
+    return window.__panel.refreshHardwarePanel(detail, () => {});
+  });
+  const selection = () => search.evaluate(input => ({
+    focused: document.activeElement === input, value: input.value,
+    start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection,
+  }));
+  await search.fill("Fixture 2");
+  for (const [start, end, direction] of [[2, 6, "backward"], [3, 3, "forward"], [1, 4, "forward"]]) {
+    await search.evaluate((input, pos) => input.setSelectionRange(...pos), [start, end, direction]);
+    const before = await selection();
+    assert.ok(before.focused && before.start === start && before.end === end);
+    if (start !== end) assert.equal(before.direction, direction);
+    assert.equal(await refresh(), true);
+    assert.deepEqual(await selection(), before);
+  }
+  // An explicit device choice takes focus, and an unrelated focused control
+  // outside the panel must not lose it on a background refresh.
+  await page.locator('[data-hardware-resource-select="board-26"]').evaluate(el => el.click());
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.hardwareResourceSelect), "board-26");
+  await page.evaluate(() => {
+    const external = document.createElement("input");
+    external.id = "outside-panel";
+    document.body.append(external);
+    external.focus();
+  });
+  assert.equal(await refresh(), true);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "outside-panel");
   assert.deepEqual(errors, []);
   console.log("hardware ADB panel verified");
 } finally {

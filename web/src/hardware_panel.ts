@@ -747,19 +747,38 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   ensureHardwareTerminal(detail, state);
 }
 
-function hardwarePanelPosition(focus?: string): () => void {
+function hardwarePanelPosition(explicitFocus?: string): () => void {
+  let focus = explicitFocus;
+  let selection: {start: number; end: number; direction: "forward" | "backward" | "none"} | undefined;
   const before = document.querySelector<HTMLElement>("#hardware-config");
   const top = before?.scrollTop || 0;
   const active = document.activeElement as HTMLElement | null;
   if (!focus && active && before?.contains(active)) {
     for (const key of ["data-hardware-search", "data-hardware-resource-select", "data-hardware-resource-toggle"]) {
-      if (active.hasAttribute(key)) focus = `[${key}="${CSS.escape(active.getAttribute(key) || "")}"]`;
+      if (!active.hasAttribute(key)) continue;
+      focus = `[${key}="${CSS.escape(active.getAttribute(key) || "")}"]`;
+      if (key === "data-hardware-search" && active instanceof HTMLInputElement) {
+        selection = {
+          start: active.selectionStart ?? 0,
+          end: active.selectionEnd ?? 0,
+          direction: active.selectionDirection ?? "none",
+        };
+      }
+      break;
     }
   }
   return () => {
     const next = document.querySelector<HTMLElement>("#hardware-config");
     if (next) next.scrollTop = top;
-    if (focus) document.querySelector<HTMLElement>(focus)?.focus({preventScroll: true});
+    if (!focus) return;
+    // Removing a focused field normally returns focus to the body. Respect
+    // another control if it took focus while the replacement was mounted.
+    if (!explicitFocus && document.activeElement !== document.body && document.activeElement !== active) return;
+    const target = document.querySelector<HTMLElement>(focus);
+    target?.focus({preventScroll: true});
+    if (selection && document.activeElement === target && target instanceof HTMLInputElement) {
+      target.setSelectionRange(selection.start, selection.end, selection.direction);
+    }
   };
 }
 
