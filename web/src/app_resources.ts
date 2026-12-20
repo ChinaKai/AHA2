@@ -114,31 +114,45 @@ function createDialog(reload: () => void): void {
   dialog.showModal();
 }
 
+// Preserve intent across ordinary shell rerenders, but never across visits.
+// In particular an old start may finish after a trip to another tab.
+let visit: {reload: () => void; timer: number; openRequest?: symbol} | undefined;
+
+export function leaveAppResources(): void {
+  window.clearTimeout(visit?.timer);
+  visit = undefined;
+}
+
+function refreshCurrentApps(): void { visit?.reload(); }
+
 export function bindAppResources(): void {
   const panel = document.querySelector<HTMLElement>(".app-resources");
   if (!panel) return;
   const list = panel.querySelector<HTMLElement>("[data-app-list]")!;
   const alert = panel.querySelector<HTMLElement>("[data-app-alert]")!;
+  const currentVisit = visit ??= {reload: () => {}, timer: 0};
   let inventory: Inventory;
   let generation = 0;
   const reload = async () => {
-    if (!panel.isConnected) return;
+    if (!panel.isConnected || visit !== currentVisit || visit.reload !== reload) return;
+    window.clearTimeout(visit.timer);
     const current = ++generation;
     try {
       const result = await api.hostedApps();
-      if (!panel.isConnected || generation !== current) return;
+      if (!panel.isConnected || generation !== current || visit !== currentVisit || visit.reload !== reload) return;
       const warning = panel.querySelector<HTMLElement>("[data-app-partial]")!;
       warning.hidden = !result.partial;
       warning.textContent = local("有应用配置损坏或无法读取，已跳过。请检查 AHA 数据目录。","Some app settings could not be read and were skipped. Check the AHA data directory.");
       inventory = result;
       list.innerHTML = rows(result);
-      if (result.instances.some(item => item.state === "busy")) window.setTimeout(reload, 3000);
+      if (result.instances.some(item => item.state === "busy")) visit.timer = window.setTimeout(reload, 3000);
     } catch (error) {
       if (current === generation) alert.textContent = problem((error as {code?: string}).code);
     }
   };
+  currentVisit.reload = reload;
   panel.querySelector<HTMLButtonElement>("[data-app-refresh]")!.onclick = () => { alert.textContent = ""; void reload(); };
-  panel.querySelector<HTMLButtonElement>("[data-app-create]")!.onclick = () => createDialog(reload);
+  panel.querySelector<HTMLButtonElement>("[data-app-create]")!.onclick = () => createDialog(refreshCurrentApps);
   list.onclick = async event => {
     const button = (event.target as Element).closest<HTMLButtonElement>("[data-act]");
     const row = button?.closest<HTMLElement>("[data-app-id]");
@@ -146,6 +160,8 @@ export function bindAppResources(): void {
     if (!button || !item || !row) return;
     const action = button.dataset.act;
     if (action === "stop" && !confirm(local("停止后会丢失未保存的内容。确认停止？", "Unsaved changes will be lost. Stop this app?"))) return;
+    const request = Symbol();
+    if (action === "open") currentVisit.openRequest = request;
     row.querySelectorAll("button").forEach(el => el.disabled = true);
     alert.textContent = "";
     row.querySelector(".browser-state")!.textContent = action === "stop" ? local("正在停止…","Stopping…") : local("正在启动…","Starting…");
@@ -157,11 +173,13 @@ export function bindAppResources(): void {
     }
     try {
       await api.request(`/api/v1/apps/${item.id}/${action === "stop" ? "stop" : "start"}`, {method: "POST", body: "{}"});
-      if (action === "open" && document.querySelector(".app-resources")) openAppViewer(item, reload);
+      if (action === "open" && currentVisit === visit && currentVisit.openRequest === request && !document.querySelector("dialog[open]")) {
+        openAppViewer(item, refreshCurrentApps);
+      }
     } catch (error) {
       alert.textContent = problem((error as {code?: string}).code);
     } finally {
-      void reload();
+      refreshCurrentApps();
     }
   };
   void reload();

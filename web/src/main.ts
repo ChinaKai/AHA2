@@ -7742,6 +7742,9 @@ function render(): void {
     return;
   }
   flushDeferredListRefresh();
+  if (!state.auth?.authenticated || state.view !== "resources" || state.resourcesTab !== "apps" || state.selectedTask || state.selectedProject) {
+    resourcesPage.loaded()?.leaveAppResources();
+  }
   // Keep the mounted workbench page across same-view renders: the body identity
   // survives, so bindPetWorkbenchPage reuses its loader instead of aborting the
   // request and starting another. Leaving the view or ending the session

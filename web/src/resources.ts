@@ -1,4 +1,5 @@
 import {bindAppResources, local, renderAppResources} from "./app_resources.js";
+export {leaveAppResources} from "./app_resources.js";
 import {icon} from "./icons.js";
 import {bindHardwareResources, renderHardwareResources} from "./hardware_resources.js";
 import {bindMailResources, renderMailResources} from "./mail_resources.js";
