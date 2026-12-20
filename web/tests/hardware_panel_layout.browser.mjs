@@ -368,7 +368,7 @@ try {
       assert.equal(hitIsMenu, true, "dropdown menu option must not be occluded by terminal layer");
       await lastItem.click();
       await page.waitForFunction(() => document.querySelector("#hardware-title-group-trigger span")?.textContent === "T32P-5166");
-      assert.equal(await page.locator(".hardware-transport-label").innerText(), "网络");
+      assert.equal(await page.locator(".hardware-transport-label").innerText(), "Telnet");
 
       // Expand config via toolbar button -> covers panel, hides console, xterm does not bleed through
       await page.locator("#hardware-config-toggle").click();

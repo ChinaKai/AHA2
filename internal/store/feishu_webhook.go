@@ -105,6 +105,21 @@ func ownerHookInstance(ctx context.Context, q rowQueryer, owner, instance, chat 
 	return i, err
 }
 
+// OwnerFeishuLimited uses the existing verified quota scope without
+// exposing webhook configuration or assuming a fallback is available.
+func (s *Store) OwnerFeishuLimited(ctx context.Context, owner, instance string, now time.Time) (bool, error) {
+	var i domain.ChannelInstance
+	err := s.db.QueryRowContext(ctx, `SELECT i.id,i.app_id,i.provider_tenant_id FROM channel_instances i
+ JOIN channel_plugins p ON p.id=i.plugin_id AND p.provider_key='feishu'
+ WHERE i.id=? AND i.owner_id=? AND i.retired_at=''`, instance, owner).Scan(&i.ID, &i.AppID, &i.ProviderTenantID)
+	if err != nil {
+		return false, err
+	}
+	var limited bool
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_feishu_quota WHERE scope=? AND month=?)`, quotaScope(i), feishuMonth(now)).Scan(&limited)
+	return limited, err
+}
+
 func (s *Store) OwnerFeishuWebhook(ctx context.Context, owner, instance, chat string, now time.Time) (FeishuWebhook, error) {
 	i, err := ownerHookInstance(ctx, s.db, owner, instance, chat)
 	if err != nil {

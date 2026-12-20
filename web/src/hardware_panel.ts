@@ -1,5 +1,6 @@
 import {loadTerminalAssets} from "./terminal_assets.js";
 import {api} from "./api.js";
+import {t, tr} from "./i18n.js";
 import {mountHardwareTerminal} from "./hardware_terminal.js";
 import type {HardwareTerminalBinding} from "./hardware_terminal.js";
 import {icon} from "./icons.js";
@@ -33,6 +34,7 @@ interface PanelState {
   sendEncoding: "text" | "hex";
   sendNewline: boolean;
   sendData: string;
+  search?: string;
   configCollapsed: boolean;
   streams: Record<string, StreamState>;
 }
@@ -158,6 +160,7 @@ function panelState(detail: TaskDetail): PanelState {
     state.groups = cloneGroups(detail.hardware);
     state.resources = detail.hardware_resources || state.resources;
     state.selectedID = state.groups.some(group => group.id === selected) ? selected : (state.groups[0]?.id || "");
+    if (selected !== state.selectedID) state.sendData = "";
     reconcileTransport(state);
   }
   return state;
@@ -214,6 +217,24 @@ function selectedGroupLabel(state: PanelState): string {
   return group?.description || (group ? `硬件 ${index + 1}` : "暂无硬件资源");
 }
 
+function protocol(group?: HardwareGroup, transport?: Transport): string {
+  if (transport === "serial" || group?.mode === "serial") return t("hw.serial");
+  if (!group || group.mode === "off") return "—";
+  const name = adbUSB(group.network) ? "USB ADB" : (group.network.protocol === "telnet" ? "Telnet" : (group.network.protocol || "TCP").toUpperCase());
+  return !transport && group.mode === "both" ? t("hw.serial") + " / " + name : name;
+}
+
+function groupText(state: PanelState, group: HardwareGroup, index: number): string {
+  const status = (["network", "serial"] as const).map(kind => state.streams[`${group.id}:${kind}`]?.status).filter(Boolean);
+  const connection = status.find(item => item?.connected) || status[0];
+  return [group.description || `硬件 ${index + 1}`, protocol(group), connection ? tr(statusText(connection)) : t("hw.none")].join(" · ");
+}
+
+function groupOption(state: PanelState, group: HardwareGroup, index: number): string {
+  const text = groupText(state, group, index);
+  return `<button type="button" data-hardware-title-group="${escapeHTML(group.id)}" class="${group.id === state.selectedID ? "active" : ""}" title="${escapeHTML(text)}">${escapeHTML(text)}</button>`;
+}
+
 function syncTitleGroupSwitcher(state: PanelState): void {
   const trigger = document.querySelector<HTMLButtonElement>("#hardware-title-group-trigger");
   const menu = document.querySelector<HTMLElement>("#hardware-title-group-menu");
@@ -221,9 +242,7 @@ function syncTitleGroupSwitcher(state: PanelState): void {
   const label = trigger.querySelector<HTMLElement>("span");
   if (label) label.textContent = selectedGroupLabel(state);
   trigger.disabled = state.groups.length === 0;
-  menu.innerHTML = state.groups.map((group, index) =>
-    `<button type="button" data-hardware-title-group="${escapeHTML(group.id)}" class="${group.id === state.selectedID ? "active" : ""}">${escapeHTML(group.description || `硬件 ${index + 1}`)}</button>`,
-  ).join("");
+  menu.innerHTML = state.groups.map((group, index) => groupOption(state, group, index)).join("");
 }
 
 function hardwareGroupsSignature(groups: HardwareGroup[]): string {
@@ -243,9 +262,7 @@ function hardwareGroupsSignature(groups: HardwareGroup[]): string {
 
 export function renderHardwareGroupSwitcher(detail: TaskDetail): string {
   const state = panelState(detail);
-  const options = state.groups.map((group, index) =>
-    `<button type="button" data-hardware-title-group="${escapeHTML(group.id)}" class="${group.id === state.selectedID ? "active" : ""}">${escapeHTML(group.description || `硬件 ${index + 1}`)}</button>`,
-  ).join("");
+  const options = state.groups.map((group, index) => groupOption(state, group, index)).join("");
   return `<div class="hardware-title-group-switcher">
     <button type="button" id="hardware-title-group-trigger" class="hardware-title-group-trigger" aria-haspopup="menu" aria-expanded="false" ${state.groups.length ? "" : "disabled"}><span>${escapeHTML(selectedGroupLabel(state))}</span>${icon("chevron-down")}</button>
     <div id="hardware-title-group-menu" class="hardware-title-group-menu" role="menu" hidden>${options}</div>
@@ -303,7 +320,7 @@ function resourceEndpoints(resource: HardwareResource): string {
   return endpoints.join(" / ") || "未配置端点";
 }
 
-function resourcePicker(state: PanelState): string {
+function resourcePicker(state: PanelState, locked = false): string {
   return state.resources.map(resource => {
     const binding = state.groups.find(group => (group.resource_id || group.id) === resource.id);
     const resourceState = adbUSB(resource.network) || resource.network.adb_connection === "tcp"
@@ -313,7 +330,7 @@ function resourcePicker(state: PanelState): string {
       : (resource.password_configured ? " · 凭据已配置" : "");
     return `<article class="hardware-resource-choice ${binding ? "enabled" : ""} ${binding?.id === state.selectedID ? "selected" : ""}">
       <button type="button" class="hardware-resource-copy" data-hardware-resource-select="${escapeHTML(resource.id)}" ${binding ? "" : "disabled"}><span><strong>${escapeHTML(resource.description || resource.id)}</strong><small>${escapeHTML(resourceEndpoints(resource))}${resourceState}</small></span><em>${binding ? (binding.access === "read_write" ? "任务读写" : "任务只读") : (resource.access === "read_write" ? "读写" : "只读")}</em></button>
-      <button type="button" class="hardware-toggle ${binding ? "active" : ""}" data-hardware-resource-toggle="${escapeHTML(resource.id)}" role="switch" aria-label="启用 ${escapeHTML(resource.description || resource.id)}" aria-checked="${Boolean(binding)}">${binding ? "已启用" : "未启用"}</button>
+      <button type="button" class="hardware-toggle ${binding ? "active" : ""}" data-hardware-resource-toggle="${escapeHTML(resource.id)}" role="switch" ${locked ? "disabled" : ""} aria-label="启用 ${escapeHTML(resource.description || resource.id)}" aria-checked="${Boolean(binding)}">${binding ? "已启用" : "未启用"}</button>
     </article>`;
   }).join("");
 }
@@ -324,17 +341,18 @@ export function renderHardwarePanel(detail: TaskDetail): string {
   const stream = currentStream(state);
   const canConnect = supports(group, state.transport);
   const connected = Boolean(stream.status?.connected);
-  const readOnly = Boolean(stream.status?.read_only || group?.access !== "read_write" || detail.task.status === "completed" || detail.task.status === "failed" || detail.task.status === "cancelled");
+  const readOnly = Boolean(detail.task.read_only || stream.status?.read_only || group?.access !== "read_write" || detail.task.status === "completed" || detail.task.status === "failed" || detail.task.status === "cancelled");
   const remoteReadOnly = Boolean(detail.task.read_only);
   const serialSelected = state.transport === "serial";
   const sendEncoding = serialSelected ? state.sendEncoding : "text";
-  return `<div id="hardware-tool" class="hardware-tool ${state.configCollapsed ? "config-collapsed" : ""}" data-task-id="${escapeHTML(detail.task.id)}">
+  return `<div data-hw-locked="${Boolean(detail.task.read_only || group?.access !== "read_write" || ["completed", "failed", "cancelled"].includes(detail.task.status))}" id="hardware-tool" class="hardware-tool ${state.configCollapsed ? "config-collapsed" : ""}" data-task-id="${escapeHTML(detail.task.id)}">
     <details id="hardware-config" class="hardware-config" ${state.configCollapsed ? "" : "open"}>
       <summary>${icon("chevron-left")}<span class="hardware-config-back-label">返回终端</span></summary>
       <div class="hardware-config-body">
         <div class="hardware-binding-config">
           ${remoteReadOnly ? `<div class="field-help">这是其他设备的只读 Task，硬件绑定仅供查看；在本机接管后才能重新选择资源。</div>` : `<div class="hardware-resource-picker-head"><strong>系统硬件资源</strong><span>开启后仅供当前任务使用</span></div>
-          <div class="hardware-resource-picker">${resourcePicker(state) || `<div class="hardware-empty"><p>系统还没有硬件资源</p><a class="desktop-browser-cta" data-view-link href="#resources?tab=hardware">前往硬件资源页添加</a></div>`}</div>`}
+          ${state.resources.length ? `<input type="search" data-hardware-search value="${escapeHTML(state.search)}" placeholder="${t("hw.find")}" aria-label="${t("hw.find")}"><small data-hardware-no-results hidden>${t("hw.empty")}</small>` : ""}
+          <div class="hardware-resource-picker">${resourcePicker(state, remoteReadOnly || detail.task.status === "completed") || `<div class="hardware-empty"><p>系统还没有硬件资源</p><a class="desktop-browser-cta" data-view-link href="#resources?tab=hardware">前往硬件资源页添加</a></div>`}</div>`}
         </div>
       </div>
     </details>
@@ -342,7 +360,7 @@ export function renderHardwarePanel(detail: TaskDetail): string {
       <header class="hardware-console-toolbar">
         <button type="button" id="hardware-config-toggle" class="icon-button hardware-config-toggle${state.configCollapsed ? "" : " active"}" title="连接配置" aria-label="连接配置" aria-expanded="${state.configCollapsed ? "false" : "true"}" aria-controls="hardware-config">${icon("hardware")}</button>
         ${renderHardwareGroupSwitcher(detail)}
-        <span class="hardware-transport-label">${serialSelected ? "串口" : "网络"}</span>
+        <span class="hardware-transport-label">${escapeHTML(protocol(group, state.transport))}</span>
         <span id="hardware-status" class="hardware-status ${statusClass(stream.status)}">${statusText(stream.status)}</span>
         <span id="hardware-endpoint">${escapeHTML(stream.status?.endpoint || (serialSelected ? group?.serial.device : group ? networkEndpointText(group.network) : "") || "-")}</span>
         <div class="hardware-console-actions">
@@ -365,10 +383,13 @@ export function renderHardwarePanel(detail: TaskDetail): string {
         <button type="button" data-hardware-terminal-key="right" title="Right" ${readOnly || !connected ? "disabled" : ""}>→</button>
       </div>
       <form id="hardware-send-form" class="hardware-send">
+        <small data-hardware-target title="${escapeHTML(selectedGroupLabel(state))}">${t("hw.target")} · ${escapeHTML(selectedGroupLabel(state))} · ${escapeHTML(protocol(group, state.transport))}
+          <b data-hardware-history ${connected || !stream.items.length ? "hidden" : ""}>${t("hw.history")}</b>
+        </small>
         <select name="encoding" aria-label="发送格式" ${serialSelected ? "" : "disabled"}><option value="text" ${sendEncoding === "text" ? "selected" : ""}>文本</option><option value="hex" ${sendEncoding === "hex" ? "selected" : ""}>HEX</option></select>
         <textarea name="data" rows="1" placeholder="${readOnly ? "当前为只读" : "输入命令或数据"}" ${readOnly || !connected ? "disabled" : ""}>${escapeHTML(state.sendData)}</textarea>
         <button type="button" id="hardware-newline" class="terminal-toggle${state.sendNewline ? " active" : ""}" aria-pressed="${state.sendNewline ? "true" : "false"}" title="仅文本模式发送后追加回车换行" ${sendEncoding === "hex" ? "disabled" : ""}>CRLF</button>
-        <button type="submit" class="primary" title="发送" aria-label="发送" ${readOnly || !connected ? "disabled" : ""}>${icon("send")}</button>
+        <button type="submit" class="primary" title="${t("hw.send")}" aria-label="${t("hw.send")}" ${readOnly || !connected ? "disabled" : ""}><span>${t("hw.send")}</span></button>
       </form>
       <div id="hardware-inline-error" class="hardware-inline-error">${escapeHTML(stream.lastError || stream.status?.error || "")}</div>
     </section>
@@ -407,7 +428,25 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
     syncConfigState(!state.configCollapsed);
   });
 
-  const rerender = () => {
+  const search = root.querySelector<HTMLInputElement>("[data-hardware-search]");
+  function filterChoices(): void {
+    if (!search) return;
+    const query = search.value.trim().toLowerCase();
+    state.search = search.value;
+    let count = 0;
+    root!.querySelectorAll<HTMLElement>(".hardware-resource-choice").forEach((row, index) => {
+      const resource = state.resources[index];
+      const tokens = resource ? [resource.network.protocol, resource.network.adb_connection, resource.mode, resource.serial.device ? t("hw.serial") : ""] : [];
+      row.hidden = ![row.textContent, ...tokens].join(" ").toLowerCase().includes(query);
+      if (!row.hidden) count++;
+    });
+    root!.querySelector<HTMLElement>("[data-hardware-no-results]")!.hidden = count > 0;
+  }
+  search?.addEventListener("input", filterChoices);
+  filterChoices();
+  const rerender = (focus?: string) => {
+    if (!root.isConnected || generation !== pollGeneration) return;
+    const restore = hardwarePanelPosition(focus);
     const body = document.querySelector<HTMLElement>("#task-tool-panel-body");
     if (!body) return;
     disposeGroupMenuPortal();
@@ -418,16 +457,18 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
       swappingPanelDOM = false;
     }
     bindHardwarePanel(detail, notify, onChange);
+    restore();
   };
   const reportError = (error: unknown) => {
+    if (!root.isConnected || generation !== pollGeneration) return;
     const message = error instanceof Error ? error.message : String(error);
     currentStream(state).lastError = message;
     const inline = document.querySelector<HTMLElement>("#hardware-inline-error");
     if (inline) inline.textContent = message;
     notify("error", message);
   };
-  const saveBindings = async (resourceIDs: string[], message: string) => {
-    if (detail.task.status === "completed") {
+  const saveBindings = async (resourceIDs: string[], message: string, changedID: string, enabling: boolean) => {
+    if (detail.task.read_only || detail.task.status === "completed") {
       notify("error", "任务已完成，硬件启用关系只读；请先重新打开任务");
       return;
     }
@@ -436,18 +477,22 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
       return {id: existing?.id || resourceID, resource_id: resourceID};
     });
     const response = await api.updateTaskHardwareBindings(detail.task.id, bindings);
+    if (generation !== pollGeneration || !root.isConnected) return;
     detail.hardware = response.groups;
     detail.hardware_resources = response.resources;
     state.groups = cloneGroups(response.groups);
     state.resources = response.resources;
-    state.selectedID = state.groups.some(group => group.id === state.selectedID) ? state.selectedID : (state.groups[0]?.id || "");
+    const next = state.groups.find(group => enabling && (group.resource_id || group.id) === changedID) ||
+      state.groups.find(group => group.id === state.selectedID) || state.groups[0];
+    if (state.selectedID !== next?.id) state.sendData = "";
+    state.selectedID = next?.id || "";
     // A group saved with a mode the current transport cannot serve (a new SSH
     // group while the console sits on 串口) would otherwise leave 连接 disabled
     // until the page is reloaded.
     reconcileTransport(state);
     onChange?.(response.groups);
     notify("notice", message);
-    rerender();
+    rerender(`[data-hardware-resource-toggle="${CSS.escape(changedID)}"]`);
   };
   root.querySelectorAll<HTMLButtonElement>("[data-hardware-resource-toggle]").forEach(button => {
     button.addEventListener("click", () => {
@@ -456,19 +501,24 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
       const resourceIDs = state.groups.map(group => group.resource_id || group.id).filter(id => id !== resourceID);
       if (!enabled) resourceIDs.push(resourceID);
       button.disabled = true;
-      void saveBindings(resourceIDs, enabled ? "已从任务关闭硬件" : "已为任务开启硬件").catch(reportError).finally(() => {
+      void saveBindings(resourceIDs, enabled ? "已从任务关闭硬件" : "已为任务开启硬件", resourceID, !enabled).catch(reportError).finally(() => {
         if (button.isConnected) button.disabled = false;
       });
     });
   });
   root.querySelectorAll<HTMLButtonElement>("[data-hardware-resource-select]").forEach(button => {
-    button.addEventListener("click", () => selectGroup(button.dataset.hardwareResourceSelect || ""));
+    button.addEventListener("click", () => {
+      const id = button.dataset.hardwareResourceSelect;
+      const group = state.groups.find(item => (item.resource_id || item.id) === id);
+      if (group && id) selectGroup(group.id, `[data-hardware-resource-select="${CSS.escape(id)}"]`);
+    });
   });
-  const selectGroup = (value: string) => {
+  const selectGroup = (value: string, focus = "#hardware-title-group-trigger") => {
+    if (state.selectedID !== value) state.sendData = "";
     state.selectedID = value;
     const group = selectedGroup(state);
     state.transport = group?.mode === "network" ? "network" : "serial";
-    rerender();
+    rerender(focus);
   };
   const titleGroupTrigger = root.querySelector<HTMLButtonElement>("#hardware-title-group-trigger")
     || document.querySelector<HTMLButtonElement>("#hardware-title-group-trigger");
@@ -532,6 +582,12 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
         document.body.appendChild(titleGroupMenu);
       }
       titleGroupMenu.classList.add("hardware-title-group-menu-portal");
+      for (const button of titleGroupMenu.querySelectorAll<HTMLButtonElement>("[data-hardware-title-group]")) {
+        const index = state.groups.findIndex(item => item.id === button.dataset.hardwareTitleGroup);
+        if (index < 0) continue;
+        const updated = groupText(state, state.groups[index], index);
+        button.title = button.textContent = updated;
+      }
       titleGroupMenu.hidden = false;
       titleGroupTrigger.setAttribute("aria-expanded", "true");
       positionTitleGroupMenu();
@@ -591,17 +647,19 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
         return await api.connectHardware(detail.task.id, state.selectedID, state.transport);
       } catch (error) {
         const code = String((error as Error & {code?: string}).code || "");
-        if (state.transport !== "network" || code !== "ssh_host_key_unknown") throw error;
+        if (generation !== pollGeneration || state.transport !== "network" || code !== "ssh_host_key_unknown") throw error;
         const {host_key: hostKey} = await api.hardwareHostKey(detail.task.id, state.selectedID);
+        if (generation !== pollGeneration) return null;
         const confirmed = window.confirm(`首次连接 SSH 主机：${hostKey.endpoint}\n算法：${hostKey.algorithm}\nSHA256 指纹：${hostKey.fingerprint}\n\n请与设备控制台或可信渠道提供的指纹核对。确认信任并继续连接？`);
         if (!confirmed) return null;
         await api.trustHardwareHostKey(detail.task.id, state.selectedID, hostKey.fingerprint);
+        if (generation !== pollGeneration) return null;
         notify("notice", `已信任 ${hostKey.endpoint} 的 SSH 主机键`);
         return api.connectHardware(detail.task.id, state.selectedID, state.transport);
       }
     };
     void connect().then(response => {
-      if (!response) return;
+      if (!response || generation !== pollGeneration) return;
       currentStream(state).status = response.status;
       currentStream(state).lastError = "";
       notify("notice", `${response.status.endpoint} 已连接`);
@@ -610,6 +668,7 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   });
   root.querySelector("#hardware-disconnect")?.addEventListener("click", () => {
     void api.disconnectHardware(detail.task.id, state.selectedID, state.transport).then(response => {
+      if (generation !== pollGeneration) return;
       currentStream(state).status = response.status;
       currentStream(state).lastError = "";
       activeTerminal?.setStatus(response.status);
@@ -638,6 +697,7 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   });
   root.querySelector("#hardware-clear-output")?.addEventListener("click", () => {
     currentStream(state).items = [];
+    updateTerminalDOM(currentStream(state));
     activeTerminal?.clear();
   });
   root.querySelectorAll<HTMLElement>("[data-hardware-terminal-key]").forEach(button => button.addEventListener("click", () => {
@@ -670,10 +730,12 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   sendForm?.addEventListener("change", readSendForm);
   sendForm?.addEventListener("submit", event => {
     event.preventDefault();
+    if (generation !== pollGeneration || !commandInput || commandInput.disabled || !currentStream(state).status?.connected) return;
     readSendForm();
     let value = state.sendData;
     if (state.sendEncoding === "text" && state.sendNewline) value += "\r\n";
     void api.sendHardware(detail.task.id, state.selectedID, state.transport, value, state.sendEncoding).then(() => {
+      if (generation !== pollGeneration) return;
       state.sendData = "";
       if (commandInput) {
         commandInput.value = "";
@@ -683,6 +745,22 @@ export function bindHardwarePanel(detail: TaskDetail, notify: Notice, onChange?:
   });
   void pollHardware(detail, state, generation);
   ensureHardwareTerminal(detail, state);
+}
+
+function hardwarePanelPosition(focus?: string): () => void {
+  const before = document.querySelector<HTMLElement>("#hardware-config");
+  const top = before?.scrollTop || 0;
+  const active = document.activeElement as HTMLElement | null;
+  if (!focus && active && before?.contains(active)) {
+    for (const key of ["data-hardware-search", "data-hardware-resource-select", "data-hardware-resource-toggle"]) {
+      if (active.hasAttribute(key)) focus = `[${key}="${CSS.escape(active.getAttribute(key) || "")}"]`;
+    }
+  }
+  return () => {
+    const next = document.querySelector<HTMLElement>("#hardware-config");
+    if (next) next.scrollTop = top;
+    if (focus) document.querySelector<HTMLElement>(focus)?.focus({preventScroll: true});
+  };
 }
 
 export function stopHardwarePanel(): void {
@@ -705,12 +783,15 @@ export function refreshHardwarePanel(detail: TaskDetail, notify: Notice, onChang
   state.groups = groups;
   state.resources = resources;
   state.selectedID = groups.some(group => group.id === selected) ? selected : (groups[0]?.id || "");
+  if (selected !== state.selectedID) state.sendData = "";
   reconcileTransport(state);
   const body = document.querySelector<HTMLElement>("#task-tool-panel-body");
   if (!body) return false;
+  const restore = hardwarePanelPosition();
   disposeGroupMenuPortal();
   body.innerHTML = renderHardwarePanel(detail);
   bindHardwarePanel(detail, notify, onChange);
+  restore();
   return true;
 }
 
@@ -726,6 +807,7 @@ async function pollHardware(detail: TaskDetail, state: PanelState, generation: n
     const terminalKey = `${detail.task.id}:${group.id}:${state.transport}`;
     const existingTerminal = activeTerminal?.key === terminalKey;
     const response = await api.hardwareTerminal(detail.task.id, group.id, state.transport, stream.latest);
+    if (generation !== pollGeneration || currentStream(state) !== stream) return;
     stream.status = response.status;
     if (response.status.connected) stream.lastError = "";
     if (response.stream.items?.length) {
@@ -744,6 +826,7 @@ async function pollHardware(detail: TaskDetail, state: PanelState, generation: n
       }
     }
   } catch (error) {
+    if (generation !== pollGeneration) return;
     const message = error instanceof Error ? error.message : String(error);
     const inline = document.querySelector<HTMLElement>("#hardware-inline-error");
     if (inline) inline.textContent = message;
@@ -763,11 +846,12 @@ function ensureHardwareTerminal(detail: TaskDetail, state: PanelState): void {
     if (container) container.replaceChildren();
     return;
   }
+  const generation = pollGeneration;
   const key = `${detail.task.id}:${group.id}:${state.transport}`;
   if (activeTerminal?.key === key) return;
   if (!window.Terminal) {
     container.textContent = "正在加载终端组件…";
-    void loadTerminalAssets().then(() => ensureHardwareTerminal(detail, state)).catch(error => {
+    void loadTerminalAssets().then(() => {if (generation === pollGeneration && container.isConnected) ensureHardwareTerminal(detail, state);}).catch(error => {
       container.textContent = error instanceof Error ? error.message : String(error);
     });
     return;
@@ -799,10 +883,12 @@ function ensureHardwareTerminal(detail: TaskDetail, state: PanelState): void {
       ).then(() => undefined);
     },
     onStatus(status) {
+      if (generation !== pollGeneration) return;
       stream.status = status;
       updateTerminalDOM(stream);
     },
     onError(message) {
+      if (generation !== pollGeneration) return;
       stream.lastError = message;
       const inline = document.querySelector<HTMLElement>("#hardware-inline-error");
       if (inline) inline.textContent = message;
@@ -814,7 +900,7 @@ function updateTerminalDOM(stream: StreamState): void {
   const status = document.querySelector<HTMLElement>("#hardware-status");
   if (status) {
     status.className = `hardware-status ${statusClass(stream.status)}`;
-    status.textContent = statusText(stream.status);
+    status.textContent = tr(statusText(stream.status));
   }
   const endpoint = document.querySelector<HTMLElement>("#hardware-endpoint");
   if (endpoint && stream.status?.endpoint) endpoint.textContent = stream.status.endpoint;
@@ -822,7 +908,9 @@ function updateTerminalDOM(stream: StreamState): void {
   const disconnect = document.querySelector<HTMLButtonElement>("#hardware-disconnect");
   if (connect) connect.disabled = Boolean(stream.status?.connected);
   if (disconnect) disconnect.disabled = !stream.status?.connected;
-  const readOnly = Boolean(stream.status?.read_only);
+  const history = document.querySelector<HTMLElement>("[data-hardware-history]");
+  if (history) history.hidden = Boolean(stream.status?.connected || !stream.items.length);
+  const readOnly = Boolean(stream.status?.read_only || document.querySelector("#hardware-tool")?.getAttribute("data-hw-locked") === "true");
   document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLButtonElement>("#hardware-send-form textarea, #hardware-send-form button").forEach(element => {
     element.disabled = !stream.status?.connected || readOnly;
   });

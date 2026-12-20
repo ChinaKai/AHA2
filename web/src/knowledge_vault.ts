@@ -1487,7 +1487,7 @@ function searchResultsHTML(): string {
   if (state.searchState === "ready" && state.searchResults.length === 0) return vaultEmptyState("empty");
   return state.searchResults.map(item => `<div class="kv-search-result">
     <a class="kv-search-result-link" href="${escapeVaultHTML(docHash({id: item.id, scope: item.scope, project_id: item.project_id}))}" data-kv-doc="${escapeVaultHTML(item.id)}">
-      <span class="kv-search-result-main"><strong>${highlightVaultText(item.title, state.searchQuery)}</strong><small>${item.built_in ? kt("kv.builtInGuide") : `${escapeVaultHTML(item.scope || "")}${item.project_id ? ` · ${escapeVaultHTML(item.project_id)}` : ""} · ${highlightVaultText(item.path, state.searchQuery)}`}</small></span>
+      <span class="kv-search-result-main"><strong>${highlightVaultText(item.title, state.searchQuery)}</strong><small>${item.built_in ? kt("kv.builtInGuide") : `${escapeVaultHTML(item.scope || "")}${item.project_id ? ` · ${escapeVaultHTML(vaultProjectName(item.project_id))}` : ""} · ${highlightVaultText(item.path, state.searchQuery)}`}</small></span>
       ${item.snippet ? `<p>${highlightVaultText(item.snippet, state.searchQuery)}</p>` : ""}
     </a>
     ${item.built_in ? "" : `<span class="kv-search-result-meta">${metaBadges(item)}${item.archive || item.scope === "archive" ? badge(kt("kv.archiveBadge"), "warn") : ""}${item.tags?.length ? item.tags.map(tag => `<button type="button" class="kv-tag" data-kv-tag="${escapeVaultHTML(tag)}">#${escapeVaultHTML(tag)}</button>`).join("") : ""}</span>`}

@@ -66,7 +66,18 @@ func (s *Service) noteExecutionActivity(turn domain.Turn, event ExecutionEvent) 
 			ID: id, Name: activityToolName(event.Data), Since: now,
 		})
 	case "agent_command_finished":
-		state.OpenTools = removeActivityToolCall(state.OpenTools, activityToolID(event.Data))
+		id := activityToolID(event.Data)
+		for i := len(state.OpenTools) - 1; i >= 0; i-- {
+			call := state.OpenTools[i]
+			if id != "" && call.ID != id {
+				continue
+			}
+			if elapsed := now.Sub(call.Since); elapsed > state.LongestWait {
+				state.LongestTool, state.LongestWait = call.Name, elapsed
+			}
+			break
+		}
+		state.OpenTools = removeActivityToolCall(state.OpenTools, id)
 		if len(state.OpenTools) == 0 {
 			state.ThinkingSince = now
 			if !state.ToolWaitStart.IsZero() {
@@ -164,6 +175,22 @@ func (s *Service) TaskActivity(round domain.TaskRound, turns []domain.Turn) *dom
 	})
 	activity := s.activitySnapshot(candidates[0])
 	return &activity
+}
+
+// LongestToolWait reports a single observed call, separately from the
+// union of overlapping calls. Never retain the command or its arguments.
+func (s *Service) LongestToolWait(id string, now time.Time) (string, int64) {
+	state := s.activityState(id)
+	if state == nil {
+		return "", 0
+	}
+	name, wait := state.LongestTool, state.LongestWait
+	for _, call := range state.OpenTools {
+		if elapsed := now.Sub(call.Since); elapsed > wait {
+			name, wait = call.Name, elapsed
+		}
+	}
+	return name, wait.Milliseconds()
 }
 
 // Count the union of outstanding tool intervals. Stop at the last model

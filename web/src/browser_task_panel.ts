@@ -1663,6 +1663,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         <button type="button" id="desktop-browser-refresh" class="icon-button" title="刷新浏览器状态" aria-label="刷新浏览器状态" ${busy ? "disabled" : ""}>${icon("refresh")}</button>
         ${primary}
       </div>
+      ${state.profiles.length ? `<p class="browser-profile-scope"><strong>${t(state.grant ? "browser.granted" : "browser.candidate")}</strong> · <span data-i18n-ignore>${escapeHTML(state.profiles.find(profile => profile.id === state.profileID)?.name || "—")}</span><br>${t("browser.reuse")}</p>` : ""}
       <p id="desktop-browser-status" class="desktop-browser-status" data-tone="${statusTone(state, session)}" role="status">${escapeHTML(statusText(state, session))}</p>`;
   };
 

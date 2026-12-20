@@ -313,7 +313,7 @@ test("hardware group switcher menu portals to document.body above terminal layer
     trigger.fire("click");
     assert.equal(menu.parentElement, body);
     const lastOption = optionButtons[optionButtons.length - 1];
-    assert.equal(lastOption.textContent, "T23P-57A8");
+    assert.equal(lastOption.textContent, "T23P-57A8 · SSH · 尚未读取连接状态");
     lastOption.fire("click");
     assert.equal(body.querySelectorAll(".hardware-title-group-menu-portal").length, 0);
     assert.equal(trigger.querySelector("span").textContent, "T23P-57A8");

@@ -1917,8 +1917,8 @@ test("hardware tool renders the active hardware group switcher in its console to
   assert.doesNotMatch(html, /task-tool-panel-head|id="close-task-tool"|id="toggle-task-tool-mode"/);
   assert.match(html, /class="hardware-console-toolbar">\s*<button type="button" id="hardware-config-toggle" class="icon-button hardware-config-toggle" title="连接配置" aria-label="连接配置" aria-expanded="false" aria-controls="hardware-config">[\s\S]*?<\/button>\s*<div class="hardware-title-group-switcher">/);
   assert.match(html, /id="hardware-title-group-trigger"[^>]*><span>主控板<\/span>/);
-  assert.match(html, /data-hardware-title-group="board-a" class="active">主控板<\/button>/);
-  assert.match(html, /data-hardware-title-group="board-b" class="">继电器板<\/button>/);
+  assert.match(html, /data-hardware-title-group="board-a" class="active" title="[^"]+">主控板 · 串口 · 尚未读取连接状态<\/button>/);
+  assert.match(html, /data-hardware-title-group="board-b" class="" title="[^"]+">继电器板 · 串口 · 尚未读取连接状态<\/button>/);
   const buttons = renderTaskToolButtons("hardware", {pinned: true});
   assert.match(buttons, /id="pin-task-tool"[^>]*data-task-tool-pin="hardware"[^>]*class="icon-button task-tool-pin task-tool-inline-pin active"[^>]*aria-pressed="true"/);
   assert.match(html, /class="hardware-tool config-collapsed"/);

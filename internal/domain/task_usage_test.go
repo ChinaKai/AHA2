@@ -18,7 +18,7 @@ func TestTaskUsageModelSwitchAndRates(t *testing.T) {
 	history.Add(turn, UsageModel{Backend: "codex", ModelID: "old"})
 	turn.ID, turn.AgentID = "2", "sub"
 	turn.Usage = map[string]any{"input_tokens": 30, "cache_read_input_tokens": 10, "cache_creation_input_tokens": 20, "output_tokens": 40,
-		"duration_api_ms": 2000, "model_active_ms": 2500, "tool_wait_ms": 1500,
+		"duration_api_ms": 2000, "model_active_ms": 2500, "tool_wait_ms": 1500, "longest_tool": "inbox_wait (ignored)", "longest_tool_ms": 1300,
 		"model_usage": map[string]any{
 			"alpha": map[string]any{"input_tokens": 30, "output_tokens": 20, "cache_read_input_tokens": 10, "cache_creation_input_tokens": 20},
 			"beta":  map[string]any{"output_tokens": 20},
@@ -29,6 +29,9 @@ func TestTaskUsageModelSwitchAndRates(t *testing.T) {
 	}
 	history.Add(turn, UsageModel{Backend: "claude", ModelID: "new", WireModel: "alpha"})
 	s := history.Summary()
+	if s.LongestTool != "inbox_wait" || s.LongestToolMS != 1300 {
+		t.Fatalf("longest wait %+v", s.Throughput)
+	}
 	if s.Total != 200 || s.UncachedInput != 60 || s.CacheRead != 60 || s.CacheWrite != 20 || s.Output != 60 || s.Reasoning != 6 || s.CacheHitRatio != 60.0/140 ||
 		s.ModelTPS != 20 || s.EffectiveTPS != 7.5 || s.StartupMS != 2000 || s.Basis != "model" {
 		t.Fatalf("totals=%+v", s)

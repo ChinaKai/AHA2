@@ -52,3 +52,11 @@ test("missing or null breakdowns keep the usage bar and timing visible", () => {
     assert.match(renderTaskUsage({...summary, by_model: empty}), /按 Agent/);
   }
 });
+
+test("tool wait maximum uses the selected timing window, never a made-up item", () => {
+  applyLocale("en-US");
+  const settled = {...summary, longest_tool: "inbox_wait<probe>", longest_tool_ms: 20000};
+  assert.match(renderTaskUsage(settled), /Longest tool wait.*inbox_wait&lt;probe&gt;.*20/);
+  assert.doesNotMatch(renderTaskUsage({...settled,current:{estimated:true}}),/Longest tool wait/);
+  applyLocale("zh-CN");
+});

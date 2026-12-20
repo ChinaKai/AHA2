@@ -168,12 +168,18 @@ func TestGenerationCountsParallelToolsAndReplacesStream(t *testing.T) {
 	record(1, "agent_reasoning", map[string]any{"text": "思考"})
 	record(2, "agent_command_started", map[string]any{"item_id": "a"})
 	record(3, "agent_command_started", map[string]any{"item_id": "a"})
-	record(4, "agent_command_started", map[string]any{"tool_call_id": "b"})
+	record(4, "agent_command_started", map[string]any{"tool_call_id": "b", "tool_name": "inbox_wait (ignored)"})
 	record(5, "agent_command_finished", map[string]any{"item_id": "a"})
 	if active, wait, out := s.TurnGeneration(turn, turn.FirstEventAt.Add(6*time.Second)); active != 2000 || wait != 4000 || out != 2 {
 		t.Fatalf("during wait: %d %d %v", active, wait, out)
 	}
+	if name, ms := s.LongestToolWait(turn.ID, turn.FirstEventAt.Add(7*time.Second)); name != "inbox_wait" || ms != 3000 {
+		t.Fatalf("live wait %q %d", name, ms)
+	}
 	record(6, "agent_command_finished", map[string]any{"tool_call_id": "b"})
+	if _, ms := s.LongestToolWait(turn.ID, turn.FirstEventAt.Add(9*time.Second)); ms != 2000 {
+		t.Fatalf("ended wait %d", ms)
+	}
 	record(7, "agent_message", map[string]any{"streaming": true, "text": "abcd"})
 	record(8, "agent_message", map[string]any{"streaming": true, "text": "abcdefgh"})
 	record(8, "agent_message", map[string]any{"final": true, "text": "abcdefgh"})

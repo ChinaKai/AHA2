@@ -49,6 +49,15 @@ func TestFeishuWebhookQuotaAndCrashRestart(t *testing.T) {
 	if err != nil || p == nil || p.Failure != "" {
 		t.Fatalf("first switch: %v", err)
 	}
+	if limited, err := f.database.OwnerFeishuLimited(f.ctx, f.instanceA.OwnerID, h.InstanceID, f.now); err != nil || !limited {
+		t.Fatal("missing confirmed monthly quota")
+	}
+	if limited, err := f.database.OwnerFeishuLimited(f.ctx, f.instanceA.OwnerID, h.InstanceID, f.now.Add(24*time.Hour)); err != nil || limited {
+		t.Fatal("carried last month's quota forward")
+	}
+	if _, err := f.database.OwnerFeishuLimited(f.ctx, "other", h.InstanceID, f.now); err == nil {
+		t.Fatal("foreign instance exposed")
+	}
 	if _, err = f.database.ReserveFeishuWebhook(f.ctx, p.Hook, p.ID, p.LeaseID, f.now); err != nil {
 		t.Fatal(err)
 	}

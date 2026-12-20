@@ -44,6 +44,8 @@ type TurnActivityState struct {
 	ThinkingSince   time.Time
 	ToolWaitStart   time.Time
 	ToolWait        time.Duration
+	LongestTool     string
+	LongestWait     time.Duration
 	EstimatedOutput float64
 	StreamOutput    float64
 	LastOutputAt    time.Time

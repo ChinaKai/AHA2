@@ -112,7 +112,7 @@ async function buildModules() {
     "task_composer.js": ["icons", "i18n"],
     "task_attachment_drop.js": ["i18n"],
     "task_tools.js": ["i18n", "icons", "hardware_panel", "shared_control_state", "task_agents"],
-    "hardware_panel.js": ["api", "icons", "hardware_terminal", "terminal_assets"],
+    "hardware_panel.js": ["i18n", "api", "icons", "hardware_terminal", "terminal_assets"],
     "hardware_resources.js": ["api", "icons", "i18n"],
     "browser_resources.js": ["api", "icons", "browser_kinds", "browser_login"],
     "browser_login.js": ["api", "browser_task_panel"],

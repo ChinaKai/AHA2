@@ -161,7 +161,9 @@ try {
   assert.match(await topicRows.first().innerText(), /入站 3 · 出站 2/);
   assert.equal(await topicRows.last().locator("strong").innerText(), "话题 mt_topic_049");
   assert.equal(await topicRows.last().locator("code").innerText(), "omt_topic_049");
-  assert.equal(await topicList.evaluate(node => node.scrollHeight > node.clientHeight), true);
+  const channelScroll = page.locator("#task-tool-panel-body");
+  assert.equal(await channelScroll.evaluate(node => node.scrollHeight > node.clientHeight), true);
+  assert.equal(await topicList.evaluate(node => node.scrollHeight === node.clientHeight),true,"no nested scroll area");
   assert.equal(await page.locator(".task-channel-topics").evaluate(node =>
     node.previousElementSibling?.classList.contains("task-channel-group-head") &&
     node.nextElementSibling?.id === "task-channel-contacts-form"), true);
@@ -269,8 +271,8 @@ try {
   assert.equal(narrowOrder.visual, true, "narrow Member actions must render above approvals");
   assert.equal(narrowOrder.overflow, false, "the channel page overflows on a phone");
   assert.equal(await topicList.evaluate(node => node.scrollWidth <= node.clientWidth), true, "long thread ID overflowed on a phone");
-  await topicList.evaluate(node => { node.scrollTop = node.scrollHeight; });
-  assert.equal(await topicList.evaluate(node => node.scrollTop > 0), true, "the long topic list cannot scroll");
+  await topicRows.last().scrollIntoViewIfNeeded();
+  assert.equal(await channelScroll.evaluate(node => node.scrollTop > 0), true, "the long topic list cannot scroll");
   await page.screenshot({path: resolve(output, "task-channel-merged-390.png")});
 
   for (const [kind, message] of [

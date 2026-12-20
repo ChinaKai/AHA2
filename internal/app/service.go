@@ -2369,6 +2369,10 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		}
 		turn.Usage["model_active_ms"] = active
 		turn.Usage["tool_wait_ms"] = wait
+		if name, ms := s.LongestToolWait(turn.ID, turn.BackendFinishedAt); ms > 0 {
+			turn.Usage["longest_tool_ms"] = ms
+			turn.Usage["longest_tool"] = name
+		}
 	}
 	if syncClaudeProfile != nil {
 		syncErr := syncClaudeProfile()

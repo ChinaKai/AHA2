@@ -277,3 +277,14 @@ test("handoff choices tell same-name groups apart by a stable suffix", async () 
     target("conv-0000b1", "飞书 B", "研发群"), target("dm-1", "飞书 A", "", "assistant_dm"),
   ]), ["飞书 A · 群聊 · 研发群 · #0000a1", "飞书 A · 群聊 · 研发群 · #0000a2", "飞书 B · 群聊 · 研发群", "飞书 A · 私聊 · Owner 私聊"]);
 });
+
+test("channel routes distinguish receive, original reply, outreach and observed quota", () => {
+  const data = fixture("dm");
+  data.routes.push(route("dm", "A", "", {endpoint_kind:"assistant_dm", quota_limited:true}));
+  const html = panel.renderTaskChannelPanel(view(data));
+  assert.match(html, /凭来信原路回复 · 不支持工具主动发送/);
+  assert.match(html, /授权后可向本群主动发送/);
+  assert.match(html, /私聊无法走群机器人备用通道/);
+  assert.equal((html.match(/本月额度已用尽/g) || []).length,1);
+  assert.match(html, /<option value="" selected disabled>请选择渠道/);
+});

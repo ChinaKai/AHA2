@@ -1207,7 +1207,19 @@ try {
   // all and can be narrowed to the current project or directory; results keep
   // scope/project/path context.
   assert.equal(await page.locator("#kv-search-scope").inputValue(), "all");
-  assert.match(await page.locator(".kv-search-result").innerText(), /project · p1 · projects\/p1\/guides\/build\.md/);
+  await page.setViewportSize({width:390,height:800});
+  const overflowWithLongPath = await page.locator(".kv-search-result-main").evaluate(node => {
+    const original = node.innerHTML;
+    node.querySelector("strong").textContent = "压测中文标题".repeat(40);
+    node.querySelector("small").textContent = "Demo · docs/" + "longsegment".repeat(30) + "/build.md";
+    const panel = node.closest(".kv-search-results");
+    const overflow = panel.scrollWidth - panel.clientWidth;
+    node.innerHTML = original;
+    return overflow;
+  });
+  assert.ok(overflowWithLongPath <= 1);
+  await page.setViewportSize({width:1280,height:900});
+  assert.match(await page.locator(".kv-search-result").innerText(), /project · Demo · projects\/p1\/guides\/build\.md/);
   await page.selectOption("#kv-search-scope", "project");
   await page.waitForFunction(() => window.__vaultRequests.filter(item => item.startsWith("/api/v1/knowledge-vault/search")).at(-1)?.includes("library=project%3Ap1"));
   const projectSearch = await page.evaluate(() => window.__vaultRequests.filter(item => item.startsWith("/api/v1/knowledge-vault/search")).at(-1));

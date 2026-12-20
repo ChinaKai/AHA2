@@ -341,6 +341,7 @@ export function renderTaskUsage(summary?: TaskUsageSummary): string {
     <div class="ctx-usage-time">${phases.map(([label, ms]) =>
       `<span>${label} <b>${ms === undefined ? "—" : formatDuration(ms)}</b></span>`
     ).join("")}</div>
+    ${clock.longest_tool_ms ? `<p class="ctx-longest-wait">${t("usage.longest")} · <code>${escapeHTML(clock.longest_tool || t("round.activity.toolFallback"))}</code> · ${formatDuration(clock.longest_tool_ms)}</p>` : ""}
     <small>${t(clock.estimated ? "usage.liveNote" : "usage.note")}</small>
   </details>`;
 }

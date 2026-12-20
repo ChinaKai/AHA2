@@ -826,6 +826,8 @@ export interface TurnUsage extends Record<string, unknown> {
 }
 
 export interface Throughput {
+  longest_tool?: string;
+  longest_tool_ms?: number;
   startup_ms: number;
   model_active_ms: number;
   tool_wait_ms: number;
@@ -1763,6 +1765,7 @@ export interface ChannelTaskRoute {
 // One bound conversation in the task channel panel. A Task can hold several
 // group chats; the Owner private chat is exclusive.
 export interface TaskChannelRouteView extends ChannelTaskRoute {
+  quota_limited?: boolean;
   instance_name: string;
   provider_key: string;
   endpoint_kind: "assistant_dm" | "group_digital_human" | "";

@@ -1424,6 +1424,7 @@ func (s *Server) applyLiveThroughput(summary *domain.TaskUsageSummary, turns []d
 		}
 		live := domain.LiveThroughput(active, wait, output)
 		live.StartupMS = turn.BackendStartDurationMS
+		live.LongestTool, live.LongestToolMS = s.app.LongestToolWait(turn.ID, now)
 		turn.Throughput = &live
 		if summary.Current == nil || activity != nil && activity.TurnID == turn.ID {
 			summary.Current = &live

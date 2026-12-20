@@ -6,7 +6,7 @@
 // It is loaded on first use so it stays out of the first-screen bundle.
 import {api} from "./api.js";
 import {formatDateTime} from "./date_time.js";
-import {tr} from "./i18n.js";
+import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
 import type {ChannelContact, ChannelDestination, ChannelGroupMember, ChannelTaskRoute, TaskChannelRouteTarget, TaskChannelRouteView, TaskChannelTopic} from "./types.js";
 
@@ -157,6 +157,8 @@ function routeListHTML(routes: TaskChannelRouteView[], selected: TaskChannelRout
       <button type="button" class="task-channel-route-pick" data-task-channel-select="${escapeHTML(route.conversation_id)}" aria-pressed="${current}">
         <strong data-i18n-ignore>${escapeHTML(conversationName(route.endpoint_kind, route.display_name))}${tagHTML(route.conversation_id, tags)}</strong>
         <small data-i18n-ignore>${escapeHTML(route.instance_name)} · ${kind} · ${tr(unavailable ? "不可用" : "已连接")}${counts}</small>
+        ${unavailable ? "" : `<small>${t(route.endpoint_kind === GROUP ? "channel.groupInfo" : "channel.dmInfo")}</small>`}
+        ${route.quota_limited ? `<small class="channel-limit">${t(route.endpoint_kind === GROUP ? "channel.limit" : "channel.limitDM")}</small>` : ""}
       </button>
       <button type="button" class="danger-quiet task-channel-route-unbind" data-task-channel-unbind="${escapeHTML(route.id)}" data-task-channel-label="${escapeHTML(taggedLabel(route, tags))}">解绑</button>
     </li>`;
@@ -176,8 +178,9 @@ function addFormHTML(view: TaskChannelPanelView, routes: TaskChannelRouteView[],
     return `<option value="${escapeHTML(item.conversation_id)}">${escapeHTML(taggedLabel(item, tags) + suffix)}</option>`;
   }).join("");
   return `<form id="task-channel-route-form" class="task-channel-switcher">
-    <label>添加渠道<select name="conversation_id" required>${options || '<option value="">暂无可添加的渠道</option>'}</select></label>
-    <button type="submit" class="primary" ${options ? "" : "disabled"}>${icon("link")}添加</button>
+    <label>添加渠道<select name="conversation_id" required><option value="" selected disabled>${options ? t("channel.chooseTarget") : tr("暂无可添加的渠道")}</option>${options}</select></label>
+    <button type="submit" class="primary" disabled>${icon("link")}<span>${t("channel.add")}</span></button>
+    <p class="task-channel-transfer-note" data-transfer-note role="status" hidden>${t("channel.transferHint")}</p>
     ${routes.length ? `<p class="task-channel-shared-note">${escapeHTML(result.shared_context_notice || SHARED_CONTEXT_NOTICE)}</p>` : ""}
   </form>`;
 }
@@ -456,7 +459,21 @@ export function bindTaskChannelPanel(taskID: string, result: TaskChannelPanelDat
       actions.notify("notice", `已解绑：${label}`);
     });
   }));
-  document.querySelector<HTMLFormElement>("#task-channel-route-form")?.addEventListener("submit", event => {
+  const addForm = document.querySelector<HTMLFormElement>("#task-channel-route-form");
+  if (addForm) {
+    const picker = addForm.querySelector<HTMLSelectElement>("select")!;
+    const submit = addForm.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    const sync = () => {
+      const choice = result.destinations.find(item => item.conversation_id === picker.value);
+      const takeover = choice?.target_task_id && choice.target_task_id !== taskID;
+      submit.disabled = !choice;
+      submit.querySelector("span")!.textContent = takeover ? t("channel.takeTarget", {task: choice.target_task_code || choice.target_task_name || tr("其他任务")}) : t("channel.add");
+      addForm.querySelector<HTMLElement>("[data-transfer-note]")!.hidden = !takeover;
+    };
+    picker.addEventListener("change", sync);
+    sync();
+  }
+  addForm?.addEventListener("submit", event => {
     event.preventDefault();
     const conversationID = String(new FormData(event.currentTarget as HTMLFormElement).get("conversation_id") || "");
     const destination = result.destinations.find(item => item.conversation_id === conversationID);

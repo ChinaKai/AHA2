@@ -430,6 +430,8 @@ try {
   const firstFrames = await page.evaluate(() => window.__frames);
   const selector = page.locator("#desktop-browser-target");
   assert.equal(await selector.locator("#desktop-browser-profile").count(), 1);
+  await selector.locator(".browser-profile-scope").waitFor({timeout:5000});
+  assert.match(await selector.locator(".browser-profile-scope").textContent(), /Cookie|cookies/);
   assert.equal(await selector.locator("#desktop-browser-refresh").count(), 1);
   assert.equal(await selector.locator("#desktop-browser-release").innerText(), "关闭共享浏览器");
   for (const forbidden of ["#desktop-browser-frame", "[data-browser-tab]", "#desktop-browser-url", "#desktop-browser-bookmarks", "#desktop-browser-open-form"]) {

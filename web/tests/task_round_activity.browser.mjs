@@ -196,7 +196,7 @@ try {
   await waitForCard(page, "Read");
 
   const running = await card(page);
-  assert.ok(running.text.includes("Round 1"), `round summary: ${running.text}`);
+  assert.ok(running.text.includes("Turn 1"), `round summary: ${running.text}`);
   assert.equal(running.open, false, "the diagnostic details must start collapsed");
   assert.equal(running.rowsVisible, false, "collapsed diagnostics should hide agent rows");
 
@@ -209,7 +209,7 @@ try {
     ["session_wake", "正在唤醒 Session"],
     ["thinking", "正在思考"],
     ["tool", "Read"],
-    ["waiting_backend", "等待 Backend 响应"],
+    ["waiting_backend", "等待 Read 退出"],
     ["retrying", "重试中"],
     ["finalizing", "正在整理结果"],
   ]);
@@ -226,11 +226,18 @@ try {
       assert.ok(item.text, `${phase}: ${item.kind} clock is empty`);
       assert.match(item.live, /^\d+$/, `${phase}: ${item.kind} clock is not ticking from an elapsed value`);
     });
-    if (phase !== "tool") assert.doesNotMatch(state.text, /Read/, `${phase}: tool name leaked into the summary`);
+    if (phase !== "tool" && phase !== "waiting_backend") assert.doesNotMatch(state.text, /Read/, `${phase}: tool name leaked into the summary`);
     assert.match(state.eventAnimation, /round-activity-breathe/, `${phase}: event text should breathe`);
     assert.equal(state.dotContent, "none", `${phase}: the summary still renders a status dot`);
   }
 
+  await page.setViewportSize({width:390,height:800});
+  const longTool = "workspace_tool_" + "x".repeat(49);
+  await page.evaluate(name => { window.__phase = "tool"; window.__toolName = name; }, longTool);
+  await waitForCard(page, longTool);
+  assert.equal((await card(page)).times.length, 2);
+  assert.ok(await page.locator("#agent-turn-slot").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await page.setViewportSize({width:1280,height:900});
   // A blank tool name falls back to the short generic noun, never the old
   // "正在调用工具" phrase.
   await page.evaluate(() => { window.__scenario = "running"; window.__phase = "tool"; window.__toolName = ""; });
@@ -256,7 +263,7 @@ try {
   await page.evaluate(() => { window.__scenario = "completed"; });
   await waitForCard(page, "完成", false);
   const completed = await card(page);
-  assert.ok(completed.text.includes("Round 1"), `completed summary: ${completed.text}`);
+  assert.ok(completed.text.includes("Turn 1"), `completed summary: ${completed.text}`);
   assert.equal(completed.times.length, 1, "a completed round shows the total clock only");
   assert.equal(completed.times[0].kind, "total");
   assert.match(completed.times[0].text, /^\d+s$|^\d+:\d\d$/);

@@ -13,6 +13,7 @@ import (
 // taskChannelRouteView is one bound conversation in the task channel panel.
 // Counts let the list show topics and contacts without loading every group.
 type taskChannelRouteView struct {
+	QuotaLimited bool `json:"quota_limited,omitempty"`
 	domain.ChannelTaskRoute
 	InstanceName string `json:"instance_name"`
 	ProviderKey  string `json:"provider_key"`
@@ -67,6 +68,7 @@ func (s *Server) taskChannelRoutes(writer http.ResponseWriter, request *http.Req
 	for _, destination := range destinations {
 		byConversation[destination.ConversationID] = destination
 	}
+	limited := map[string]bool{}
 	views := make([]taskChannelRouteView, 0, len(routes))
 	for _, route := range routes {
 		destination := byConversation[route.ConversationID]
@@ -85,6 +87,12 @@ func (s *Server) taskChannelRoutes(writer http.ResponseWriter, request *http.Req
 			if topics, topicErr := s.channels.OwnerTaskChannelTopics(request.Context(), session.OwnerID, route); topicErr == nil {
 				view.TopicCount = len(topics)
 			}
+		}
+		if destination.ProviderKey == "feishu" && destination.ConversationID != "" {
+			if _, ok := limited[route.InstanceID]; !ok {
+				limited[route.InstanceID], _ = s.store.OwnerFeishuLimited(request.Context(), session.OwnerID, route.InstanceID, time.Now())
+			}
+			view.QuotaLimited = limited[route.InstanceID]
 		}
 		views = append(views, view)
 	}

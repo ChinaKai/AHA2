@@ -287,14 +287,21 @@ func resolveTaskChannelRoute(ctx context.Context, db routeQueryer, taskID, conve
 	if err != nil {
 		return domain.ChannelTaskRoute{}, ChannelRouteTarget{}, err
 	}
+	conversationID = strings.TrimSpace(conversationID)
+	var unsupported bool
 	candidates := items[:0:0]
 	for _, item := range items {
 		if groupOnly && item.target.EndpointKind != domain.ChannelEndpointGroupDigitalHuman {
+			unsupported = unsupported || conversationID != "" && item.route.ConversationID == conversationID
 			continue
 		}
 		candidates = append(candidates, item)
 	}
-	conversationID = strings.TrimSpace(conversationID)
+	if unsupported || groupOnly && len(items) > 0 && len(candidates) == 0 && conversationID == "" {
+		return domain.ChannelTaskRoute{}, ChannelRouteTarget{}, &ChannelRouteError{
+			Code: ChannelRouteErrorTargetInvalid, Message: "该会话已绑定，但主动发送仅支持群聊。私聊需通过收到的消息原路回复。", Targets: targetsOf(candidates),
+		}
+	}
 	if conversationID != "" {
 		for _, item := range candidates {
 			if item.route.ConversationID == conversationID {

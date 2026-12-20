@@ -230,7 +230,9 @@ try {
     assert.equal(await selected(page), "a1");
     assert.equal(await formGroup(page), "a1");
     assert.match(await page.locator(".task-channel-route-item").first().innerText(), /飞书 A · 群聊 · 已连接 · 话题 1 · 联调人 1/);
-    assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["a2", "dm"]);
+    assert.equal(await page.locator("#task-channel-route-form select").inputValue(), "");
+    assert.equal(await page.locator("#task-channel-route-form button").isDisabled(), true);
+    assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["", "a2", "dm"]);
     assert.match(await page.locator('#task-channel-route-form option[value="a2"]').innerText(), /飞书 A · 群聊 · 研发群 · #a2 · 将从 task-902 接管/);
     assert.match(await page.locator(".task-channel-shared-note").innerText(), /同一任务的私聊和各群共享工作上下文/);
     const overflow = await page.locator(".task-channel-tool").evaluate(node => node.scrollWidth - node.clientWidth);
@@ -454,6 +456,7 @@ try {
     dialogs.length = 0;
     await page.evaluate(() => { window.__holds.POST = true; });
     await page.selectOption("#task-channel-route-form select", "a2");
+    assert.match(await page.locator("#task-channel-route-form button").innerText(), /从 task-902 接管/);
     await page.click('#task-channel-route-form button[type="submit"]');
     await page.waitForFunction(() => window.__held("POST"));
     await page.click('[data-task-channel-select="a1"]');
@@ -468,7 +471,7 @@ try {
     await page.waitForTimeout(300);
     assert.equal(await formGroup(page), "a1", `${label}: a slow add moved the panel off the group picked meanwhile`);
     assert.deepEqual(await routeItems(page), ["研发群 #a1", "产品群", "研发群 #a2"]);
-    assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["dm"]);
+    assert.deepEqual(await page.locator("#task-channel-route-form select option").evaluateAll(nodes => nodes.map(node => node.value)), ["", "dm"]);
 
     // Unbind the selected group: only that group goes, the panel falls back to a1.
     await page.click('[data-task-channel-select="b1"]');

@@ -173,7 +173,9 @@ func TestMultiGroupBindKeepsOtherGroupsAndRefusesToGuessTargets(t *testing.T) {
 		t.Fatalf("target list=%#v", routeErr.Targets)
 	}
 	_, _, err = f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, f.privateA.ID, true)
-	requireRouteError(t, err, ChannelRouteErrorTargetInvalid)
+	if routeErr := requireRouteError(t, err, ChannelRouteErrorTargetInvalid); !strings.Contains(routeErr.Message, "没有绑定") || len(routeErr.Targets) != 3 {
+		t.Fatal(routeErr)
+	}
 	route, target, err := f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, f.groupA2.ID, true)
 	if err != nil || route.ConversationID != f.groupA2.ID || target.DisplayName != "研发群" || target.InstanceID != f.instanceA.ID {
 		t.Fatalf("explicit target route=%#v target=%#v err=%v", route, target, err)
@@ -349,6 +351,8 @@ func TestPrivateChatAndGroupsCoexistAndReplaceOnlyThePrivateChat(t *testing.T) {
 	}
 	if _, _, err := f.database.ResolveTaskChannelRoute(f.ctx, f.taskOne.ID, f.privateA.ID, true); err == nil {
 		t.Fatal("a group-only target accepted the private chat")
+	} else if target := requireRouteError(t, err, ChannelRouteErrorTargetInvalid); !strings.Contains(target.Message, "仅支持群聊") || len(target.Targets) != 2 {
+		t.Fatalf("unsupported private chat: %+v", target)
 	}
 
 	// A second private chat replaces only the first one.

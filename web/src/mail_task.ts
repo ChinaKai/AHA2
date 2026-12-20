@@ -94,7 +94,7 @@ export function renderTaskMailPanel(
     const identity = account.display_name || account.from_address;
     return `<article class="task-mail-binding" data-task-mail-binding="${escapeHTML(account.binding_id)}">
     <div><strong title="${escapeHTML(identity)}">${escapeHTML(identity)}</strong><small title="${escapeHTML(account.from_address)}">${escapeHTML(account.from_address)} · ${escapeHTML(scopeLabel(account.binding_scope))}${templateName ? ` · 默认模板 ${escapeHTML(templateName)}` : ""}</small><small>${t("mail.task.approval")} · 白名单：${escapeHTML((account.allowed_recipients || []).join(", ") || "不限")}</small>${!usableAccount(account) ? `<small class="mail-binding-warning">${account.status === "disabled" ? "账号已停用" : "未配置授权码"}，不能发送</small>` : ""}</div>
-    ${account.binding_scope === "task" ? `<button type="button" class="icon-button danger" data-task-mail-unbind="${escapeHTML(account.binding_id)}" title="解除 Task 绑定" aria-label="解除 Task 绑定">${icon("close")}</button>` : ""}
+    ${!terminal && !detail.task.read_only && account.binding_scope === "task" ? `<button type="button" class="icon-button danger" data-task-mail-unbind="${escapeHTML(account.binding_id)}" title="解除 Task 绑定" aria-label="解除 Task 绑定">${icon("close")}</button>` : ""}
   </article>`;
   }).join("");
   const taskBinding = accounts.find(account => account.binding_scope === "task");
@@ -105,7 +105,7 @@ export function renderTaskMailPanel(
   const resourcesCTA = liveAccounts.length
     ? accounts.some(usableAccount) ? "" : `<div><a class="desktop-browser-cta task-mail-resources-cta" data-view-link href="#resources?tab=mail">前往资源页配置邮箱账号</a></div>`
     : `<div><a class="desktop-browser-cta task-mail-resources-cta" data-view-link href="#resources?tab=mail">前往资源页添加邮箱账号</a></div>`;
-  const accountOptions = liveAccounts.map(account =>
+  const accountOptions = (taskBinding ? "" : `<option value="">${t("mail.task.pick")}</option>`) + liveAccounts.map(account =>
     `<option value="${escapeHTML(account.id)}" ${taskBinding?.account_id === account.id ? "selected" : ""}>${escapeHTML(account.name || account.address)} · ${escapeHTML(account.address)}${account.status === "disabled" ? "（已停用）" : ""}</option>`).join("");
   const templateOptions = (options?.templates || []).map(template =>
     `<option value="${escapeHTML(template.id)}" ${taskBinding?.default_template_id === template.id ? "selected" : ""}>${escapeHTML(template.name)} · v${Number(template.current_version)}</option>`).join("");
@@ -122,8 +122,8 @@ export function renderTaskMailPanel(
   return `<section class="task-mail-panel">
     <div class="task-mail-panel-head"><div><strong>邮件绑定</strong><small>${t("mail.task.approval")}</small></div><button type="button" id="task-mail-compose" class="primary" ${accounts.some(usableAccount) && !terminal ? "" : "disabled"}>${icon("mail")}发送邮件</button></div>
     ${terminal ? `<p class="field-help">Task 已结束：不能新建邮件，但已有待审批邮件仍可由 Owner 处理，队列中的邮件继续投递。</p>` : ""}
-    ${loading ? `<div class="mail-loading">${icon("spinner", true)}正在加载邮件绑定…</div>` : error ? `<div class="empty-state"><strong>加载失败</strong><span>${escapeHTML(error)}</span></div>` : `<div class="task-mail-bindings">${accountsHTML || `<div class="task-mail-empty"><strong>${t("mail.task.noAccount")}</strong><p>${t(liveAccounts.length ? "mail.task.bindAccount" : "mail.task.addAccount")}</p>${resourcesCTA}</div>`}${accountsHTML ? resourcesCTA : ""}</div>`}
-    ${liveAccounts.length ? `<form id="task-mail-binding-form" class="task-mail-binding-form">
+    ${loading ? `<div class="mail-loading">${icon("spinner", true)}正在加载邮件绑定…</div>` : error ? `<div class="empty-state"><strong>加载失败</strong><span>${escapeHTML(error)}</span></div>` : `<div class="task-mail-bindings">${accountsHTML || `<div class="task-mail-empty"><strong>${t(liveAccounts.length ? "mail.task.unbound" : "mail.task.unset")}</strong><p>${t(liveAccounts.length ? "mail.task.bindAccount" : "mail.task.addAccount")}</p>${resourcesCTA}</div>`}${accountsHTML ? resourcesCTA : ""}</div>`}
+    ${liveAccounts.length && !terminal && !detail.task.read_only ? `<form id="task-mail-binding-form" class="task-mail-binding-form">
       <label>账号<select name="account_id" required>${accountOptions}</select></label>
       <label>默认模板<select name="default_template_id"><option value="">不设置</option>${templateOptions}</select></label>
       <button type="submit">${taskBinding ? "更新 Task 绑定" : "添加 Task 绑定"}</button>

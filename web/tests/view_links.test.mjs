@@ -110,3 +110,15 @@ test("new link labels have English text", async () => {
     assert.match(source, new RegExp(`"${phrase}": "[A-Z]`), phrase);
   }
 });
+
+test("mail separates configured accounts from task bindings without a default", () => {
+  const empty = mailTask.renderTaskMailPanel(detail, options([]), [], false);
+  assert.match(empty, /系统尚未配置邮箱账号/);
+  const candidate = mailTask.renderTaskMailPanel(detail, options([]), [account()], false);
+  assert.match(candidate, /当前任务尚未绑定/);
+  assert.match(candidate, /<select name="account_id" required><option value="">选择邮箱账号/);
+  for (const task of [{status:"completed"}, {status:"active",read_only:true}]) {
+    const locked = mailTask.renderTaskMailPanel({task}, options([binding()]), [account()], false);
+    assert.doesNotMatch(locked, /data-task-mail-unbind|id="task-mail-binding-form"/);
+  }
+});

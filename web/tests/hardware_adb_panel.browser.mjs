@@ -46,6 +46,7 @@ const RESOURCES = [
     network: {host: "", port: 0, protocol: "adb", ssh_auth: "auto", adb_connection: "usb", adb_serial: ""},
     password_configured: false, access: "read_write", binding_count: 1, ...stamp},
 ];
+for (let i = 0; i < 30; i++) RESOURCES.push({...RESOURCES[1], id:"board-"+i, description:"Fixture "+i});
 const GROUPS = RESOURCES.map((resource, index) => ({...resource, resource_id: resource.id, task_id: TASK.id, position: index}));
 
 const bootstrap = `
@@ -119,6 +120,7 @@ try {
     const mod = await import("/hardware_panel.js");
     const detail = await (await fetch("/api/v1/tasks/t-adb")).json();
     document.querySelector("#app").innerHTML = '<section id="task-tool-panel-body"></section>';
+    document.querySelector("#task-tool-panel-body").style.height = "500px";
     document.querySelector("#task-tool-panel-body").innerHTML = mod.renderHardwarePanel(detail);
     mod.bindHardwarePanel(detail, () => {});
     const details = document.querySelector("details.hardware-config");
@@ -146,7 +148,14 @@ try {
       label: document.querySelector(".hardware-transport-label")?.textContent || "",
     }));
   };
+  const search = page.locator("[data-hardware-search]");
+  await search.fill("usb", {timeout: 3000});
+  assert.equal(await page.locator('[data-hardware-resource-select="tv"]').isVisible(),false);
+  await search.fill("");
   const usb = await selectGroup("usb");
+  assert.match(usb.label,/USB ADB/);
+  assert.match(await page.locator("[data-hardware-target]").textContent(),/USB board/);
+  assert.match(await page.locator('#hardware-send-form button[type=submit]').textContent(),/发到设备/);
   assert.equal(usb.endpoint, "USB SERIAL-A", `USB endpoint: ${JSON.stringify(usb)}`);
   assert.equal(usb.connectDisabled, false, "USB group with a serial must be connectable");
   const tv = await selectGroup("tv");
@@ -155,6 +164,15 @@ try {
   const empty = await selectGroup("usb-empty");
   assert.equal(empty.connectDisabled, true, "USB group without a serial must not be connectable");
   assert.doesNotMatch(empty.endpoint, /:0|undefined/);
+  const down = page.locator('[data-hardware-resource-select="board-25"]');
+  await down.focus();
+  const top = await page.locator("#hardware-config").evaluate(node => node.scrollTop);
+  assert.ok(top > 0);
+  await down.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".hardware-resource-choice.selected [data-hardware-resource-select]")?.dataset.hardwareResourceSelect === "board-25");
+  assert.equal(await page.locator("#hardware-config").evaluate(node => node.scrollTop), top);
+  assert.equal(await down.evaluate(node => node === document.activeElement), true);
+  assert.match(await page.locator("[data-hardware-target]").textContent(), /Fixture 25/);
   assert.deepEqual(errors, []);
   console.log("hardware ADB panel verified");
 } finally {

@@ -40,6 +40,8 @@ type UsageGroup struct {
 }
 
 type Throughput struct {
+	LongestTool   string  `json:"longest_tool,omitempty"`
+	LongestToolMS int64   `json:"longest_tool_ms,omitempty"`
 	StartupMS     int64   `json:"startup_ms"`
 	ModelActiveMS int64   `json:"model_active_ms"`
 	ToolWaitMS    int64   `json:"tool_wait_ms"`
@@ -48,6 +50,12 @@ type Throughput struct {
 	EffectiveTPS  float64 `json:"effective_tps"`
 	Basis         string  `json:"basis,omitempty"`
 	Estimated     bool    `json:"estimated,omitempty"`
+}
+
+func (p *Throughput) includeLongest(other Throughput) {
+	if other.LongestToolMS > p.LongestToolMS {
+		p.LongestTool, p.LongestToolMS = other.LongestTool, other.LongestToolMS
+	}
 }
 
 func spanMS(start, end time.Time) int64 {
@@ -74,6 +82,10 @@ func (turn Turn) FinalThroughput() Throughput {
 		ModelActiveMS: int64(UsageNumber(turn.Usage, "model_active_ms")),
 		ToolWaitMS:    int64(UsageNumber(turn.Usage, "tool_wait_ms")),
 		EffectiveMS:   spanMS(turn.FirstEventAt, turn.BackendFinishedAt),
+	}
+	if ms := int64(UsageNumber(turn.Usage, "longest_tool_ms")); ms > 0 && ms <= p.ToolWaitMS {
+		name, _ := turn.Usage["longest_tool"].(string)
+		p.LongestTool, p.LongestToolMS = NormalizeToolName(name), ms
 	}
 	if api := int64(UsageNumber(turn.Usage, "duration_api_ms")); api > 0 {
 		p.ModelActiveMS = api
@@ -137,6 +149,7 @@ func (o *UsageObservations) Observe(turn Turn) {
 	p := turn.FinalThroughput()
 	o.timing.StartupMS += p.StartupMS
 	o.timing.ToolWaitMS += p.ToolWaitMS
+	o.timing.includeLongest(p)
 	if p.ModelActiveMS > 0 {
 		o.timing.ModelActiveMS += p.ModelActiveMS
 		o.modelOutput += output
@@ -187,6 +200,7 @@ func (a *TaskUsageAccumulator) AddUsage(turn Turn, model UsageModel, observed Us
 	}
 	s.StartupMS += observed.timing.StartupMS
 	s.ToolWaitMS += observed.timing.ToolWaitMS
+	s.includeLongest(observed.timing)
 	s.ModelActiveMS += observed.timing.ModelActiveMS
 	s.EffectiveMS += observed.timing.EffectiveMS
 	a.modelOutput += min(c.Output, observed.modelOutput)

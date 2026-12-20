@@ -26,19 +26,19 @@
 |20|刷新或直开也能读，评审有证据|仅同项目评审事实提供跳转，结论附版本，未证实或版本不符均提示。task_review_decision、completed_task|
 |21|空目录提示与路径、刷新|普通目录仅显示文件入口，空目录提示带刷新。workspace_viewer|
 |22|有文件的工作区，首次终端动作明确|区分新建与展开，可切回源码。workspace_viewer|
-|23|渠道无默认选择，接管明确来源|待 5|
-|24|区分私聊、群聊、主动发送与错误|待 5|
-|25|设备输入目标与聊天区分|待 5|
-|26|区分邮箱未配置与未绑定|待 5|
-|27|浏览器候选、共享范围、登录复用|待 5|
-|28|短轮询、长等、窗口用量与最长等待|MCP 与 HTTP 默认 1 秒，补查临界消息，保留显式 1–30 秒。普通示例已按限定审批改为 1 秒，协作仍为 20 秒。AgentAPIReference、InboxWait、LiveInbox、LiveCollaboration。界面待 5|
+|23|渠道无默认选择，接管明确来源|选择为空，按钮禁用。选已有绑定才显示接管来源及后续收信影响。task_channel_multi_group、task_channel_panel|
+|24|区分私聊、群聊、主动发送与错误|区分可收信、凭来信回复与群聊主动发信。已绑定私聊不报未绑定。按原有飞书月限记录提示额度，未承诺备用投递成功。MultiGroup、FeishuWebhook、task_channel_permissions|
+|25|设备输入目标与聊天区分|硬件发送改为发到设备，旁列目标和协议，切换清除旧设备输入。hardware_adb_panel、hardware_panel_layout|
+|26|区分邮箱未配置与未绑定|未配置和未绑定分别提示，未绑定时要求主动选账号，保留审批。mail_resources、view_links|
+|27|浏览器候选、共享范围、登录复用|完整配置名、候选和共享状态、登录与 Cookie 复用说明。browser_task_panel|
+|28|短轮询、长等、窗口用量与最长等待|MCP 与 HTTP 默认 1 秒。普通示例按限定审批改为 1 秒，协作示例仍 20 秒。活动及累计用量展开显示最长工具等待。AgentAPIReference、InboxWait、GenerationCounts、TaskUsage、task_round_activity|
 |29|核对记忆来源和时间|保留字段写入时间与来源，用同一投影筛选工作台当前项。MemoryHandoff、task_memory|
 |30|生命周期重复目标折叠且时间可查|生命周期事件保留来源、原因和时间，同一目标正文折叠。task_memory_lines|
-|31|知识库长路径和长标题不横溢|待 5|
+|31|知识库长路径和长标题不横溢|搜索优先显示项目名，标题和路径可换行。knowledge_vault 长中文及长路径测至 390px|
 |32|工作台与记忆只将明确有效的决策列入等你|批量读取字段来源和生命周期，复用 TaskMemory.Project，旧问题和分线不进入等你。PetDeskIgnoresOldOwnerLineAfterPartialWrite、pet_desk、task_memory|
 |33|从任务数或工作区名进入对应位置|任务数进入项目筛选，活动任务数限定 active。工作区名称定位并聚焦对应行。task_panels、构建检查|
-|34|硬件切换保留位置、焦点并支持搜索|待 5|
-|35|USB ADB、SSH、串口、断开历史|待 5|
+|34|硬件切换保留位置、焦点并支持搜索|按名称或协议筛选，重绘恢复操作行焦点和滚动，忽略旧轮询。hardware_adb_panel、hardware_panel_layout|
+|35|USB ADB、SSH、串口、断开历史|切换菜单提示协议及最近状态，USB ADB 独立标记，断开且有输出标明历史。hardware_adb_panel、hardware_copy|
 |36|区分子模块指针与源码，分支尾部可见|独立统计指针与文件，保留分支后缀。WorkspaceViewerGitlinkChanges、workspace_viewer|
 |37|保留指针差异，跳转子仓比较提交|比较意图优先于旧标签。测试两种返回顺序、失败重试成功和快速切仓。workspace_viewer、WorkspaceViewerGitlinkChanges|
 |38|快速找文件、跳行、高亮、预览和产物筛选|快速打开支持 Ctrl+P、跳行与词法着色，预览去远程图，只有产物时说明如何恢复。workspace_viewer|
@@ -95,3 +95,9 @@ node "web/tests/$NAME.browser.mjs"
 
 - Go 命令与阶段 2 相同。workspace_viewer 用旧活动标签和延迟的状态、比较响应验证两种完成顺序。重试、切走、含特殊字符基线、正文焦点 Esc 和窄屏 Ctrl+P 均通过。六种宽度，中文和英文，Web 单测 887 项。
 - 阶段 4 的 task_channel_handoff 在独立构建副本下跑完 1280px、390px 和英文场景，退出 0。
+
+### 5 硬件、渠道、邮箱、共享、耗时和知识库
+
+- Go 在阶段 1 包后加 `./internal/domain ./internal/channel`，PATTERN 为 `GenerationCounts|TurnGeneration|TaskUsage|MultiGroup|FeishuWebhook|ChannelOutreach|TaskChannel|HardwarePanel|MailBinding|BrowserGrant|Activity`。浏览器脚本为 hardware_adb_panel、hardware_panel_layout、task_channel_multi_group、task_channel_permissions、browser_task_panel、mail_resources、task_round_activity、knowledge_vault、hardware_copy。Web 单测 890 项。
+- 先复现未选渠道时默认占用目标和硬件无搜索框。首轮退出 1，后续按当前 Turn 标识、单滚动区与新协议名称校准断言，保留原有布局、目标与审批验证。模拟请求仅在隔离夹具内处理。
+- 最长等待来自工具开始、结束事件的单次时长，累计等待仍取并集。旧数据缺少单次时间时不推断，不记录工具参数。月限提示只依据本月已确认的额度信号，后续投递结果看渠道记录。未验证真实设备、真实发信或现场登录。
