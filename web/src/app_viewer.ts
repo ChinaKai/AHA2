@@ -16,10 +16,11 @@ for (const [first, row] of [
   [108, "AltRight"], [110, "Home ArrowUp PageUp ArrowLeft ArrowRight End ArrowDown PageDown Insert Delete"],
 ] as const) row.split(" ").forEach((code, i) => keys[code] = first + i);
 
-export function openAppViewer(item: {id: string; name: string; template: string}, reload: () => void): void {
+export function openAppViewer(item: {id: string; name: string; template: string}, reload: () => void, visit?: AbortSignal): void {
+  if (visit?.aborted) return;
   const dialog = document.createElement("dialog");
   dialog.className = "hosted-viewer";
-  const close = local("关闭视图，应用继续运行","Close view and keep running");
+  const close = local("关闭视图","Close view");
   dialog.innerHTML = `<section class="hosted-window">
     <header>
       <strong></strong>
@@ -30,7 +31,8 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     </header>
     <div class="hosted-screen">
       <canvas tabindex="0" width="1280" height="800"></canvas>
-      <div class="hosted-status" role="status"><span></span><button data-retry hidden>${local("重新连接","Reconnect")}</button></div>
+      <div class="hosted-status" role="status"><span></span><button data-retry hidden>${local("重新连接","Reconnect")}</button>
+        <button data-return hidden>${local("返回","Back")}</button></div>
     </div>
     <form class="hosted-input"><input maxlength="64" autocomplete="off" spellcheck="false" placeholder="${local("输入中文或使用手机键盘","Type with IME or mobile keyboard")}" aria-label="${local("输入文字","Type text")}">
       <button type="submit">${local("输入","Type")}</button><button type="button" data-enter>Enter</button><button type="button" data-back>⌫</button>
@@ -43,6 +45,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   const context = canvas.getContext("2d")!;
   const status = get<HTMLElement>(".hosted-status");
   const retry = get("[data-retry]");
+  const back = get("[data-return]");
   const mode = get("[data-mode]");
   const full = get("[data-full]");
   const field = get<HTMLInputElement>("input");
@@ -66,13 +69,16 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   screen.onscroll = cancelTap;
   canvas.onlostpointercapture = cancelTap;
   window.addEventListener("blur", release);
-  const state = (message: string, failed = false) => {
+  const state = (message: string, action?: "retry" | "back") => {
     cancelTap();
     status.hidden = !message;
     get(".hosted-status span").textContent = message;
-    retry.hidden = !failed;
+    retry.hidden = action !== "retry";
+    back.hidden = action !== "back";
+    if (message) screen.scrollTo(0,0);
     mode.disabled = Boolean(message);
     field.disabled = Boolean(message);
+    dialog.querySelectorAll<HTMLButtonElement>(".hosted-input button").forEach(button => button.disabled = Boolean(message));
   };
   const labelMode = () => {
     mode.textContent = desktop ? local("返回应用","Back to app") : local("完整桌面","Desktop");
@@ -199,7 +205,64 @@ export function openAppViewer(item: {id: string; name: string; template: string}
       canvas.focus({preventScroll:true});
     }
   };
+  const stopped = () => state(local("应用已停止。","The app has stopped."), "back");
+  const denied = () => state(local("连接已关闭，请检查登录和应用访问权限。","Connection closed. Check your login and app access."), "back");
+
+  // Stop closes streams before Docker finishes. A reconnect can lose the
+  // lifecycle lock and get app_busy. Check this instance only, never call
+  // start or automatically reopen a stream while resolving that response.
+  let probe: AbortController | undefined;
+  const verifyBusy = () => {
+    const controller = new AbortController();
+    probe = controller;
+    const {signal} = controller;
+    const active = () => dialog.open && !signal.aborted && probe === controller;
+    const delays = [400, 800, 1600, 3200, 6000, 8000, 10000];
+    let timer = 0;
+    const deadline = window.setTimeout(unknown, 32000);
+    signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      clearTimeout(deadline);
+    }, {once:true});
+    function unknown() {
+      if (!active()) return;
+      controller.abort();
+      state(local("暂时无法确认应用状态，请返回后刷新。","App status is unknown. Go back and refresh."), "back");
+    }
+    async function check(index: number) {
+      if (!active()) return;
+      try {
+        const result = await api.hostedApps(signal, [item.id]);
+        if (!active()) return;
+        const current = result.instances.find(app => app.id === item.id);
+        if (current?.state === "busy" || current?.state === "checking") {
+          if (index === delays.length) return unknown();
+          timer = window.setTimeout(() => check(index + 1), delays[index]);
+          return;
+        }
+        if (current?.state === "stopped") stopped();
+        else if (current?.state === "running") {
+          state(local("应用仍在运行，当前视图已断开。","The app is still running. This view is disconnected."), "retry");
+        } else if (current?.state === "sleeping") {
+          state(local("WSL 未运行，请返回查看应用。","WSL is not running. Go back to the app list."), "back");
+        } else if (current?.state === "archived" || current?.state === "purging") {
+          state(local("应用已删除。","The app has been deleted."), "back");
+        } else return unknown();
+        controller.abort();
+      } catch (error) {
+        if (!active()) return;
+        const code = (error as {status?: number}).status;
+        if (code !== 401 && code !== 403) return unknown();
+        controller.abort();
+        denied();
+      }
+    }
+    state(local("应用正忙，正在确认状态…","App busy. Checking status…"));
+    void check(0);
+  };
   const connect = () => {
+    if (!dialog.open || visit?.aborted) return;
+    probe?.abort();
     clearTimeout(reconnect);
     state(local("正在连接…","Connecting…"));
     const url = new URL(`/api/v1/apps/${item.id}/stream`,location.origin);
@@ -233,19 +296,26 @@ export function openAppViewer(item: {id: string; name: string; template: string}
       if (event.code !== 1008 && attempts++ < 2) {
         state(local("连接中断，正在重连…","Disconnected. Reconnecting…"));
         reconnect = window.setTimeout(connect, 1200);
+      } else if (event.code === 1008) {
+        if (event.reason === "app_busy") verifyBusy();
+        else if (event.reason === "app_stopped") stopped();
+        else if (event.reason === "authentication_required") denied();
+        else state(local("连接已关闭，请返回检查应用状态。","Connection closed. Go back and check the app status."), "back");
       } else {
-        state(event.reason === "app_busy" ? local("应用正忙，请稍后重新连接。","App busy. Try connecting again shortly.")
-          : event.reason === "app_stopped" ? local("应用已停止。请关闭视图后重新打开。","The app stopped. Close this view and open it again.")
-          : local("连接已关闭。请检查登录和应用状态。","Connection closed. Check your login and the app status."), true);
+        state(local("连接中断，请检查网络和应用状态。","Disconnected. Check your network and app status."), "retry");
       }
     };
   };
-  retry.onclick = () => { attempts = 0; connect(); };
-  get("[data-close]").onclick = () => dialog.close();
-  const leave = () => dialog.close();
-  window.addEventListener("pagehide", leave);
+  retry.onclick = () => { if (!retry.hidden) { attempts = 0; connect(); } };
+  const leave = () => { probe?.abort(); dialog.close(); };
+  get("[data-close]").onclick = back.onclick = leave;
+  visit?.addEventListener("abort", leave, {once:true});
+  const navigation = ["pagehide", "popstate", "hashchange"];
+  navigation.forEach(name => window.addEventListener(name, leave));
   dialog.onclose = () => {
-    window.removeEventListener("pagehide", leave);
+    probe?.abort();
+    visit?.removeEventListener("abort", leave);
+    navigation.forEach(name => window.removeEventListener(name, leave));
     window.removeEventListener("blur", release);
     document.removeEventListener("fullscreenchange", setFull);
     clearTimeout(reconnect);
@@ -253,7 +323,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     socket?.close();
     socket = undefined;
     dialog.remove();
-    reload();
+    if (!visit?.aborted) reload();
   };
   document.body.append(dialog);
   dialog.showModal();

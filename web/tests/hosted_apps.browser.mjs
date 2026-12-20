@@ -1,5 +1,6 @@
 // Run the two real Web entry points behind the same CSP and owner API fixture.
 // The fixture compares session proofs in memory and never records them.
+import {verifyFeedback} from "./hosted_app_feedback.mjs";
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {readFile} from "node:fs/promises";
@@ -161,6 +162,7 @@ async function verify(target) {
     check(clicks.length === expected && clicks.every((e,i) => e.code === 1 && e.down === (i===0)), name+" emitted "+clicks.length+" button events");
   };
   try {
+    await verifyFeedback(browser,base,csrf,target==="dist"?"zh-CN":"en-US");
     await visit(page);
     await open(page);
     await ready(page);

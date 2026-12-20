@@ -25,7 +25,7 @@ func appError(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case hostedapp.ErrUnknown:
 		status = http.StatusNotFound
-	case hostedapp.ErrBusy, hostedapp.ErrConflict, hostedapp.ErrStopped:
+	case hostedapp.ErrBusy, hostedapp.ErrConflict, hostedapp.ErrStopped, hostedapp.ErrVolumeInUse:
 		status = http.StatusConflict
 	}
 	writeError(w, status, err.Error())

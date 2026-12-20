@@ -38,6 +38,9 @@ var (
 	ErrCleanup   = errors.New("app_cleanup")
 	ErrLaunch    = errors.New("app_launch")
 	ErrStream    = errors.New("app_stream")
+
+	ErrVolumeInUse = errors.New("app_volume_in_use")
+	ErrPurgeFailed = errors.New("app_purge_failed")
 )
 
 type Instance struct {

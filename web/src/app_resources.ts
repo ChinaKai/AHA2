@@ -28,6 +28,8 @@ function problem(code?: string): string {
     app_timeout: local("状态检查超时，应用可能仍在运行。请稍后刷新，或检查 Docker 和 WSL 是否响应。", "Status check timed out. The app may still be running. Refresh later or check Docker and WSL."),
     app_wsl: local("请检查 SystemRoot、所选 WSL 发行版、/usr/bin/docker 和本机 Docker 服务权限。", "Check SystemRoot, the selected WSL distribution, /usr/bin/docker and local Docker access."),
     app_integrity: local("腾讯安装包校验失败，已中止安装。请核对官网版本，等待更新模板。", "WeChat package checksum mismatch. Installation stopped. Verify the official release and update the template."),
+    app_volume_in_use: local("专属数据卷仍被其他容器引用，未清除。请确认相关容器已解除引用，再点「重试清除」。", "The data volume is still referenced by a container and was not erased. Once the reference is removed, select Retry purge."),
+    app_purge_failed: local("未能确认专属数据卷是否已清除。请检查原环境和数据卷，再点「重试清除」。", "Could not confirm whether the data volume was erased. Check the original environment and volume, then select Retry purge."),
     app_docker: local("无法连接本机 Docker。请检查服务和访问权限。Windows 请检查 Docker Desktop 或所选 WSL 发行版。", "Check the local Docker service and permissions. On Windows, check Docker Desktop or the selected WSL distribution."),
     app_arch: local("需要 Linux 容器。编辑器支持 amd64 和 arm64，微信仅支持 amd64。", "Use Linux containers. The editor supports amd64 and arm64. WeChat requires amd64."),
     app_busy: local("实例正忙，请稍后重试。", "The instance is busy. Try again shortly."),
@@ -297,7 +299,7 @@ export function bindAppResources(): void {
     const action = button.dataset.act;
     if (action === "bind") return createDialog(refreshCurrentApps, item);
     if (!action || item.state === "busy") return;
-    const identity = [item.name, item.location || inventory?.location, item.id].join(" · ");
+    const identity = [item.name, item.location?.trim() || inventory?.location?.trim(), item.id].filter(Boolean).join(" · ");
     const warning = local("未保存的内容会丢失，所有共享视图将断开。","Unsaved changes will be lost and all shared views will disconnect.");
     const body: Record<string,string> = {};
     if (action === "rename") {
@@ -332,7 +334,7 @@ export function bindAppResources(): void {
     try {
       await changeApp(item.id, action === "open" ? "start" : action, body);
       if (action === "open" && currentVisit === visit && currentVisit.openRequest === request && !document.querySelector("dialog[open]")) {
-        openAppViewer(item, refreshCurrentApps);
+        openAppViewer(item, refreshCurrentApps, currentVisit.controller.signal);
       }
     } catch (error) {
       alert.textContent = problem((error as {code?: string}).code);

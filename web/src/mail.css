@@ -322,6 +322,7 @@ dialog.hosted-viewer.expanded { width: 100vw; height: 100dvh; border-radius: 0; 
 .hosted-screen canvas { display: block; width: min(100cqw, 160cqh); height: auto; outline: none; touch-action: none; }
 .hosted-screen.actual-size { display: block; overflow: auto; }
 .hosted-screen.actual-size canvas { width: 1280px; max-width: none; touch-action: pan-x pan-y; margin: auto; }
+.hosted-status button[hidden] { display: none; }
 .hosted-status:not([hidden]) { position: absolute; inset: 0; background: #202936; color: white; display: flex; flex-wrap: wrap; justify-content: center; align-content: center; align-items: center; gap: 12px; padding: 18px; }
 .hosted-input input { min-width: 0; flex: 1; }
 @media (max-width: 640px) {

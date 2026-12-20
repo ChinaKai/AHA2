@@ -61,19 +61,35 @@ func (d Docker) RemoveInstance(ctx context.Context, i Instance) error {
 }
 
 func (d Docker) RemoveHome(ctx context.Context, i Instance) error {
-	found, err := d.short(ctx, "volume", "ls", "--filter", "name=^"+volume(i)+"$", "--format", "{{.Name}}")
-	if err != nil || found == "" {
-		return err
+	home := volume(i)
+	filter := "name=^" + home + "$"
+	found, err := d.short(ctx, "volume", "ls", "--filter", filter, "--format", "{{.Name}}")
+	if err != nil {
+		return ErrPurgeFailed
 	}
-	if found != volume(i) {
+	if found == "" {
+		return nil
+	}
+	if found != home {
 		return ErrConflict
 	}
 	if err = d.checkVolume(ctx, i); err != nil {
 		return err
 	}
-	// Docker also rejects removal of a mounted home. Never force it.
-	_, err = d.short(ctx, "volume", "rm", volume(i))
-	return err
+	if _, err = d.short(ctx, "volume", "rm", home); err == nil {
+		return nil
+	}
+
+	// A created or stopped container can still hold a reference, including
+	// a read-only mount. Diagnose the exact volume without parsing CLI errors,
+	// naming its users, forcing removal or retrying the write.
+	if ctx.Err() == nil {
+		referenced, probeErr := d.short(ctx, "volume", "ls", "--filter", filter, "--filter", "dangling=false", "--format", "{{.Name}}")
+		if probeErr == nil && referenced == home {
+			return ErrVolumeInUse
+		}
+	}
+	return ErrPurgeFailed
 }
 
 func (m *Manager) closeViews(s *slot) { m.closeMatching(s, "") }

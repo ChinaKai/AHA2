@@ -397,3 +397,25 @@ func TestHostedAppWSLReturnAfterCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestHostedAppPurgeErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{hostedapp.ErrVolumeInUse, http.StatusConflict, "app_volume_in_use"},
+		{hostedapp.ErrPurgeFailed, http.StatusServiceUnavailable, "app_purge_failed"},
+		{hostedapp.ErrDocker, http.StatusServiceUnavailable, "app_docker"},
+		{hostedapp.ErrConflict, http.StatusConflict, "app_ownership"},
+	} {
+		w := httptest.NewRecorder()
+		appError(w, tc.err)
+		var body struct {
+			Error string `json:"error"`
+		}
+		if w.Code != tc.status || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Error != tc.code {
+			t.Errorf("%v: status %d code %q", tc.err, w.Code, body.Error)
+		}
+	}
+}
