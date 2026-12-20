@@ -301,12 +301,13 @@ export function renderTaskUsage(summary?: TaskUsageSummary): string {
     : clock.basis === "effective" ? "usage.effective" : "usage.speed";
   const rate = Number.isFinite(speed) && speed > 0 ? speed.toFixed(1) : "—";
   const hasInput = summary.uncached_input_tokens + summary.cache_read_tokens + summary.cache_write_tokens > 0;
-  const models = summary.by_model.map(row => {
+  const models = (summary.by_model || []).map(row => {
     const name = row.model_name || row.wire_model || row.model_id || t("usage.noModel");
     const label = [name, row.backend].filter(Boolean).join(" · ");
     return renderUsageRow(row, label, [row.model_id, row.wire_model].filter(Boolean).join(" · "));
   }).join("");
-  const agents = summary.by_agent.length > 1 ? summary.by_agent.map(row => renderUsageRow(row, row.agent_id)).join("") : "";
+  const byAgent = summary.by_agent || [];
+  const agents = byAgent.length > 1 ? byAgent.map(row => renderUsageRow(row, row.agent_id)).join("") : "";
   const phases = [
     [t("usage.startup"), clock.startup_ms || undefined],
     [t("usage.active"), clock.model_active_ms || undefined],

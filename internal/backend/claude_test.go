@@ -842,3 +842,11 @@ func TestClaudeResultModelUsage(t *testing.T) {
 		t.Fatalf("usage=%#v", usage)
 	}
 }
+
+func TestClaudeResultUsageFillsEmptyCounters(t *testing.T) {
+	events, _, _ := parseClaudeLine(`{"type":"result","subtype":"success","result":"ok","usage":{"input_tokens":0,"output_tokens":null,"cache_read_input_tokens":8},"modelUsage":{"a":{"inputTokens":4,"outputTokens":1,"cacheReadInputTokens":2},"b":{"inputTokens":6,"outputTokens":2}}}`)
+	usage := events[0].Data["usage"].(map[string]any)
+	if usage["input_tokens"] != float64(10) || usage["output_tokens"] != float64(3) || usage["cache_read_input_tokens"] != float64(8) {
+		t.Fatalf("usage=%v", usage)
+	}
+}

@@ -59,7 +59,30 @@ func TestThroughputEmptyAndLive(t *testing.T) {
 	if p := LiveThroughput(0, 100, 10); !p.Estimated || p.ModelTPS != 0 || p.Basis != "" {
 		t.Fatal(p)
 	}
-	if p := LiveThroughput(2000, 100, 15); !p.Estimated || p.ModelTPS != 7.5 || p.Basis != "model" {
+	if p := LiveThroughput(2000, 100, 15); !p.Estimated || p.ModelTPS != 7.5 || p.EffectiveMS != 2100 || p.Basis != "model" {
 		t.Fatal(p)
+	}
+}
+
+func TestTaskUsageRejectsNegativeReasoningRemainder(t *testing.T) {
+	model := UsageModel{Backend: "claude", ModelID: "default"}
+	usage := map[string]any{"output_tokens": 10, "reasoning_output_tokens": 1, "model_usage": map[string]any{"other": map[string]any{"output_tokens": 8, "reasoning_output_tokens": 2}}}
+	counters := ReadTokenUsage(usage)
+	if parts := splitModelUsage(usage, model, counters); len(parts) != 1 || parts[model] != counters {
+		t.Fatalf("parts=%v", parts)
+	}
+}
+
+func TestSnapshotUsageRetryWithPartialTiming(t *testing.T) {
+	// The first 50 tokens were generated before retry, with no model clock.
+	// The retry reports all 100 since the original session baseline.
+	var observed UsageObservations
+	observed.Observe(Turn{ID: "failed", Status: TurnFailed, Usage: map[string]any{"output_tokens": 50}})
+	observed.Observe(Turn{ID: "retry", Status: TurnSucceeded, Usage: map[string]any{"output_tokens": 100, "model_active_ms": 1000}})
+	var a TaskUsageAccumulator
+	a.AddUsage(Turn{AgentID: "main", Usage: map[string]any{"output_tokens": 100}}, UsageModel{Backend: "codex"}, observed)
+	s := a.Summary()
+	if s.Output != 100 || s.ModelTPS != 50 || s.ModelActiveMS != 1000 || s.ByAgent[0].TurnCount != 2 {
+		t.Fatalf("summary=%+v", s)
 	}
 }

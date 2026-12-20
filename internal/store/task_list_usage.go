@@ -33,6 +33,8 @@ var taskListUsageSQL = `
 		FROM turns t INDEXED BY idx_turns_token_usage
 		LEFT JOIN sessions b ON b.id=t.backend_session_id AND b.task_id=t.task_id AND t.backend_session_id<>'' AND b.has_preferred_snapshot=1
 		WHERE t.task_id IN task_ids AND b.id IS NULL
+		  AND EXISTS (SELECT 1 FROM turns d WHERE d.task_id=t.task_id AND d.sequence=t.sequence
+		              AND d.status IN ('succeeded','failed','interrupted','blocked'))
 		  AND CASE WHEN json_valid(t.usage_json) THEN json_type(t.usage_json)='object' AND json(t.usage_json)<>'{}' ELSE 0 END
 		GROUP BY t.task_id,t.backend_session_id,CASE WHEN t.backend_session_id='' THEN t.sequence ELSE 0 END
 	)
@@ -82,7 +84,7 @@ func (s *Store) TaskListTokenTotals(ctx context.Context, taskIDs []string) (map[
 			// DSH list totals count each reported delta, including across model
 			// changes. The context snapshot is a different metric.
 		case "claude", "agy":
-			if latest == "" {
+			if counters.Total(backend) == 0 {
 				counters = domain.ReadTokenUsage(decodeJSON(snapshot, map[string]any{}))
 			}
 		default:

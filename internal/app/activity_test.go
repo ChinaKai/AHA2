@@ -182,3 +182,19 @@ func TestGenerationCountsParallelToolsAndReplacesStream(t *testing.T) {
 		t.Fatalf("at finish: %d %d %v", active, wait, out)
 	}
 }
+
+func TestTurnGenerationNoOutputAfterTool(t *testing.T) {
+	s, _, now := activityTestService(t)
+	turn := activityTurn(now)
+	for _, event := range []struct {
+		sec  int
+		kind string
+	}{{1, "agent_reasoning"}, {2, "agent_command_started"}, {20, "agent_command_finished"}} {
+		turn.LastActivityAt = turn.FirstEventAt.Add(time.Duration(event.sec) * time.Second)
+		s.noteExecutionActivity(turn, ExecutionEvent{Type: event.kind, Data: map[string]any{"item_id": "tool"}})
+	}
+	turn.BackendFinishedAt = turn.FirstEventAt.Add(25 * time.Second)
+	if active, wait, _ := s.TurnGeneration(turn, turn.BackendFinishedAt); active != 7000 || wait != 18000 {
+		t.Fatalf("active=%d wait=%d", active, wait)
+	}
+}

@@ -84,7 +84,7 @@ func (turn Turn) FinalThroughput() Throughput {
 }
 
 func LiveThroughput(activeMS, waitMS int64, output float64) Throughput {
-	p := Throughput{Estimated: true, ModelActiveMS: activeMS, ToolWaitMS: waitMS}
+	p := Throughput{Estimated: true, ModelActiveMS: activeMS, ToolWaitMS: waitMS, EffectiveMS: activeMS + waitMS}
 	p.rates(output, 0)
 	return p
 }
@@ -105,9 +105,60 @@ type TaskUsageAccumulator struct {
 	modelOutput, effectiveOutput float64
 }
 
-// Add a settled turn, or a legacy session snapshot (no turn ID). Normalize
-// cache aliases before combining providers. Reasoning is a subset of output.
+// UsageObservations keeps actual turn counts and measured windows separate
+// from billing. A session snapshot can include output with no recorded time.
+type UsageObservations struct {
+	TurnCount                    int
+	timing                       Throughput
+	modelOutput, effectiveOutput float64
+	pendingOutput                float64
+}
+
+func (o *UsageObservations) Observe(turn Turn) {
+	if turn.ID == "" {
+		return
+	}
+	o.TurnCount++
+	// Snapshot providers keep the pre-failure baseline on retry. Count
+	// the overlapping prefix once even if only one attempt has timing.
+	// Additive providers use a fresh observation for each turn.
+	reported := UsageNumber(turn.Usage, "output_tokens")
+	output := reported
+	if reported >= o.pendingOutput {
+		output -= o.pendingOutput
+	}
+	o.pendingOutput = reported
+	if turn.Status == TurnSucceeded {
+		o.pendingOutput = 0
+	}
+	if reported <= 0 {
+		return
+	}
+	p := turn.FinalThroughput()
+	o.timing.StartupMS += p.StartupMS
+	o.timing.ToolWaitMS += p.ToolWaitMS
+	if p.ModelActiveMS > 0 {
+		o.timing.ModelActiveMS += p.ModelActiveMS
+		o.modelOutput += output
+	}
+	if p.EffectiveMS > 0 {
+		o.timing.EffectiveMS += p.EffectiveMS
+		o.effectiveOutput += output
+	}
+}
+
+// Add accounts for a single delta or a legacy snapshot without any turns.
 func (a *TaskUsageAccumulator) Add(turn Turn, model UsageModel) {
+	var observed UsageObservations
+	observed.Observe(turn)
+	a.AddUsage(turn, model, observed)
+}
+
+// AddUsage applies one authoritative set of counters to its measured turns.
+// A retry can include output from an interrupted turn, and legacy records
+// can be cumulative. Bound each timed numerator within this session, before
+// combining sessions. Never infer extra timed output from a snapshot.
+func (a *TaskUsageAccumulator) AddUsage(turn Turn, model UsageModel, observed UsageObservations) {
 	c := ReadTokenUsage(turn.Usage)
 	if c.Total(model.Backend) <= 0 {
 		return
@@ -124,9 +175,7 @@ func (a *TaskUsageAccumulator) Add(turn Turn, model UsageModel) {
 		a.agents[turn.AgentID] = agent
 	}
 	agent.add(c, model.Backend)
-	if turn.ID != "" {
-		agent.TurnCount++
-	}
+	agent.TurnCount += observed.TurnCount
 	for key, part := range splitModelUsage(turn.Usage, model, c) {
 		group := a.models[key]
 		if group == nil {
@@ -134,26 +183,14 @@ func (a *TaskUsageAccumulator) Add(turn Turn, model UsageModel) {
 			a.models[key] = group
 		}
 		group.add(part, key.Backend)
-		if turn.ID != "" {
-			group.TurnCount++
-		}
+		group.TurnCount += observed.TurnCount
 	}
-	if c.Output <= 0 {
-		return
-	}
-	p := turn.FinalThroughput()
-	s.StartupMS += p.StartupMS
-	s.ToolWaitMS += p.ToolWaitMS
-	// Each rate uses only outputs covered by its own clock. Never average
-	// per-turn rates or divide historical output by just the modern windows.
-	if p.ModelActiveMS > 0 {
-		s.ModelActiveMS += p.ModelActiveMS
-		a.modelOutput += c.Output
-	}
-	if p.EffectiveMS > 0 {
-		s.EffectiveMS += p.EffectiveMS
-		a.effectiveOutput += c.Output
-	}
+	s.StartupMS += observed.timing.StartupMS
+	s.ToolWaitMS += observed.timing.ToolWaitMS
+	s.ModelActiveMS += observed.timing.ModelActiveMS
+	s.EffectiveMS += observed.timing.EffectiveMS
+	a.modelOutput += min(c.Output, observed.modelOutput)
+	a.effectiveOutput += min(c.Output, observed.effectiveOutput)
 }
 
 func splitModelUsage(usage map[string]any, model UsageModel, total TokenUsage) map[UsageModel]TokenUsage {
@@ -175,7 +212,7 @@ func splitModelUsage(usage map[string]any, model UsageModel, total TokenUsage) m
 	}
 	// Partial reports leave the remainder with the configured model. If the
 	// provider contradicts its own counters, never count a turn twice.
-	if remaining.Input < 0 || remaining.Output < 0 || remaining.CacheRead < 0 || remaining.CachedInput < 0 || remaining.CacheWrite < 0 {
+	if remaining.Input < 0 || remaining.Output < 0 || remaining.CacheRead < 0 || remaining.CachedInput < 0 || remaining.CacheWrite < 0 || remaining.Reasoning < 0 {
 		return map[UsageModel]TokenUsage{model: total}
 	}
 	if remaining.Total(model.Backend) > 0 || remaining.Reasoning > 0 {

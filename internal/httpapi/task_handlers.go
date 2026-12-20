@@ -274,7 +274,11 @@ func backendSessionUsage(backend string, turns []domain.Turn, fallback map[strin
 
 func backendSessionTotalUsage(backend string, turns []domain.Turn, fallback map[string]any) map[string]any {
 	if backend != "dsh" {
-		return backendSessionUsage(backend, turns, fallback)
+		usage := backendSessionUsage(backend, turns, fallback)
+		if domain.SessionSumsTurns(backend) && usageTotalTokens(usage, backend) == 0 && len(fallback) > 0 {
+			return fallback
+		}
+		return usage
 	}
 	result := map[string]any{}
 	for _, turn := range turns {

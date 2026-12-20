@@ -42,3 +42,13 @@ test("live rate replaces the average, then settles or falls back to effective sp
     applyLocale("zh-CN");
   }
 });
+
+test("missing or null breakdowns keep the usage bar and timing visible", () => {
+  for (const empty of [null, undefined]) {
+    const html = renderTaskUsage({...summary, by_model: empty, by_agent: empty});
+    assert.match(html, /891,570.*63.2 TPS.*累计耗时/s);
+    assert.doesNotMatch(html, /按模型|按 Agent|NaN/);
+    assert.match(renderTaskUsage({...summary, by_agent: empty}), /按模型/);
+    assert.match(renderTaskUsage({...summary, by_model: empty}), /按 Agent/);
+  }
+});

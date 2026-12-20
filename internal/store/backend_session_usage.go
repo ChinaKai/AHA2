@@ -91,6 +91,11 @@ func (u *SessionUsage) scanUsage(scanner interface{ Scan(...any) error }, sessio
 }
 
 func (u SessionUsage) valid() bool {
+	// Repair older summaries where a context-only update hid a legacy snapshot.
+	if domain.SessionSumsTurns(u.Backend) && !u.cursor.Valid && u.SourceTurnSequence.Valid && u.Total == 0 &&
+		domain.ReadTokenUsage(decodeJSON(u.ContextUsageJSON, map[string]any{})).Total(u.Backend) > 0 {
+		return false
+	}
 	return !parseTime(u.updatedAt).IsZero() && u.Total == u.Counters.Total(u.Backend) &&
 		(!u.cursor.Valid || domain.SessionSumsTurns(u.Backend) && (!u.SourceTurnSequence.Valid || u.cursor.Int64 >= u.SourceTurnSequence.Int64))
 }
@@ -169,11 +174,17 @@ func rebuildSessionUsagePage(ctx context.Context, tx *sql.Tx, u SessionUsage) (b
 		return false, err
 	}
 	u.cursor = sql.NullInt64{Int64: u.SourceTurnSequence.Int64, Valid: count == backendSessionUsageBatch}
-	if !u.SourceTurnSequence.Valid && !u.cursor.Valid {
-		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
-		u.Counters = domain.ReadTokenUsage(snapshot)
-	}
+	u.useSnapshotIfEmpty()
 	return !u.cursor.Valid, saveSessionUsage(ctx, tx, u)
+}
+
+// Context occupancy alone is not a consumption record. Mark fallback
+// counters as a snapshot so the first real delta replaces them.
+func (u *SessionUsage) useSnapshotIfEmpty() {
+	if !u.cursor.Valid && (!u.SourceTurnSequence.Valid || u.Counters.Total(u.Backend) == 0) {
+		u.SourceTurnSequence = sql.NullInt64{}
+		u.Counters = domain.ReadTokenUsage(decodeJSON(u.ContextUsageJSON, map[string]any{}))
+	}
 }
 
 func additiveTurnCounters(raw map[string]any) domain.TokenUsage {
@@ -237,10 +248,7 @@ func updateSessionUsageBatch(ctx context.Context, tx *sql.Tx, taskID, agentID, s
 		_, err := rebuildSessionUsagePage(ctx, tx, u)
 		return err
 	}
-	if !u.SourceTurnSequence.Valid && !u.cursor.Valid {
-		snapshot := decodeJSON(u.ContextUsageJSON, map[string]any{})
-		u.Counters = domain.ReadTokenUsage(snapshot)
-	}
+	u.useSnapshotIfEmpty()
 	return saveSessionUsage(ctx, tx, u)
 }
 

@@ -945,7 +945,7 @@ func claudeResultUsage(payload map[string]any) map[string]any {
 	if len(breakdown) > 0 {
 		usage["model_usage"] = breakdown
 		for key, count := range sums {
-			if _, ok := usage[key]; !ok {
+			if usageNumber(usage[key]) <= 0 {
 				usage[key] = count
 			}
 		}

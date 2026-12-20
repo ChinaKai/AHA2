@@ -175,7 +175,10 @@ func (s *Service) TurnGeneration(turn domain.Turn, now time.Time) (activeMS, wai
 	}
 	if !turn.BackendFinishedAt.IsZero() {
 		now = turn.BackendFinishedAt
-		if !state.LastOutputAt.IsZero() && state.LastOutputAt.Before(now) && len(state.OpenTools) == 0 {
+		// A tool can be the last event before interruption or shutdown. An
+		// earlier output must not truncate that wait or the subsequent silence.
+		if !state.LastOutputAt.IsZero() && !state.LastOutputAt.Before(state.ThinkingSince) &&
+			state.LastOutputAt.Before(now) && len(state.OpenTools) == 0 {
 			now = state.LastOutputAt
 		}
 	}

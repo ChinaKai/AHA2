@@ -16,9 +16,9 @@ const taskUsageTimingIndex = `CREATE INDEX IF NOT EXISTS idx_turns_usage_timing
  WHERE status IN ('succeeded','failed','interrupted','blocked')`
 
 const taskUsageSQL = `
- WITH settled AS MATERIALIZED (
-   SELECT t.id,d.agent_id,t.backend_session_id,t.usage_json,d.started_at,d.first_event_at,d.backend_finished_at,
-          COALESCE(NULLIF(r.backend,''),b.backend,'') backend,
+ WITH history AS (
+   SELECT t.id,d.agent_id,t.backend_session_id,t.sequence,d.status,t.usage_json,d.started_at,d.first_event_at,d.backend_finished_at,
+          COALESCE(NULLIF(b.backend,''),r.backend,'') backend,
           COALESCE(NULLIF(r.model_id,''),b.model_id,'') model_id,r.wire_model
    FROM turns d INDEXED BY idx_turns_usage_timing
    JOIN turns t INDEXED BY idx_turns_token_usage ON t.task_id=d.task_id AND t.sequence=d.sequence
@@ -26,23 +26,70 @@ const taskUsageSQL = `
    LEFT JOIN backend_sessions b ON b.task_id=t.task_id AND b.id=t.backend_session_id
    WHERE d.task_id=? AND d.status IN ('succeeded','failed','interrupted','blocked')
      AND CASE WHEN json_valid(t.usage_json) THEN json_type(t.usage_json)='object' AND json(t.usage_json)<>'{}' ELSE 0 END
- ), history AS (
-   SELECT * FROM settled
    UNION ALL
-   SELECT '',b.agent_id,b.id,b.context_usage_json,'','','',b.backend,b.model_id,NULL
+   SELECT '',b.agent_id,b.id,0,'',b.context_usage_json,'','','',b.backend,b.model_id,NULL
    FROM backend_sessions b WHERE b.task_id=? AND b.backend<>'dsh'
      AND b.context_usage_json NOT IN ('','{}','null')
-     AND NOT EXISTS(SELECT 1 FROM settled WHERE backend_session_id=b.id)
  )
- SELECT h.id,h.agent_id,h.usage_json,h.started_at,h.first_event_at,h.backend_finished_at,h.backend,h.model_id,
+ SELECT h.id,h.agent_id,h.backend_session_id,h.status,h.usage_json,h.started_at,h.first_event_at,h.backend_finished_at,h.backend,h.model_id,
         COALESCE(NULLIF(m.display_name,''),NULLIF(h.wire_model,''),h.model_id),
         COALESCE(NULLIF(h.wire_model,''),m.wire_model,'')
- FROM history h LEFT JOIN models m ON m.id=h.model_id`
+ FROM history h LEFT JOIN models m ON m.id=h.model_id
+ ORDER BY h.backend_session_id,h.id='',h.sequence`
 
 var taskUsageFallbackSQL = strings.NewReplacer(" INDEXED BY idx_turns_token_usage", "", " INDEXED BY idx_turns_usage_timing", "").Replace(taskUsageSQL)
 
-// TaskUsage reads settled turns across all rounds and agents. A session can
-// span model switches, so only use its metadata for missing snapshots.
+// Rows for each session arrive in sequence order, with its snapshot last.
+// Retain only the latest billable turn and timing sums, even for long tasks.
+type taskUsageSession struct {
+	id       string
+	observed domain.UsageObservations
+	source   domain.Turn
+	model    domain.UsageModel
+}
+
+func (s *taskUsageSession) flush(a *domain.TaskUsageAccumulator) {
+	if s.source.Usage != nil {
+		a.AddUsage(s.source, s.model, s.observed)
+	}
+}
+
+func (s *taskUsageSession) record(a *domain.TaskUsageAccumulator, turn domain.Turn, model domain.UsageModel) {
+	if s.id != turn.BackendSessionID {
+		s.flush(a)
+		*s = taskUsageSession{id: turn.BackendSessionID}
+	}
+	if len(turn.Usage) == 0 {
+		return
+	}
+	if turn.ID != "" {
+		if s.id == "" || domain.SessionSumsTurns(model.Backend) || model.Backend == "dsh" {
+			// Each delta is attributed to its own frozen model, even on a
+			// session that spans a DSH model switch.
+			if domain.ReadTokenUsage(turn.Usage).Total(model.Backend) <= 0 {
+				return
+			}
+			a.Add(turn, model)
+			s.observed.TurnCount++
+			return
+		}
+		if domain.ReadTokenUsage(turn.Usage).Total(model.Backend) > 0 {
+			s.observed.Observe(turn)
+		}
+	} else {
+		if domain.SessionSumsTurns(model.Backend) && s.observed.TurnCount > 0 {
+			return
+		}
+		// A snapshot owns the agent and model. Keep the frozen wire name
+		// when the last turn was for that same model.
+		if s.source.ID != "" && s.model.ModelID == model.ModelID {
+			model = s.model
+		}
+	}
+	s.source, s.model = turn, model
+}
+
+// TaskUsage reads settled turns across all rounds and agents.
 func (s *Store) TaskUsage(ctx context.Context, taskID string) (domain.TaskUsageSummary, error) {
 	rows, err := s.queryWithIndexFallback(ctx, taskUsageSQL, taskUsageFallbackSQL, taskID, taskID)
 	if err != nil {
@@ -50,16 +97,18 @@ func (s *Store) TaskUsage(ctx context.Context, taskID string) (domain.TaskUsageS
 	}
 	defer rows.Close()
 	var accumulator domain.TaskUsageAccumulator
+	var session taskUsageSession
 	for rows.Next() {
 		var turn domain.Turn
 		var model domain.UsageModel
 		var raw, start, first, end string
-		if err := rows.Scan(&turn.ID, &turn.AgentID, &raw, &start, &first, &end, &model.Backend, &model.ModelID, &model.ModelName, &model.WireModel); err != nil {
+		if err := rows.Scan(&turn.ID, &turn.AgentID, &turn.BackendSessionID, &turn.Status, &raw, &start, &first, &end, &model.Backend, &model.ModelID, &model.ModelName, &model.WireModel); err != nil {
 			return domain.TaskUsageSummary{}, err
 		}
 		turn.Usage = decodeJSON(raw, map[string]any{})
 		turn.StartedAt, turn.FirstEventAt, turn.BackendFinishedAt = parseTime(start), parseTime(first), parseTime(end)
-		accumulator.Add(turn, model)
+		session.record(&accumulator, turn, model)
 	}
+	session.flush(&accumulator)
 	return accumulator.Summary(), rows.Err()
 }
