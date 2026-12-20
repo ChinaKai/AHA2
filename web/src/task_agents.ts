@@ -490,7 +490,7 @@ export function renderAgentTurnCard(
     // A completed Task will not turn the next message into work on its own, so
     // the placeholder must not promise a new Turn.
     if (detail.task.status === "completed") {
-      return `<section class="agent-turn-card empty-turn"><strong>任务已完成</strong><small>重新打开任务后才能开始下一轮</small></section>`;
+      return "";
     }
     return `<section class="agent-turn-card empty-turn"><strong>等待下一轮</strong><small>新消息将创建 Agent Turn</small></section>`;
   }

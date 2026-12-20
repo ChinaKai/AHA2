@@ -60,11 +60,26 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks" && method === "GET") return json({tasks: TASKS, has_more: false, counts: COUNTS});
   if (path === "/api/v1/tasks" && method === "POST") { window.__created = JSON.parse(init.body || "{}"); return json({task: {...TASKS[0], id: "t-new"}, started: true}); }
+  if (path === "/api/v1/projects" && method === "POST") {
+    window.__project = {id:"p-new", ...JSON.parse(init.body), default_branch:"main"};
+    return json({project: window.__project});
+  }
+  if (path === "/api/v1/workspaces" && method === "POST") {
+    window.__workspace = {id:"ws-new", ...JSON.parse(init.body), health:"unknown"};
+    return json({workspace: window.__workspace});
+  }
+  if (path === "/api/v1/workspaces/ws-new/detect") {
+    window.__workspace.health = "ready";
+    return json({workspace:window.__workspace});
+  }
+  if (path === "/api/v1/tasks/t-draft") return json({task:{...TASKS[2],current_goal:"Fixture delivery"},agents:[{agent_id:"main",role:"main",model_name:"Stub model",filesystem:"read-only",approval:"auto",runtime_config_valid:true}],turns:[],memory:{}});
+  if (path.endsWith("/channel-routes") && !path.includes("t-active")) return json({destinations:[],routes:[]});
   if (path === "/api/v1/projects") return json({projects: [
+    ...(window.__project ? [window.__project] : []),
     {id: "project-1", name: "Project One", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"},
     {id: "project-2", name: "Project Two", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"},
   ], has_more: false});
-  if (path === "/api/v1/workspaces") return json({workspaces: [{id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}}}]});
+  if (path === "/api/v1/workspaces") return json({workspaces: [...(window.__workspace ? [window.__workspace] : []),{id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}}}]});
   if (path === "/api/v1/skills") return json({skills: SKILLS});
   if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["project-1"], skills: [
     {key: "vault-skill:global:alpha", id: "vs-alpha", slug: "alpha", name: "Alpha skill", scope: "global", library: "全局", description: "first", file_count: 1, files: ["SKILL.md"], relative_path: "skills/alpha", absolute_path: "/vault/skills/alpha", open_path: "/vault/skills/alpha", source: "vault", auto_attach: false, auto_attach_effective: false, auto_attach_confirmed: false, can_update: true, project_bound: true},
@@ -149,6 +164,33 @@ try {
   });
   assert.deepEqual(errors, [], "the task list threw while rendering");
 
+  const journey = await browser.newPage({viewport:{width:1150,height:780}});
+  journey.setDefaultTimeout(5500);
+  journey.on("pageerror", error => errors.push(error.message));
+  await journey.goto(url + "#projects", {waitUntil:"networkidle"});
+  await journey.click('[data-dialog="project"]');
+  assert.equal(await journey.locator("#project-name").evaluate(el => el === document.activeElement),true);
+  await journey.fill("#project-name","Synthetic folder");
+  await journey.click("#project-form .primary");
+  await journey.locator("#back-projects").waitFor();
+  assert.doesNotMatch(await journey.locator(".page-head").innerText(), /默认分支/);
+  await journey.locator('.empty [data-dialog="workspace"]').click();
+  assert.equal(await journey.inputValue("#ws-project"), "p-new");
+  assert.equal(await journey.locator(".workspace-agent-api-status-block .field-help").isVisible(), false);
+  await journey.fill("#ws-root-path", "/fixture");
+  await journey.click("#workspace-form .primary");
+  await journey.click('[data-detect="ws-new"]');
+  await journey.locator('[data-new-task-workspace="ws-new"]').press("Enter");
+  await journey.locator("#task-dialog[open]").waitFor();
+  assert.equal(await journey.inputValue("#task-project"), "p-new");
+  assert.equal(await journey.inputValue("#task-workspace"), "ws-new");
+  assert.equal(await journey.locator('#task-form button[value="manual"]').innerText(),"保存草稿");
+  await journey.keyboard.press("Escape");
+  await journey.locator('[data-task="t-draft"] [data-task-open]').click();
+  await journey.locator(".task-draft-summary").getByText("Fixture delivery").waitFor();
+  assert.equal(await journey.locator(".conversation-filter-trigger:visible, #message-form textarea:visible").count(),0);
+  assert.match(await journey.locator(".task-draft-summary").innerText(), /Stub model/);
+  await journey.close();
   // 1. Status filtering is three buckets, counted from the server totals.
   const statusFilter = page.locator('[data-task-filter="status"]');
   assert.equal(await statusFilter.locator("summary strong").innerText(), "未完成、异常", "status filter does not open on 未完成 + 异常");
@@ -244,6 +286,8 @@ try {
   await page.locator('#task-skills-fold input[value="vault-skill:project:project-1:vault-review"]').setChecked(false);
   await page.locator("#task-skills-fold summary").click();
   await page.locator('#task-form select[name="filesystem"]').selectOption("read-only");
+  assert.equal(await page.locator('#task-form select[name="collaboration_mode"]').isVisible(), false);
+  await page.locator("#task-form .agent-config-task details > summary").first().click();
   await page.locator('#task-form select[name="collaboration_mode"]').selectOption("single");
   await page.screenshot({path: resolve(output, "task-panel-create.png")});
   await proxy.selectOption("enabled");
@@ -279,7 +323,9 @@ try {
   const taskButtonVisible = id => memoRow(id).locator("[data-sidebar-memo-task]").evaluate(node => getComputedStyle(node).display !== "none");
   assert.equal(await taskButtonVisible("memo-1"), false, "the create button shows before the row is hovered");
   const previewWidth = () => memoRow("memo-1").locator(".sidebar-memo-preview-text").evaluate(node => node.getBoundingClientRect().width);
+  await memoRow("memo-1").locator(".sidebar-memo-preview-text").waitFor({state: "visible"});
   const restingWidth = await previewWidth();
+  assert.ok(restingWidth > 0);
   await memoRow("memo-1").hover();
   assert.ok(Math.abs(await previewWidth() - restingWidth) < 1, "revealing the create button shrank the memo text");
   assert.equal(await taskButtonVisible("memo-1"), true, "hovering the row did not reveal the create button");

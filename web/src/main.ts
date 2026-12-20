@@ -1390,6 +1390,7 @@ let taskLoadMoreNoMatch = false;
 let projectActiveTaskCount: number | undefined;
 let projectKnowledgeCount: number | undefined;
 let taskSearchQuery = "";
+let taskActiveOnly = false;
 let taskSearchItems: Task[] = [];
 let taskSearchPage = {cursor: "", hasMore: false, loadingMore: false};
 let taskSearchError = false;
@@ -1432,7 +1433,7 @@ async function refreshTaskSearch(append = false, silent = false): Promise<void> 
       const result = await api.tasks("", {
         search, order: taskListOrder,
         searchProjects: state.taskProjectFilters,
-        searchStatuses: taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
+        searchStatuses: taskActiveOnly ? ["active"] : taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
         searchDevices: state.taskDeviceFilters,
         limit: Math.min(target - items.length, maxListPageSize), cursor: cursor || undefined,
       });
@@ -1470,6 +1471,7 @@ function taskListItems(): Task[] {
 }
 
 function updateTaskFilters(): void {
+  taskActiveOnly = false;
   resetTaskSearch();
   void refreshTaskSearch();
   render();
@@ -1637,7 +1639,7 @@ function openWorkspaceDialog(ws: Workspace | null): void {
   const clearSSHPassword = dialog.querySelector<HTMLInputElement>('[name="clear_ssh_password"]');
   const agentAPIStatus = dialog.querySelector<HTMLElement>(".workspace-agent-api-status");
   if (editId) editId.value = ws ? ws.id : "";
-  if (projectSelect && ws) projectSelect.value = ws.project_id;
+  if (projectSelect && (ws || state.dialogProjectID)) projectSelect.value = ws?.project_id || state.dialogProjectID;
   if (nameInput) nameInput.value = ws ? ws.name : "本地开发";
   if (localitySelect) localitySelect.value = ws ? (ws.locality || "local") : "local";
   syncWorkspaceFields();
@@ -1990,12 +1992,12 @@ function syncTaskGitIsolation(): void {
   if (!useWorktree) worktreeDir.value = "";
 }
 
-function syncTaskWorkspaces(preserveSelection = false): void {
+function syncTaskWorkspaces(preserveSelection = false, preferred = ""): void {
   const projectID = String((document.querySelector("#task-project") as HTMLSelectElement)?.value || "");
   const wsSelect = document.querySelector<HTMLSelectElement>("#task-workspace");
   if (!wsSelect) return;
   const items = state.workspaces.filter(item => item.project_id === projectID && !item.read_only);
-  const current = wsSelect.value;
+  const current = preferred || wsSelect.value;
   wsSelect.innerHTML = items.length
     ? items.map(item => `<option value="${item.id}">${escapeHTML(item.name)}</option>`).join("")
     : `<option value="">该项目下暂无 Workspace</option>`;
@@ -2132,7 +2134,58 @@ function openProjectDialog(project: Project | null): void {
   syncProjectTypeFields();
   const title = dialog.querySelector(".dialog-head h2");
   if (title) title.textContent = project ? "编辑项目" : "新建项目";
+  const submit = dialog.querySelector<HTMLButtonElement>(".primary");
+  if (submit) submit.textContent = project ? tr("保存") : t("flow.create");
   dialog.showModal();
+  nameInput?.focus();
+}
+
+// Only offer directories already visible to this owner via the viewer.
+// File inputs in a browser cannot supply a server-side absolute path.
+function bindWorkspaceFolders(): void {
+  const host = document.querySelector<HTMLElement>("[data-folder-options]");
+  const path = document.querySelector<HTMLInputElement>("#ws-root-path");
+  if (!host || !path) return;
+  let version = 0;
+  function action(text: string, click: () => void) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = text;
+    button.onclick = click;
+    host!.append(button);
+  }
+  function roots() {
+    version++;
+    host!.replaceChildren();
+    for (const ws of state.workspaces) {
+      if (ws.read_only || ws.channel_retired || ws.transport !== "native" || ws.health === "error" || !ws.root_path) continue;
+      action(ws.root_path, () => void browse(ws, ""));
+    }
+    if (!host!.children.length) host!.textContent = t("flow.pathHint");
+  }
+  async function browse(ws: Workspace, rel: string) {
+    const id = ++version;
+    const separator = ws.root_path.includes("\\") ? "\\" : "/";
+    const full = rel ? ws.root_path.replace(/[\\/]+$/, "") + separator + rel.replaceAll("/", separator) : ws.root_path;
+    host!.replaceChildren();
+    action("← " + full, () => rel ? void browse(ws, rel.split("/").slice(0, -1).join("/")) : roots());
+    try {
+      const result = await api.request<{entries: {kind:string; path:string; masked?:boolean}[]}>(
+        workspaceViewerEndpoints("", ws.id).view + "/tree?" + new URLSearchParams({path: rel}));
+      if (id !== version || !host!.isConnected) return;
+      action(t("flow.show"), () => {
+        path!.value = full;
+        host!.closest("details")!.open = false;
+        path!.focus();
+      });
+      for (const entry of result.entries) if (!entry.masked && entry.kind === "directory") {
+        action(entry.path, () => void browse(ws, entry.path));
+      }
+    } catch {
+      if (id === version) host!.append(t("workspaceViewer.workspaceUnavailable"));
+    }
+  }
+  roots();
 }
 
 function syncWorkspaceFields(): void {
@@ -2154,6 +2207,13 @@ function syncWorkspaceFields(): void {
     transportSelect.value = allowed[0][0];
   }
   const transport = transportSelect.value;
+  const native = transport === "native";
+  const folder = document.querySelector<HTMLElement>("#ws-folders");
+  if (folder) folder.hidden = !native;
+  const pathName = document.querySelector<HTMLElement>("#ws-path-label");
+  if (pathName) pathName.textContent = native ? t("flow.directory") : "Root Path";
+  const info = document.querySelector<HTMLElement>(".workspace-agent-api-status-block .field-help");
+  if (info) info.hidden = transport !== "ssh";
   if (sshFields) sshFields.style.display = transport === "ssh" ? "" : "none";
   if (wslFields) wslFields.style.display = transport === "wsl" ? "" : "none";
   const configured = sshPassword?.dataset.configured === "true";
@@ -2357,7 +2417,7 @@ function taskCreationProjects(projects: Project[]): Project[] {
 
 type KnowledgeTriageDraft = import("./knowledge_vault.js").KnowledgeTriageDraft;
 
-async function showTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boolean> {
+async function showTaskCreateDialog(draft?: KnowledgeTriageDraft, workspace?: Workspace): Promise<boolean> {
   const projectList = listPages.projects.hasMore
     ? (await api.projects().catch(() => ({projects: state.projects}))).projects
     : state.projects;
@@ -2368,9 +2428,10 @@ async function showTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boole
   const projects = taskCreationProjects(projectList);
   if (draft?.projectID && !projects.some(project => project.id === draft.projectID)) return false;
   select.replaceChildren(...projects.map(item => new Option(item.name, item.id)));
-  select.value = draft?.projectID || defaultTaskProject(projects);
+  if (workspace && !projects.some(item => item.id === workspace.project_id)) return false;
+  select.value = workspace?.project_id || draft?.projectID || defaultTaskProject(projects);
   taskSkillsDirty = false;
-  syncTaskWorkspaces();
+  syncTaskWorkspaces(false, workspace?.id);
   dialog.showModal();
   const handoff = dialog.querySelector<HTMLElement>("#task-channel-handoff");
   if (handoff) void taskChannelHandoffPage.load().then(module => module?.mountTaskChannelHandoff(handoff)).catch(() => undefined);
@@ -2450,7 +2511,7 @@ function openCommandPaletteProject(projectID: string): void {
   if (!project) void ensureViewData("projects").then(() => render());
 }
 
-async function openTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boolean> {
+async function openTaskCreateDialog(draft?: KnowledgeTriageDraft, workspace?: Workspace): Promise<boolean> {
   cancelTaskOpen();
   state.view = "tasks";
   state.selectedTask = null;
@@ -2461,7 +2522,7 @@ async function openTaskCreateDialog(draft?: KnowledgeTriageDraft): Promise<boole
   render();
   await ensureViewData("tasks");
   render();
-  return showTaskCreateDialog(draft);
+  return showTaskCreateDialog(draft, workspace);
 }
 
 async function openKnowledgeTriageDraft(draft: KnowledgeTriageDraft): Promise<boolean> {
@@ -4262,10 +4323,10 @@ function projectDetailView(project: Project): string {
   }
   const rows = page.renderProjectWorkspaceRows(workspaces, archived, escapeHTML);
   return shell(`<section class="page">
-    <header class="page-head"><div><button id="back-projects" class="back-link">← 返回项目列表</button><h1>${escapeHTML(project.name)}${archived ? ` <span class="status warn">已归档</span>` : system ? ` <span class="status warn">系统托管</span>` : ""}</h1><p>${projectTypeLabel(project.project_type)}${project.repository_identity ? ` · ${escapeHTML(project.repository_identity)}` : ""}${project.default_branch ? ` · 默认分支 ${escapeHTML(project.default_branch)}` : ""}${archived ? " · 渠道宿主历史只读" : ""}</p></div><div class="actions">${archived ? `<button type="button" data-channel-project-export="${escapeHTML(project.channel_instance_id || "")}">导出归档</button><button id="delete-project" class="danger">${icon("close")}永久删除</button>` : `<button data-dialog="workspace">${icon("plus")}添加 Workspace</button>${system ? "" : `<button type="button" data-edit-project-detail="${project.id}" class="icon-button" title="编辑项目">${icon("edit")}</button><button id="delete-project" class="danger">${icon("close")}删除项目</button>`}`}</div></header>
-    <div class="metrics"><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><small>任务</small><strong>${counts.task_count ?? "—"}</strong></div><div><small>活动任务</small><strong>${counts.active_task_count ?? "—"}</strong></div><div><small>Ready</small><strong>${workspaces.filter(item => item.health === "ready").length}</strong></div></div>
-    <div class="panel"><div class="panel-head"><strong>Workspaces</strong><span>状态由 AHA 自动检测；Agent API 连接方式自动选择</span></div>${rows || `<div class="empty">尚无 Workspace，点击右上角添加。</div>`}</div>
-    ${workspaceDialog()}${workspaceTakeoverDialog()}
+    <header class="page-head"><div><button id="back-projects" class="back-link">← 返回项目列表</button><h1>${escapeHTML(project.name)}${archived ? ` <span class="status warn">已归档</span>` : system ? ` <span class="status warn">系统托管</span>` : ""}</h1><p>${projectTypeLabel(project.project_type)}${project.repository_identity ? ` · ${escapeHTML(project.repository_identity)}` : ""}${project.project_type === "git" && project.default_branch ? ` · 默认分支 ${escapeHTML(project.default_branch)}` : ""}${archived ? " · 渠道宿主历史只读" : ""}</p></div><div class="actions">${archived ? `<button type="button" data-channel-project-export="${escapeHTML(project.channel_instance_id || "")}">导出归档</button><button id="delete-project" class="danger">${icon("close")}永久删除</button>` : `<button data-dialog="workspace">${icon("plus")}添加 Workspace</button>${system ? "" : `<button type="button" data-edit-project-detail="${project.id}" class="icon-button" title="编辑项目">${icon("edit")}</button><button id="delete-project" class="danger">${icon("close")}删除项目</button>`}`}</div></header>
+    <div class="metrics"><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><button class="link-button" data-project-tasks="${escapeHTML(project.id)}"><small>${t("projects.taskLabel")}</small><strong>${counts.task_count ?? 0}</strong></button></div><div><button class="link-button" data-project-tasks="${escapeHTML(project.id)}" data-active-only><small>活动任务</small><strong>${counts.active_task_count ?? 0}</strong></button></div><div><small>Ready</small><strong>${workspaces.filter(item => item.health === "ready").length}</strong></div></div>
+    <div class="panel"><div class="panel-head"><strong>Workspaces</strong><span>${t("flow.ready")}</span></div>${rows || `<div class="empty">${archived ? tr("暂无 Workspace") : `<button type="button" data-dialog="workspace">${t("flow.first")}</button>`}</div>`}</div>
+    ${workspaceDialog()}${workspaceTakeoverDialog()}${projectDialog()}
   </section>`);
 }
 
@@ -4280,7 +4341,10 @@ function workspaceDialog(): string {
     <label>项目<select name="project_id" id="ws-project">${state.projects.filter(item => !item.channel_retired).map(item => `<option value="${item.id}" ${item.id === state.dialogProjectID ? "selected" : ""}>${escapeHTML(item.name)}</option>`).join("")}</select></label>
     <label>名称<input name="name" id="ws-name" value="本地开发" required></label>
     <div class="two"><label>位置<select name="locality" id="ws-locality"><option value="local">本地</option><option value="remote">远程</option></select></label><label>Transport<select name="transport" id="ws-transport"></select></label></div>
-    <label>Root Path<input name="root_path" id="ws-root-path" placeholder="E:\project 或 /home/user/project" required></label>
+    <label><span id="ws-path-label">Root Path</span><input name="root_path" id="ws-root-path" placeholder="E:\project 或 /home/user/project" required></label>
+    <div id="ws-folders"><small>${t("flow.pathHint")}</small>
+      <details><summary>${t("flow.choose")}</summary><div data-folder-options></div></details>
+    </div>
     <div class="wsl-fields" style="display:none"><label>WSL Distro<select name="distro" id="ws-distro"></select></label><div class="field-help">Root Path 填 WSL 内的路径，如 /home/user/project</div></div>
     <div class="ssh-fields" style="display:none"><div class="two"><label>SSH Host<input name="ssh_host" placeholder="192.168.1.10"></label><label>SSH User<input name="ssh_user" placeholder="root"></label></div><div class="two"><label>SSH Port<input name="ssh_port" type="number" min="1" max="65535" value="22"></label><label>SSH 登录方式<select name="ssh_auth"><option value="auto">自动（有密码时优先密码）</option><option value="password">密码</option><option value="key">Key (~/.ssh)</option></select></label></div><label>登录密码<input name="ssh_password" type="password" autocomplete="new-password" placeholder="可选"></label><label class="workspace-clear-secret"><input name="clear_ssh_password" type="checkbox">清除已保存密码</label><div class="field-help">密码保存在 Secret Store；编辑时留空会保留原密码。</div></div>
     <div class="workspace-agent-api-status-block"><strong>Agent API</strong><span class="workspace-agent-api-status">保存后由 AHA 自动选择连接方式。</span><div class="field-help">AHA 自动选择：SSH 工作区优先走 SSH stdio（自动准备并复用 helper），失败后回退 SSH 反向隧道，再回退局域网；WSL 工作区使用 localhost。排障用的手动覆盖在“高级设置 → 其他设置”中。</div></div>
@@ -5527,13 +5591,13 @@ function taskCardHtml(task: Task): string {
     </div>
     <div class="task-card-actions${readonlyBadge ? "" : " has-status"}">
       ${readonlyBadge ? "" : `<span class="status task-card-actions-status ${statusClass(task.status)}"><span class="task-card-actions-status-text">${taskStatusText(task)}</span></span>`}
-      ${archived ? `<span class="status warn">归档只读</span>` : task.read_only ? `<button type="button" data-retire-remote-task="${task.id}" class="icon-button danger" title="移除孤立只读任务">${icon("close")}</button><span class="status warn" title="所属设备：${escapeHTML(task.owner_device_id || "未知")}">只读</span>` : task.status === "completed" ? `<span class="status warn" title="任务已完成，需先重新打开才能编辑">已完成只读</span><button type="button" data-delete-task="${task.id}" class="icon-button" title="删除任务">${icon("close")}</button>` : `<button type="button" data-edit-task-title="${task.id}" class="icon-button" title="编辑标题">${icon("edit")}</button><button type="button" data-delete-task="${task.id}" class="icon-button" title="删除任务">${icon("close")}</button>`}
+      ${archived ? `<span class="status warn">归档只读</span>` : task.read_only ? `<button type="button" data-retire-remote-task="${task.id}" class="icon-button danger" title="移除孤立只读任务">${icon("close")}</button><span class="status warn" title="所属设备：${escapeHTML(task.owner_device_id || "未知")}">只读</span>` : task.status === "completed" ? `<span data-completed-readonly class="status warn" title="${t("flow.frozen")}">${tr("已完成只读")}</span><button type="button" data-delete-task="${task.id}" class="icon-button" title="删除任务">${icon("close")}</button>` : `<button type="button" data-edit-task-title="${task.id}" class="icon-button" title="编辑标题">${icon("edit")}</button><button type="button" data-delete-task="${task.id}" class="icon-button" title="删除任务">${icon("close")}</button>`}
     </div>
   </article>`;
 }
 
 function filteredTasks(): Task[] {
-  return taskListItems().filter(item => taskMatchesFilters(
+  return taskListItems().filter(item => (!taskActiveOnly || item.status === "active") && taskMatchesFilters(
     item,
     state.taskProjectFilters,
     state.taskStatusFilters,
@@ -5601,7 +5665,7 @@ function taskBandHTML(): string {
     ? `<div class="task-band-list">${tasks.map(taskBandCardHTML).join("")}</div>`
     : `<div class="task-band-empty">${icon("tasks")}<strong>没有需要处理的任务</strong><small>未完成与异常的本机任务会出现在这里。</small></div>`;
   const band = `<aside class="task-band${expanded ? "" : " collapsed"}${narrow && expanded ? " narrow-expanded" : ""}" data-task-band aria-label="任务带">
-        <header class="task-band-head"><div><strong>任务</strong><small>${DEFAULT_TASK_SCOPE_LABEL}</small></div><span class="task-band-count" title="符合条件的任务数">${tasks.length}</span><button type="button" class="icon-button" data-task-band-toggle aria-label="收起任务带" title="收起任务带">${icon("chevron-left")}</button></header>
+        <header class="task-band-head"><div><strong>任务</strong><small title="${t("flow.band")}">${DEFAULT_TASK_SCOPE_LABEL}</small></div><span class="task-band-count" title="符合条件的任务数">${tasks.length}</span><button type="button" class="icon-button" data-task-band-toggle aria-label="收起任务带" title="收起任务带">${icon("chevron-left")}</button></header>
         <div class="task-band-body">${body}</div>
         <button type="button" class="task-band-rail" data-task-band-toggle aria-label="展开任务带" title="展开任务带">${icon("chevron-right")}<span>任务</span>${tasks.length ? `<small>${tasks.length}</small>` : ""}</button>
       </aside>`;
@@ -5710,6 +5774,7 @@ function tasksPageHTML(): string {
       ${taskFilterPopover("project", t("tasks.filter.project"), t("tasks.filter.project.all"), projectOptions)}
       ${taskFilterPopover("status", t("tasks.filter.status"), t("tasks.filter.status.all"), statusOptions)}
       ${taskFilterPopover("device", t("tasks.filter.device"), t("tasks.filter.device.all"), deviceOptions)}
+      ${taskActiveOnly ? `<button type="button" data-task-show-all>${tr("执行中")} ×</button>` : ""}
       <span class="task-count" title="${escapeHTML(countTitle)}">${escapeHTML(countTitle)}${counts ? " / "+t("tasks.globalCount", {count: totalTasks}) : ""}</span>
     </div>
     ${hiddenText ? `<div class="task-filter-hint" data-task-hidden-status>${icon("filter")}<span>${t("tasks.hidden", {groups: hiddenText})}</span>${hits}<button type="button" data-task-show-all>${t("tasks.showAll")}</button></div>` : ""}
@@ -5899,7 +5964,7 @@ function taskDialog(): string {
     mcpTotal: mcp.total,
   });
   return `<dialog id="task-dialog" class="wide agent-config-dialog"><form id="task-form">
-    <div class="dialog-head"><div><h2>创建任务</h2><small>模型与推理强度决定新 Agent 的执行方式，创建后仍可调整。</small></div><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div>
+    <div class="dialog-head"><div><h2>创建任务</h2><small>${t("flow.creationHelp")}</small></div><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div>
     <div class="dialog-body">
       <section class="agent-config-section">
         <h3>基本信息</h3>
@@ -5909,14 +5974,16 @@ function taskDialog(): string {
       </section>
       ${agentConfig}
       <section class="agent-config-section agent-config-task">
-        <h3>任务设置</h3>
+        <h3>${tr("任务设置")}</h3>
+        <details><summary>${t("flow.more")}</summary>
         <div class="two"><label>协作模式<select name="collaboration_mode"><option value="auto">Auto</option><option value="single">Single</option></select></label><label>最大 Agent 数<input name="max_agents" type="number" min="1" value="3"></label></div>
         <label>Knowledge<select name="knowledge_policy"><option value="enabled">开启</option><option value="disabled">关闭</option></select></label>
+        </details>
         <div id="task-channel-handoff" class="task-handoff" hidden></div>
         <div id="task-git-isolation"><label>任务隔离<select name="isolation" id="task-isolation"><option value="inplace" selected>原地执行（默认）</option><option value="worktree">独立 Worktree</option></select></label><div id="task-worktree-settings"><label>Worktree 根目录<input name="worktree_dir" id="task-worktree-dir" placeholder="默认：仓库上一级/.aha2-worktrees"></label><div class="field-help">系统会在根目录下追加 Task ID；切换为原地执行后不使用此配置。</div></div><div class="two" id="task-branches"><label>目标分支<input name="target_branch" placeholder="默认当前分支"></label><label>任务分支<input name="task_branch" placeholder="aha/task-name"></label></div></div>
       </section>
     </div>
-    <div class="dialog-actions agent-config-actions"><button type="button" data-close>取消</button><button type="submit" name="start_mode" value="manual">创建，稍后启动</button><button class="primary" type="submit" name="start_mode" value="immediate">创建任务</button></div>
+    <div class="dialog-actions agent-config-actions"><button type="button" data-close>取消</button><button type="submit" name="start_mode" value="manual">${t("flow.save")}</button><button class="primary" type="submit" name="start_mode" value="immediate">${t("flow.start")}</button></div>
   </form></dialog>`;
 }
 
@@ -6691,7 +6758,7 @@ function completedComposerHtml(detail: TaskDetail): string {
   if (remoteReadOnly) {
     return `<div class="composer-completed-hint">${icon("lock")}<div><strong>任务已完成</strong><small>该 Task 属于其他设备，本机只读，不能重新打开。</small></div></div>`;
   }
-  return `<div class="composer-reopen-hint">${icon("lock")}<div><strong>任务已完成</strong><small>继续这个目标前需要先重新打开任务。</small></div></div><button type="button" id="reopen-task" class="primary composer-reopen-button">${icon("refresh")}<span>重新打开任务</span></button>`;
+  return `<div class="composer-reopen-hint">${icon("lock")}<div><strong>${t("flow.frozen")}</strong></div></div><button type="button" id="reopen-task" class="primary composer-reopen-button">${icon("refresh")}<span>重新打开任务</span></button>`;
 }
 
 // The composer is marked invalid while it cannot accept input, which dims the
@@ -6765,7 +6832,7 @@ function syncCompletedTaskFrozen(detail: TaskDetail): void {
   }
   bindReopenTaskControls();
   const frozenSlot = document.querySelector<HTMLElement>("#task-frozen-slot");
-  if (frozenSlot) frozenSlot.innerHTML = completedTaskBannerHtml(detail);
+  if (frozenSlot) replaceRegionHTML(frozenSlot, completeAction(detail));
   const turnSlot = document.querySelector<HTMLElement>("#agent-turn-slot");
   const nextTurn = renderAgentTurnCard(detail, state.taskRealtimeState, undefined, state.selectedTaskAgent, {
     conversationItems: state.taskConversation,
@@ -6779,12 +6846,6 @@ function syncCompletedTaskFrozen(detail: TaskDetail): void {
 
 function reopenTaskDialog(detail: TaskDetail): string {
   return `<dialog id="reopen-task-dialog"><form id="reopen-task-form"><div class="dialog-head"><h2>重新打开任务</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><p class="field-help">${escapeHTML(detail.task.code || detail.task.title)}</p><p>${t("tasks.reopenHint")}</p></div><div class="dialog-actions"><button type="button" data-close>取消</button><button type="submit" class="primary">确认重新打开</button></div></form></dialog>`;
-}
-
-// Explains in the frozen state why input is gone and what the way forward is.
-function completedTaskBannerHtml(detail: TaskDetail): string {
-  if (detail.task.status !== "completed") return "";
-  return `<div class="task-failure-banner task-completed-banner"><strong>任务已完成</strong><span>已完成的任务禁止编辑和继续输入，历史内容仍可查看和导出。</span><small>需要继续这个目标时，先重新打开任务再发送消息。</small></div>`;
 }
 
 function visibleTaskPermissionRequests(items: TaskPermissionRequest[]): TaskPermissionRequest[] {
@@ -7004,6 +7065,29 @@ function bindWorkspaceEntries(root: ParentNode = document): void {
   }
 }
 
+function draftOverview(detail: TaskDetail, workspace?: Workspace): string {
+  const agent = detail.agents.find(item => item.agent_id === "main");
+  const runtime = [agent?.backend, agent?.model_name || agent?.wire_model || agent?.model_id, agent?.reasoning_effort].filter(Boolean);
+  const permissions = [agent?.filesystem, agent?.approval].map(value => value || "—").join(" · ");
+  const canStart = !taskComposerFlags(detail).readOnly && !state.taskDetailLoading;
+  return `<section class="task-draft-summary">
+    <h2>${t("flow.draft")}</h2>
+    <p>${escapeHTML(detail.task.current_goal || detail.task.original_request || "—")}</p>
+    <dl><dt>${t("flow.workspace")}</dt><dd>${escapeHTML(workspace?.name || detail.task.workspace_id)} · ${escapeHTML(detail.task.task_workspace_path || workspace?.root_path || "")}</dd>
+    <dt>${tr("模型")}</dt><dd>${escapeHTML(runtime.join(" · ") || "—")}</dd>
+    <dt>${t("flow.permissions")}</dt><dd>${escapeHTML(permissions)}</dd></dl>
+    ${agent?.runtime_config_error ? `<p role="alert">${escapeHTML(agent.runtime_config_error)}</p>` : ""}
+    ${canStart ? `<div class="actions">${agent ? `<button type="button" data-agent-config="main">${t("flow.edit")}</button>` : ""}
+      <button type="button" id="start-task" class="primary">${icon("play")}${tr("启动任务")}</button></div>` : ""}
+  </section>`;
+}
+
+function completeAction(detail: TaskDetail): string {
+  if (taskComposerFlags(detail).readOnly || detail.task.status !== "waiting_user" || state.taskDetailLoading ||
+      isPetSystemTask(detail.task) || detail.turns?.some(turn => isActiveTurn(turn.status))) return "";
+  return `<button type="button" id="mark-complete">${t("flow.complete")}</button>`;
+}
+
 function taskDetailView(detail: TaskDetail): string {
   const loadingDetail = state.taskDetailLoading;
   const {archivedReadOnly, remoteReadOnly, completed} = taskComposerFlags(detail);
@@ -7016,13 +7100,13 @@ function taskDetailView(detail: TaskDetail): string {
   const workspace = state.workspaces.find(item => item.id === detail.task.workspace_id);
   const agentCount = detail.agents.length || (draft ? 0 : 1);
   const taskMeta = `${detail.task.project_id === "project_pet" ? t("pet.settings.pet") : project?.name || "-"} · ${workspace?.name || "-"} · ${formatTaskHeaderAgents(detail.task.collaboration_mode, agentCount, detail.task.max_agents)}`;
-  const chat = `<section class="conversation">
+  const chat = `<section class="conversation${draft ? " is-draft" : ""}">
     ${archivedReadOnly ? `<div class="task-failure-banner remote-readonly"><strong>渠道归档只读</strong><span>该渠道实例已归档</span><small>历史内容可查看和导出，不能继续执行或修改</small></div>` : remoteReadOnly ? `<div class="task-failure-banner remote-readonly"><strong>其他设备的只读 Task</strong><span>所属设备：${escapeHTML(detail.task.owner_device_id || "未知")}</span><small>可查看同步历史，不能在本机执行或修改</small><div class="remote-readonly-actions"><button type="button" id="takeover-task">${icon("copy")}接管到本机</button><button type="button" class="danger" data-retire-remote-task="${detail.task.id}">${icon("close")}移除孤立任务</button></div></div>` : ""}
     <div id="task-failure-slot">${taskFailureBannerHtml(detail)}</div>
-    ${draft ? `<div class="task-failure-banner task-draft-banner"><strong>任务尚未启动</strong><span>可以先配置 Agent、Skill 和硬件调试，准备好后再启动。</span><button type="button" id="start-task" class="primary">${icon("play")}启动任务</button></div>` : ""}
+    ${draft ? draftOverview(detail, workspace) : ""}
     <div class="conversation-stream">${renderConversationFilter(state.taskCategories, state.taskConversation.length)}<div class="messages" id="conversation-list">${loadingDetail ? `<div class="task-detail-loading" role="status">${icon("spinner", true)}<strong>正在打开任务</strong><small>加载最近 ${initialConversationPageSize} 条消息…</small></div>` : conversationListHtml()}</div><button type="button" id="conversation-new-messages" class="conversation-new-messages" hidden>${t("conversation.newMessagesFallback")}</button><button class="command-palette-fab task-search-fab" data-command-palette-open aria-label="${t("palette.search")}">${icon("search")}</button></div>
     <div id="agent-turn-slot">${renderAgentTurnCard(detail, state.taskRealtimeState, undefined, state.selectedTaskAgent, {conversationItems: state.taskConversation, canInterrupt: !taskComposerFlags(detail).readOnly})}</div>
-    <div id="task-frozen-slot">${completedTaskBannerHtml(detail)}</div>
+    <div id="task-frozen-slot">${completeAction(detail)}</div>
     ${messageComposerOpenTag(detail, {runtimeError})}${messageComposerHtml(detail, {activeTurn: Boolean(activeTurn), runtimeError})}</${messageComposerElement(detail)}>
   </section>`;
   const toolLayout = state.taskTool ? " task-tool-open task-tool-split" : "";
@@ -8302,6 +8386,28 @@ function bindCommon(): void {
     const project = state.projects.find(item => item.id === button.dataset.openProjectWorkspaces);
     if (project) projectListPage.loaded()?.showProjectWorkspaces(project, state.workspaces, {escapeHTML, workspaceEntryHTML}, bindWorkspaceEntries);
   }));
+  document.querySelectorAll<HTMLElement>("[data-project-tasks]").forEach(button => button.onclick = event => {
+    event.stopPropagation();
+    const id = button.dataset.projectTasks!;
+    taskSearchQuery = "";
+    state.taskProjectFilters = new Set([id]);
+    taskActiveOnly = button.hasAttribute("data-active-only");
+    state.taskStatusFilters = new Set(taskActiveOnly ? ["open"] : []);
+    state.taskDeviceFilters.clear();
+    state.taskOpenFilter = "";
+    state.view = "tasks";
+    state.selectedProject = null;
+    state.selectedTask = null;
+    resetTaskSearch();
+    render();
+    void ensureViewData("tasks").then(() => render());
+  });
+  document.querySelectorAll<HTMLElement>("[data-new-task-workspace]").forEach(button => button.onclick = () => {
+    const ws = state.workspaces.find(item => item.id === button.dataset.newTaskWorkspace);
+    if (!ws || ws.read_only || ws.channel_retired || ws.health !== "ready") return;
+    void openTaskCreateDialog(undefined, ws).catch(error => setMessage("error", errorText(error)));
+  });
+  bindWorkspaceFolders();
   document.querySelectorAll<HTMLElement>("[data-project]").forEach(element => element.addEventListener("click", event => {
     if ((event.target as Element).closest("[data-open-project-workspaces], [data-workspace-entry]")) return;
     const id = element.dataset.project!;
@@ -8310,7 +8416,11 @@ function bindCommon(): void {
     state.selectedTask = null;
     clearTaskCardFocusReturn();
     closeEvents();
+    const target = (event.target as HTMLElement).closest<HTMLElement>("[data-workspace-focus]")?.dataset.workspaceFocus;
+    const first = (event.target as HTMLElement).closest("[data-first-workspace]");
     render();
+    if (first) openWorkspaceDialog(null);
+    if (target) document.querySelector<HTMLElement>(`[data-workspace-row="${CSS.escape(target)}"]`)?.focus();
   }));
   document.querySelector("#back-projects")?.addEventListener("click", () => {
     state.selectedProject = null;
@@ -8325,7 +8435,10 @@ function bindCommon(): void {
     state.projects = editId
       ? state.projects.map(item => item.id === result.project.id ? result.project : item)
       : [result.project, ...state.projects.filter(item => item.id !== result.project.id)];
-    if (state.selectedProject?.id === result.project.id) state.selectedProject = result.project;
+    if (!editId || state.selectedProject?.id === result.project.id) {
+      state.selectedProject = result.project;
+      state.dialogProjectID = result.project.id;
+    }
     setMessage("notice", editId ? "项目已更新" : "项目已创建");
   }, "保存中", false);
   bindForm("#workspace-form", async form => {
@@ -8996,6 +9109,13 @@ function bindMessageComposer(): void {
 
 // The toolbar outlives the replaceable form, including frozen visits.
 function bindTaskToolbar(): void {
+  document.querySelector("#task-frozen-slot")?.addEventListener("click", event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("#mark-complete");
+    if (!button || !state.selectedTask || !completeAction(state.selectedTask) || !window.confirm(t("flow.confirm"))) return;
+    void runWithFeedback(button, t("common.loading"), async () => {
+      await executeTaskSlashCommand("/complete");
+    });
+  });
   document.querySelector("#review-evidence")?.addEventListener("click", event => {
     const id = (event.target as HTMLElement).closest<HTMLElement>("[data-review-task]")?.dataset.reviewTask;
     if (id && id === state.selectedTask?.memory?.view?.review?.task_id && !state.selectedTask.task.read_only) {

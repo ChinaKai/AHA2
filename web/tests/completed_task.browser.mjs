@@ -59,6 +59,7 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
+  if (path === "/api/v1/tasks/task-1/complete" && method === "POST") { window.__complete(); return json({ok:true}); }
   if (path === "/api/v1/tasks/task-1/reopen" && method === "POST") { window.__reopened++; window.__phase = "reopened"; return json({ok: true}); }
   if (path === "/api/v1/tasks/task-1/agents/main/messages" && method === "POST") { window.__sent.push(JSON.parse(init.body || "{}").content || ""); return json({ok: true, started: false, queued: true}); }
   if (path === "/api/v1/tasks/task-review") return json({...detailOf("waiting_user"),task:{...taskOf("waiting_user"),id:"task-review",title:"Review fixture",code:"task-002"}});
@@ -151,8 +152,9 @@ try {
   assert.equal(await page.locator("#message-form textarea").count(), 0, "live completion kept the input box");
   assert.equal(await page.locator("#message-send").count(), 0, "live completion kept the send button");
   assert.equal(await page.locator("#message-form").evaluate(node => node.tagName), "DIV", "frozen composer is still a form");
-  assert.match(await page.locator("#agent-turn-slot").innerText(), /重新打开任务后才能开始下一轮/);
-  assert.match(await page.locator("#task-frozen-slot").innerText(), /禁止编辑和继续输入/);
+  assert.equal(await page.locator("#agent-turn-slot, #task-frozen-slot").evaluateAll(nodes => nodes.every(node => !node.innerText.trim())), true);
+  assert.match(await page.locator("#message-form").innerText(), /历史可查看。重新打开后可编辑和继续输入/);
+  assert.equal(await page.locator("#reopen-task").count(), 1);
   await page.screenshot({path: resolve(output, "completed-task-frozen.png")});
 
   // 3. The reopen control must ask for confirmation before calling the API.
@@ -175,7 +177,7 @@ try {
   assert.equal(await reloads(), 1, "confirming did not reopen exactly once");
   assert.equal(await page.locator("#reopen-task").count(), 0, "reopen control survived a successful reopen");
   assert.equal(await page.locator("#reopen-task-dialog").count(), 0, "reopen dialog survived a successful reopen");
-  assert.equal(await page.locator("#task-frozen-slot").innerText(), "", "frozen banner survived a successful reopen");
+  assert.equal(await page.locator("#task-frozen-slot #mark-complete").count(), 1, "completion action did not return");
   assert.equal(await page.locator("#message-form").evaluate(node => node.tagName), "FORM", "thawed composer is not a form again");
   const textarea = page.locator("#message-form textarea");
   assert.equal(await textarea.isDisabled(), false, "reopened task kept a disabled input");
@@ -184,7 +186,10 @@ try {
   await page.screenshot({path: resolve(output, "completed-task-reopened.png")});
 
   // 5. Completing a second time must re-freeze without duplicating the dialog.
-  await page.evaluate(() => window.__complete());
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator("#mark-complete").press("Enter");
+  await page.waitForFunction(() => window.__phase === "completed", null, {timeout:4000});
+  assert.equal(await page.evaluate(() => window.__calls.filter(call => call === "POST /api/v1/tasks/task-1/complete").length), 1);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.waitForSelector("#reopen-task", {timeout: 20000});
   assert.equal(await page.locator("#reopen-task-dialog").count(), 1, "re-freezing duplicated the reopen dialog");

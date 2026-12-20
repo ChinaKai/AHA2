@@ -266,11 +266,8 @@ body.sidebar-resizing { cursor: col-resize; user-select: none; }
 .sidebar-memo-item.editing > textarea { display: block; }
 .sidebar-memo-item > textarea:focus { outline: none; }
 .sidebar-memo-item.done > textarea, .sidebar-memo-item.done .sidebar-memo-preview-text { color: var(--memo-placeholder); text-decoration: line-through; }
-/* The action cell is as wide as one button until the row is hovered or holds
-   focus. Reserving both buttons would squeeze the text to a couple of
-   characters at the narrowest sidebar width, so the create button takes its
-   space only while it is reachable. */
-.sidebar-memo-actions { display: flex; grid-column: 3; grid-row: 1; align-items: flex-start; gap: 2px; min-width: 0; }
+/* Stack actions in the same fixed column so focus does not resize the note. */
+.sidebar-memo-actions { display: flex; flex-direction: column; grid-column: 3; grid-row: 1; align-items: flex-start; gap: 2px; min-width: 0; }
 .sidebar-memo-actions > .icon-button { width: 24px; min-height: 24px; margin: 0; padding: 0; border: 0; background: transparent; color: var(--memo-placeholder); }
 .sidebar-memo-actions > .icon-button:hover, .sidebar-memo-actions > .icon-button:focus-visible { color: var(--memo-text); }
 .sidebar-memo-task { display: none; }
@@ -2002,7 +1999,20 @@ label.model-add-override { margin-block: 10px 4px; }
 .task-failure-banner { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #efc5c2; background: #fff7f6; color: var(--red); font-size: 10px; }
 .task-failure-banner span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-failure-banner small { color: #8c4a45; }
-.task-draft-banner button { justify-self: end; }
+.conversation.is-draft > :is(.conversation-stream, #agent-turn-slot, #message-form, #task-frozen-slot) { display: none; }
+.task-draft-summary { grid-row: 2; min-height: 0; overflow: auto; overflow-wrap: anywhere; padding: var(--space-4); }
+.task-draft-summary p { white-space: pre-wrap; }
+.task-draft-summary dt { margin-top: var(--space-3); color: var(--muted); }
+.task-draft-summary dd { margin-inline-start: 0; }
+#task-frozen-slot:has(#mark-complete) { padding: 4px 12px; text-align: end; }
+#mark-complete { min-height: 26px; font-size: 12px; }
+.task-card:has([data-completed-readonly]) .task-card-title-status { display: none; }
+[data-folder-options] { display: grid; max-height: 220px; overflow: auto; }
+[data-folder-options] button { justify-content: flex-start; text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.project-row .chips button { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.project-row .project-task-count { display: grid; text-align: start; }
+.ws-row .row-actions { flex-wrap: wrap; }
+.ws-row:focus { outline: 2px solid var(--focus-ring-color); }
 .task-permission-requests { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; margin: 0; padding: 10px; border: 1px solid #e8c98d; border-radius: 8px; background: #fffaf0; }
 .panel-permissions { min-width: 0; margin: 10px; }
 /* The approval section closes the channel page and spans its full width. */

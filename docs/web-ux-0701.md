@@ -4,24 +4,24 @@
 
 |编号|验收动作|实现与验证、剩余缺口|
 |---|---|---|
-|01|创建短表单、名称焦点|待 4|
-|02|创建后直达项目、零工作区|待 4|
-|03|普通目录不显示分支，空态可操作|待 4|
-|04|选择本机目录、连接说明随方式变化|待 4|
-|05|连接检测与同步绑定分别呈现|待 4|
-|06|就绪工作区带入项目和工作区，任务数跳转|待 4|
+|01|创建短表单、名称焦点|保留短表单，名称聚焦，创建按钮说明下一步。task_panels|
+|02|创建后直达项目、零工作区|创建后进入项目并选中新增项目，零工作区显示添加入口。task_panels|
+|03|普通目录不显示分支，空态可操作|普通目录隐藏默认分支，空态打开工作区表单。task_panels|
+|04|选择本机目录、连接说明随方式变化|本机可从已有可读根目录逐级选择或粘贴。SSH 和 WSL 按场景显示。首个工作区无候选时需粘贴主机路径。task_panels|
+|05|连接检测与同步绑定分别呈现|同步单列，明确检测按钮及进行中反馈，沿用检测与信任确认。task_panels、DetectWorkspace|
+|06|就绪工作区带入项目和工作区，任务数跳转|就绪工作区直达创建，按目标填入项目和工作区。task_panels|
 |07|空项目无全局隐藏提示，可创建首项|按项目、设备、文本统计状态，使用对应项目预选。TaskSearchBeyondFirstPage|
 |08|加载更多只取当前条件，显示匹配总数|先筛选再排序分页，刷新超过 200 条续读游标。TaskSearchBeyondFirstPage、task_list_live_refresh|
-|09|区分启动与草稿，保留关键配置|待 4|
-|10|草稿只有启动前摘要，能编辑启动|待 4|
-|11|返回列表无过期提示，标明侧栏范围|筛选和刷新使旧提示失效。task_list_live_refresh。侧栏待 4|
+|09|区分启动与草稿，保留关键配置|保存草稿与创建并启动分开，保留模型、文件权限和审批，折叠协作设置。task_panels、onboarding_task_create_targets|
+|10|草稿只有启动前摘要，能编辑启动|草稿摘要显示目标、工作区、模型、权限，提供编辑配置和启动。task_panels|
+|11|返回列表无过期提示，标明侧栏范围|保留搜索、筛选，任务带注明固定范围。completed_task、task_detail_band|
 |12|一次成功与等待输入含义分明|本轮结论保留，列表、详情、记忆区分等待输入与当前决策。task_memory、task_card_mobile、PetDesk|
-|13|保留命令，详情直接完成|待 4|
-|14|完成态只提示一次，能读历史|完成态查看已验证。提示待 4|
+|13|保留命令，详情直接完成|等待输入时提供标记完成按钮，确认后复用 /complete。completed_task|
+|14|完成态只提示一次，能读历史|合并为一处只读提示与重开入口。completed_task|
 |15|确认重开，不启动新轮|确认框明确发送才启动，取消无写入。completed_task|
 |16|旧目标与待办不复活|按生命周期边界保留历史，所有入口统一等待输入。MemoryBoundary、task_memory|
 |17|精确编号能定位状态隐藏项|精确编号含 task-1 短写，隐藏项显示来源及只读标识。completed_task、TaskSearchBeyondFirstPage、task_list_live_refresh|
-|18|返回保留搜索、筛选，手动显示全部状态|completed_task。重复徽标待 4|
+|18|返回保留搜索、筛选，手动显示全部状态|返回后保留筛选，卡片只显示一次完成状态。completed_task、task_card_mobile|
 |19|完成后重进六面板、筛选与工作区|独立绑定工具栏，重建输入区不重绑工具。completed_task、task_readonly_filter|
 |20|刷新或直开也能读，评审有证据|仅同项目评审事实提供跳转，结论附版本，未证实或版本不符均提示。task_review_decision、completed_task|
 |21|空目录提示与路径、刷新|普通目录仅显示文件入口，空目录提示带刷新。workspace_viewer|
@@ -36,7 +36,7 @@
 |30|生命周期重复目标折叠且时间可查|生命周期事件保留来源、原因和时间，同一目标正文折叠。task_memory_lines|
 |31|知识库长路径和长标题不横溢|待 5|
 |32|工作台与记忆只将明确有效的决策列入等你|批量读取字段来源和生命周期，复用 TaskMemory.Project，旧问题和分线不进入等你。PetDeskIgnoresOldOwnerLineAfterPartialWrite、pet_desk、task_memory|
-|33|从任务数或工作区名进入对应位置|待 4|
+|33|从任务数或工作区名进入对应位置|任务数进入项目筛选，活动任务数限定 active。工作区名称定位并聚焦对应行。task_panels、构建检查|
 |34|硬件切换保留位置、焦点并支持搜索|待 5|
 |35|USB ADB、SSH、串口、断开历史|待 5|
 |36|区分子模块指针与源码，分支尾部可见|按 gitlink 独立统计，分支保留尾部。WorkspaceViewerGitlinkChanges、workspace_viewer|
@@ -85,3 +85,8 @@ node "web/tests/$NAME.browser.mjs"
 - M1、M2 在无 scope 的旧响应中复测 1 个活动任务与 99 个已完成任务。追加后按可见 ID 判断有无新增，全局计数仅在口径一致时用于隐藏提示，加载中、清除、失败都走翻译。S1 静默刷新保留空态。S2 显示镜像设备和只读标识。N1 归一短编号且保留普通搜索。N2 剔除索引读取后删除的行，沿用原游标，统计到下一次更新才完全一致。
 - 仅更新普通 inbox/wait 示例及短等说明。通过引擎构建的共享手册核对两个示例及游标说明。其余模板无改动。
 - Go 在第一阶段包后加 `./internal/prompt`，PATTERN 为 `LiveInbox|InboxWait|LiveCollaboration|AgentCore|ListPagination|TaskSearch|TaskFacet|TaskAttention|TaskList|ListTasks|AgentAPIReference|SharedSnapshot`。另跑 `go test -p 8 -parallel 8 ./internal/prompt -run TestAgentAPIReference -count=1`。浏览器为 task_list_live_refresh 中英文、completed_task、task_detail_band。旧版缺提示先退出 1，修正后全部通过，Web 单测 887 项。
+
+### 4 项目、工作区和任务创建
+
+- Go 包与阶段 2 相同，PATTERN 为 `CreateTask|CreateProject|CreateWorkspace|TaskDraft|ReopenTask|CompleteTask|DetectWorkspace`。浏览器为 task_panels、completed_task、onboarding_task_create_targets、task_detail_band、task_card_mobile。基线创建后找不到项目返回按钮，退出 1。复测通过，Web 单测 887 项。
+- 检测由用户点击发起，不会自动信任主机。目录选择复用已配置工作区的读取范围。草稿编辑入口打开原 Agent 配置。task_channel_handoff 曾与重建并行超时，改用隔离副本复验。
