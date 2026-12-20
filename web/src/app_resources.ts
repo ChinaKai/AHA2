@@ -9,7 +9,7 @@ type Instance = {
   id: string;
   name: string;
   template: "editor" | "wechat";
-  state: "running" | "stopped" | "busy" | "checking" | "error";
+  state: "running" | "stopped" | "busy" | "checking" | "error" | "deleting" | "archived" | "purging";
   problem?: string;
   location?: string;
 };
@@ -62,6 +62,7 @@ export function renderAppResources(): string {
 function rows(data: Inventory, recovering = false): string {
   const location = data.location === "wsl" ? local("本机 WSL", "Local WSL") : local("本机 Linux","Local Linux");
   const states = {
+    archived: local("已删除 · 数据保留", "Deleted · Data kept"), deleting: local("删除未完成", "Deletion incomplete"), purging: local("清除未完成", "Purge incomplete"),
     running: local("运行中", "Running"), stopped: local("已停止", "Stopped"),
     checking: local("正在确认", "Checking"), busy: local("处理中", "Working"), error: local("不可用", "Unavailable"),
   };
@@ -72,10 +73,19 @@ function rows(data: Inventory, recovering = false): string {
       </div>
       <div class="hardware-resource-meta"><span class="browser-state ${item.state === "running" ? "ready" : item.state}">${item.problem === "app_timeout" ? local("状态未确认", "Unknown") : states[item.state]}</span></div>
       <div class="hardware-resource-actions">
+        ${item.state === "deleting" ? `<button data-act="delete">${local("重试删除","Retry deletion")}</button>` :
+          item.state === "purging" ? `<button data-act="purge">${local("重试清除","Retry purge")}</button>` :
+          item.state === "archived" ? `<button data-act="restore">${local("恢复","Restore")}</button>
+          <button data-act="purge">${local("彻底清除数据","Erase data permanently")}</button>` : `
         ${item.problem ? `<button type="button" data-act="bind">${local("核对环境","Verify environment")}</button>` : ""}
         <button type="button" data-act="start" ${item.state === "busy" || item.state === "running" ? "disabled" : ""}>${local("启动","Start")}</button>
         <button type="button" class="primary" data-act="open" ${item.state === "busy" ? "disabled" : ""}>${local("打开","Open")}</button>
         <button type="button" data-act="stop" ${item.state !== "running" && item.problem !== "app_launch" ? "disabled" : ""}>${local("停止","Stop")}</button>
+        <details class="app-menu"><summary>${local("更多","More")}</summary>
+          <button data-act="rename">${local("改名","Rename")}</button>
+          <button data-act="rebuild">${local("保留数据重建","Rebuild and keep data")}</button>
+          <button data-act="delete">${local("删除","Delete")}</button>
+        </details>`}
       </div>
       ${item.problem ? `<div class="app-warning">${recovering && item.problem === "app_timeout"
         ? local("暂时无法确认状态，将自动再检查一次。", "Status not confirmed. Checking again automatically.")
@@ -283,7 +293,23 @@ export function bindAppResources(): void {
     if (!button || !item || !row) return;
     const action = button.dataset.act;
     if (action === "bind") return createDialog(refreshCurrentApps, item);
-    if (action === "stop" && !confirm(local("停止后会丢失未保存的内容。确认停止？", "Unsaved changes will be lost. Stop this app?"))) return;
+    if (!action || item.state === "busy") return;
+    const identity = [item.name, item.location || inventory?.location, item.id].join(" · ");
+    const warning = local("未保存的内容会丢失，所有共享视图将断开。","Unsaved changes will be lost and all shared views will disconnect.");
+    const body: Record<string,string> = {};
+    if (action === "rename") {
+      const name = prompt(local("新名称","New name"), item.name)?.trim();
+      if (!name || name === item.name) return;
+      body.value = name;
+    }
+    if (action === "stop" && !confirm(identity + "\n" + warning + local("确认停止？", " Stop this app?"))) return;
+    if (action === "rebuild" && !confirm(identity + "\n" + warning + local("用当前模板重建并启动？已保存的主目录文件会保留。", " Rebuild and start with the current template? Files saved in the home directory will remain."))) return;
+    if (action === "delete" && !confirm(identity + "\n" + warning + local("删除实例并解除共享？保留专属数据，稍后可在此恢复或彻底清除。", " Delete the instance and revoke shares? Its data will stay here for recovery or permanent removal."))) return;
+    if (action === "purge") {
+      if (!confirm(identity + "\n" + local("彻底清除这个实例的专属文件？此操作无法撤销。", "Permanently erase this instance’s files? This cannot be undone."))) return;
+      if (prompt(local("请输入应用名称确认清除","Enter the app name to confirm") + " · " + item.name) !== item.name) return;
+      body.value = item.id;
+    }
     // A pending list may still describe the app before this operation.
     // Its response must not re-enable controls until the write settles.
     generation++;
@@ -293,15 +319,15 @@ export function bindAppResources(): void {
     if (action === "open") currentVisit.openRequest = request;
     row.querySelectorAll("button").forEach(el => el.disabled = true);
     alert.textContent = "";
-    row.querySelector(".browser-state")!.textContent = action === "stop" ? local("正在停止…","Stopping…") : local("正在启动…","Starting…");
-    if (action !== "stop" && item.state !== "running") {
+    row.querySelector(".browser-state")!.textContent = action === "stop" ? local("正在停止…","Stopping…") : local("处理中…","Working…");
+    if (action === "rebuild" || (["start","open"].includes(action) && item.state !== "running")) {
       const progress = document.createElement("small");
       progress.className = "app-progress";
       progress.textContent = local("首次启动会构建镜像，可能需要几分钟。", "The first build can take several minutes.");
       row.append(progress);
     }
     try {
-      await changeApp(item.id, action === "stop" ? "stop" : "start");
+      await changeApp(item.id, action === "open" ? "start" : action, body);
       if (action === "open" && currentVisit === visit && currentVisit.openRequest === request && !document.querySelector("dialog[open]")) {
         openAppViewer(item, refreshCurrentApps);
       }

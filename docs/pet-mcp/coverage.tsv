@@ -311,7 +311,7 @@ POST /api/v1/agy-accounts/login/{id}/callback	httpapi	internal/httpapi/server.go
 POST /api/v1/agy-accounts/{id}/switch-local	httpapi	internal/httpapi/server.go	switchLocalAgyAccount	owner_session	v2:fb41dc4b12aa	pending	pending	pending	pending	pending
 POST /api/v1/apps	httpapi	internal/httpapi/server.go	createHostedApp	owner_session	v2:6d5c2280d013	pending	pending	pending	pending	pending
 POST /api/v1/apps/environments	httpapi	internal/httpapi/server.go	hostedEnvironments	owner_session	v2:5a0e36981ebb	pending	pending	pending	pending	pending
-POST /api/v1/apps/{id}/{action}	httpapi	internal/httpapi/server.go	changeHostedApp	owner_session	v2:24895b8176b0	pending	pending	pending	pending	pending
+POST /api/v1/apps/{id}/{action}	httpapi	internal/httpapi/server.go	changeHostedApp	owner_session	v2:7f7d0719cd34	pending	pending	pending	pending	pending
 POST /api/v1/assistant/hints/dismiss	httpapi	internal/httpapi/server.go	dismissOwnerAssistantHint	owner_session	v2:cc6212cacdf3	pending	pending	pending	pending	pending
 POST /api/v1/assistant/messages	httpapi	internal/httpapi/server.go	askOwnerAssistant	owner_session	v2:3b239697ad5e	pending	pending	pending	pending	pending
 POST /api/v1/auth/login	httpapi	internal/httpapi/server.go	authLogin	transport_auth	v2:3e087d36b5d9	pending	pending	pending	pending	pending

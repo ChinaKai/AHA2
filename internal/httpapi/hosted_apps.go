@@ -75,14 +75,19 @@ func (s *Server) createHostedApp(w http.ResponseWriter, r *http.Request) {
 func (s *Server) changeHostedApp(w http.ResponseWriter, r *http.Request) {
 	login, _ := sessionFromContext(r.Context())
 	var req struct {
+		Value       string `json:"value"`
 		Environment string `json:"environment"`
 	}
-	if decodeJSONLimit(r, &req, 256) != nil {
+	if decodeJSONLimit(r, &req, 1024) != nil {
 		appError(w, hostedapp.ErrInvalid)
 		return
 	}
 	var err error
 	switch r.PathValue("action") {
+	case "rename", "restore", "rebuild", "delete", "purge":
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+		defer cancel()
+		err = s.hostedApps.Manage(ctx, login.OwnerID, r.PathValue("id"), r.PathValue("action"), req.Value)
 	case "bind":
 		err = s.hostedApps.Bind(r.Context(), login.OwnerID, r.PathValue("id"), req.Environment)
 	case "start":

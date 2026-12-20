@@ -332,3 +332,7 @@ dialog.hosted-viewer.expanded { width: 100vw; height: 100dvh; border-radius: 0; 
   .hosted-window button { padding-inline: 7px; font-size: var(--font-size-12); }
   .hosted-window [data-close] { margin-inline-start: auto; }
 }
+.app-resources .app-menu summary { cursor: pointer; padding: 6px 8px; }
+.app-resources .app-menu[open] { display: grid; gap: 4px; }
+.app-resources .hardware-resource-identity small, .app-resources .hardware-resource-identity strong { overflow-wrap: anywhere; }
+.app-resources [data-act="purge"], .app-resources [data-act="delete"] { color: var(--danger); }

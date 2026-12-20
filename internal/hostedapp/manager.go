@@ -49,6 +49,7 @@ type Instance struct {
 
 type record struct {
 	Instance
+	Phase    string   `json:"phase,omitempty"`
 	Target   Endpoint `json:"target,omitempty"`
 	Owner    string   `json:"owner"`
 	Prepared bool     `json:"prepared"`
@@ -322,6 +323,10 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 			item.State = "busy"
 			continue
 		}
+		if r.Phase != "" {
+			item.State = r.Phase
+			continue
+		}
 		if _, ok := m.runtime.(Docker); ok && r.Target.Engine == "" {
 			item.State, item.Problem = "error", ErrLegacy.Error()
 			continue
@@ -393,6 +398,9 @@ func (m *Manager) lockInstance(owner, id string, changing bool) (record, *slot, 
 	if _, ok := m.runtime.(Docker); ok && r.Target.Engine == "" {
 		err = ErrLegacy
 	}
+	if r.Phase != "" {
+		err = ErrUnknown
+	}
 	if err == nil && r.Unstarted {
 		r.Unstarted = false
 		err = m.save(r)
@@ -439,12 +447,15 @@ func (m *Manager) Start(ctx context.Context, owner, id string) error {
 	if err != nil || running {
 		return err
 	}
-	if err = driver.Prepare(ctx, r.Instance, r.Prepared); err != nil {
+	return m.prepareStart(ctx, driver, r)
+}
+func (m *Manager) prepareStart(ctx context.Context, driver Runtime, r record) error {
+	if err := driver.Prepare(ctx, r.Instance, r.Prepared); err != nil {
 		return err
 	}
 	if !r.Prepared {
 		r.Prepared = true
-		if err = m.save(r); err != nil {
+		if err := m.save(r); err != nil {
 			return err
 		}
 	}
@@ -457,12 +468,7 @@ func (m *Manager) Stop(ctx context.Context, owner, id string) error {
 		return err
 	}
 	defer s.unlockInstance()
-	m.mu.Lock()
-	view := s.view
-	m.mu.Unlock()
-	if view != nil {
-		view.Close()
-	}
+	m.closeViews(s)
 	driver, err := m.resolve(ctx, r)
 	if err != nil {
 		return err

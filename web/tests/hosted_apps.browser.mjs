@@ -69,7 +69,7 @@ async function verify(target) {
       if (request.method !== "POST" || request.headers["x-csrf-token"] !== csrf) return response.writeHead(403).end();
       writes.push(path);
       if (pending) await pending;
-      item.state = path.endsWith("/start") ? "running" : "stopped";
+      item.state = path.endsWith("/delete") ? "archived" : path.endsWith("/start") || path.endsWith("/rebuild") ? "running" : "stopped";
       return json({ok:true});
     }
     if (path.startsWith("/api/")) return json({});
@@ -378,6 +378,21 @@ async function verify(target) {
     await delay(3300);
     check(listReads-reads===1,"busy refresh requests="+(listReads-reads));
     if (failures.length) throw new Error(failures.join(", "));
+    simulateWSL=false;
+    item.state="stopped";
+    pending=undefined;
+    await page.click("[data-app-refresh]");
+    await page.waitForSelector("[data-app-id] .stopped");
+    await page.click(".app-menu summary");
+    await page.click('[data-act="rebuild"]');
+    await page.waitForSelector("[data-app-id] .ready");
+    await page.click(".app-menu summary");
+    await page.click('[data-act="delete"]');
+    await page.waitForSelector("[data-app-id] .archived");
+    await page.click('[data-act="purge"]');
+    assert.ok(!writes.some(path=>path.endsWith("/purge")), "purge without matching name");
+    await page.click('[data-act="restore"]');
+    await page.waitForSelector("[data-app-id] .stopped");
     console.log(target+" passed: English, authenticated start, exclusive control, reconnect, touch, mouse, IME, stale callbacks, WSL summary, timeout recovery, cancellation, bounded retries, polling");
   } finally {
     releaseList?.();
