@@ -1366,7 +1366,7 @@ function fail(binding: Binding, error: unknown, announce = false): void {
     const code = holder?.task_code?.trim();
     const title = holder?.task_title?.trim();
     const name = code && title ? `${code}（${title}）` : code || title;
-    if (name) state.error = typed.code === "desktop_window_in_use" ? `此窗口正由 ${name} 共享` : `桌面共享正被 ${name}占用`;
+    if (name) state.error = typed.code === "desktop_window_in_use" ? `此窗口正由 ${name} 共享` : `桌面共享正被 ${name} 占用`;
   }
   state.observation = null;
   binding.lastStatusAt = 0;

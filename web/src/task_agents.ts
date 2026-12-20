@@ -269,7 +269,7 @@ function metricNumber(value: number): string {
 }
 
 function metricBytes(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return "未知";
+  if (!Number.isFinite(value) || value <= 0) return t("context.unknown");
   if (value < 1024) return `${metricNumber(value)} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
   return `${(value / 1024 / 1024).toFixed(2)} MB`;

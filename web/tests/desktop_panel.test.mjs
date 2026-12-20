@@ -2174,7 +2174,7 @@ test("desktop stage viewport fullscreen toggles cleanly, keeps Escape & coordina
 
 test("sharing conflicts identify the holder without taking control", async () => {
   for (const [code, holder, message] of [
-    ["desktop_foreground_in_use", {task_code: "task-1240", task_title: "<编辑器>"}, "桌面共享正被 task-1240（<编辑器>）占用"],
+    ["desktop_foreground_in_use", {task_code: "task-1240", task_title: "<编辑器>"}, "桌面共享正被 task-1240（<编辑器>） 占用"],
     ["desktop_window_in_use", {task_code: "task-1240"}, "此窗口正由 task-1240 共享"],
     ["desktop_foreground_in_use", undefined, "其他 Task 正在进行前台控制"],
   ]) {

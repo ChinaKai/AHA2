@@ -39,12 +39,15 @@ test("only the context panel renders an escaped scope label at the top of its bo
 test("session labels follow the active language", () => {
   const context = {agent_id: "worker", metrics: {session_active: true, session_id: "abc-123"}};
   const chinese = renderContextMetrics(context);
+  assert.match(chinese, /<small>会话内多轮累计，非单轮窗口占用<\/small>/);
   assert.match(chinese, /累计缓存.*会话文件不可用/s);
   assert.match(chinese, /class="session-id" title="abc-123".*data-copy-session-id="abc-123"/s);
   applyLocale("en-US");
   try {
-    assert.match(renderContextMetrics(context), /Cached input.*Session file unavailable/s);
-    assert.match(renderContextMetrics(context), /Compact context.*Reset session/s);
+    const english = renderContextMetrics(context);
+    assert.match(english, /<small>Cumulative across turns in this session, distinct from context window<\/small>/);
+    assert.match(english, /Cached input.*worker · Unknown · Session file unavailable/s);
+    assert.match(english, /Compact context.*Reset session/s);
   } finally {
     applyLocale("zh-CN");
   }

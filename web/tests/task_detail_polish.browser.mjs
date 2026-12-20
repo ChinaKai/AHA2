@@ -143,6 +143,29 @@ async function fitsInside(locator, container) {
   `${locator} is clipped: ${JSON.stringify({child, parent})}`);
 }
 
+async function checkDesktopLayout(page, split) {
+  const layout = await page.evaluate(() => {
+    const rect = selector => document.querySelector(selector).getBoundingClientRect();
+    const workspace = rect(".workspace"), head = rect(".task-head"), band = rect(".task-band-head");
+    const grid = rect(".task-grid");
+    const insets = [".messages", "#message-form"].map(selector => {
+      const style = getComputedStyle(document.querySelector(selector));
+      return [parseFloat(style.paddingLeft), parseFloat(style.paddingRight)];
+    });
+    return {gaps: [head.bottom - band.bottom, head.top - workspace.top, head.left - band.right,
+      head.right - workspace.right, grid.top - head.bottom, grid.bottom - workspace.bottom],
+      insets, conversationWidth: rect(".conversation").width};
+  });
+  assert.ok(layout.gaps.every(gap => Math.abs(gap) <= 1), JSON.stringify(layout));
+  for (const [left, right] of layout.insets) {
+    assert.equal(left, right, "Reading area stays centered");
+    if (split || layout.conversationWidth < 1076) assert.ok(left <= 18, "Conversation uses its full column");
+    else assert.ok(Math.abs(layout.conversationWidth - left - right - 1040) <= 1, "Single-column reading width");
+  }
+  await fitsWidth(page.locator(".task-grid"));
+  await fitsWidth(page.locator(".task-band-head small"));
+}
+
 async function testHeader(page, viewport) {
   const head = page.locator(".task-head");
   const tools = head.locator(".task-tool-actions");
@@ -151,6 +174,7 @@ async function testHeader(page, viewport) {
   assert.equal(await tools.locator('[data-task-tool="hardware"] svg').innerHTML(),
     await page.locator('.bottom-nav [data-view="resources"] svg').innerHTML());
 
+  if (viewport.width > 1100) await checkDesktopLayout(page, false);
   if (viewport.width > 440) return;
   await fitsWidth(page.locator("body"));
   await fitsWidth(head);
@@ -213,6 +237,8 @@ async function testConversation(page, viewport) {
   await input.blur();
 
   const message = page.locator('[data-message-id="answer"]');
+  // The latest main reply starts expanded. Collapse it to check its preview.
+  await message.locator("header [data-collapse-message]").click();
   const preview = await message.locator(".message-preview").innerText();
   assert.match(preview, /先看media-link\.mk这里。正文加粗之后查看 __init__\.py/);
   assert.doesNotMatch(preview, /file:\/\/|\[media-link|\*\*/);
@@ -356,21 +382,23 @@ async function testPanels(page, viewport) {
       assert.equal(await panel.locator("#desktop-monitor option").innerText(), "显示器 1 (主) · 2240 × 1400");
       await page.keyboard.press("Escape");
     } else if (tool === "context") {
-      const grid = panel.locator(".ctx-token-grid");
-      await grid.waitFor();
-      const id = grid.locator(".session-id");
+      if (viewport.width > 1100) await checkDesktopLayout(page, true);
+      const context = panel.locator(".ctx-view");
+      await context.waitFor();
+      assert.equal(await context.locator(".ctx-section-head small").innerText(), "会话内多轮累计，非单轮窗口占用");
+      const id = context.locator(".session-id");
       assert.equal(await id.getAttribute("title"), sessionID);
       assert.equal(await id.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
-      assert.match(await grid.innerText(), /累计缓存[\s\S]*会话文件不可用/);
-      assert.doesNotMatch(await grid.innerText(), /Session|Cache|history \+/);
+      assert.match(await context.innerText(), /累计缓存[\s\S]*会话文件不可用/);
+      assert.doesNotMatch(await context.innerText(), /Session|Cache|history \+/);
       await page.waitForFunction(() => {
         const subtitles = [...document.querySelectorAll(".ctx-token-grid > div > span")];
-        return subtitles.length === 8 && subtitles.every(node => {
+        return subtitles.length === 4 && subtitles.every(node => {
           const style = getComputedStyle(node);
           return style.whiteSpace === "normal" && node.scrollWidth <= node.clientWidth + 1;
         });
       });
-      await grid.getByRole("button", {name: "复制会话 ID"}).click();
+      await context.getByRole("button", {name: "复制会话 ID"}).click();
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), sessionID);
       assert.equal(await panel.locator('[data-session-action="compact"]').innerText(), "压缩上下文");
       assert.equal(await panel.locator('[data-session-action="reset"]').innerText(), "重置会话");
@@ -396,7 +424,7 @@ async function testPanels(page, viewport) {
 
 const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});
 try {
-  for (const viewport of [{width: 1440, height: 900}, {width: 1440, height: 720}, {width: 390, height: 720}, {width: 360, height: 720}]) {
+  for (const viewport of [{width: 1920, height: 1080}, {width: 1440, height: 900}, {width: 1440, height: 720}, {width: 390, height: 720}, {width: 360, height: 720}]) {
     const {page, errors} = await openFixture(browser, viewport);
     await fitsWidth(page.locator("html"));
     await testHeader(page, viewport);
@@ -411,6 +439,7 @@ try {
   for (const tool of panelTools) {
     const tab = page.locator(`[data-task-tool="${tool}"]`);
     await tab.click();
+    await panel.waitFor();
     await assertPanelShell(page, panel, tool, {width: 360, height: 720}, `en-US 360x720 ${tool}`);
     await tab.click();
     await panel.waitFor({state: "detached"});
@@ -418,6 +447,7 @@ try {
   await page.locator('[data-task-tool="context"]').click();
   const context = page.locator(".ctx-view");
   await context.waitFor();
+  assert.equal(await context.locator(".ctx-section-head small").innerText(), "Cumulative across turns in this session, distinct from context window");
   assert.match(await context.innerText(), /Cached input[\s\S]*Session file unavailable/);
   assert.doesNotMatch(await context.innerText(), /[\p{Script=Han}]/u);
   await page.locator('[data-task-tool="context"]').click();

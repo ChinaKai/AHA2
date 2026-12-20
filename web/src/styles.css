@@ -754,6 +754,8 @@ td small { margin-top: 3px; color: var(--muted); }
 .task-row small { margin-top: 5px; color: var(--muted); }
 /* Task detail shell: icon rail | task band | detail. The sidebar keeps the
    original logo/icons; only its text surfaces fold away. */
+.app-shell.task-shell,
+.task-screen:not(.task-shell *) { --task-head-h: calc(14px + 46px * var(--font-scale)); }
 .app-shell.task-shell { --task-band-width: 272px; grid-template-columns: 64px var(--task-band-width) minmax(0,1fr); }
 .app-shell.task-shell.task-band-collapsed { --task-band-width: 48px; }
 .app-shell.task-shell.task-band-overlay { --task-band-width: 0px; }
@@ -775,7 +777,8 @@ td small { margin-top: 3px; color: var(--muted); }
 .app-shell.task-shell .owner-actions { flex-direction: column; }
 .app-shell.task-shell .workspace { min-width: 0; }
 .task-band { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: calc(100 * var(--layout-vh)); overflow: hidden; border-right: 1px solid var(--line); background: var(--color-surface); color: var(--color-text); }
-.task-band-head { display: flex; align-items: flex-start; gap: 8px; padding: 20px 12px 12px 14px; border-bottom: 1px solid var(--line); }
+.task-band-head, .task-head { box-sizing: border-box; height: var(--task-head-h); align-items: center; padding-block: 8px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.task-band-head { display: flex; flex-shrink: 0; gap: 8px; padding-inline: 14px 12px; }
 .task-band-head > div { flex: 1; min-width: 0; }
 .task-band-head strong { display: block; font-size: var(--font-size-13); }
 .task-band-head small { display: block; margin-top: 4px; overflow: hidden; color: var(--color-text-muted); font-size: 9px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
@@ -818,8 +821,8 @@ td small { margin-top: 3px; color: var(--muted); }
   .task-band.narrow-expanded { position: fixed; top: 0; bottom: 0; left: 64px; z-index: 45; width: 272px; height: auto; box-shadow: var(--shadow-popover); }
   .task-band-backdrop { position: fixed; inset: 0; z-index: 44; display: block; width: 100%; height: 100%; padding: 0; border: 0; background: rgba(15,23,42,.32); cursor: pointer; }
 }
-.task-screen { --task-head-h: calc(14px + 46px * var(--font-scale)); font-size: var(--font-size-14); line-height: 1.35; height: calc(100 * var(--layout-vh)); padding: 24px 28px 28px; overflow: hidden; }
-.task-head { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 12px; height: var(--task-head-h); padding: 8px 12px; border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; background: var(--color-surface); }
+.task-screen { font-size: var(--font-size-14); line-height: 1.35; height: 100%; padding: 0; overflow: hidden; }
+.task-head { display: grid; grid-template-columns: auto minmax(0,1fr) auto; grid-template-rows: minmax(0,1fr); gap: 12px; padding-inline: 12px; background: var(--color-surface); }
 .task-head h1 { margin: 0; font-size: 18px; white-space: nowrap; overflow: hidden; }
 .task-title-block { display: grid; align-content: center; gap: 4px; min-width: 0; }
 .task-title-block h1 { line-height: 1.35; display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; overflow: hidden; }
@@ -833,12 +836,12 @@ td small { margin-top: 3px; color: var(--muted); }
 .task-head-meta { min-width: 0; overflow: hidden; color: var(--muted); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .task-title-text, .task-branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-head .actions { display: flex; align-items: center; }
-.task-grid { --task-tool-width: 42%; position: relative; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); height: calc(100% - var(--task-head-h)); overflow: hidden; border: 1px solid var(--line); background: #fff; }
+.task-grid { --task-tool-width: 42%; position: relative; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); height: calc(100% - var(--task-head-h)); overflow: hidden; border: 0; background: #fff; }
 .task-grid.task-tool-open.task-tool-split { grid-template-columns: minmax(320px,1fr) clamp(300px,var(--task-tool-width),calc(100% - 320px)); }
 .task-tool-backdrop { display: none; }
-.task-tool-panel { position: absolute; inset: 0; z-index: 20; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; background: #fafbfc; transform: translateX(101%); transition: transform .18s ease; pointer-events: none; }
-.task-tool-panel.open { transform: translateX(0); pointer-events: auto; }
-.task-grid.task-tool-open.task-tool-split .task-tool-panel { position: relative; inset: auto; z-index: 2; grid-column: 2; min-width: 0; border-left: 1px solid var(--line); transform: none; }
+.task-tool-panel { position: absolute; inset: 0; z-index: 20; display: none; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; background: #fafbfc; }
+.task-tool-panel.open { display: grid; }
+.task-grid.task-tool-open.task-tool-split .task-tool-panel { position: relative; inset: auto; z-index: 2; grid-column: 2; min-width: 0; border-left: 1px solid var(--line); }
 .task-grid.task-tool-open.task-tool-split .conversation { grid-column: 1; min-width: 0; }
 .task-tool-resizer { display: none; }
 .task-grid.task-tool-open.task-tool-split .task-tool-resizer { position: absolute; top: 0; bottom: 0; left: 0; z-index: 5; display: block; width: 9px; cursor: col-resize; touch-action: none; }
@@ -1385,6 +1388,10 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 11px; }
 .conversation-stream { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .conversation-stream > .messages { flex: 1; }
 .messages { min-height: 0; overflow: auto; overflow-anchor: none; overscroll-behavior: contain; padding: 40px 18px 18px; background: #fcfcfd; }
+/* Keep the scrollbar at the edge while centering the single-column reading area. */
+@container task-conversation (min-width: 1076px) {
+  .task-grid:not(.task-tool-open) :is(.messages, .composer) { padding-inline: calc((100% - 1040px) / 2); }
+}
 /* Height placeholders for rows outside the virtual window. They are inert and
    keep the scrollbar proportional to the full message history. */
 .conversation-spacer { flex: none; width: 100%; }
@@ -4437,7 +4444,7 @@ dialog.onboarding-dialog form.onboarding-form { padding: 0; }
    what is left instead of a full viewport, so the composer stays in view. */
 body.task-view-active .workspace:has(> .onboarding-return-bar) { display: flex; flex-direction: column; }
 body.task-view-active .workspace:has(> .onboarding-return-bar) > .task-screen { flex: 1 1 auto; min-height: 0; height: auto; }
-body.task-view-active .workspace > .onboarding-return-bar { flex: 0 0 auto; margin: 12px 28px 0; }
+body.task-view-active .workspace > .onboarding-return-bar { flex: 0 0 auto; margin: 12px 12px 0; }
 .onboarding-confirm { flex: 1 1 100%; padding: 10px 12px; border: 1px solid var(--color-accent); border-radius: var(--radius-card); background: var(--color-accent-soft); }
 .onboarding-confirm p { margin: 4px 0 0; font-size: 13px; line-height: 1.5; }
 @media (max-width: 760px) {
@@ -4469,10 +4476,6 @@ body.task-view-active .workspace > .onboarding-return-bar { flex: 0 0 auto; marg
   body.task-view-active .workspace:has(> .onboarding-return-bar) > .banner-stack { grid-area: banner; }
   body.task-view-active .workspace > .onboarding-return-bar { grid-area: bar; margin: 8px 8px 0; max-height: none; }
   body.task-view-active .workspace > .onboarding-return-bar .onboarding-bar-hint { flex-basis: 100%; }
-}
-/* Short desktop windows give the Task its padding back as room. */
-@media (max-height: 480px) and (min-width: 761px) {
-  body.task-view-active .workspace:has(> .onboarding-return-bar) > .task-screen { padding: 8px 0 8px 8px; }
 }
 /* The spotlight (onboarding_spotlight.ts): the shade dims everything but
    the hole its clip-path cuts, which also lets clicks through only there. */
