@@ -76,14 +76,7 @@ func (d Docker) RemoveHome(ctx context.Context, i Instance) error {
 	return err
 }
 
-func (m *Manager) closeViews(s *slot) {
-	m.mu.Lock()
-	view := s.view
-	m.mu.Unlock()
-	if view != nil {
-		view.Close()
-	}
-}
+func (m *Manager) closeViews(s *slot) { m.closeMatching(s, "") }
 
 // Manage is the owner-only lifecycle entry point. Persist intent before any
 // delete. A failed delete remains retryable and cannot be raced by Start.
@@ -158,6 +151,7 @@ func (m *Manager) Manage(ctx context.Context, owner, id, action, value string) e
 		return nil
 	}
 	if action == "delete" {
+		r.Grants = nil
 		r.Phase = deleting
 	}
 	if action == "rebuild" {

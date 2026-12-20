@@ -5140,3 +5140,6 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
   .pet-settings-column :is(.assistant-settings-note, .assistant-settings-switch, input:not([type="checkbox"]), select) { max-width: 60ch; }
   .pet-record-document > :is(pre, .markdown-body) { max-width: 85ch; }
 }
+.task-apps [data-shared-list] { max-height: 50dvh; overflow: auto; }
+.task-app-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-block: 8px; border-bottom: 1px solid var(--line); }
+.task-app-row span { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }

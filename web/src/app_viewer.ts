@@ -234,7 +234,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
         state(local("连接中断，正在重连…","Disconnected. Reconnecting…"));
         reconnect = window.setTimeout(connect, 1200);
       } else {
-        state(event.reason === "app_busy" ? local("另一个页面正在操作此应用。请先关闭该视图。","Close the other viewer before connecting here.")
+        state(event.reason === "app_busy" ? local("应用正忙，请稍后重新连接。","App busy. Try connecting again shortly.")
           : event.reason === "app_stopped" ? local("应用已停止。请关闭视图后重新打开。","The app stopped. Close this view and open it again.")
           : local("连接已关闭。请检查登录和应用状态。","Connection closed. Check your login and the app status."), true);
       }

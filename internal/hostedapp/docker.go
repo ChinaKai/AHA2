@@ -291,6 +291,12 @@ func (p *process) Close() error {
 func (p *process) Wait() error { return p.cmd.Wait() }
 
 func (d Docker) Connect(ctx context.Context, i Instance) (Pipe, error) {
+	return d.connect(ctx, i, false)
+}
+func (d Docker) ConnectTask(ctx context.Context, i Instance) (Pipe, error) {
+	return d.connect(ctx, i, true)
+}
+func (d Docker) connect(ctx context.Context, i Instance, task bool) (Pipe, error) {
 	id, running, err := d.container(ctx, i)
 	if err != nil {
 		return nil, err
@@ -301,7 +307,11 @@ func (d Docker) Connect(ctx context.Context, i Instance) (Pipe, error) {
 	if err := d.probe(ctx, id); err != nil {
 		return nil, err
 	}
-	cmd, err := d.command(ctx, "exec", "-i", id, "python3", "-I", "-B", "/opt/aha/stream.py")
+	args := []string{"exec", "-i", id, "python3", "-I", "-B", "/opt/aha/stream.py"}
+	if task {
+		args = append(args, "--task")
+	}
+	cmd, err := d.command(ctx, args...)
 	if err != nil {
 		return nil, err
 	}

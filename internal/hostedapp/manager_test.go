@@ -85,9 +85,11 @@ func TestLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = m.Open(ctx, "owner", a.ID); err != ErrBusy {
+	second, err := m.Open(ctx, "owner", a.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	second.Close()
 	other, err := m.Open(ctx, "owner", b.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -248,8 +250,11 @@ func TestStopDrainsBeforeReopen(t *testing.T) {
 	}
 	defer next.Close()
 	old.Close()
-	if _, err = m.Open(ctx, "owner", i.ID); err != ErrBusy {
-		t.Fatal("late close lost new lease", err)
+	m.mu.Lock()
+	registered := next.slot.views[next]
+	m.mu.Unlock()
+	if !registered || next.Context.Err() != nil {
+		t.Fatal("late close removed new view")
 	}
 }
 

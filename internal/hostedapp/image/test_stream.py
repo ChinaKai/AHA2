@@ -1,4 +1,5 @@
 """Guest regressions using real Pillow, without attaching to an X display."""
+from contextlib import nullcontext
 import sys
 import unittest
 from types import SimpleNamespace
@@ -41,6 +42,25 @@ class TextInput(unittest.TestCase):
             self.assertEqual(events[2*i].args, (self.display, stream.X.KeyPress, code))
             self.assertEqual(events[2*i+1].args, (self.display, stream.X.KeyRelease, code))
         self.assertFalse(stream.held)
+
+    def test_task_gesture_preserves_owner_shift_and_drag(self):
+        keys = [0] * 32
+        keys[50 // 8] = 1 << (50 % 8)
+        self.display.query_keymap.return_value = keys
+        with patch.object(stream, "serialized_input", nullcontext), \
+             patch.object(stream, "root", create=True) as root:
+            self.assertTrue(stream.task_input({"type": "text", "text": "a"}))
+            events = self.xtest.fake_input.call_args_list
+            self.assertEqual(events[0].args, (self.display, stream.X.KeyRelease, 50))
+            self.assertEqual(events[-1].args, (self.display, stream.X.KeyPress, 50))
+            self.assertFalse(stream.held)
+            root.query_pointer.return_value.mask = 256
+            self.assertFalse(stream.task_input({"type": "click", "code": 1, "x": 3, "y": 4}))
+            self.assertFalse(stream.task_input({"type": "key", "code": 50}))
+            self.assertEqual(len(events), 4)
+            root.query_pointer.return_value.mask = 0
+            self.assertTrue(stream.task_input({"type": "click", "code": 1, "x": 3, "y": 4}))
+            self.assertFalse(stream.held)
 
     def test_interrupted_text_and_physical_shift_release(self):
         stream.input_event({"type": "key", "code": 50, "down": True})

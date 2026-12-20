@@ -153,7 +153,30 @@ try {
     await page.waitForFunction(() => !document.querySelector("#desktop-window").disabled);
   };
   // A deterministic bitmap fixture makes screenshot geometry and image rendering observable.
+  let shared = false;
+  await page.route("**/api/v1/apps/editor/start", route => route.fulfill({json:{ok:true}}));
+  await page.route("**/api/v1/tasks/test-task/apps", route => {
+    if (route.request().method()==="POST") {
+      const body=route.request().postDataJSON();
+      assert.equal(body.id,"editor");
+      if (body.action === "revoke") assert.equal(body.grant,"generation");
+      shared=body.action === "share";
+    }
+    return route.fulfill({json:{instances:[{id:"editor", name:"工作笔记", template:"editor", location:"WSL · Ubuntu", grant:shared?"generation":""}]}});
+  });
   await page.goto(url);
+  await page.setViewportSize({width:320,height:740});
+  await page.click("[data-task-apps]");
+  await page.click('[data-task-app-action="share"]');
+  await page.waitForSelector('[data-task-app-action="revoke"]');
+  assert.equal(shared,true);
+  assert.ok(await page.locator(".task-apps").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await page.screenshot({path:resolve(output,"task-apps.png")});
+  await page.click('[data-task-app-action="revoke"]');
+  await page.waitForSelector('[data-task-app-action="share"]');
+  assert.equal(shared,false);
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({width:1280,height:720});
   const image = await page.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = 800; canvas.height = 450;

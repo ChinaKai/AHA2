@@ -196,6 +196,7 @@ GET /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	taskDetail	owner_sessi
 GET /api/v1/tasks/{id}/agents	httpapi	internal/httpapi/server.go	taskAgents	owner_session	v2:cfa37b0ac113	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/agents/{agent}/context	httpapi	internal/httpapi/server.go	agentContext	owner_session	v2:a069666bf827	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/agents/{agent}/conversation	httpapi	internal/httpapi/server.go	agentConversation	owner_session	v2:96c67a060367	pending	pending	pending	pending	pending
+GET /api/v1/tasks/{id}/apps	httpapi	internal/httpapi/server.go	taskApps	owner_session	v2:55808190ae06	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/attachments/{attachment}	httpapi	internal/httpapi/server.go	taskAttachmentContent	owner_or_agent	v2:d1c665dc5d3a	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser	httpapi	internal/httpapi/browser_handlers.go	taskBrowser	owner_session	v2:318d6d95a563	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	listTaskBrowserGrants	owner_session	v2:6156b6b3694a	pending	pending	pending	pending	pending
@@ -441,6 +442,7 @@ POST /api/v1/tasks	httpapi	internal/httpapi/server.go	createTask	owner_session	v
 POST /api/v1/tasks/{id}/agents/{agent}/messages	httpapi	internal/httpapi/server.go	submitAgentMessage	owner_session	v2:d063035c2f26	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/compact	httpapi	internal/httpapi/server.go	compactAgentSession	owner_session	v2:bcd9debb54db	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/reset	httpapi	internal/httpapi/server.go	resetAgentSession	owner_session	v2:f71c034cdbd0	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/apps	httpapi	internal/httpapi/server.go	taskApps	owner_session	v2:55808190ae06	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/attachments	httpapi	internal/httpapi/server.go	uploadTaskAttachment	owner_session	v2:d0e0aeabd5de	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:60e1b00c25f3	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:60e1b00c25f3	pending	pending	pending	pending	pending

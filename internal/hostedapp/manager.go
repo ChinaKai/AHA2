@@ -1,5 +1,4 @@
-// Package hostedapp manages local, owner-only applications. It is independent
-// of task grants, shared browsers and the host desktop.
+// Package hostedapp manages local applications and instance-scoped Task grants.
 package hostedapp
 
 import (
@@ -49,10 +48,11 @@ type Instance struct {
 
 type record struct {
 	Instance
-	Phase    string   `json:"phase,omitempty"`
-	Target   Endpoint `json:"target,omitempty"`
-	Owner    string   `json:"owner"`
-	Prepared bool     `json:"prepared"`
+	Grants   map[string]string `json:"grants,omitempty"`
+	Phase    string            `json:"phase,omitempty"`
+	Target   Endpoint          `json:"target,omitempty"`
+	Owner    string            `json:"owner"`
+	Prepared bool              `json:"prepared"`
 	// Only a newly created record proves no engine operation has been
 	// attempted. Legacy records and a failed start can also lack a volume.
 	Unstarted bool `json:"unstarted,omitempty"`
@@ -60,9 +60,10 @@ type record struct {
 
 type Status struct {
 	Instance
-	Location string `json:"location,omitempty"`
-	State    string `json:"state"`
-	Problem  string `json:"problem,omitempty"`
+	Location    string `json:"location,omitempty"`
+	SharedCount int    `json:"shared_count,omitempty"`
+	State       string `json:"state"`
+	Problem     string `json:"problem,omitempty"`
 }
 
 // Close must interrupt both directions without waiting for the child process.
@@ -86,7 +87,8 @@ type slot struct {
 	sync.Mutex
 	revision atomic.Uint64 // odd during start/stop, even otherwise
 	readers  atomic.Int32
-	view     *View // protected by Manager.mu, independently of lifecycle locking
+	revoking map[string]bool // protected by Manager.mu
+	views    map[*View]bool  // protected by Manager.mu, independently of lifecycle locking
 }
 
 type Manager struct {
@@ -315,7 +317,7 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 			partial = ErrStorage
 			continue
 		}
-		out = append(out, Status{Instance: r.Instance, Location: r.Target.name(), State: "stopped"})
+		out = append(out, Status{Instance: r.Instance, SharedCount: len(r.Grants), Location: r.Target.name(), State: "stopped"})
 		item := &out[len(out)-1]
 		revision := s.revision.Load()
 		snapshots = append(snapshots, snapshot{s, revision})
@@ -478,13 +480,15 @@ func (m *Manager) Stop(ctx context.Context, owner, id string) error {
 
 type View struct {
 	Pipe
-	Context         context.Context
-	cancel          context.CancelFunc
-	manager         *Manager
-	slot            *slot
-	owner, login    string
-	interrupt, once sync.Once
-	work            sync.Mutex
+	Context             context.Context
+	cancel              context.CancelFunc
+	manager             *Manager
+	slot                *slot
+	owner, login        string
+	task, turn, session string
+	next                int64
+	interrupt, once     sync.Once
+	work                sync.Mutex
 }
 
 func (m *Manager) Open(ctx context.Context, owner, id string) (*View, error) {
@@ -498,7 +502,7 @@ func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View
 	}
 	defer s.unlockInstance()
 	m.mu.Lock()
-	unavailable := m.closed || s.view != nil
+	unavailable := m.closed || len(s.views) >= 16
 	m.mu.Unlock()
 	if unavailable {
 		return nil, ErrBusy
@@ -515,16 +519,24 @@ func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View
 		return nil, err
 	}
 	v := &View{Pipe: pipe, Context: ctx, cancel: cancel, slot: s, manager: m, owner: owner, login: login}
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
+	if !m.admit(v) {
 		v.Close()
-		return nil, ErrStopped
+		return nil, ErrBusy
 	}
-	s.view = v
-	m.mu.Unlock()
-	context.AfterFunc(ctx, func() { v.Close() })
 	return v, nil
+}
+func (m *Manager) admit(v *View) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || len(v.slot.views) >= 16 {
+		return false
+	}
+	if v.slot.views == nil {
+		v.slot.views = make(map[*View]bool)
+	}
+	v.slot.views[v] = true
+	context.AfterFunc(v.Context, func() { v.Close() })
+	return true
 }
 
 // Serve owns the reader and writer for the lifetime of the callback. The
@@ -553,9 +565,7 @@ func (v *View) Close() error {
 			p.Wait()
 		}
 		v.manager.mu.Lock()
-		if v.slot.view == v {
-			v.slot.view = nil
-		}
+		delete(v.slot.views, v)
 		v.manager.mu.Unlock()
 	})
 	return nil
@@ -577,8 +587,10 @@ func (m *Manager) drain(owner, login string, shutdown bool) {
 	}
 	var views []*View
 	for _, s := range m.slots {
-		if v := s.view; v != nil && (shutdown || v.owner == owner && (login == "" || login == v.login)) {
-			views = append(views, v)
+		for v := range s.views {
+			if shutdown || v.owner == owner && (login == "" || login == v.login) {
+				views = append(views, v)
+			}
 		}
 	}
 	m.mu.Unlock()

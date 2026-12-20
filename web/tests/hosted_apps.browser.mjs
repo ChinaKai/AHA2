@@ -128,10 +128,9 @@ async function verify(target) {
       if ("csrf" in event) {
         if (event.csrf !== csrf || event.id !== item.id) { failures.push("handshake rejected"); return; }
         authenticated++;
-        if (viewer) { void socket.close({code:1008,reason:"app_busy"}); return; }
-        viewer = socket;
+        viewer ??= socket;
         socket.send(frame);
-      } else if (viewer === socket) input.push(event);
+      } else input.push(event);
     });
     socket.onClose(() => { if (viewer === socket) viewer = undefined; });
   });
@@ -256,8 +255,8 @@ async function verify(target) {
     const other=await context.newPage();
     await visit(other);
     await open(other);
-    await other.waitForSelector(".hosted-status [data-retry]:visible");
-    assert.match(await other.locator(".hosted-status").innerText(),/other viewer/);
+    await ready(other);
+    await ready(page);
     await close(other);
     await other.close();
     const dropped=viewer;
@@ -393,7 +392,7 @@ async function verify(target) {
     assert.ok(!writes.some(path=>path.endsWith("/purge")), "purge without matching name");
     await page.click('[data-act="restore"]');
     await page.waitForSelector("[data-app-id] .stopped");
-    console.log(target+" passed: English, authenticated start, exclusive control, reconnect, touch, mouse, IME, stale callbacks, WSL summary, timeout recovery, cancellation, bounded retries, polling");
+    console.log(target+" passed: English, authenticated start, parallel viewers, reconnect, touch, mouse, IME, stale callbacks, WSL summary, timeout recovery, cancellation, bounded retries, polling");
   } finally {
     releaseList?.();
     release?.();

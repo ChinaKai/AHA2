@@ -117,6 +117,12 @@ func (s *Service) MCPServers(ctx context.Context) ([]domain.MCPServer, error) {
 func (s *Service) coreMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	descriptions := map[string]string{
+		"app_list":               "查看 owner 共享给本 Task 的应用。",
+		"app_open":               "连接获共享的运行中应用，返回应用画面。",
+		"app_observe":            "读取共享应用的当前画面。",
+		"app_action":             "给获共享的应用发送一次键鼠或文本操作。",
+		"app_status":             "查看共享应用状态和本轮连接。",
+		"app_close":              "关闭本轮应用视图，保留应用、授权和数据。",
 		"inbox_wait":             "读取并认领当前 Turn 的 live inbox 消息（只读工具）。",
 		"task_get":               "读取当前 Task 或同 Project 的另一个 Task 摘要；不跨 Project。",
 		"task_list":              "列出当前 Project 内最近的 Task 摘要。",

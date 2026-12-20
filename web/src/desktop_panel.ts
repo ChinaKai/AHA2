@@ -1,3 +1,4 @@
+import {openTaskApps, taskAppLabel} from "./task_apps.js";
 import {formatDateTime} from "./date_time.js";
 import {layoutPixels, layoutRect, uiScale} from "./ui_helpers.js";
 import {api} from "./api.js";
@@ -426,6 +427,7 @@ function renderDesktopHeaderControls(state: PanelState): string {
     <div class="desktop-surface-switch" role="group" aria-label="${tr("切换共享视图")}">
       <button type="button" data-desktop-surface="display" class="${desktopActive ? "active-target" : ""}" aria-pressed="${!state.browserMode}" title="${tr("桌面/窗口")}"><span class="desktop-surface-dot" aria-hidden="true"${desktopActive ? "" : " hidden"}></span><span>${tr("桌面/窗口")}</span></button>
       <button type="button" data-desktop-surface="browser" class="${browserActive ? "active-target" : ""}" aria-pressed="${state.browserMode}" title="${tr("共享浏览器")}"><span class="desktop-surface-dot" aria-hidden="true"${browserActive ? "" : " hidden"}></span><span>${tr("共享浏览器")}</span></button>
+      <button type="button" data-task-apps aria-haspopup="dialog">${taskAppLabel()}</button>
     </div>
     <button type="button" data-desktop-popover="targets" title="${tr("共享目标")}" aria-expanded="false" aria-controls="desktop-targets-popover">${icon("monitor")}<span>${tr("共享目标")}</span></button>
     <button type="button" id="desktop-focus" title="${tr("恢复焦点")}" aria-label="${tr("恢复焦点")}" disabled>${icon("pointer")}<span>${tr("恢复焦点")}</span></button>
@@ -2345,6 +2347,7 @@ export function bindDesktopPanel(
   }
   root.querySelectorAll<HTMLButtonElement>("[data-desktop-popover]").forEach(button => { button.disabled = false; });
   bindPopovers(binding);
+  listen(binding, root.querySelector("[data-task-apps]"), "click", () => openTaskApps(state.taskID));
   root.querySelectorAll<HTMLButtonElement>("[data-desktop-surface]").forEach(button => listen(binding, button, "click", () => {
     setBrowserMode(binding, button.dataset.desktopSurface === "browser", true);
   }));

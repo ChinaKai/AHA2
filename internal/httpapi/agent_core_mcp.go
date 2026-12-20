@@ -206,6 +206,14 @@ func (s *Server) callAgentCoreMCPTool(writer http.ResponseWriter, request *http.
 	}
 
 	switch input.Name {
+	case "app_list", "app_open", "app_observe", "app_action", "app_status", "app_close":
+		result, err := s.agentApp(request.Context(), claims, call, input.Name, input.Arguments)
+		if err != nil {
+			auditResult = "error"
+			toolError(err.Error())
+			return
+		}
+		respond(result)
 	case "inbox_wait":
 		var args struct {
 			AfterCursor    int64 `json:"after_cursor"`
@@ -508,7 +516,7 @@ func coreMCPTools() []mcpTool {
 			"type": "array", "items": map[string]any{"type": "string"},
 		}
 	}
-	return []mcpTool{
+	tools := []mcpTool{
 		{
 			Name:        "inbox_wait",
 			Description: "Claim live messages. On Main, reuse next_cursor as after_cursor to confirm sub-agent outcomes before reassigning. Retry a lost response with the old cursor.",
@@ -652,6 +660,7 @@ func coreMCPTools() []mcpTool {
 			},
 		},
 	}
+	return append(tools, appTools()...)
 }
 
 // taskLinePatchSchema describes the same merge contract as the HTTP endpoint.

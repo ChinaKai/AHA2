@@ -205,7 +205,11 @@ func testHostedAppStream(t *testing.T, reason string) {
 	if k, _, err := live.Read(ctx); err != nil || k != websocket.MessageBinary {
 		t.Fatal("expected image", err)
 	}
-	denied(dial(server.URL, first.ID, csrf))
+	other := dial(server.URL, first.ID, csrf)
+	if kind, _, err := other.Read(ctx); err != nil || kind != websocket.MessageBinary {
+		t.Fatal("second view", err)
+	}
+	other.CloseNow()
 	for _, event := range []struct {
 		raw  string
 		want appInput

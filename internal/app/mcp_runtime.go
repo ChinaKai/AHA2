@@ -95,6 +95,7 @@ var coreMCPReadToolNames = []string{
 // coreMCPWriteToolNames change Task state and are advertised to Main only.
 var coreMCPWriteToolNames = []string{
 	"memory_update", "progress", "task_message", "attachment_upload", "attachment_bind",
+	"app_list", "app_open", "app_observe", "app_action", "app_status", "app_close",
 }
 
 func coreMCPToolNames(write bool) []string {

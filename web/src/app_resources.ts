@@ -12,6 +12,7 @@ type Instance = {
   state: "running" | "stopped" | "busy" | "checking" | "error" | "deleting" | "archived" | "purging";
   problem?: string;
   location?: string;
+  shared_count?: number;
 };
 export type Inventory = {partial?: boolean; instances: Instance[]; location: "linux" | "wsl" | "darwin"};
 
@@ -69,7 +70,7 @@ function rows(data: Inventory, recovering = false): string {
   return data.instances.map(item => `
     <article class="hardware-resource-row" data-app-id="${escape(item.id)}">
       <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("monitor")}</span>
-        <div><strong>${escape(item.name)}</strong><small>${templateName(item.template)} · ${escape(item.location || location)} · Docker</small></div>
+        <div><strong>${escape(item.name)}</strong><small>${templateName(item.template)} · ${escape(item.location || location)} · Docker${item.shared_count ? " · " + local("共享给 "+item.shared_count+" 个 Task","Shared with "+item.shared_count+" Task(s)") : ""}</small></div>
       </div>
       <div class="hardware-resource-meta"><span class="browser-state ${item.state === "running" ? "ready" : item.state}">${item.problem === "app_timeout" ? local("状态未确认", "Unknown") : states[item.state]}</span></div>
       <div class="hardware-resource-actions">

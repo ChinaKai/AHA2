@@ -335,5 +335,7 @@ web/src/system_update.ts	GET/see-source	/api/v1/system/update	1
 web/src/system_update.ts	POST	/api/v1/system/update/apply	1
 web/src/system_update.ts	GET/see-source	/api/v1/system/update/changes	1
 web/src/system_update.ts	POST	/api/v1/system/update/check	1
+web/src/task_apps.ts	POST	/api/v1/apps/${item.id}/${operation}	1
+web/src/task_apps.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(taskID)}/apps	1
 web/src/update_badge.ts	GET/see-source	/api/v1/system/update/check	1
 web/src/workspace_viewer.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(task)}/workspace-targets	1

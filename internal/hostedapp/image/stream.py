@@ -1,5 +1,7 @@
 """One docker exec per viewer. Only JPEG frames and bounded input events cross stdio."""
 from functools import lru_cache
+import fcntl
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -150,6 +152,82 @@ def input_event(event, text_offset=0):
     d.flush()
 
 
+@contextmanager
+def serialized_input():
+    # Every exec connects to the same private X server. Hold the lock only
+    # during injection, never during capture, network waits, or a user's drag.
+    with open(os.environ["XAUTHORITY"], "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            d.sync()
+
+
+def viewer_input(event, offset=0):
+    if event["type"] == "heartbeat":
+        return
+    with serialized_input():
+        if event["type"] in ("key", "button") and not event["down"]:
+            if (event["code"], event["type"] == "key") not in held:
+                return
+        input_event(event, offset)
+
+
+def task_input(event):
+    # Task commands are complete gestures. They cannot leave a key/button
+    # down between requests or release a key owned by a browser on disconnect.
+    kind = event["type"]
+    if kind == "observe":
+        return True
+    with serialized_input():
+        pressed = d.query_keymap()
+        def down(code):
+            return pressed[code // 8] & (1 << (code % 8))
+        if kind == "key" and down(event["code"]):
+            return False
+        if kind in ("click", "move") and root.query_pointer().mask & 0x1f00:
+            return False
+        modifiers = [code for code in (37, 50, 62, 64, 105, 108, 133, 134) if down(code)]
+        try:
+            for code in modifiers:
+                xtest.fake_input(d, X.KeyRelease, code)
+            if kind == "text":
+                input_event(event)
+            elif kind == "key":
+                for field, code in (("ctrl", 37), ("alt", 64), ("shift", 50)):
+                    if event.get(field):
+                        input_event({"type": "key", "code": code, "down": True})
+                input_event(dict(event, down=True))
+                input_event(dict(event, down=False))
+            elif kind == "click":
+                input_event(dict(event, type="button", down=True))
+                input_event(dict(event, type="button", down=False))
+            elif kind == "move":
+                input_event(event)
+        finally:
+            input_event({"type": "release"})
+            for code in modifiers:
+                xtest.fake_input(d, X.KeyPress, code)
+    return True
+
+
+def task_stream():
+    # Fixed handshake prevents sending actions to an older, viewer-only image.
+    out = sys.stdout.buffer
+    out.write(b"AHA-T1\n")
+    out.flush()
+    for line in sys.stdin.buffer:
+        ok = task_input(json.loads(line))
+        time.sleep(.12)
+        image, _ = next_image(False)
+        buf = io.BytesIO()
+        image.save(buf, "JPEG", quality=87, subsampling=0)
+        data = buf.getvalue()
+        out.write(bytes([int(ok)]) + struct.pack(">I", len(data)) + data)
+        out.flush()
+
+
 def stream():
     global desktop
     initial = True
@@ -193,9 +271,9 @@ def stream():
             elif event["type"] == "text":
                 remaining, offset = event["text"], 0
             else:
-                input_event(event)
+                viewer_input(event)
         if remaining:
-            input_event({"type": "text", "text": remaining[:4]}, offset)
+            viewer_input({"type": "text", "text": remaining[:4]}, offset)
             remaining, offset = remaining[4:], offset + 4
 
 
@@ -242,7 +320,10 @@ if __name__ == "__main__":
         sys.exit(1)
 
     try:
-        stream()
+        if sys.argv[1:] == ["--task"]:
+            task_stream()
+        else:
+            stream()
     finally:
-        input_event({"type": "release"})
+        viewer_input({"type": "release"})
         d.sync()
