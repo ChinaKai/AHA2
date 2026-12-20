@@ -1,0 +1,148 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"image"
+	"image/jpeg"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/auth"
+	"github.com/ChinaKai/AHA2/internal/hostedapp"
+	"github.com/coder/websocket"
+)
+
+type appFixture struct {
+	started bool
+	input   chan appInput
+}
+
+func (f *appFixture) Location() string { return "linux" }
+func (f *appFixture) Running(context.Context, hostedapp.Instance) (bool, error) {
+	return f.started, nil
+}
+func (f *appFixture) Prepare(context.Context, hostedapp.Instance, bool) error { return nil }
+func (f *appFixture) Start(context.Context, hostedapp.Instance) error         { f.started = true; return nil }
+func (f *appFixture) Stop(context.Context, hostedapp.Instance) error          { f.started = false; return nil }
+func (f *appFixture) Connect(ctx context.Context, _ hostedapp.Instance) (hostedapp.Pipe, error) {
+	if !f.started {
+		return nil, hostedapp.ErrStopped
+	}
+	a, b := net.Pipe()
+	context.AfterFunc(ctx, func() { b.Close() })
+	go func() {
+		var frame bytes.Buffer
+		jpeg.Encode(&frame, image.NewGray(image.Rect(0, 0, 1280, 800)), nil)
+		binary.Write(b, binary.BigEndian, uint32(frame.Len()))
+		b.Write(frame.Bytes())
+		var input appInput
+		if json.NewDecoder(b).Decode(&input) == nil {
+			f.input <- input
+		}
+	}()
+	return a, nil
+}
+
+func TestHostedAppOwnerStream(t *testing.T) {
+	db, err := currentSchemaStoreTemplate.Open(t.Context(), filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	service := New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), App: app.NewService(db, nil, app.StubExecutor{})})
+	fixture := &appFixture{input: make(chan appInput, 1)}
+	service.hostedApps = hostedapp.New(db.DataDir(), fixture)
+	server := httptest.NewServer(service.Handler())
+	defer server.Close()
+	client := newCookieClient(t)
+	base := server.URL + "/api/v1/apps"
+	post := func(path, csrf string, body any, status int) hostedapp.Instance {
+		t.Helper()
+		r := requestJSON(t, client, "POST", base+path, body, csrf)
+		defer r.Body.Close()
+		if r.StatusCode != status {
+			t.Fatalf("%s: %d want %d", path, r.StatusCode, status)
+		}
+		var i hostedapp.Instance
+		json.NewDecoder(r.Body).Decode(&i)
+		return i
+	}
+	data := map[string]string{"name": "one", "template": "editor"}
+	post("", "", data, 401)
+	csrf := registerOwner(t, client, server.URL)
+	post("", "", data, 403)
+	post("", csrf, map[string]string{"image": "arbitrary", "template": "editor", "name": "one"}, 400)
+	first := post("", csrf, data, 201)
+	second := post("", csrf, data, 201)
+	post("/"+first.ID+"/start", csrf, struct{}{}, 200)
+	post("/"+first.ID+"/exec", csrf, struct{}{}, 400)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dial := func(origin, id, proof string) *websocket.Conn {
+		t.Helper()
+		c, r, err := websocket.Dial(ctx, base+"/"+first.ID+"/stream", &websocket.DialOptions{HTTPClient: client, HTTPHeader: http.Header{"Origin": {origin}}})
+		if origin != server.URL {
+			if err == nil || r == nil || r.StatusCode != 403 {
+				t.Fatal("origin accepted")
+			}
+			return nil
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.CloseNow() })
+		raw, _ := json.Marshal(map[string]string{"id": id, "csrf": proof})
+		if err = c.Write(ctx, websocket.MessageText, raw); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	denied := func(c *websocket.Conn) {
+		t.Helper()
+		if _, _, err := c.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+			t.Fatalf("unexpected response %v", err)
+		}
+	}
+	dial("", first.ID, csrf)
+	dial("https://example.org", first.ID, csrf)
+	denied(dial(server.URL, second.ID, csrf))
+	denied(dial(server.URL, first.ID, "bad"))
+	live := dial(server.URL, first.ID, csrf)
+	if k, _, err := live.Read(ctx); err != nil || k != websocket.MessageBinary {
+		t.Fatal("expected image", err)
+	}
+	denied(dial(server.URL, first.ID, csrf))
+	if err = live.Write(ctx, websocket.MessageText, []byte(`{"type":"key","code":38,"down":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-fixture.input:
+		if e.Code != 38 || !e.Down {
+			t.Fatal(e)
+		}
+	case <-ctx.Done():
+		t.Fatal("input missing")
+	}
+	logout := requestJSON(t, client, "POST", server.URL+"/api/v1/auth/logout", struct{}{}, csrf)
+	logout.Body.Close()
+	if _, _, err = live.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Fatal("logout did not revoke the stream")
+	}
+}
+
+func TestHostedAppInput(t *testing.T) {
+	for _, raw := range []string{`{"type":"move","x":1280}`, `{"type":"button","code":-1}`, `{"type":"clipboard"}`, `{"type":"view","port":80}`, `{"type":"key","code":32}{}`, `{"type":"text","text":"\n"}`} {
+		if _, ok := decodeAppInput([]byte(raw)); ok {
+			t.Fatal(raw)
+		}
+	}
+}
