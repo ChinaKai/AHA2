@@ -246,7 +246,7 @@ func (s *Store) ListTasks(ctx context.Context, projectID string) ([]domain.Task,
 // TaskSearchIndex avoids decoding goals, permissions and snapshots for every
 // off-page task. Mirrors are supplied separately by the caller.
 func (s *Store) TaskSearchIndex(ctx context.Context, projectID string) ([]domain.Task, error) {
-	query := "SELECT id,code,project_id,title,status,created_at FROM tasks"
+	query := "SELECT id,code,project_id,workspace_id,title,status,created_at FROM tasks"
 	args := []any{}
 	if projectID != "" {
 		query += " WHERE project_id=?"
@@ -261,7 +261,7 @@ func (s *Store) TaskSearchIndex(ctx context.Context, projectID string) ([]domain
 	for rows.Next() {
 		var item domain.Task
 		var created string
-		if err := rows.Scan(&item.ID, &item.Code, &item.ProjectID, &item.Title, &item.Status, &created); err != nil {
+		if err := rows.Scan(&item.ID, &item.Code, &item.ProjectID, &item.WorkspaceID, &item.Title, &item.Status, &created); err != nil {
 			return nil, err
 		}
 		item.CreatedAt = parseTime(created)

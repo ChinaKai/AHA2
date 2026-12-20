@@ -189,7 +189,7 @@ GET /api/v1/system/data/hardware-io/purge/progress	httpapi	internal/httpapi/serv
 GET /api/v1/system/update	httpapi	internal/httpapi/server.go	systemUpdate	owner_session	v2:341fac14c998	none	Owner Web session; update POSTs also require CSRF and same origin	Owner Web operations; apply requires explicit confirmation when active Tasks would be interrupted	internal/httpapi/system_update_test.go:TestSystemUpdateOwnerAuthentication	implemented
 GET /api/v1/system/update/changes	httpapi	internal/httpapi/server.go	systemUpdateChanges	owner_session	v2:d53d9e571f54	none	Owner Web session; update POSTs also require CSRF and same origin	Owner Web operations; apply requires explicit confirmation when active Tasks would be interrupted	internal/httpapi/system_update_test.go:TestSystemUpdateOwnerAuthentication	implemented
 GET /api/v1/task-clone-sources	httpapi	internal/httpapi/server.go	listTaskCloneSources	owner_session	v2:64a8ee1d77b5	pending	pending	pending	pending	pending
-GET /api/v1/tasks	httpapi	internal/httpapi/server.go	listTasks	owner_session	v2:c1198f3442b0	pending	pending	pending	pending	pending
+GET /api/v1/tasks	httpapi	internal/httpapi/server.go	listTasks	owner_session	v2:aeacbbcfbc35	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	taskDetail	owner_session	v2:d561fc76916b	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/agents	httpapi	internal/httpapi/server.go	taskAgents	owner_session	v2:cfa37b0ac113	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/agents/{agent}/context	httpapi	internal/httpapi/server.go	agentContext	owner_session	v2:a069666bf827	pending	pending	pending	pending	pending

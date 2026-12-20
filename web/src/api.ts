@@ -813,7 +813,7 @@ class APIClient {
   // minted it; the server answers invalid_cursor otherwise.
   tasks(projectID = "", options: {
     limit?: number; cursor?: string; summary?: boolean; order?: "attention"; search?: string;
-    searchProjects?: Iterable<string>; searchStatuses?: Iterable<string>; searchDevices?: Iterable<string>;
+    searchProjects?: Iterable<string>; searchWorkspace?: string; searchStatuses?: Iterable<string>; searchDevices?: Iterable<string>;
   } = {}): Promise<{
     tasks: Task[];
     has_more?: boolean;
@@ -829,6 +829,7 @@ class APIClient {
     if (options.cursor) query.set("cursor", options.cursor);
     if (options.summary) query.set("summary", "true");
     if (options.order) query.set("order", options.order);
+    if (options.searchWorkspace) query.set("search_workspace", options.searchWorkspace);
     if (options.search !== undefined) {
       query.set("scope", "1");
       if (options.search) query.set("q", options.search);

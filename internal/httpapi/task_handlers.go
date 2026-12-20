@@ -39,7 +39,7 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 	var page listPage[domain.Task]
 	params := request.URL.Query()
 	var scope *taskSearchScope
-	if query != "" || params.Has("scope") || params.Has("search_project") || params.Has("search_status") || params.Has("search_device") {
+	if query != "" || params.Has("scope") || params.Has("search_project") || params.Has("search_workspace") || params.Has("search_status") || params.Has("search_device") {
 		scope = &taskSearchScope{Status: map[string]int{}}
 		items, searchErr := s.searchTasks(request.Context(), projectID, query, params, mirrors, scope)
 		if searchErr != nil {
@@ -178,7 +178,7 @@ type taskSearchScope struct {
 }
 
 // Scope counts and exact-code hints are based on the same visible catalog as
-// the page, after project, device and text restrictions, before status.
+// the page, after project, workspace, device and text restrictions, before status.
 func (s *Server) searchTasks(ctx context.Context, projectID, query string, filters url.Values, mirrors []store.RemoteTaskMirror, scope *taskSearchScope) ([]domain.Task, error) {
 	tasks, err := s.store.TaskSearchIndex(ctx, projectID)
 	if err != nil {
@@ -204,9 +204,11 @@ func (s *Server) searchTasks(ctx context.Context, projectID, query string, filte
 		}
 	}
 	terms := strings.Fields(query)
+	workspaceID := filters.Get("search_workspace")
 	selectedProjects, statuses, devices := filters["search_project"], filters["search_status"], filters["search_device"]
 	return slices.DeleteFunc(tasks, func(task domain.Task) bool {
 		if len(selectedProjects) > 0 && !slices.Contains(selectedProjects, task.ProjectID) ||
+			workspaceID != "" && task.WorkspaceID != workspaceID ||
 			len(devices) > 0 && !slices.Contains(devices, store.TaskDeviceFilterKey(task.ReadOnly, task.OwnerDeviceID)) {
 			return true
 		}

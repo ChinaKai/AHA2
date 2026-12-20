@@ -442,3 +442,63 @@ func projectIDs(items []domain.Project) []string {
 	}
 	return result
 }
+
+func TestTaskWorkspaceScopeBeforeCountsAndPagination(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "workspace-scope.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	first := createHardwareAPITask(t, db)
+	second := domain.Workspace{ID: "other", ProjectID: first.ProjectID, Name: "Local", Locality: "local", Transport: "native", RootPath: t.TempDir(), Health: "ready", CreatedAt: first.CreatedAt, UpdatedAt: first.CreatedAt}
+	if err := db.CreateWorkspace(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 55 {
+		item := first
+		item.ID, item.Code, item.Status = domain.NewID("task"), "", domain.TaskCompleted
+		item.CreatedAt = first.CreatedAt.Add(time.Duration(i+1) * time.Second)
+		if i < 2 {
+			item.WorkspaceID, item.Status = second.ID, domain.TaskActive
+		}
+		if i == 2 {
+			item.WorkspaceID = second.ID
+		}
+		if err := db.CreateTask(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour)}).Handler())
+	defer server.Close()
+	client := newCookieClient(t)
+	registerOwner(t, client, server.URL)
+	endpoint := server.URL + "/api/v1/tasks?order=attention&limit=1&summary=true&search_workspace=other&search_status=active&search_project=" + first.ProjectID
+	var last string
+	for i := 0; i < 2; i++ {
+		var result struct {
+			Tasks []taskSummary   `json:"tasks"`
+			Scope taskSearchScope `json:"scope"`
+			Next  string          `json:"next_cursor"`
+		}
+		decodeResponse(t, requestJSON(t, client, http.MethodGet, endpoint, nil, ""), &result)
+		if result.Scope.Matched != 2 || result.Scope.Status["completed"] != 1 || result.Scope.Status["active"] != 2 || len(result.Tasks) != 1 || result.Tasks[0].WorkspaceID != "other" || result.Tasks[0].ID == last || (result.Next != "") != (i == 0) {
+			t.Fatalf("page %d: %+v", i, result)
+		}
+		last = result.Tasks[0].ID
+		endpoint += "&cursor=" + result.Next
+	}
+	var legacy struct {
+		Tasks []domain.Task `json:"tasks"`
+	}
+	decodeResponse(t, requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/tasks", nil, ""), &legacy)
+	if len(legacy.Tasks) != 56 {
+		t.Fatalf("legacy result count %d", len(legacy.Tasks))
+	}
+	mirror := domain.Task{ID: "remote", WorkspaceID: "remote-ws", OwnerDeviceID: "peer", ProjectID: first.ProjectID, ReadOnly: true, Status: domain.TaskCompleted}
+	scope := taskSearchScope{Status: map[string]int{}}
+	items, err := (&Server{store: db}).searchTasks(ctx, "", "", map[string][]string{"search_workspace": {"remote-ws"}}, []store.RemoteTaskMirror{{Task: mirror}}, &scope)
+	if err != nil || scope.Matched != 1 || len(items) != 1 || !items[0].ReadOnly || items[0].ID != mirror.ID {
+		t.Fatalf("mirror result %v %+v %v", items, scope, err)
+	}
+}
