@@ -41,6 +41,8 @@ const COUNTS = {
 
 const bootstrap = `
 window.__created = null;
+window.__creates = [];
+const flowFixture = new URLSearchParams(location.search).has("flow");
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASKS = ${JSON.stringify(TASKS)};
 const COUNTS = ${JSON.stringify(COUNTS)};
@@ -56,10 +58,41 @@ window.fetch = async (input, init = {}) => {
   const path = url.pathname;
   const method = (init.method || "GET").toUpperCase();
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
-  if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
+  if (path === "/api/v1/settings/general") return json({ok: true, general: {language: location.search.includes("en-US") ? "en-US" : "zh-CN"}});
+  if (path === "/api/v1/knowledge-vault/libraries") {
+    if (window.__holdCount) await new Promise(resolve => {window.__releaseCount = resolve;});
+    return json({enabled:true, index_ready:true, libraries:[{kind:"project", count:window.__expectedCount || 1}]});
+  }
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
-  if (path === "/api/v1/tasks" && method === "GET") return json({tasks: TASKS, has_more: false, counts: COUNTS});
-  if (path === "/api/v1/tasks" && method === "POST") { window.__created = JSON.parse(init.body || "{}"); return json({task: {...TASKS[0], id: "t-new"}, started: true}); }
+  if (path === "/api/v1/tasks" && method === "GET") {
+    if (flowFixture && url.searchParams.has("scope")) {
+      const statuses = url.searchParams.getAll("search_status");
+      const projects = url.searchParams.getAll("search_project");
+      window.__statuses = statuses;
+      const devices = url.searchParams.getAll("search_device");
+      const scoped = TASKS.filter(task => (!projects.length || projects.includes(task.project_id)) &&
+        (!devices.length || devices.includes(task.read_only ? "remote:" + task.owner_device_id : "local")));
+      const tasks = scoped.filter(task => !statuses.length || statuses.includes(task.status));
+      const status = {};
+      for (const task of scoped) status[task.status] = (status[task.status] || 0) + 1;
+      return json({tasks, counts:COUNTS, scope:{status, matched:tasks.length}});
+    }
+    return json({tasks: TASKS, has_more: false, counts: COUNTS});
+  }
+  if (path === "/api/v1/tasks" && method === "POST") {
+    window.__created = JSON.parse(init.body || "{}");
+    window.__creates.push(window.__created);
+    if (window.__holdCreate) await new Promise(resolve => {window.__releaseCreate = resolve;});
+    const started = window.__created.start_mode !== "manual";
+    return json({task: {...TASKS[0], id: "t-new", status:started ? "active" : "draft"}, started});
+  }
+  if (path.endsWith("/viewer/tree")) {
+    if (url.searchParams.get("path")) {
+      await new Promise(resolve => {window.__releaseTree = resolve;});
+      return json({entries:[{kind:"directory",path:"sub/stale"}]});
+    }
+    return json({entries:[{kind:"directory",path:"sub"},{kind:"directory",path:"hidden",masked:true}]});
+  }
   if (path === "/api/v1/projects" && method === "POST") {
     window.__project = {id:"p-new", ...JSON.parse(init.body), default_branch:"main"};
     return json({project: window.__project});
@@ -76,10 +109,19 @@ window.fetch = async (input, init = {}) => {
   if (path.endsWith("/channel-routes") && !path.includes("t-active")) return json({destinations:[],routes:[]});
   if (path === "/api/v1/projects") return json({projects: [
     ...(window.__project ? [window.__project] : []),
-    {id: "project-1", name: "Project One", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"},
-    {id: "project-2", name: "Project Two", project_type: "folder", channel_retired: false, knowledge_policy: "enabled"},
+    ...(flowFixture ? [{id:"system",name:"Managed project",project_type:"system"}, {id:"channel",name:"Managed channel",project_type:"channel"}] : []),
+    {id: "project-1", name: "Project One", task_count:5, active_task_count:2, project_type: "folder", channel_retired: false, knowledge_policy: "enabled"},
+    {id: "project-2", name: "Project Two", task_count:2, active_task_count:0, project_type: "folder", channel_retired: false, knowledge_policy: "enabled"},
   ], has_more: false});
-  if (path === "/api/v1/workspaces") return json({workspaces: [...(window.__workspace ? [window.__workspace] : []),{id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}}}]});
+  if (path === "/api/v1/workspaces") return json({workspaces: [
+    ...(window.__workspace ? [window.__workspace] : []),
+    ...(flowFixture ? [
+      {id:"locked", project_id:"project-1", name:"Mirror", root_path:"/locked", transport:"native", health:"ready", read_only:true},
+      {id:"system-ws", project_id:"system", name:"Managed", root_path:"/tmp/ws", transport:"native", health:"ready"},
+      {id:"channel-ws", project_id:"channel", name:"Managed", root_path:"/tmp/ws/", transport:"native", health:"ready"},
+      {id:"not-ready", project_id:"project-1", name:"Unavailable", root_path:"/error", transport:"native", health:"error"},
+    ] : []),
+    {id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}}}]});
   if (path === "/api/v1/skills") return json({skills: SKILLS});
   if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["project-1"], skills: [
     {key: "vault-skill:global:alpha", id: "vs-alpha", slug: "alpha", name: "Alpha skill", scope: "global", library: "全局", description: "first", file_count: 1, files: ["SKILL.md"], relative_path: "skills/alpha", absolute_path: "/vault/skills/alpha", open_path: "/vault/skills/alpha", source: "vault", auto_attach: false, auto_attach_effective: false, auto_attach_confirmed: false, can_update: true, project_bound: true},
@@ -167,7 +209,7 @@ try {
   const journey = await browser.newPage({viewport:{width:1150,height:780}});
   journey.setDefaultTimeout(5500);
   journey.on("pageerror", error => errors.push(error.message));
-  await journey.goto(url + "#projects", {waitUntil:"networkidle"});
+  await journey.goto(url + "?flow#projects", {waitUntil:"networkidle"});
   await journey.click('[data-dialog="project"]');
   assert.equal(await journey.locator("#project-name").evaluate(el => el === document.activeElement),true);
   await journey.fill("#project-name","Synthetic folder");
@@ -177,6 +219,28 @@ try {
   await journey.locator('.empty [data-dialog="workspace"]').click();
   assert.equal(await journey.inputValue("#ws-project"), "p-new");
   assert.equal(await journey.locator(".workspace-agent-api-status-block .field-help").isVisible(), false);
+  const folders = journey.locator("#ws-folders details");
+  const toggleFolders = folders.locator("summary");
+  const roots = folders.locator("[data-folder-options] button");
+  await journey.fill("#ws-root-path", "/fixture");
+  await toggleFolders.click();
+  await roots.first().waitFor();
+  assert.deepEqual(await roots.allTextContents(), ["/tmp/ws"]);
+  await roots.first().click();
+  await folders.getByRole("button", {name: "sub", exact: true}).click();
+  await journey.waitForFunction(() => !!window.__releaseTree);
+  await toggleFolders.click();
+  await toggleFolders.click();
+  await folders.getByRole("button", {name: "/tmp/ws", exact:true}).waitFor();
+  await journey.evaluate(() => window.__releaseTree());
+  assert.equal(await journey.inputValue("#ws-root-path"), "/fixture");
+  assert.deepEqual(await roots.allTextContents(), ["/tmp/ws"]);
+  await roots.first().click();
+  await folders.getByRole("button", {name:"选择此目录"}).click();
+  assert.equal(await journey.inputValue("#ws-root-path"), "/tmp/ws");
+  await toggleFolders.click();
+  await folders.getByRole("button", {name:"/tmp/ws",exact:true}).waitFor();
+  assert.equal(await journey.inputValue("#ws-root-path"), "/tmp/ws");
   await journey.fill("#ws-root-path", "/fixture");
   await journey.click("#workspace-form .primary");
   await journey.click('[data-detect="ws-new"]');
@@ -191,6 +255,100 @@ try {
   assert.equal(await journey.locator(".conversation-filter-trigger:visible, #message-form textarea:visible").count(),0);
   assert.match(await journey.locator(".task-draft-summary").innerText(), /Stub model/);
   await journey.close();
+  // Only ordinary, writable, ready workspaces may create a task.
+  for (const [width, lang] of [[1280, "zh-CN"], [390, "en-US"]]) {
+    const flow = await browser.newPage({viewport:{width, height:850}});
+    flow.setDefaultTimeout(8000);
+    flow.on("pageerror", error => errors.push(error.message));
+    const projects = url + "?flow&lang=" + lang + "#projects";
+    const openProject = async id => {
+      await flow.goto(projects, {waitUntil:"networkidle"});
+      await flow.locator(`[data-project="${id}"] .item-title strong`).first().click();
+      await flow.locator("#back-projects").waitFor();
+    };
+    for (const id of ["system","channel"]) {
+      await openProject(id);
+      await flow.locator(`[data-workspace-row="${id}-ws"]`).waitFor();
+      assert.equal(await flow.locator("[data-new-task-workspace]").count(), 0, id);
+      await flow.click("#back-projects");
+    }
+    await openProject("project-1");
+    assert.deepEqual(await flow.locator("[data-new-task-workspace]").evaluateAll(nodes =>
+      nodes.map(el => el.dataset.newTaskWorkspace)), ["workspace-1"]);
+    const activeOnly = lang === "en-US" ? "Running only" : "仅执行中";
+    const status = flow.locator('[data-task-filter="status"]');
+    const waitForResults = () => flow.waitForFunction(() => document.querySelector(".task-search-status")?.textContent === "");
+    await flow.locator("[data-active-only]").press("Enter");
+    await waitForResults();
+    assert.equal(await status.locator("summary strong").innerText(), activeOnly);
+    assert.ok((await status.locator("summary").getAttribute("title")).includes(activeOnly));
+    assert.deepEqual(await flow.evaluate(() => window.__statuses), ["active"]);
+    assert.deepEqual(await visibleCodes(flow), ["task-001", "task-007"]);
+    assert.equal(await status.locator('[value="open"]').isChecked(), false);
+    assert.equal(await status.locator('[value="active"]').isChecked(), true);
+    assert.equal(await status.locator('[value="active"] + span small').textContent(), "2");
+    assert.match(await flow.locator("[data-task-hidden-status]").innerText(), /2 个其他未完成|2 other open/);
+    await toggleFilter(flow, "device", "local", true);
+    await waitForResults();
+    assert.deepEqual(await visibleCodes(flow), ["task-001"]);
+    assert.equal(await status.locator("summary strong").innerText(), activeOnly);
+    await toggleFilter(flow, "status", "open", true);
+    await waitForResults();
+    assert.equal(await status.locator('[value="active"]').count(), 0);
+    assert.deepEqual(await visibleCodes(flow), ["task-001", "task-002", "task-003"]);
+    assert.ok((await flow.evaluate(() => window.__statuses)).includes("draft"));
+    await openProject("project-2");
+    await flow.locator("[data-active-only]").click();
+    await waitForResults();
+    assert.equal(await status.locator("summary strong").innerText(), activeOnly);
+    assert.deepEqual(await visibleCodes(flow), []);
+    assert.equal(await status.locator('[value="active"] + span small').textContent(), "0");
+    assert.ok(await flow.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await flow.locator(".task-filters [data-task-show-all]").press("Enter");
+    await waitForResults();
+    assert.deepEqual(await visibleCodes(flow), ["task-005", "task-006"]);
+    assert.equal(await status.locator('[value="active"]').count(), 0);
+    await flow.close();
+  }
+
+  // Native submission must preserve validation, composition and textarea editing.
+  for (const [action, width] of [["Enter",1280], ["requestSubmit",390], ["manual",390]]) {
+    const entry = await browser.newPage({viewport:{width, height:850}});
+    entry.setDefaultTimeout(8000);
+    entry.on("pageerror", error => errors.push(error.message));
+    await entry.goto(url + (width === 390 ? "?lang=en-US" : ""), {waitUntil:"networkidle"});
+    await entry.click('[data-dialog="task"]');
+    const form = entry.locator("#task-form");
+    const title = form.locator('[name="title"]');
+    const request = form.locator('[name="request"]');
+    await title.fill("Test title");
+    await title.press("Enter");
+    assert.ok(await request.evaluate(el => el.validity.valueMissing));
+    await request.fill("First line");
+    await request.press("Enter");
+    await entry.keyboard.insertText("Second line");
+    assert.equal(await request.inputValue(), "First line\nSecond line");
+    await title.focus();
+    await title.evaluate(el => {
+      el.dispatchEvent(new CompositionEvent("compositionstart", {bubbles:true}));
+      el.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", isComposing:true, bubbles:true, cancelable:true}));
+      el.dispatchEvent(new CompositionEvent("compositionend", {bubbles:true}));
+    });
+    assert.equal(await entry.evaluate(() => window.__creates.length), 0);
+    await entry.evaluate(() => {window.__holdCreate = true;});
+    if (action === "Enter") await title.press("Enter");
+    else if (action === "manual") await form.locator('[value="manual"]').click();
+    else await form.evaluate(node => node.requestSubmit());
+    await entry.waitForFunction(() => !!window.__releaseCreate);
+    await form.evaluate(node => node.requestSubmit());
+    assert.deepEqual(await entry.evaluate(() => window.__creates.map(item => item.start_mode)),
+      [action === "manual" ? "manual" : "immediate"], action);
+    await entry.evaluate(() => window.__releaseCreate());
+    await entry.locator("#back-tasks").waitFor();
+    assert.equal(await entry.evaluate(() => window.__creates.length), 1);
+    await entry.close();
+  }
+
   // 1. Status filtering is three buckets, counted from the server totals.
   const statusFilter = page.locator('[data-task-filter="status"]');
   assert.equal(await statusFilter.locator("summary strong").innerText(), "未完成、异常", "status filter does not open on 未完成 + 异常");
@@ -304,6 +462,7 @@ try {
   await page.click('#task-form button[value="immediate"]');
   await page.waitForFunction(() => window.__created !== null, null, {timeout: 8000});
   const created = await page.evaluate(() => window.__created);
+  assert.equal(created.start_mode, "immediate");
   assert.equal(created.proxy_enabled, true, "proxy select was not submitted");
   assert.equal(created.fast_mode, true, "the fast switch was not submitted as a boolean");
   assert.equal("agent_capabilities" in created, false, "the create payload still carries capability grants");
@@ -312,22 +471,61 @@ try {
 
   // 5. A memo can seed the create panel. The button only shows on a row that
   // has text and is not done; empty and finished rows keep it hidden.
-  await page.locator("#task-dialog").evaluate(dialog => dialog.close());
+  // Wait for creation to finish navigating, not just for the POST to begin.
+  await page.locator("#message-form textarea:enabled").waitFor({timeout: 10000});
   const memoRow = id => page.locator(`[data-sidebar-memo-item="${id}"]`);
   // Start from another view: the panel only exists in the tasks view, so this
   // proves the button navigates there rather than assuming it is already open.
+  const delayed = process.env.AHA_TEST_DELAY_PROJECTS === "1";
+  const chunk = Promise.withResolvers();
+  const projectModule = /\/project_list\.js(?:\?|$)/;
+  if (delayed) await page.route(projectModule, async route => {
+    await chunk.promise;
+    await route.continue();
+  }, {times:1});
+  await page.evaluate(hold => { window.__holdCount = hold; window.__expectedCount = 37; }, delayed);
+  const requested = delayed && page.waitForRequest(projectModule, {timeout:10000});
   await page.locator('.sidebar [data-view="projects"]').click();
   await page.waitForSelector(".sidebar-memo-item", {timeout: 10000});
+  const projectRow = page.locator('[data-project="project-1"]');
+  if (delayed) {
+    await requested;
+    assert.equal(await projectRow.count(), 0, "project module must still be pending");
+    chunk.resolve();
+    await projectRow.waitFor();
+    await page.waitForFunction(() => !!window.__releaseCount);
+    await page.evaluate(() => {window.__holdCount = false; window.__releaseCount();});
+  }
+  await projectRow.waitFor();
+  await page.waitForFunction(() => document.querySelector("[data-project-knowledge-count]")?.textContent === "37", null, {timeout: 10000});
   assert.equal(await page.locator("#task-dialog").count(), 0, "another view unexpectedly rendered the create panel");
   assert.equal(await memoRow("memo-1").locator("[data-sidebar-memo-task]").count(), 1, "a creatable memo has no create button");
   const taskButtonVisible = id => memoRow(id).locator("[data-sidebar-memo-task]").evaluate(node => getComputedStyle(node).display !== "none");
   assert.equal(await taskButtonVisible("memo-1"), false, "the create button shows before the row is hovered");
-  const previewWidth = () => memoRow("memo-1").locator(".sidebar-memo-preview-text").evaluate(node => node.getBoundingClientRect().width);
+  // The sidebar can mount before the project chunk and then be replaced by
+  // the project data render. Sample only the current node across two frames.
+  const previewWidth = async () => {
+    const sample = await page.waitForFunction(async () => {
+      const selector = '[data-sidebar-memo-item="memo-1"] .sidebar-memo-preview-text';
+      const node = document.querySelector(selector);
+      if (!node?.isConnected) return false;
+      const width = node.getBoundingClientRect().width;
+      await new Promise(requestAnimationFrame);
+      if (!node.isConnected || document.querySelector(selector) !== node || node.getBoundingClientRect().width !== width) return false;
+      return {width};
+    }, null, {polling:"raf", timeout:10000});
+    const {width} = await sample.jsonValue();
+    await sample.dispose();
+    return width;
+  };
+  await page.evaluate(() => document.fonts.ready);
   await memoRow("memo-1").locator(".sidebar-memo-preview-text").waitFor({state: "visible"});
   const restingWidth = await previewWidth();
   assert.ok(restingWidth > 0);
   await memoRow("memo-1").hover();
-  assert.ok(Math.abs(await previewWidth() - restingWidth) < 1, "revealing the create button shrank the memo text");
+  const hoveredWidth = await previewWidth();
+  console.log("memo width", {delayed, restingWidth, hoveredWidth});
+  assert.ok(Math.abs(hoveredWidth - restingWidth) < 1, "revealing the create button shrank the memo text");
   assert.equal(await taskButtonVisible("memo-1"), true, "hovering the row did not reveal the create button");
   assert.equal(await taskButtonVisible("memo-2"), false, "a finished memo offers to create a task");
   assert.equal(await taskButtonVisible("memo-3"), false, "an empty memo offers to create a task");

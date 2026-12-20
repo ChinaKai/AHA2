@@ -856,9 +856,13 @@ try {
     await openDialog(page);
     assert.equal(await page.locator("#task-channel-handoff [data-handoff-source]").inputValue(), "");
     await page.locator("#task-channel-handoff [data-handoff-source]").selectOption("t-single");
-    await page.locator("#task-form button.primary").click();
+    const beforeSingle = await creates(page);
+    if (viewport.width === 1280) await page.locator('#task-form input[name="title"]').press("Enter");
+    else await page.locator("#task-form").evaluate(form => form.requestSubmit());
     await page.waitForFunction(() => !document.querySelector("#task-dialog")?.open);
+    assert.equal(await creates(page), beforeSingle + 1);
     const single = await page.evaluate(() => window.__creates.at(-1));
+    assert.equal(single.start_mode, "immediate");
     assert.equal(single.source_task_id, "t-single");
     assert.deepEqual(single.clone_channel_conversation_ids, ["conv-0000s1"]);
     assert.deepEqual(single.clone_channel_route_ids, ["route-conv-0000s1"]);

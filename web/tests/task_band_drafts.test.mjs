@@ -33,6 +33,21 @@ test("default scope keeps local unfinished/error work and drops terminal tasks",
   );
 });
 
+test("project active counts use one exact status on the server and on older unfiltered pages", () => {
+  const projects = new Set(["p1"]), devices = new Set(["local"]), selected = new Set(["active"]);
+  assert.deepEqual(filters.taskSearchStatuses(projects, selected, devices), ["active"]);
+  for (const status of ["active", "preparing", "draft", "waiting_user", "blocked", "failed", "cancelled", "completed"]) {
+    assert.equal(filters.taskMatchesFilters(task("t", status), projects, selected, devices), status === "active", status);
+  }
+  assert.equal(filters.taskMatchesFilters(task("t", "active", {project_id:"p2"}), projects, selected, devices), false);
+  assert.equal(filters.taskMatchesFilters(task("t", "active", {read_only:true}), projects, selected, devices), false);
+  const open = new Set(["open"]);
+  for (const status of ["draft", "preparing", "active", "waiting_user"]) {
+    assert.ok(filters.taskSearchStatuses(projects, open, devices).includes(status));
+    assert.equal(filters.taskMatchesFilters(task("t", status), projects, open, devices), true);
+  }
+});
+
 test("the default list and the band agree on every terminal and remote Task", () => {
   const projectIDs = new Set();
   const statusGroups = new Set(filters.DEFAULT_TASK_STATUS_FILTERS);

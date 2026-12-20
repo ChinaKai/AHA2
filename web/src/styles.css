@@ -2709,8 +2709,9 @@ label.model-add-override { margin-block: 10px 4px; }
   .knowledge-source-settings .product-line-list article > .actions > * { width: 100%; min-width: 0; }
   .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .project-row, .panel.spaced .project-row, .list-row { grid-template-columns: minmax(0,1fr) auto; }
-  .project-row .chips { grid-column: 1 / -1; }
-  .project-row .project-task-count { grid-column: 2; grid-row: 1; text-align: end; }
+  .project-row .item-title { grid-column: 1 / -1; }
+  .project-row .chips { grid-column: 1; min-width: 0; }
+  .project-row .project-task-count { grid-column: 2; grid-row: 2; text-align: end; }
   .project-row > div:last-child { display: none; }
   .ws-row { grid-template-columns: minmax(0,1fr) auto; gap: 8px; }
   .ws-row .item-title { grid-column: 1 / -1; }

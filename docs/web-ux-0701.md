@@ -7,14 +7,14 @@
 |01|创建短表单、名称焦点|保留短表单，名称聚焦，创建按钮说明下一步。task_panels|
 |02|创建后直达项目、零工作区|创建后进入项目并选中新增项目，零工作区显示添加入口。task_panels|
 |03|普通目录不显示分支，空态可操作|普通目录隐藏默认分支，空态打开工作区表单。task_panels|
-|04|选择本机目录、连接说明随方式变化|本机可从已有可读根目录逐级选择或粘贴。SSH 和 WSL 按场景显示。首个工作区无候选时需粘贴主机路径。task_panels|
+|04|选择本机目录、连接说明随方式变化|相同本机根目录只列一次。重开目录选择器回到根列表，保留已填路径，关闭前的旧响应不再生效。首个工作区没有候选时可粘贴路径。task_panels|
 |05|连接检测与同步绑定分别呈现|同步单列，明确检测按钮及进行中反馈，沿用检测与信任确认。task_panels、DetectWorkspace|
-|06|就绪工作区带入项目和工作区，任务数跳转|就绪工作区直达创建，按目标填入项目和工作区。task_panels|
+|06|就绪工作区带入项目和工作区，任务数跳转|普通项目的就绪工作区带入项目和工作区。系统托管、渠道宿主、归档和只读镜像不提供无效入口。task_panels、pet_model_source|
 |07|空项目无全局隐藏提示，可创建首项|按项目、设备、文本统计状态，使用对应项目预选。TaskSearchBeyondFirstPage|
 |08|加载更多只取当前条件，显示匹配总数|服务端筛选后分页并显示匹配总数，超过 200 条的刷新分次续读。静默刷新保留翻页文字，主动翻页才显示加载状态。TaskSearchBeyondFirstPage、task_list_live_refresh|
-|09|区分启动与草稿，保留关键配置|保存草稿与创建并启动分开，保留模型、文件权限和审批，折叠协作设置。task_panels、onboarding_task_create_targets|
+|09|区分启动与草稿，保留关键配置|标题回车和无参数 requestSubmit 默认创建并启动。仅显式保存才建草稿。渠道接续保留立即启动校验。task_panels、onboarding_task_create_targets、task_channel_handoff|
 |10|草稿只有启动前摘要，能编辑启动|草稿摘要显示目标、工作区、模型、权限，提供编辑配置和启动。task_panels|
-|11|返回列表无过期提示，标明侧栏范围|保留搜索、筛选，任务带注明固定范围。completed_task、task_detail_band|
+|11|返回列表无过期提示，标明侧栏范围|等项目内容和计数就绪，再用连续帧核对当前便签宽度。保留搜索、筛选和任务带的固定范围说明。task_panels、completed_task、task_detail_band|
 |12|一次成功与等待输入含义分明|本轮结论与等待输入分开，带有效决策时列表、详情与任务带同步，延迟返回的快照不覆盖详情。task_memory、task_card_mobile、task_detail_band、task_readonly_filter|
 |13|保留命令，详情直接完成|等待输入时提供标记完成按钮，确认后复用 /complete。completed_task|
 |14|完成态只提示一次，能读历史|合并为一处只读提示与重开入口。completed_task|
@@ -36,18 +36,18 @@
 |30|生命周期重复目标折叠且时间可查|生命周期事件保留来源、原因和时间，同一目标正文折叠。task_memory_lines|
 |31|知识库长路径和长标题不横溢|搜索优先显示项目名，标题和路径可换行。knowledge_vault 长中文及长路径测至 390px|
 |32|工作台与记忆只将明确有效的决策列入等你|工作台与单任务同用 TaskMemory.Project，按 400 条批量读取，去重并保留各来源完整映射，空时间戳逐条处理。PetDeskIgnoresOldOwnerLineAfterPartialWrite、CurrentTaskStateCardsEmptyLegacyGoalTime、PetCodeReviewLinksBySourceGroupsOldestFirst、pet_desk|
-|33|从任务数或工作区名进入对应位置|任务数进入项目筛选，活动任务数限定 active。工作区名称定位并聚焦对应行。task_panels、构建检查|
+|33|从任务数或工作区名进入对应位置|活动任务入口显示仅执行中，单独统计 active，不纳入草稿或等待输入，空结果可清除。项目名称在窄屏占一整行，工作区名称仍可定位对应行。task_panels、task_band_drafts|
 |34|硬件切换保留位置、焦点并支持搜索|按名称或协议筛选，重绘恢复操作行焦点和滚动，忽略旧轮询。hardware_adb_panel、hardware_panel_layout|
 |35|USB ADB、SSH、串口、断开历史|切换菜单提示协议及最近状态，USB ADB 独立标记，断开且有输出标明历史。hardware_adb_panel、hardware_copy|
 |36|区分子模块指针与源码，分支尾部可见|独立统计指针与文件，保留分支后缀。WorkspaceViewerGitlinkChanges、workspace_viewer|
-|37|保留指针差异，跳转子仓比较提交|比较意图优先于旧标签。测试两种返回顺序、失败重试成功和快速切仓。workspace_viewer、WorkspaceViewerGitlinkChanges|
+|37|保留指针差异，跳转子仓比较提交|保留指针差异。子仓状态和提交比较首读都失败时仍能重试，切仓后丢弃旧结果。workspace_viewer、WorkspaceViewerGitlinkChanges|
 |38|快速找文件、跳行、高亮、预览和产物筛选|快速打开支持 Ctrl+P、跳行与词法着色，预览去远程图，只有产物时说明如何恢复。workspace_viewer|
 |39|仅新终端选择根或子仓|新终端区分根和子仓，启动路径 LTR，长路径显示尾部。WorkspaceTerminalNativeChild、WorkspaceTerminalSSHChildBoundary、workspace_viewer|
 |40|长路径、当前输入分屏、历史范围|分屏标记输入目标，方向与路径末尾独立处理。workspace_viewer|
 |41|差异序号和恢复视区|放大提供名称和按下状态，Ctrl+P 先恢复，焦点在正文时 Esc 可恢复。workspace_viewer|
 |42|区分历史和基线比较|历史提交与当前比较有独立标识，基线含 & 和单引号只转义一次。workspace_viewer|
 |43|各仓独立基线，未比较有提示|各仓分别保留基线，未与分支比较时提示。workspace_viewer|
-|44|恢复仓库标签及滚动，失效可重试|普通切仓恢复标签和滚动。比较失败保留原因，失效文件可重新加载。workspace_viewer|
+|44|恢复仓库标签及滚动，失效可重试|普通切仓恢复标签与滚动。比较失败时不自动打开无关旧标签，重试按当前仓库生效。workspace_viewer|
 
 ## 实跑记录
 
@@ -106,3 +106,26 @@ node "web/tests/$NAME.browser.mjs"
 
 - 阶段 5 后修正任务带决策标志和静默刷新。先在 3f3dd5fe 复现任务带仍显示等待输入、后台刷新改写翻页按钮，两套浏览器用例退出 1。改后 task_detail_band、task_list_live_refresh、task_card_mobile、completed_task、task_readonly_filter 均通过，含只读镜像、同状态问题变化和延迟返回。
 - Go 包同阶段 2，PATTERN 为 `PetCodeReview|PetWorkState|TaskStateCards|MemoryBoundary|TaskMemory|PetDesk|TaskSearch|ListTasks|ListPagination|LiveInbox|TaskLifecycle|PetStuck`。跨批测试包含重复 ID，旧数据测试混用空时间和正常时间。Web build 和 890 项单测均通过。
+
+### 第四轮返修 · 创建、项目筛选和工作区重试
+
+本轮从 `c5d705f83b5f2237edd5e19569d4afc8bdf29f7e` 追加提交。构建临时目录为 `/srv/build/users/kaikai/tmp-for-build/task-1255.ZV0Z688Y`，TMPDIR 和 GOTMPDIR 均指向它。下列命令在任务 scratch 下的干净归档副本运行，使用主仓 agent-cache，限制 8 线程。独立副本之间核对了 web/build 内容，运行期间没有重建该副本。
+
+|复核项|复现和修正|实测|
+|---|---|---|
+|M1 · 09、11|基线 task_panels 串行 3 次均在 restingWidth 大于 0 的断言失败，退出 1。诊断捕获同一时刻旧节点已断开，宽 0，当前节点宽 116px。项目模块和计数响应各自可能重建侧栏。改为先等项目行和最终计数，再按相邻动画帧确认节点仍连接、身份和宽度稳定。|基线诊断时项目就绪后悬停前后均为 116px。修后在新归档中普通和门控延迟加载交替串行 10 次，10 次均为 116px → 116px，退出 0。保留非零、悬停、已完成和空便签等断言。|
+|S1 · 09|基线标题 Enter 和无参数 requestSubmit 均提交 manual。现在把创建并启动放在第一个提交按钮的位置，沿用原生输入和校验、提交防重及接续确认。|两种默认入口均提交 immediate。显式保存提交 manual。覆盖换行、合成输入法事件、空目标、在途再提交与接续渠道。|
+|S2 · 06、33|项目的活动任务只按 active 查询和过滤。摘要和弹层选中项显示“仅执行中”，计数排除草稿与等待输入。|中英文各测活动 2、切到本机 1、改普通未完成 3，及活动 0 后清除恢复 2 条。|
+|N1 · 04|同根目录去重，重新打开目录选择器复位浏览位置，阻止上次浏览的旧响应覆盖候选。|手填路径保留，选中路径后可重开；镜像、不可用目录和屏蔽项不可选。|
+|N2 · 06|新建入口和点击处理共用项目可创建判断。|系统和渠道项目即使有普通就绪工作区也不显示入口。新增 390px 英文测试还检出项目名称宽度为 0，调整窄屏排列后可点击标题。|
+|阶段 2 N1 · 37、44|基线在子仓状态读取和比较同时失败时找不到重试按钮，退出 1。现在错误面板独立于状态渲染，重试同时重读缺失状态，沿用切仓取消和结果归属检查。|模拟状态 503、比较 400。键盘重试后能读比较差异；切回父仓再释放延迟错误，不出现旧结果。|
+
+```bash
+npm run build --prefix web
+(cd web && node --test --test-concurrency=8 tests/*.test.mjs)
+for n in {1..10}; do
+  AHA_TEST_DELAY_PROJECTS=$((n%2)) node web/tests/task_panels.browser.mjs || exit 1
+done
+```
+
+前两项最终退出 0，单测 891 项通过。初次单测有两条断言仍要求内联的项目过滤表达式，退出 1。现同时检查共用判断、项目过滤、入口渲染和点击守卫，另有实际渲染与交互回归。按上文 node 命令执行 workspace_viewer、completed_task、onboarding_task_create_targets、task_list_live_refresh、task_card_mobile 及独立执行的 task_channel_handoff，最终各退出 0。含初次单测失败的组合脚本保留退出 1，修正后在相同构建内容的独立副本单测退出 0。只用模拟接口；输入法测试覆盖浏览器合成事件，未接入系统输入法。

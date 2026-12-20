@@ -96,6 +96,7 @@ try {
     });
     const queries = [];
     let comparisonMode = "";
+    let retryGate;
     let childDiscovered = true;
     let remoteBranchError = "";
     let mainUnavailable = false;
@@ -210,6 +211,7 @@ try {
       const checkout = url.searchParams.get("worktree");
       const viewingMain = checkout === mainWorktree.id;
       const child = repo === childRepository || repo === mainOnlyRepository;
+      if (child && view === "state" && comparisonMode === "bothFail") return answer({error:"workspace_viewer_git_failed"}, 503);
       if (child && view === "state" && comparisonMode === "pairFirst") await new Promise(done => setTimeout(done, 300));
       const activeRepositories = repositories.filter(item => childDiscovered || item.id !== childRepository);
       if (viewingMain) activeRepositories.push({id: mainOnlyRepository, path: mainOnlyRepository, name: "cellfdk", readable: true});
@@ -267,6 +269,16 @@ try {
       }
       if (view === "diff") {
         if (url.searchParams.get("scope") === "pair") {
+          if (comparisonMode === "bothFail") return answer({error:"workspace_viewer_invalid_revision"}, 400);
+          if (retryGate) {
+            const gate = retryGate;
+            retryGate = undefined;
+            gate.started.resolve();
+            await gate.release.promise;
+            await answer({error:"workspace_viewer_invalid_revision"}, 400);
+            gate.finished.resolve();
+            return;
+          }
           if (comparisonMode) {
             if (comparisonMode !== "pairFirst") await new Promise(done => setTimeout(done, 400));
             return answer({error:"workspace_viewer_invalid_revision"}, 400);
@@ -286,7 +298,12 @@ try {
       return answer(file === ".env" ? {text: "", placeholder: "masked"}
         : {text: child && file === childPath ? "Child source" : file === "README.md" ? "<script>literal only</script>\n" + "long".repeat(300) : "Working notes"});
     });
-    return {ctx, queries, terminalRequests, terminalMessages, setPairMode: value => {comparisonMode = value;}, forgetChild: () => { childDiscovered = false; }, restoreChild: () => { childDiscovered = true; },
+    return {ctx, queries, terminalRequests, terminalMessages,
+      holdNextPair() {
+        retryGate = {started: Promise.withResolvers(), release: Promise.withResolvers(), finished: Promise.withResolvers()};
+        return retryGate;
+      },
+      setPairMode: value => {comparisonMode = value;}, forgetChild: () => { childDiscovered = false; }, restoreChild: () => { childDiscovered = true; },
       failRemoteBranch: error => { remoteBranchError = error; }, failMainWorktree: unavailable => { mainUnavailable = unavailable; },
       allowTerminal: () => { allowTerminalLAN = true; },
       failTerminal: (method, error, status) => terminalFaults.set(method, {error, status}), clearTerminalFault: method => terminalFaults.delete(method)};
@@ -891,6 +908,41 @@ try {
   await repositorySelect.selectOption(childRepository);
   await viewer.locator('[data-wv-scope="commit"]').first().click();
   await viewer.locator(".wv-code").waitFor();
+  // The two first reads can both fail, leaving no state to render the normal tree.
+  const retry = viewer.locator("[data-wv-retry-pair]");
+  const failBoth = async () => {
+    await repositorySelect.selectOption("");
+    desktop.setPairMode("bothFail");
+    const failure = (view, status) => viewer.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith("/" + view) && url.searchParams.get("repo") === childRepository && response.status() === status;
+    });
+    const stateFailed = failure("state", 503), comparisonFailed = failure("diff", 400);
+    await viewer.locator("[data-wv-pair]").first().click();
+    await Promise.all([stateFailed, comparisonFailed]);
+    await viewer.locator(".wv-notice").getByText(/base or commit is unavailable/).waitFor();
+    await retry.waitFor({timeout: 4000});
+    assert.equal(await viewer.locator(".wv-code").count(), 0);
+    desktop.setPairMode("");
+  };
+  await failBoth();
+  await retry.press("Enter");
+  await viewer.locator('[data-wv-scope="pair"]').click({timeout: 5000});
+  await viewer.getByText("+pair change", {exact:true}).waitFor();
+  assert.doesNotMatch(await viewer.locator(".wv-notice").textContent(), /base or commit is unavailable|Unable to read Git/);
+
+  // Hold the retry until navigation has already returned to the parent.
+  await failBoth();
+  const held = desktop.holdNextPair();
+  await retry.click();
+  await held.started.promise;
+  await repositorySelect.selectOption("");
+  await viewer.locator("[data-wv-pair]").first().waitFor();
+  held.release.resolve();
+  await held.finished.promise;
+  assert.equal(await repositorySelect.inputValue(), "");
+  assert.equal(await retry.count(), 0);
+  assert.doesNotMatch(await viewer.locator(".wv-notice").textContent(), /base or commit is unavailable/);
   for (const order of ["stateFirst","pairFirst"]) {
     await repositorySelect.selectOption("");
     desktop.setPairMode(order);

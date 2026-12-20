@@ -747,6 +747,14 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     }).join("")}</ul>`;
   }
 
+  function comparisonPanel(): string {
+    if (!pair || pair.repo !== repo) return "";
+    const result = pair.files ? changeList(pair.files, "pair", pair.commit)
+      : pair.error ? `<button type="button" data-wv-retry-pair>${label("retryRead")}</button>`
+      : `<p role="status">${t("common.loading")}</p>`;
+    return `<section class="wv-group"><strong class="wv-hint">${html(pair.base.slice(0, 8))} → ${html(pair.commit.slice(0, 8))}</strong>${result}${pair.truncated ? label("truncatedList") : ""}</section>`;
+  }
+
   function renderChanges(): string {
     const commits = state!.commits;
     const history = commitsOpen ? commits.slice(0, visibleCommitCount).map(commit => {
@@ -768,9 +776,7 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
         ${opened ? `<div class="wv-commit-files">${changeList(commit.files, "commit", commit.id)}${commit.truncated ? `<p class="wv-hint">${label("truncatedList")}</p>` : ""}</div>` : ""}
       </section>`;
     }).join("") : "";
-    return `${pair?.repo === repo ? `<section class="wv-group"><strong class="wv-hint">${html(pair.base.slice(0,8))} → ${html(pair.commit.slice(0,8))}</strong>${pair.files ? changeList(pair.files, "pair", pair.commit) : pair.error
-      ? `<button type="button" data-wv-retry-pair>${label("retryRead")}</button>`
-      : `<p role="status">${t("common.loading")}</p>`}${pair.truncated ? label("truncatedList") : ""}</section>` : ""}
+    return `${comparisonPanel()}
     ${branch ? `<p class="wv-hint">${label("checked")} · ${html(state?.checkedOutBranch || "HEAD")}</p>` : ""}
     ${branch ? "" : `<section class="wv-group">
       <button type="button" class="wv-group-title" data-wv-action="uncommitted" aria-expanded="${groupOpen}">
@@ -898,7 +904,10 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     modes.innerHTML = `${state?.isGit ? `<button type="button" data-wv-mode="changes" aria-pressed="${mode === "changes"}">${icon("branch")}${label("changes")}</button>` : ""}
       ${ready ? `<button type="button" data-wv-mode="files" aria-pressed="${mode === "files"}">${icon("folder")}${label(branch ? "worktreeFiles" : "files")}</button>` : ""}`;
     quick.parentElement!.hidden = !ready || mode !== "files";
-    navigation.innerHTML = ready ? (mode === "changes" ? renderChanges() : searchResults() ?? renderTree()) : "";
+    // State and comparison load independently. A failed state read cannot
+    // remove the comparison's only retry control.
+    navigation.innerHTML = ready ? (mode === "changes" ? renderChanges() : searchResults() ?? renderTree())
+      : !state && pair?.error ? comparisonPanel() : "";
     navigation.scrollTop = scroll;
     if (focusKey?.length) {
       [...navigation.querySelectorAll<HTMLElement>("button, input")].find(button =>
@@ -1358,12 +1367,17 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
 
   navigation.addEventListener("click", event => {
     const button = (event.target as Element).closest<HTMLButtonElement>("button");
-    if (!button || !state) return;
-    const {wvFolder, wvPath, wvScope, wvCommit, wvToggleCommit, wvCopyCommit, wvAction, wvOpenRepo} = button.dataset;
-    if (button.hasAttribute("data-wv-retry-pair") && pair) {
+    if (!button) return;
+    if (button.hasAttribute("data-wv-retry-pair") && pair?.repo === repo && pair.error) {
+      if (!state) {
+        showNotice(t("common.loading"));
+        void refresh();
+      }
       void compareChild(pair);
       return;
     }
+    if (!state) return;
+    const {wvFolder, wvPath, wvScope, wvCommit, wvToggleCommit, wvCopyCommit, wvAction, wvOpenRepo} = button.dataset;
     if (button.dataset.wvPair) {
       const {wvPair: child, old, next} = button.dataset;
       if (!old || !next) return;

@@ -332,9 +332,16 @@ test("pet settings load Antigravity accounts and send the selected account", () 
 
 test("system Workspace controls follow built-in, active and archive protection", async () => {
   const {renderProjectWorkspaceRows} = await import(pathToFileURL(resolve(root, "build", "project_list.js")).href);
-  const render = (extra, archived = false) => renderProjectWorkspaceRows([
+  const render = (extra, archived = false, allowTaskCreation = true) => renderProjectWorkspaceRows([
     {id: "workspace", name: "Test", root_path: "/test", transport: "ssh", ...extra},
-  ], archived, String);
+  ], archived, String, allowTaskCreation);
+  const ready = {health:"ready"};
+  assert.match(render(ready), /data-new-task-workspace=/);
+  assert.doesNotMatch(render(ready, false, false), /data-new-task-workspace=/);
+  assert.doesNotMatch(render(ready, true), /data-new-task-workspace=/);
+  for (const extra of [{read_only:true}, {channel_retired:true}, {system_builtin:true}, {health:"error"}]) {
+    assert.doesNotMatch(render({...ready, ...extra}), /data-new-task-workspace=/);
+  }
   assert.match(render({system_builtin: true}), /data-detect=/);
   assert.doesNotMatch(render({system_builtin: true}), /data-(edit|delete)-workspace=/);
   assert.match(render({active_runtime: true}), /data-edit-workspace=/);

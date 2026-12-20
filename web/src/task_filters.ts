@@ -32,6 +32,7 @@ export function taskSearchStatuses(
   projectIDs: ReadonlySet<string>, statusGroups: ReadonlySet<string>, deviceIDs: ReadonlySet<string>,
 ): string[] {
   if (!statusGroups.size) return [];
+  if (statusGroups.has("active")) return ["active"];
   const hideCancelled = isDefaultTaskFilterSelection(projectIDs, statusGroups, deviceIDs);
   return Object.keys(TASK_STATUS_GROUPS).filter(status =>
     statusGroups.has(TASK_STATUS_GROUPS[status]) && !(hideCancelled && status === "cancelled"));
@@ -120,8 +121,10 @@ export function taskMatchesFilters(
   statusGroups: ReadonlySet<string>,
   deviceIDs: ReadonlySet<string>,
 ): boolean {
+  const statusMatches = statusGroups.has("active") ? task.status === "active"
+    : !statusGroups.size || statusGroups.has(taskStatusGroup(task.status));
   const matches = (projectIDs.size === 0 || projectIDs.has(task.project_id))
-    && (statusGroups.size === 0 || statusGroups.has(taskStatusGroup(task.status)))
+    && statusMatches
     && (deviceIDs.size === 0 || deviceIDs.has(taskDeviceFilterKey(task)));
   // "取消" is grouped with errors for manual filtering, but the untouched
   // default view means "work that still needs attention", so a cancelled Task

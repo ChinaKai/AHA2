@@ -15,8 +15,8 @@ const ENGLISH: Record<string, string> = {
   "不接续": "Don't continue",
   "接续渠道": "Continue channels from",
   "要转到新任务的渠道": "Channels to move to the new Task",
-  "只转移勾选的渠道，来源任务的其他渠道不变。接续渠道需要用“创建任务”立即启动。": "Only the checked channels move; the source Task keeps its other channels. Continuing channels needs \"Create Task\" to start right away.",
-  "接续渠道需要创建后立即启动。请点“创建任务”，或把接续渠道改为“不接续”。": "Continuing channels needs the Task to start right away. Click \"Create Task\", or set Continue channels from to \"Don't continue\".",
+  "只转移勾选的渠道，来源任务的其他渠道不变。接续渠道需要选择“创建并启动”。": "Only the checked channels move; the source Task keeps its other channels. Continuing channels needs \"Create and start\" to start right away.",
+  "接续渠道需要创建后立即启动。请点“创建并启动”，或把接续渠道改为“不接续”。": "Continuing channels needs the Task to start right away. Click \"Create and start\", or set Continue channels from to \"Don't continue\".",
   "请勾选要转到新任务的渠道，或把接续渠道改为“不接续”。": "Check the channels to move to the new Task, or set Continue channels from to \"Don't continue\".",
   "创建任务对话框已重新打开，请重新确认接续渠道。": "The create dialog was reopened; confirm the channels to continue again.",
   "上次创建的结果还不确定，任务可能已经建好并转走了这些渠道，请先在任务列表中查看": "The last create's result is not known yet; the Task may already exist and have taken these channels. Check the task list first",
@@ -217,7 +217,7 @@ export async function mountTaskChannelHandoff(root: HTMLElement): Promise<void> 
   root.hidden = true;
   root.innerHTML = `<label>${escapeHTML(say("接续渠道"))}<select data-handoff-source><option value="">${escapeHTML(say("不接续"))}</option></select></label>
     <div class="task-handoff-targets" data-handoff-targets role="group" aria-label="${escapeHTML(say("要转到新任务的渠道"))}" hidden></div>
-    <p class="field-help" data-handoff-help hidden>${escapeHTML(say("只转移勾选的渠道，来源任务的其他渠道不变。接续渠道需要用“创建任务”立即启动。"))}</p>
+    <p class="field-help" data-handoff-help hidden>${escapeHTML(say("只转移勾选的渠道，来源任务的其他渠道不变。接续渠道需要选择“创建并启动”。"))}</p>
     <p class="field-help task-handoff-shared" data-handoff-shared hidden>${escapeHTML(tr(SHARED_CONTEXT))}</p>
     <p class="field-help task-handoff-changed" data-handoff-changed role="status" hidden></p>`;
   const select = sourceSelect(root)!;
@@ -258,7 +258,7 @@ export async function taskChannelHandoffPayload(root: HTMLElement, startMode: st
     return none;
   }
   const picked = checkedIDs(root);
-  if (startMode === "manual") throw new Error(say("接续渠道需要创建后立即启动。请点“创建任务”，或把接续渠道改为“不接续”。"));
+  if (startMode === "manual") throw new Error(say("接续渠道需要创建后立即启动。请点“创建并启动”，或把接续渠道改为“不接续”。"));
   if (!picked.length) throw new Error(say("请勾选要转到新任务的渠道，或把接续渠道改为“不接续”。"));
   const version = mountVersion;
   const pending = pendingHandoffs.get(root);

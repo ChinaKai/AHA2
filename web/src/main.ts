@@ -1390,7 +1390,6 @@ let taskLoadMoreNoMatch = false;
 let projectActiveTaskCount: number | undefined;
 let projectKnowledgeCount: number | undefined;
 let taskSearchQuery = "";
-let taskActiveOnly = false;
 let taskSearchItems: Task[] = [];
 let taskSearchPage = {cursor: "", hasMore: false, loadingMore: false};
 let taskSearchError = false;
@@ -1434,7 +1433,7 @@ async function refreshTaskSearch(append = false, silent = false): Promise<void> 
       const result = await api.tasks("", {
         search, order: taskListOrder,
         searchProjects: state.taskProjectFilters,
-        searchStatuses: taskActiveOnly ? ["active"] : taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
+        searchStatuses: taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
         searchDevices: state.taskDeviceFilters,
         limit: Math.min(target - items.length, maxListPageSize), cursor: cursor || undefined,
       });
@@ -1472,7 +1471,6 @@ function taskListItems(): Task[] {
 }
 
 function updateTaskFilters(): void {
-  taskActiveOnly = false;
   resetTaskSearch();
   void refreshTaskSearch();
   render();
@@ -1668,6 +1666,8 @@ function openWorkspaceDialog(ws: Workspace | null): void {
     agentAPIStatus.textContent = workspaceAgentAPIStatusText(ws);
   }
   syncWorkspaceFields();
+  const folders = dialog.querySelector<HTMLDetailsElement>("#ws-folders details");
+  if (folders) folders.open = false;
   const title = dialog.querySelector(".dialog-head h2");
   if (title) title.textContent = ws ? "编辑 Workspace" : "添加 Workspace";
   dialog.showModal();
@@ -2158,8 +2158,14 @@ function bindWorkspaceFolders(): void {
   function roots() {
     version++;
     host!.replaceChildren();
+    const seen = new Set<string>();
     for (const ws of state.workspaces) {
       if (ws.read_only || ws.channel_retired || ws.transport !== "native" || ws.health === "error" || !ws.root_path) continue;
+      const key = /^(?:[a-z]:[\\/]|\\\\)/i.test(ws.root_path)
+        ? ws.root_path.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase()
+        : ws.root_path.replace(/\/+$/, "");
+      if (seen.has(key)) continue;
+      seen.add(key);
       action(ws.root_path, () => void browse(ws, ""));
     }
     if (!host!.children.length) host!.textContent = t("flow.pathHint");
@@ -2186,7 +2192,9 @@ function bindWorkspaceFolders(): void {
       if (id === version) host!.append(t("workspaceViewer.workspaceUnavailable"));
     }
   }
-  roots();
+  // Only a deliberate selection writes to the input. Closing the picker
+  // also invalidates any tree response from its previous location.
+  host.closest("details")!.addEventListener("toggle", roots);
 }
 
 function syncWorkspaceFields(): void {
@@ -2412,8 +2420,12 @@ function defaultTaskProject(projects: Project[]): string {
   return projects.find(item => item.id === recent)?.id || projects[0]?.id || "";
 }
 
+function canCreateInProject(project: Project): boolean {
+  return !project.channel_retired && !isSystemProject(project);
+}
+
 function taskCreationProjects(projects: Project[]): Project[] {
-  return projects.filter(item => !item.channel_retired && !isSystemProject(item));
+  return projects.filter(canCreateInProject);
 }
 
 type KnowledgeTriageDraft = import("./knowledge_vault.js").KnowledgeTriageDraft;
@@ -4326,7 +4338,7 @@ function projectDetailView(project: Project): string {
     void projectListPage.load();
     return shell(lazyPageState(projectListPage));
   }
-  const rows = page.renderProjectWorkspaceRows(workspaces, archived, escapeHTML);
+  const rows = page.renderProjectWorkspaceRows(workspaces, archived, escapeHTML, canCreateInProject(project));
   return shell(`<section class="page">
     <header class="page-head"><div><button id="back-projects" class="back-link">← 返回项目列表</button><h1>${escapeHTML(project.name)}${archived ? ` <span class="status warn">已归档</span>` : system ? ` <span class="status warn">系统托管</span>` : ""}</h1><p>${projectTypeLabel(project.project_type)}${project.repository_identity ? ` · ${escapeHTML(project.repository_identity)}` : ""}${project.project_type === "git" && project.default_branch ? ` · 默认分支 ${escapeHTML(project.default_branch)}` : ""}${archived ? " · 渠道宿主历史只读" : ""}</p></div><div class="actions">${archived ? `<button type="button" data-channel-project-export="${escapeHTML(project.channel_instance_id || "")}">导出归档</button><button id="delete-project" class="danger">${icon("close")}永久删除</button>` : `<button data-dialog="workspace">${icon("plus")}添加 Workspace</button>${system ? "" : `<button type="button" data-edit-project-detail="${project.id}" class="icon-button" title="编辑项目">${icon("edit")}</button><button id="delete-project" class="danger">${icon("close")}删除项目</button>`}`}</div></header>
     <div class="metrics"><div><small>Workspace</small><strong>${workspaces.length}</strong></div><div><button class="link-button" data-project-tasks="${escapeHTML(project.id)}"><small>${t("projects.taskLabel")}</small><strong>${counts.task_count ?? 0}</strong></button></div><div><button class="link-button" data-project-tasks="${escapeHTML(project.id)}" data-active-only><small>活动任务</small><strong>${counts.active_task_count ?? 0}</strong></button></div><div><small>Ready</small><strong>${workspaces.filter(item => item.health === "ready").length}</strong></div></div>
@@ -5606,7 +5618,7 @@ function taskCardHtml(task: Task): string {
 }
 
 function filteredTasks(): Task[] {
-  return taskListItems().filter(item => (!taskActiveOnly || item.status === "active") && taskMatchesFilters(
+  return taskListItems().filter(item => taskMatchesFilters(
     item,
     state.taskProjectFilters,
     state.taskStatusFilters,
@@ -5749,17 +5761,29 @@ function tasksPageHTML(): string {
     (localOnly && !Object.entries(counts?.device || {}).some(([id, n]) => id !== LOCAL_TASK_DEVICE_FILTER && n > 0)));
   const statusCounts = taskScope?.status || (sameScope ? counts?.status : undefined) || {};
   const groupedStatus = taskStatusGroupCounts(taskScope || !scopedTasks() ? statusCounts : counts?.status || {});
-  const statusOptions = (Object.keys(TASK_STATUS_GROUP_LABELS) as TaskStatusGroup[]).map(group => ({
+  const activeOnly = state.taskStatusFilters.has("active");
+  const statusOptions: TaskFilterOption[] = (Object.keys(TASK_STATUS_GROUP_LABELS) as TaskStatusGroup[]).map(group => ({
     value: group, label: t(`tasks.filter.status.${group}`), count: groupedStatus[group],
   }));
+  if (activeOnly) {
+    statusOptions.unshift({
+      value: "active", label: t("tasks.filter.status.active"),
+      count: taskScope ? taskScope.status.active || 0 : undefined,
+    });
+  }
   const deviceOptions = taskDeviceFilterOptions(counts?.device || {});
   const filtered = filteredTasks();
   const rows = filtered.map(item => taskCardHtml(item)).join("");
-  const hidden = hiddenTaskStatusGroups(taskStatusGroupCounts(statusCounts), state.taskStatusFilters);
+  const hiddenCounts = taskStatusGroupCounts(statusCounts);
+  if (activeOnly) hiddenCounts.open -= statusCounts.active || 0;
+  const hidden = hiddenTaskStatusGroups(hiddenCounts, state.taskStatusFilters);
   const cancelled = isDefaultTaskFilterSelection(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters)
     ? statusCounts.cancelled || 0 : 0;
-  const hiddenText = hiddenTaskStatusText(hidden, cancelled, (group, count) =>
-    t("tasks.hiddenGroup", {count, status: group === "cancelled" ? tr(statusLabel(group)) : t(`tasks.filter.status.${group}`)}));
+  const hiddenText = hiddenTaskStatusText(hidden, cancelled, (group, count) => {
+    const status = group === "cancelled" ? tr(statusLabel(group))
+      : activeOnly && group === "open" ? t("tasks.filter.status.otherOpen") : t(`tasks.filter.status.${group}`);
+    return t("tasks.hiddenGroup", {count, status});
+  });
   const sourceLabel = (item: {read_only?: boolean; owner_device_id?: string}) => item.read_only
     ? t("tasks.mirrorHit", {device: item.owner_device_id || t("tasks.unknownDevice")}) : t("tasks.localHit");
   const hits = (taskScope?.hidden || []).map(item =>
@@ -5785,7 +5809,7 @@ function tasksPageHTML(): string {
       ${taskFilterPopover("project", t("tasks.filter.project"), t("tasks.filter.project.all"), projectOptions)}
       ${taskFilterPopover("status", t("tasks.filter.status"), t("tasks.filter.status.all"), statusOptions)}
       ${taskFilterPopover("device", t("tasks.filter.device"), t("tasks.filter.device.all"), deviceOptions)}
-      ${taskActiveOnly ? `<button type="button" data-task-show-all>${tr("执行中")} ×</button>` : ""}
+      ${activeOnly ? `<button type="button" data-task-show-all aria-label="${t("tasks.showAll")}">${t("tasks.filter.status.active")} ×</button>` : ""}
       <span class="task-count" title="${escapeHTML(countTitle)}">${escapeHTML(countTitle)}${counts ? " / "+t("tasks.globalCount", {count: totalTasks}) : ""}</span>
     </div>
     ${hiddenText ? `<div class="task-filter-hint" data-task-hidden-status>${icon("filter")}<span>${t("tasks.hidden", {groups: hiddenText})}</span>${hits}<button type="button" data-task-show-all>${t("tasks.showAll")}</button></div>` : ""}
@@ -5974,6 +5998,7 @@ function taskDialog(): string {
     mcpBodyID: "task-mcp-options",
     mcpTotal: mcp.total,
   });
+  // The first submit button is the native Enter default and the fallback for requestSubmit().
   return `<dialog id="task-dialog" class="wide agent-config-dialog"><form id="task-form">
     <div class="dialog-head"><div><h2>创建任务</h2><small>${t("flow.creationHelp")}</small></div><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div>
     <div class="dialog-body">
@@ -5994,7 +6019,7 @@ function taskDialog(): string {
         <div id="task-git-isolation"><label>任务隔离<select name="isolation" id="task-isolation"><option value="inplace" selected>原地执行（默认）</option><option value="worktree">独立 Worktree</option></select></label><div id="task-worktree-settings"><label>Worktree 根目录<input name="worktree_dir" id="task-worktree-dir" placeholder="默认：仓库上一级/.aha2-worktrees"></label><div class="field-help">系统会在根目录下追加 Task ID；切换为原地执行后不使用此配置。</div></div><div class="two" id="task-branches"><label>目标分支<input name="target_branch" placeholder="默认当前分支"></label><label>任务分支<input name="task_branch" placeholder="aha/task-name"></label></div></div>
       </section>
     </div>
-    <div class="dialog-actions agent-config-actions"><button type="button" data-close>取消</button><button type="submit" name="start_mode" value="manual">${t("flow.save")}</button><button class="primary" type="submit" name="start_mode" value="immediate">${t("flow.start")}</button></div>
+    <div class="dialog-actions agent-config-actions"><button type="button" data-close>取消</button><button class="primary" type="submit" name="start_mode" value="immediate">${t("flow.start")}</button><button type="submit" name="start_mode" value="manual">${t("flow.save")}</button></div>
   </form></dialog>`;
 }
 
@@ -7959,6 +7984,8 @@ function bindTaskListControls(root: ParentNode = document): void {
     input.addEventListener("change", () => {
       const kind = input.dataset.taskFilterOption as TaskFilterKind;
       const selected = taskFilterSelection(kind);
+      // Active is an exact project shortcut, not a fourth overlapping bucket.
+      if (kind === "status") selected.delete("active");
       if (input.checked) selected.add(input.value);
       else selected.delete(input.value);
       state.taskOpenFilter = kind;
@@ -8402,8 +8429,7 @@ function bindCommon(): void {
     const id = button.dataset.projectTasks!;
     taskSearchQuery = "";
     state.taskProjectFilters = new Set([id]);
-    taskActiveOnly = button.hasAttribute("data-active-only");
-    state.taskStatusFilters = new Set(taskActiveOnly ? ["open"] : []);
+    state.taskStatusFilters = new Set(button.hasAttribute("data-active-only") ? ["active"] : []);
     state.taskDeviceFilters.clear();
     state.taskOpenFilter = "";
     state.view = "tasks";
@@ -8415,7 +8441,9 @@ function bindCommon(): void {
   });
   document.querySelectorAll<HTMLElement>("[data-new-task-workspace]").forEach(button => button.onclick = () => {
     const ws = state.workspaces.find(item => item.id === button.dataset.newTaskWorkspace);
-    if (!ws || ws.read_only || ws.channel_retired || ws.health !== "ready") return;
+    const project = state.selectedProject;
+    if (!project || !canCreateInProject(project) || !ws || ws.project_id !== project.id ||
+        ws.system_builtin || ws.read_only || ws.channel_retired || ws.health !== "ready") return;
     void openTaskCreateDialog(undefined, ws).catch(error => setMessage("error", errorText(error)));
   });
   bindWorkspaceFolders();

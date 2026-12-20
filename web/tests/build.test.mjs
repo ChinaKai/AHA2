@@ -421,7 +421,8 @@ test("channel lifecycle API and archived projects share the purge path", async (
   assert.match(types, /"retired"/);
   assert.match(main, /project\.channel_retired[\s\S]*?purgeArchivedChannelProject/);
   assert.match(main, /purgeArchivedChannelProject[\s\S]*?purgeRetiredChannelInstance/);
-  assert.match(main, /return projects\.filter\(item => !item\.channel_retired && !isSystemProject\(item\)\)/);
+  assert.match(main, /function canCreateInProject\(project: Project\): boolean \{\s*return !project\.channel_retired && !isSystemProject\(project\);/);
+  assert.match(main, /function taskCreationProjects\(projects: Project\[\]\): Project\[\] \{\s*return projects\.filter\(canCreateInProject\);/);
 });
 
 test("channel reauthorization explains menu preservation and separate creation", async () => {
@@ -3023,7 +3024,9 @@ test("system-managed resources are read-only and normal tasks exclude pet MCP", 
   const service = await readFile(resolve(root, "..", "internal", "app", "service.go"), "utf8");
 
   assert.match(main, /function isSystemProject/);
-  assert.match(main, /!isSystemProject\(item\)/);
+  assert.match(main, /return !project\.channel_retired && !isSystemProject\(project\);/);
+  assert.match(main, /renderProjectWorkspaceRows\(workspaces, archived, escapeHTML, canCreateInProject\(project\)\)/);
+  assert.match(main, /if \(!project \|\| !canCreateInProject\(project\) \|\| !ws \|\| ws\.project_id !== project\.id/);
   assert.match(main, /系统托管/);
   assert.match(agents, /!options\.excludeBuiltin \|\| !item\.builtin/);
   assert.match(catalog, /system_project_read_only/);
