@@ -78,7 +78,7 @@ node "web/tests/$NAME.browser.mjs"
 
 - Go 包与第二阶段相同，PATTERN 为 `PetDesk|PetStuck|PetWorkState|TaskStall|TaskMemory|MemoryBoundary|PetReadsTask|PetPendingWork|TaskLifecycle|MemoryProjection|TaskStateCards|PetOpenTask|PetCodeReview|HandedBack|MemoryHandoff|TaskList|TaskSearch`。浏览器为 task_memory、completed_task、task_list_live_refresh、task_card_mobile、pet_desk。
 - 合成任务仅写入新一轮状态后，原工作台仍把旧问题当决策，回归先红后绿。旧测试中断轮要求继续催办，与新要求冲突，改为同时断言中断可见、原文保留在待复核区、重新确认后恢复决策。正例补齐主轮来源。批量查询次数断言保留。
-- 调整旧状态渲染函数断言和工作台过期的英文计数文案。浏览器实测周报与任务挤占空间，调整短屏高度。调试期间曾退出 1。旧脚本选中隐藏页签，改用当前可见列表定位，完整脚本复跑中。
+- 调整旧状态渲染函数断言和工作台过期的英文计数文案。浏览器实测周报与任务挤占空间，调整短屏高度。调试期间曾退出 1。旧脚本选中隐藏页签，改用当前可见列表定位，逐一检查 4 个任务页签、6 个记录分组和 7 张设置卡。阶段 3 构建隔离复跑完整 pet_desk 退出 0。
 
 ### 阶段 1 返修
 

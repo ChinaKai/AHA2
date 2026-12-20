@@ -3215,21 +3215,24 @@ try {
   await petScroll.focus();
   await footerPage.keyboard.press("PageDown");
   await footerPage.waitForFunction(()=>document.querySelector("#pet-desk-pet .pet-desk-scroll").scrollTop>0);
-  // The three watch lists sit between the progress table and this footer.
-  // While the footer is open they step aside so the table keeps its room,
-  // and they come back when it closes.
-  const stripState = () => footer.evaluate(el=>{
-    const lists = el.previousElementSibling;
-    return {isStrip:lists?.classList.contains("pet-desk-follows"),columns:lists?.querySelectorAll(":scope > .pet-follow-list").length,
-      height:Math.round(lists?.getBoundingClientRect().height ?? -1)};
-  });
-  let strip = await stripState();
-  assert.ok(strip.isStrip && strip.columns===3, "the watch lists sit right above the footer");
-  assert.equal(strip.height,0,"an open footer hides the watch lists");
-  await checkFooterLayout("with the watch lists stepping aside",true);
+  // The progress view has three watch tabs next to All. Only the
+  // selected pane should take room, with the footer either open or closed.
+  const checkWatchPanes = async () => {
+    const table = footerPage.locator("#pet-progress-table");
+    assert.equal(await table.locator("[data-pet-progress-filter]").count(), 4);
+    assert.equal(await table.locator(".pet-progress-list:visible").count(), 1);
+    for (const key of ["followed","unfollowed","ignored","all"]) {
+      await table.locator('[data-pet-progress-filter="'+key+'"]').click();
+      const pane = table.locator('#pet-progress-pane-'+key);
+      assert.ok(await pane.isVisible() && (await pane.boundingBox()).height > 40);
+      assert.equal(await table.locator(".pet-progress-list:visible").count(), 1);
+    }
+    assert.equal(await footerPage.locator(".pet-desk-follows").count(),0);
+  };
+  await checkWatchPanes();
+  await checkFooterLayout("watch tabs with the footer open",true);
   await footerToggle.click();
-  strip = await stripState();
-  assert.ok(strip.height>40,"the watch lists return when the footer closes");
+  await checkWatchPanes();
   await footerToggle.click();
   await weekSide.locator(".pet-week-grid").waitFor();
 
@@ -3279,7 +3282,7 @@ try {
   };
   await phasePage.goto(phaseURL("big", route("tasks")), {waitUntil:"domcontentloaded"});
   await phasePage.locator("#pet-record-tasks").waitFor();
-  assert.equal(await phasePage.locator("[data-pet-record-count]").count(), 7);
+  assert.equal(await phasePage.locator("[data-pet-record-count]").count(), phaseGroups.length);
   await phasePage.locator('[data-pet-record-group="tasks"]').focus();
   await phasePage.keyboard.press("ArrowDown");
   assert.equal(await phasePage.locator('[data-pet-record-group="approvals"]:focus').count(), 1);
@@ -3373,7 +3376,7 @@ try {
     await phasePage.locator('[data-pet-workbench-tab="settings"]').click();
     await phasePage.locator("#pet-settings-host #pet-enabled").waitFor();
     assert.equal(await phasePage.locator(".pet-settings-column").count(), 3);
-    assert.equal(await phasePage.locator(".pet-settings-column section").count(), 6);
+    assert.equal(await phasePage.locator(".pet-settings-column section").count(), 7);
     const firstCard = await phasePage.locator(".pet-settings-column section").first().boundingBox();
     // Not stretched to the column: the card is as tall as its text. With the
     // full sidebar the columns are about 260px wide at 1100px, so the same
