@@ -2360,7 +2360,7 @@ function applyLocationHash(): boolean {
   }
   if (view === "resources") {
     const params = new URLSearchParams(query);
-    state.resourcesTab = params.get("tab") === "mail" ? "mail" : params.get("tab") === "browser" ? "browser" : "hardware";
+    state.resourcesTab = params.get("tab") === "apps" ? "apps" : params.get("tab") === "mail" ? "mail" : params.get("tab") === "browser" ? "browser" : "hardware";
     if (name === "hardware") {
       window.history.replaceState(null, "", "#resources?tab=hardware");
     }
@@ -10192,7 +10192,7 @@ function closeGlobalEvents(): void {
 
 window.addEventListener("aha-resources-tab", event => {
   const value = (event as CustomEvent).detail;
-  const tab: ResourcesTab = value === "mail" ? "mail" : value === "browser" ? "browser" : "hardware";
+  const tab: ResourcesTab = value === "apps" ? "apps" : value === "mail" ? "mail" : value === "browser" ? "browser" : "hardware";
   state.resourcesTab = tab;
   // Tab switches are display-only; the address bar stays untouched. The tab is
   // also not persisted, so a refresh starts at the default hardware tab.
