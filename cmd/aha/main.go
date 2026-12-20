@@ -752,6 +752,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	apiServer.StartSyncLoop(ctx)
 	defer apiServer.CloseDesktop()
 	defer apiServer.CloseWorkspaceTerminals()
+	defer apiServer.CloseAppViews()
 	mailWorker := mailworker.New(mailworker.Config{
 		Store: database, Secrets: secretStore, Sender: mailpkg.NewSMTPSender(),
 		Logger: logger, DownloadBaseURL: options.mailDownloadBaseURL,
@@ -820,6 +821,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	}
 	select {
 	case <-ctx.Done():
+		apiServer.CloseAppViews()
 		apiServer.CloseWorkspaceTerminals()
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

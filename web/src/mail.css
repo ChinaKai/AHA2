@@ -308,3 +308,27 @@
   .mail-preview-toolbar, .mail-preview-widths, .mail-preview-tabs { width: 100%; }
   .mail-preview-stage { padding: 6px; }
 }
+
+/* Hosted applications */
+.app-resources [data-app-alert]:empty { display: none; }
+.app-warning, .app-progress, .app-resources [data-app-alert] { grid-column: 1 / -1; color: var(--muted); font-size: var(--font-size-12); }
+.app-warning, .app-resources [data-app-alert] { color: var(--danger); }
+dialog.hosted-viewer { padding: 0; width: min(1320px, 96vw); height: min(930px, 94dvh); max-width: none; max-height: none; border: 0; overflow: hidden; }
+dialog.hosted-viewer.expanded { width: 100vw; height: 100dvh; border-radius: 0; }
+.hosted-window { display: grid; grid-template-rows: auto minmax(0,1fr) auto; width: 100%; height: 100%; background: var(--color-surface); }
+.hosted-window header, .hosted-input { display: flex; align-items: center; gap: 8px; padding: 10px 14px; }
+.hosted-window header strong { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hosted-screen { display: grid; place-items: center; min-width: 0; position: relative; overflow: hidden; background: #202936; container-type: size; }
+.hosted-screen canvas { display: block; width: min(100cqw, 160cqh); height: auto; outline: none; touch-action: none; }
+.hosted-screen.actual-size { display: block; overflow: auto; }
+.hosted-screen.actual-size canvas { width: 1280px; max-width: none; touch-action: pan-x pan-y; margin: auto; }
+.hosted-status:not([hidden]) { position: absolute; inset: 0; background: #202936; color: white; display: flex; flex-wrap: wrap; justify-content: center; align-content: center; align-items: center; gap: 12px; padding: 18px; }
+.hosted-input input { min-width: 0; flex: 1; }
+@media (max-width: 640px) {
+  .resources-view .resource-tabs { max-width: 100%; flex-wrap: wrap; }
+  .app-resources .resource-panel-toolbar { flex-wrap: wrap; }
+  .hosted-window header, .hosted-input { flex-wrap: wrap; padding: 6px; gap: 4px; }
+  .hosted-window header strong { flex-basis: 100%; font-size: var(--font-size-12); }
+  .hosted-window button { padding-inline: 7px; font-size: var(--font-size-12); }
+  .hosted-window [data-close] { margin-inline-start: auto; }
+}

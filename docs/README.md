@@ -21,7 +21,7 @@
 
 - **Agent 与运行环境**　[Agent API](agent-api.md) · [SSH 标准输入输出代理](agent-api-ssh-stdio-304.md) · [Antigravity CLI](agy-backend.md) · [提示词模板](prompt-templates.md) · [本地 Owner 消息接入](local-owner-message-ingest.md)
 - **渠道与宠物**　[渠道插件与飞书一期设计](channel-plugin-v1-design.md) · [宠物 MCP 工具名与操作](pet-mcp/tool-migration.md) · [覆盖范围和生成账本](pet-mcp/README.md)
-- **硬件与浏览器**　[硬件调试](hardware-debug.md) · [终端 IO 文件存储](hardware-io-file-storage.md) · [共享浏览器与分窗授权](shared-browser-poc.md)
+- **硬件与浏览器**　[硬件调试](hardware-debug.md) · [终端 IO 文件存储](hardware-io-file-storage.md) · [共享浏览器与分窗授权](shared-browser-poc.md) · [独立应用与验收](hosted-apps.md)
 - **共享桌面**　[共享窗口控制](shared-control-contract.md) · [前台控制](foreground-control-contract.md) · [桌面流](desktop-stream-contract.md) · [目标切换](desktop-target-switch-contract.md)
 - **Web 界面**　[设计变量](web-design-tokens.md) · [会话虚拟列表与测量](web-conversation-virtual-list.md)
 

@@ -1,3 +1,5 @@
+import {bindAppResources, local, renderAppResources} from "./app_resources.js";
+export {leaveAppResources} from "./app_resources.js";
 import {icon} from "./icons.js";
 import {bindHardwareResources, renderHardwareResources} from "./hardware_resources.js";
 import {bindMailResources, renderMailResources} from "./mail_resources.js";
@@ -6,7 +8,7 @@ import type {MailResourcesData, MailResourceActions} from "./mail_resources.js";
 import type {BrowserResourcesData, BrowserResourceActions} from "./browser_resources.js";
 import type {HardwareResource} from "./types.js";
 
-export type ResourcesTab = "hardware" | "mail" | "browser";
+export type ResourcesTab = "hardware" | "mail" | "browser" | "apps";
 
 type Notice = (type: "error" | "notice", message: string) => void;
 
@@ -29,7 +31,8 @@ function tabButton(active: ResourcesTab, id: ResourcesTab, label: string, iconNa
 }
 
 export function renderResourcesPage(data: ResourcesPageData): string {
-  const panel = data.tab === "mail" ? renderMailResources(data.mail)
+  const panel = data.tab === "apps" ? renderAppResources()
+    : data.tab === "mail" ? renderMailResources(data.mail)
     : data.tab === "browser" ? renderBrowserResources(data.browser)
     : renderHardwareResources(data.hardware);
   // Every view except Resources already owns a .page container. Without it the
@@ -37,18 +40,19 @@ export function renderResourcesPage(data: ResourcesPageData): string {
   // no horizontal padding, so keep the same shell here instead of styling the
   // section itself.
   return `<section class="page resources-page"><section class="resources-view">
-    <header class="page-head"><div><h1>资源</h1><p>系统级硬件、邮件与浏览器能力集中在这里维护；Task 只选择绑定，不复制凭据。</p></div>
-    <div class="resource-tabs" role="tablist" aria-label="资源类型">${tabButton(data.tab, "hardware", "硬件", "hardware")}${tabButton(data.tab, "mail", "邮件", "mail")}${tabButton(data.tab, "browser", "浏览器", "browser")}</div></header>
+    <header class="page-head"><div><h1>${local("资源","Resources")}</h1><p>${local("管理硬件、邮件、浏览器和独立应用。应用仅供所有者使用。","Manage hardware, mail, browsers and standalone apps. Apps are for the owner only.")}</p></div>
+    <div class="resource-tabs" role="tablist" aria-label="${local("资源类型","Resource type")}">${tabButton(data.tab, "hardware", local("硬件","Hardware"), "hardware")}${tabButton(data.tab, "mail", local("邮件","Mail"), "mail")}${tabButton(data.tab, "browser", local("浏览器","Browsers"), "browser")}${tabButton(data.tab, "apps", local("应用","Apps"), "monitor")}</div></header>
     <div class="resources-panel" role="tabpanel">${panel}</div>
   </section></section>`;
 }
 
 export function bindResourcesPage(data: ResourcesPageData, actions: ResourcesPageActions): void {
   bindHardwareResources(data.hardware, actions.reloadHardware, actions.notify);
+  if (data.tab === "apps") bindAppResources();
   if (data.tab === "mail") bindMailResources(data.mail, actions.mail);
   if (data.tab === "browser") bindBrowserResources(data.browser, actions.browser);
   document.querySelectorAll<HTMLElement>("[data-resources-tab]").forEach(button => button.addEventListener("click", () => {
-    const tab = (button.dataset.resourcesTab === "mail" ? "mail"
+    const tab = (button.dataset.resourcesTab === "apps" ? "apps" : button.dataset.resourcesTab === "mail" ? "mail"
       : button.dataset.resourcesTab === "browser" ? "browser" : "hardware") as ResourcesTab;
     window.dispatchEvent(new CustomEvent("aha-resources-tab", {detail: tab}));
   }));

@@ -114,6 +114,7 @@ func (s *Server) authLogin(writer http.ResponseWriter, request *http.Request) {
 func (s *Server) authLogout(writer http.ResponseWriter, request *http.Request) {
 	session, _ := sessionFromContext(request.Context())
 	_ = s.auth.Logout(request.Context(), session.ID)
+	s.hostedApps.Revoke(session.OwnerID, session.ID)
 	if s.workspaceTerminals != nil {
 		s.workspaceTerminals.CloseOwner(session.OwnerID)
 	}
@@ -149,6 +150,7 @@ func (s *Server) authChangePassword(writer http.ResponseWriter, request *http.Re
 		writeError(writer, http.StatusInternalServerError, "password_change_failed")
 		return
 	}
+	s.hostedApps.Revoke(session.OwnerID, "")
 	if s.workspaceTerminals != nil {
 		s.workspaceTerminals.CloseOtherLogins(session.OwnerID, session.ID)
 	}
@@ -200,6 +202,7 @@ func (s *Server) authRecover(writer http.ResponseWriter, request *http.Request) 
 		return
 	}
 	s.authLimiter.success(clientKey)
+	s.hostedApps.Revoke(result.Owner.ID, "")
 	if s.workspaceTerminals != nil {
 		s.workspaceTerminals.CloseOwner(result.Owner.ID)
 	}

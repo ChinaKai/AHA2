@@ -213,6 +213,53 @@ try {
   assert.match(await page.locator(".resources-view").innerText(), /浏览器/);
 
   await page.screenshot({path: resolve(output, "resources-page.png")});
+
+  // The owner should be able to open an app directly without a task or a
+  // second browser login. Use a local frame and keep the existing boot fixture.
+  const frame = await page.screenshot({type: "jpeg"});
+  await page.evaluate(() => {
+    const original = window.fetch;
+    const item = {name: "draft <one>", template:"editor", id: "app-one", state: "stopped"};
+    window.appChanges = [];
+    window.fetch = async (path, options = {}) => {
+      if (path === "/api/v1/apps") return Response.json({location: "wsl", instances: [item]});
+      if (String(path).startsWith("/api/v1/apps/")) {
+        if (!options.headers.get("X-CSRF-Token")) throw new Error("missing app write proof");
+        window.appChanges.push(path);
+        item.state = path.endsWith("/start") ? "running" : "stopped";
+        return Response.json({ok: true});
+      }
+      return original(path, options);
+    };
+  });
+  const events = [];
+  await page.routeWebSocket("**/api/v1/apps/*/stream", socket => {
+    assert.equal(new URL(socket.url()).search, "");
+    socket.onMessage(raw => {
+      const event = JSON.parse(raw);
+      if (event.id) {
+        assert.equal(event.id, "app-one");
+        assert.ok(event.csrf);
+        socket.send(frame);
+      } else events.push(event);
+    });
+  });
+  await page.click('[data-resources-tab="apps"]');
+  assert.match(await page.locator("[data-app-id]").innerText(), /draft <one>/);
+  await page.click('[data-act="open"]');
+  await page.waitForSelector(".hosted-status[hidden]", {state: "attached"});
+  await page.click("[data-mode]");
+  await page.click("[data-mode]");
+  await page.keyboard.press("a");
+  await page.click(".hosted-viewer [data-close]");
+  await page.waitForSelector("[data-app-id] .ready");
+  assert.deepEqual(events.filter(e => e.type === "view").map(e => e.desktop), [true, false]);
+  assert.deepEqual(events.filter(e => e.type === "key").map(e => e.down), [true, false]);
+  await page.setViewportSize({width: 390, height: 800});
+  await page.click('[data-act="stop"]');
+  await page.waitForSelector("[data-app-id] .stopped");
+  assert.deepEqual(await page.evaluate(() => window.appChanges), ["/api/v1/apps/app-one/start", "/api/v1/apps/app-one/stop"]);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);
   console.log("resources page verified");
 } finally {

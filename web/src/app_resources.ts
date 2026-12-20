@@ -1,0 +1,187 @@
+import {api} from "./api.js";
+import {currentLocale} from "./i18n.js";
+import {icon} from "./icons.js";
+import {openAppViewer} from "./app_viewer.js";
+
+export const local = (zh: string, en: string) => currentLocale() === "en-US" ? en : zh;
+
+type Instance = {
+  id: string;
+  name: string;
+  template: "editor" | "wechat";
+  state: "running" | "stopped" | "busy" | "error";
+  problem?: string;
+};
+export type Inventory = {partial?: boolean; instances: Instance[]; location: "linux" | "wsl"};
+
+function escape(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;").replaceAll("'", "&#039;");
+}
+
+function problem(code?: string): string {
+  const messages: Record<string, string> = {
+    app_timeout: local("状态检查超时，应用可能仍在运行。请稍后刷新，或检查 Docker 和 WSL 是否响应。", "Status check timed out. The app may still be running. Refresh later or check Docker and WSL."),
+    app_wsl: local("请检查 SystemRoot、WSL 默认发行版、/usr/bin/docker 和本机 Docker 服务权限。", "Check SystemRoot, the default WSL distribution, /usr/bin/docker and local Docker access."),
+    app_integrity: local("腾讯安装包校验失败，已中止安装。请核对官网版本，等待更新模板。", "WeChat package checksum mismatch. Installation stopped. Verify the official release and update the template."),
+    app_docker: local("无法连接本机 Docker。请检查服务和访问权限。Windows 请检查默认 WSL 发行版。", "Check the local Docker service and permissions. On Windows, check the default WSL distribution."),
+    app_arch: local("需要 Linux 容器。编辑器支持 amd64 和 arm64，微信仅支持 amd64。", "Use Linux containers. The editor supports amd64 and arm64. WeChat requires amd64."),
+    app_busy: local("实例正忙，请稍后重试。", "The instance is busy. Try again shortly."),
+    app_build: local("镜像构建失败。请检查 Docker 构建工具、网络、磁盘空间和安装包版本。", "Build failed. Check Docker build tools, connectivity, disk space and package version."),
+    app_ownership: local("无法确认容器或数据卷归属。请检查原来的 Docker 环境和数据卷。", "Container or volume ownership could not be verified. Check the original Docker environment and volume."),
+    app_cleanup: local("启动失败，未能确认容器已停止。请刷新状态并重试停止。", "Launch failed and cleanup was not confirmed. Refresh and retry Stop."),
+    app_launch: local("没有检测到应用窗口。请检查容器资源和依赖，停止后重试。", "No application window detected. Check resources and dependencies, then stop and retry."),
+    app_storage: local("无法读写应用配置，请检查 AHA 数据目录。", "Cannot access app settings. Check the AHA data directory."),
+  };
+  return messages[code || ""] || local("操作失败，请刷新后重试。", "Could not complete this action. Refresh and retry.");
+}
+
+function templateName(template: string): string {
+  return template === "wechat" ? local("微信", "WeChat") : local("文本编辑器", "Text editor");
+}
+
+export function renderAppResources(): string {
+  return `<section class="hardware-resources-view app-resources">
+    <div class="resource-panel-toolbar">
+      <div><strong>${local("应用", "Apps")}</strong><p>${local("每个应用有自己的桌面和文件。关闭视图后继续运行，停止前请保存文件。", "Each app has its own desktop and files. Closing the view leaves it running. Save before stopping.")}</p></div>
+      <div class="browser-resource-toolbar-actions">
+        <button type="button" class="icon-button" data-app-refresh aria-label="${local("刷新状态","Refresh")}">${icon("refresh")}</button>
+        <button type="button" class="primary" data-app-create>${icon("plus")}${local("新建应用","New app")}</button>
+      </div>
+    </div>
+    <div data-app-partial class="app-warning" hidden></div>
+    <div data-app-alert role="alert"></div>
+    <div class="hardware-resource-list" data-app-list>${local("正在读取应用…","Loading apps…")}</div>
+  </section>`;
+}
+
+function rows(data: Inventory): string {
+  const location = data.location === "wsl" ? local("本机 WSL", "Local WSL") : local("本机 Linux","Local Linux");
+  const states = {
+    running: local("运行中", "Running"), stopped: local("已停止", "Stopped"),
+    busy: local("处理中", "Working"), error: local("不可用", "Unavailable"),
+  };
+  return data.instances.map(item => `
+    <article class="hardware-resource-row" data-app-id="${escape(item.id)}">
+      <div class="hardware-resource-identity"><span class="hardware-resource-glyph">${icon("monitor")}</span>
+        <div><strong>${escape(item.name)}</strong><small>${templateName(item.template)} · ${location} · Docker</small></div>
+      </div>
+      <div class="hardware-resource-meta"><span class="browser-state ${item.state === "running" ? "ready" : item.state}">${states[item.state]}</span></div>
+      <div class="hardware-resource-actions">
+        <button type="button" data-act="start" ${item.state === "busy" || item.state === "running" ? "disabled" : ""}>${local("启动","Start")}</button>
+        <button type="button" class="primary" data-act="open" ${item.state === "busy" ? "disabled" : ""}>${local("打开","Open")}</button>
+        <button type="button" data-act="stop" ${item.state !== "running" && item.problem !== "app_launch" ? "disabled" : ""}>${local("停止","Stop")}</button>
+      </div>
+      ${item.problem ? `<div class="app-warning">${problem(item.problem)}</div>` : ""}
+    </article>`).join("") || `<div class="empty-state hardware-resource-empty">${icon("monitor")}<strong>${local("还没有应用","No apps yet")}</strong>
+      <span>${local("新建一个文本编辑器或微信实例。首次启动会下载依赖。","Create a text editor or WeChat instance. Dependencies download on first start.")}</span></div>`;
+}
+
+function createDialog(reload: () => void): void {
+  const dialog = document.createElement("dialog");
+  dialog.className = "browser-profile-dialog";
+  dialog.innerHTML = `<form>
+    <div class="dialog-head"><h2>${local("新建应用","New app")}</h2></div>
+    <label>${local("名称","Name")}<input name="name" required maxlength="64" autocomplete="off" placeholder="${local("例如，工作笔记","e.g. Work notes")}"></label>
+    <label>${local("模板","Template")}<select name="template"><option value="editor">${templateName("editor")}</option><option value="wechat">${templateName("wechat")}</option></select></label>
+    <p class="field-help"></p><div class="app-warning" role="alert"></div>
+    <div class="dialog-actions"><button type="button">${local("取消","Cancel")}</button><button type="submit" class="primary">${local("创建","Create")}</button></div>
+  </form>`;
+  const form = dialog.querySelector("form")!;
+  const select = form.querySelector("select")!;
+  const explain = () => {
+    form.querySelector("p")!.textContent = select.value === "wechat"
+      ? local("首次启动从腾讯官网下载 Linux 微信，运行时允许联网。请自行确认使用条款，重启后可能需要重新扫码。", "First start downloads WeChat for Linux from Tencent. It needs network access. Check its terms. You may need to scan again after restart.")
+      : local("Mousepad 在断网容器中运行。文件请保存到主目录。", "Mousepad runs offline. Save files in the home directory.");
+  };
+  select.onchange = explain;
+  explain();
+  form.querySelector("button")!.onclick = () => dialog.close();
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
+    submit.disabled = true;
+    try {
+      await api.request("/api/v1/apps", {method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form)))});
+      dialog.close();
+      reload();
+    } catch (error) {
+      form.querySelector('[role="alert"]')!.textContent = problem((error as {code?: string}).code);
+      submit.disabled = false;
+    }
+  };
+  document.body.append(dialog);
+  dialog.onclose = () => dialog.remove();
+  dialog.showModal();
+}
+
+// Preserve intent across ordinary shell rerenders, but never across visits.
+// In particular an old start may finish after a trip to another tab.
+let visit: {reload: () => void; timer: number; openRequest?: symbol} | undefined;
+
+export function leaveAppResources(): void {
+  window.clearTimeout(visit?.timer);
+  visit = undefined;
+}
+
+function refreshCurrentApps(): void { visit?.reload(); }
+
+export function bindAppResources(): void {
+  const panel = document.querySelector<HTMLElement>(".app-resources");
+  if (!panel) return;
+  const list = panel.querySelector<HTMLElement>("[data-app-list]")!;
+  const alert = panel.querySelector<HTMLElement>("[data-app-alert]")!;
+  const currentVisit = visit ??= {reload: () => {}, timer: 0};
+  let inventory: Inventory;
+  let generation = 0;
+  const reload = async () => {
+    if (!panel.isConnected || visit !== currentVisit || visit.reload !== reload) return;
+    window.clearTimeout(visit.timer);
+    const current = ++generation;
+    try {
+      const result = await api.hostedApps();
+      if (!panel.isConnected || generation !== current || visit !== currentVisit || visit.reload !== reload) return;
+      const warning = panel.querySelector<HTMLElement>("[data-app-partial]")!;
+      warning.hidden = !result.partial;
+      warning.textContent = local("有应用配置损坏或无法读取，已跳过。请检查 AHA 数据目录。","Some app settings could not be read and were skipped. Check the AHA data directory.");
+      inventory = result;
+      list.innerHTML = rows(result);
+      if (result.instances.some(item => item.state === "busy")) visit.timer = window.setTimeout(reload, 3000);
+    } catch (error) {
+      if (current === generation) alert.textContent = problem((error as {code?: string}).code);
+    }
+  };
+  currentVisit.reload = reload;
+  panel.querySelector<HTMLButtonElement>("[data-app-refresh]")!.onclick = () => { alert.textContent = ""; void reload(); };
+  panel.querySelector<HTMLButtonElement>("[data-app-create]")!.onclick = () => createDialog(refreshCurrentApps);
+  list.onclick = async event => {
+    const button = (event.target as Element).closest<HTMLButtonElement>("[data-act]");
+    const row = button?.closest<HTMLElement>("[data-app-id]");
+    const item = inventory?.instances.find(app => app.id === row?.dataset.appId);
+    if (!button || !item || !row) return;
+    const action = button.dataset.act;
+    if (action === "stop" && !confirm(local("停止后会丢失未保存的内容。确认停止？", "Unsaved changes will be lost. Stop this app?"))) return;
+    const request = Symbol();
+    if (action === "open") currentVisit.openRequest = request;
+    row.querySelectorAll("button").forEach(el => el.disabled = true);
+    alert.textContent = "";
+    row.querySelector(".browser-state")!.textContent = action === "stop" ? local("正在停止…","Stopping…") : local("正在启动…","Starting…");
+    if (action !== "stop" && item.state !== "running") {
+      const progress = document.createElement("small");
+      progress.className = "app-progress";
+      progress.textContent = local("首次启动会构建镜像，可能需要几分钟。", "The first build can take several minutes.");
+      row.append(progress);
+    }
+    try {
+      await api.request(`/api/v1/apps/${item.id}/${action === "stop" ? "stop" : "start"}`, {method: "POST", body: "{}"});
+      if (action === "open" && currentVisit === visit && currentVisit.openRequest === request && !document.querySelector("dialog[open]")) {
+        openAppViewer(item, refreshCurrentApps);
+      }
+    } catch (error) {
+      alert.textContent = problem((error as {code?: string}).code);
+    } finally {
+      refreshCurrentApps();
+    }
+  };
+  void reload();
+}

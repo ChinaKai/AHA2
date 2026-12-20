@@ -9,6 +9,7 @@ web/src/api.ts	POST	/api/v1/agy-accounts/login	1
 web/src/api.ts	DELETE	/api/v1/agy-accounts/login/${encodeURIComponent(id)}	1
 web/src/api.ts	GET/see-source	/api/v1/agy-accounts/login/${encodeURIComponent(id)}	1
 web/src/api.ts	POST	/api/v1/agy-accounts/login/${encodeURIComponent(id)}/callback	1
+web/src/api.ts	GET/see-source	/api/v1/apps	1
 web/src/api.ts	GET/see-source	/api/v1/assistant	1
 web/src/api.ts	PUT	/api/v1/assistant	1
 web/src/api.ts	GET/see-source	/api/v1/assistant/hints	1
@@ -296,6 +297,9 @@ web/src/api.ts	DELETE	/api/v1/workspaces/${encodeURIComponent(id)}/remote-mirror
 web/src/api.ts	POST	/api/v1/workspaces/${encodeURIComponent(id)}/takeover	1
 web/src/api.ts	GET/see-source	/api/v1/workspaces/${encodeURIComponent(workspace)}	1
 web/src/api.ts	POST	/api/v1/workspaces/${id}/detect	1
+web/src/app_resources.ts	POST	/api/v1/apps	1
+web/src/app_resources.ts	POST	"/api/v1/apps/${item.id}/${action === ""stop"" ? ""stop"" : ""start""}"	1
+web/src/app_viewer.ts	GET/see-source	/api/v1/apps/${item.id}/stream	1
 web/src/browser_login.ts	GET/see-source	/api/v1/browser/profiles/${encodeURIComponent(profile)}/login/${encodeURIComponent(login)}	1
 web/src/channels.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/access	1
 web/src/channels.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/reception	1

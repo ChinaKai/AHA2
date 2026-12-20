@@ -23,6 +23,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/desktop"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/hardware"
+	"github.com/ChinaKai/AHA2/internal/hostedapp"
 	"github.com/ChinaKai/AHA2/internal/knowledgevault"
 	mailpkg "github.com/ChinaKai/AHA2/internal/mail"
 	"github.com/ChinaKai/AHA2/internal/managedprocess"
@@ -125,6 +126,7 @@ type Server struct {
 	startupListenAddress     string
 	detectWorkspace          func(context.Context, domain.Workspace) (domain.Workspace, error)
 	secrets                  SecretStore
+	hostedApps               *hostedapp.Manager
 	hardware                 *hardware.Manager
 	browser                  *browser.Service
 	desktop                  *desktop.Manager
@@ -276,6 +278,7 @@ func New(config Config) *Server {
 		attachmentLimit = workspace.DefaultScratchAttachmentBytes
 	}
 	server := &Server{
+		hostedApps:         hostedapp.New(config.Store.DataDir(), nil),
 		workspaceTerminals: workspaceterminal.New(),
 		store:              config.Store, syncStore: syncStore, auth: config.Auth, app: config.App, web: config.Web,
 		logger: logger, secureCookie: config.SecureCookie, validateOrigin: validateOrigin,
@@ -578,6 +581,10 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("/api/v1/prompts/entries/{entry}/anchors/{anchor}", s.withAuth(http.HandlerFunc(s.rejectPromptReadOnly)))
 	mux.Handle("/api/v1/prompts/migration-preview", s.withAuth(http.HandlerFunc(s.rejectPromptReadOnly)))
 	mux.Handle("/api/v1/prompts/scenario-preview", s.withAuth(http.HandlerFunc(s.rejectPromptReadOnly)))
+	mux.Handle("GET /api/v1/apps", s.withAuth(http.HandlerFunc(s.listHostedApps)))
+	mux.Handle("POST /api/v1/apps", s.withAuth(http.HandlerFunc(s.createHostedApp)))
+	mux.Handle("POST /api/v1/apps/{id}/{action}", s.withAuth(http.HandlerFunc(s.changeHostedApp)))
+	mux.Handle("GET /api/v1/apps/{id}/stream", s.withAuth(http.HandlerFunc(s.hostedAppStream)))
 	mux.Handle("GET /api/v1/hardware/serial-ports", s.withAuth(http.HandlerFunc(s.hardwareSerialPorts)))
 	mux.Handle("GET /api/v1/hardware-resources", s.withAuth(http.HandlerFunc(s.listHardwareResources)))
 	mux.Handle("POST /api/v1/hardware-resources", s.withAuth(http.HandlerFunc(s.createHardwareResource)))

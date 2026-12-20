@@ -76,6 +76,8 @@ GET /api/v1/agent/skills/{skill}	httpapi	internal/httpapi/server.go	agentSkill	a
 GET /api/v1/agent/tasks/{task}	httpapi	internal/httpapi/server.go	agentTaskStatus	agent_turn	v2:13f6242cfb02	pending	pending	pending	pending	pending
 GET /api/v1/agy-accounts	httpapi	internal/httpapi/server.go	listAgyAccounts	owner_session	v2:55818a461ddf	pending	pending	pending	pending	pending
 GET /api/v1/agy-accounts/login/{id}	httpapi	internal/httpapi/server.go	agyAccountLoginStatus	owner_session	v2:819f03c3c0fc	pending	pending	pending	pending	pending
+GET /api/v1/apps	httpapi	internal/httpapi/server.go	listHostedApps	owner_session	v2:439c1ed99621	pending	pending	pending	pending	pending
+GET /api/v1/apps/{id}/stream	httpapi	internal/httpapi/server.go	hostedAppStream	owner_session	v2:71260c420653	pending	pending	pending	pending	pending
 GET /api/v1/assistant	httpapi	internal/httpapi/server.go	ownerAssistant	owner_session	v2:271691ce0fcf	pending	pending	pending	pending	pending
 GET /api/v1/assistant/hints	httpapi	internal/httpapi/server.go	ownerAssistantHints	owner_session	v2:ec7c76aa2ec9	pending	pending	pending	pending	pending
 GET /api/v1/auth/status	httpapi	internal/httpapi/server.go	authStatus	transport_auth	v2:d34e4b7b5fa0	pending	pending	pending	pending	pending
@@ -307,12 +309,14 @@ POST /api/v1/agy-accounts/local-usage	httpapi	internal/httpapi/server.go	checkLo
 POST /api/v1/agy-accounts/login	httpapi	internal/httpapi/server.go	startAgyAccountLogin	owner_session	v2:93821e817a05	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/login/{id}/callback	httpapi	internal/httpapi/server.go	submitAgyAccountCallback	owner_session	v2:06e7cdb2bfce	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/{id}/switch-local	httpapi	internal/httpapi/server.go	switchLocalAgyAccount	owner_session	v2:fb41dc4b12aa	pending	pending	pending	pending	pending
+POST /api/v1/apps	httpapi	internal/httpapi/server.go	createHostedApp	owner_session	v2:e40f926cb90f	pending	pending	pending	pending	pending
+POST /api/v1/apps/{id}/{action}	httpapi	internal/httpapi/server.go	changeHostedApp	owner_session	v2:e40f769daafc	pending	pending	pending	pending	pending
 POST /api/v1/assistant/hints/dismiss	httpapi	internal/httpapi/server.go	dismissOwnerAssistantHint	owner_session	v2:cc6212cacdf3	pending	pending	pending	pending	pending
 POST /api/v1/assistant/messages	httpapi	internal/httpapi/server.go	askOwnerAssistant	owner_session	v2:3b239697ad5e	pending	pending	pending	pending	pending
 POST /api/v1/auth/login	httpapi	internal/httpapi/server.go	authLogin	transport_auth	v2:3e087d36b5d9	pending	pending	pending	pending	pending
-POST /api/v1/auth/logout	httpapi	internal/httpapi/server.go	authLogout	owner_session	v2:573e3947e12d	pending	pending	pending	pending	pending
-POST /api/v1/auth/password	httpapi	internal/httpapi/server.go	authChangePassword	owner_session	v2:d2fc626d3bd4	pending	pending	pending	pending	pending
-POST /api/v1/auth/recover	httpapi	internal/httpapi/server.go	authRecover	transport_auth	v2:8219a401d9d1	pending	pending	pending	pending	pending
+POST /api/v1/auth/logout	httpapi	internal/httpapi/server.go	authLogout	owner_session	v2:c4ab6df9d365	pending	pending	pending	pending	pending
+POST /api/v1/auth/password	httpapi	internal/httpapi/server.go	authChangePassword	owner_session	v2:785bd05ba67a	pending	pending	pending	pending	pending
+POST /api/v1/auth/recover	httpapi	internal/httpapi/server.go	authRecover	transport_auth	v2:86cab4a0ff04	pending	pending	pending	pending	pending
 POST /api/v1/auth/register	httpapi	internal/httpapi/server.go	authRegister	transport_auth	v2:fa9bbba74fcd	pending	pending	pending	pending	pending
 POST /api/v1/browser-grants/{id}/tabs	httpapi	internal/httpapi/browser_handlers.go	openBrowserTab	owner_session	v2:5153790bb41b	pending	pending	pending	pending	pending
 POST /api/v1/browser-grants/{id}/tabs/current	httpapi	internal/httpapi/browser_handlers.go	adoptBrowserCurrentTab	owner_session	v2:c3f8222c564d	pending	pending	pending	pending	pending
