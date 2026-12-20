@@ -26,7 +26,7 @@ async function verify(target) {
   const csrf = randomUUID();
   const item = {id:"notes", name:"Test editor", template:"editor", state:"stopped"};
   const writes = [], input = [], failures = [];
-  let holdList, releaseList, abandoned = 0;
+  let created = false, holdList, releaseList, abandoned = 0;
   let pending, release, listReads = 0, authenticated = 0, viewer;
   const directory = resolve(root, "web", target);
   const server = createServer(async (request, response) => {
@@ -40,12 +40,18 @@ async function verify(target) {
     if (path === "/api/v1/tasks") return json({tasks:[], counts:{}});
     if (path === "/api/v1/assistant") return json({assistant:{enabled:false}, messages:[], models:[], tools:[]});
     if (path === "/api/v1/apps") {
+      if (request.method === "POST") {
+        if (request.headers["x-csrf-token"] !== csrf) return response.writeHead(403).end();
+        created = true;
+        return json(item);
+      }
       listReads++;
+      const instances = created ? [{...item}] : [];
       if (holdList) {
         response.on("close", () => { if (!response.writableEnded) abandoned++; });
         await holdList;
       }
-      return json({instances:[item],location:"wsl"});
+      return json({instances,location:"wsl"});
     }
     if (path.startsWith("/api/v1/apps/")) {
       if (request.method !== "POST" || request.headers["x-csrf-token"] !== csrf) return response.writeHead(403).end();
@@ -77,6 +83,20 @@ async function verify(target) {
     p.on("pageerror", () => failures.push("uncaught page error"));
     p.on("dialog", dialog => dialog.accept());
     await p.goto(base+"/#resources?tab=apps");
+    if (!created) {
+      await p.waitForSelector("[data-app-list] .empty-state");
+      await p.click("[data-app-create]");
+      await p.fill('dialog input[name="name"]',item.name);
+      holdList=new Promise(done=>releaseList=done);
+      await p.click('dialog button[type="submit"]');
+      await p.waitForSelector("[data-app-loading]:visible");
+      assert.equal(await p.locator("[data-app-list] .empty-state").count(),0,"empty state after create");
+      holdList=undefined;
+      releaseList();
+      await p.waitForSelector("[data-app-id] .stopped");
+      assert.equal(writes.length,0,"creating an editor started it");
+      assert.equal(await p.locator("[data-app-id] .app-warning").count(),0);
+    }
     await p.waitForSelector('[data-app-id="notes"]');
     assert.equal(await p.locator('[data-resources-tab="apps"]').innerText(),"Apps");
     assert.equal(await p.locator('[data-act="start"]').innerText(),"Start");
@@ -228,7 +248,23 @@ async function verify(target) {
     await close(page);
     await page.waitForSelector("[data-app-id] .ready");
     assert.equal(writes.filter(p=>p.endsWith("/stop")).length,0);
+    // A refresh started before Stop must not restore the old running
+    // state or re-enable controls while the write is pending.
+    holdList=new Promise(done=>releaseList=done);
+    const beforeStop=listReads;
+    await page.click("[data-app-refresh]");
+    await until(()=>listReads>beforeStop,"refresh before stop");
+    pending=new Promise(done=>release=done);
     await page.click('[data-act="stop"]');
+    await until(()=>writes.at(-1).endsWith("/stop"),"stop request");
+    const stale=page.waitForResponse(r=>r.url()===base+"/api/v1/apps");
+    releaseList();
+    await (await stale).finished();
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('[data-act="stop"]').isDisabled(),true,"stale list re-enabled Stop");
+    assert.equal(await page.locator("[data-app-id] .browser-state").innerText(),"Stopping…");
+    holdList=undefined;
+    release();
     await page.waitForSelector("[data-app-id] .stopped");
     assert.equal(writes.filter(p=>p.endsWith("/stop")).length,1);
     pending = new Promise(done => release=done);
@@ -252,12 +288,12 @@ async function verify(target) {
     await until(()=>listReads>prior,"list refresh");
     await page.click('[data-resources-tab="hardware"]');
     await until(()=>abandoned===1,"the abandoned list request was not aborted");
-    holdList=delay(5720);
+    holdList=delay(10350);
     item.state="stopped";
     await page.click('[data-resources-tab="apps"]');
     await page.waitForSelector("[data-app-loading]:visible");
     assert.match(await page.locator("[data-app-loading]").innerText(),/WSL/);
-    await page.waitForSelector("[data-app-id] .stopped");
+    await page.waitForSelector("[data-app-id] .stopped",{timeout:14000});
     assert.equal(await page.locator("[data-app-loading]:visible").count(),0);
     assert.equal(await page.locator("[data-app-alert]").innerText(),"");
     holdList=undefined;

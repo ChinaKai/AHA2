@@ -363,6 +363,20 @@ func TestBuildFailureClassification(t *testing.T) {
 	}
 }
 
+// Probe tests must use records that have actually crossed the preparation
+// boundary. Creating a WSL editor alone should never start the distro.
+func preparedEditor(t *testing.T, m *Manager, name string) Instance {
+	t.Helper()
+	i, err := m.Create("owner", name, "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.save(record{Instance: i, Owner: "owner", Prepared: true}); err != nil {
+		t.Fatal(err)
+	}
+	return i
+}
+
 type wslProbe struct {
 	*fakeRuntime
 	calls atomic.Int32
@@ -386,9 +400,7 @@ func TestConcurrentAppListsShareWSLProbes(t *testing.T) {
 		f := &wslProbe{fakeRuntime: &fakeRuntime{}, gate: make(chan struct{})}
 		m := New(dir, f)
 		for _, name := range []string{"a", "b", "c"} {
-			if _, err := m.Create("owner", name, "editor"); err != nil {
-				t.Fatal(err)
-			}
+			preparedEditor(t, m, name)
 		}
 
 		results := make(chan []Status, 5)
@@ -462,9 +474,7 @@ func TestWSLColdList(t *testing.T) {
 		m := New(dir, f)
 		defer m.Shutdown()
 		for _, name := range []string{"A", "B"} {
-			if _, err := m.Create("owner", name, "editor"); err != nil {
-				t.Fatal(err)
-			}
+			preparedEditor(t, m, name)
 		}
 		// A page leaving must not cancel the shared boot for the remaining pages.
 		ctx, cancel := context.WithCancel(t.Context())
@@ -523,7 +533,7 @@ func TestStatusDeadlinesAndDependencyErrors(t *testing.T) {
 		want           string
 		elapsed        time.Duration
 	}{
-		{"wsl hung", "wsl", time.Minute, nil, "app_timeout", 10 * time.Second},
+		{"wsl hung", "wsl", time.Minute, nil, "app_timeout", 14 * time.Second},
 		{"linux hung", "linux", time.Minute, nil, "app_timeout", 5 * time.Second},
 		{"missing WSL", "wsl", 847 * time.Millisecond, ErrWSL, "app_wsl", 847 * time.Millisecond},
 		{"missing Docker", "wsl", time.Second, ErrDocker, "app_docker", time.Second},
@@ -534,12 +544,14 @@ func TestStatusDeadlinesAndDependencyErrors(t *testing.T) {
 				f := &timedStatus{fakeRuntime: &fakeRuntime{}, location: tc.location, delay: tc.delay, failure: tc.err}
 				m := New(dir, f)
 				defer m.Shutdown()
-				if _, err := m.Create("owner", "sample", "editor"); err != nil {
-					t.Fatal(err)
-				}
+				preparedEditor(t, m, "sample")
 				start := time.Now()
 				items, err := m.List(t.Context(), "owner")
-				if err != nil || len(items) != 1 || items[0].Problem != tc.want || time.Since(start) != tc.elapsed || f.calls.Load() != 1 {
+				wantCalls := int32(1)
+				if tc.location == "wsl" && tc.want == "app_timeout" {
+					wantCalls = 2
+				}
+				if err != nil || len(items) != 1 || items[0].Problem != tc.want || time.Since(start) != tc.elapsed || f.calls.Load() != wantCalls {
 					t.Fatal(time.Since(start), items, err, f.calls.Load())
 				}
 			})
@@ -552,9 +564,7 @@ func TestShutdownCancelsColdWSLProbes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &wslProbe{fakeRuntime: &fakeRuntime{}, gate: make(chan struct{})}
 		m := New(dir, f)
-		if _, err := m.Create("owner", "sample", "editor"); err != nil {
-			t.Fatal(err)
-		}
+		preparedEditor(t, m, "sample")
 		start := time.Now()
 		done := make(chan struct{})
 		go func() {
@@ -566,6 +576,189 @@ func TestShutdownCancelsColdWSLProbes(t *testing.T) {
 		<-done
 		if time.Since(start) != 0 || f.calls.Load() != 1 {
 			t.Fatal("shutdown waited for the probe deadline or kicked off a retry")
+		}
+	})
+}
+
+func TestNewWSLEditorDoesNotWakeDistro(t *testing.T) {
+	dir := t.TempDir()
+	f := &timedStatus{fakeRuntime: &fakeRuntime{}, location: "wsl", failure: ErrWSL}
+	m := New(dir, f)
+	i, err := m.Create("owner", "fresh", "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, manager := range []*Manager{m, New(dir, f)} {
+		items, err := manager.List(t.Context(), "owner")
+		if err != nil || len(items) != 1 || items[0].State != "stopped" || items[0].Problem != "" || f.calls.Load() != 0 {
+			t.Fatalf("cold list: %v %v, %d probes", items, err, f.calls.Load())
+		}
+	}
+	if err := m.Start(t.Context(), "owner", i.ID); err != ErrWSL {
+		t.Fatal(err)
+	}
+	items, err := m.List(t.Context(), "owner")
+	if err != nil || len(items) != 1 || items[0].Problem != "app_wsl" || f.calls.Load() != 2 {
+		t.Fatal("failed start hidden", items, err, f.calls.Load())
+	}
+	// Old or restored metadata provides no positive proof of a fresh app.
+	if err := m.save(record{Instance: i, Owner: "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	f.failure = nil
+	f.running = map[string]bool{i.ID: true}
+	items, err = New(dir, f).List(t.Context(), "owner")
+	if err != nil || len(items) != 1 || items[0].State != "running" {
+		t.Fatal("missed existing container", items, err)
+	}
+}
+
+type recoveringWSL struct {
+	*fakeRuntime
+	calls  atomic.Int32
+	second error
+}
+
+func (*recoveringWSL) Location() string { return "wsl" }
+func (f *recoveringWSL) Running(ctx context.Context, i Instance) (bool, error) {
+	if f.calls.Add(1) == 1 {
+		select {
+		case <-ctx.Done():
+			return false, ErrTimeout
+		case <-time.After(10 * time.Second):
+			return false, ErrTimeout // docker.short
+		}
+	}
+	select {
+	case <-time.After(350 * time.Millisecond):
+		return f.running[i.ID], f.second
+	case <-ctx.Done():
+		return false, ErrTimeout
+	}
+}
+
+func TestWSLColdTimeoutRecovery(t *testing.T) {
+	for _, outcome := range []string{"recover", "dependency", "cancel", "shutdown", "stop", "start"} {
+		t.Run(outcome, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				f := &recoveringWSL{fakeRuntime: &fakeRuntime{running: map[string]bool{}, volumes: map[string]bool{}}}
+				m := New(dir, f)
+				defer m.Shutdown()
+				if outcome == "start" {
+					i, err := m.Create("owner", "new", "editor")
+					if err != nil {
+						t.Fatal(err)
+					}
+					started := make(chan error, 1)
+					go func() { started <- m.Start(t.Context(), "owner", i.ID) }()
+					synctest.Wait()
+					items, err := m.List(t.Context(), "owner")
+					if err != nil || len(items) != 1 || items[0].State != "busy" || f.calls.Load() != 1 {
+						t.Fatal("probed during first start", items, err, f.calls.Load())
+					}
+					if err := m.Stop(t.Context(), "owner", i.ID); err != ErrBusy {
+						t.Fatal(err)
+					}
+					if err := <-started; err != nil || !f.running[i.ID] || f.calls.Load() != 2 {
+						t.Fatal(err, f.calls.Load())
+					}
+					return
+				}
+				i := preparedEditor(t, m, "prepared")
+				f.running[i.ID] = true
+				if outcome == "dependency" {
+					f.second = ErrWSL
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				results := make(chan Status, 6)
+				start := time.Now()
+				for range 6 {
+					go func() {
+						items, err := m.List(ctx, "owner")
+						if err != nil || len(items) != 1 {
+							t.Error(items, err)
+							results <- Status{}
+							return
+						}
+						results <- items[0]
+					}()
+				}
+				synctest.Wait()
+				time.Sleep(9 * time.Second)
+				switch outcome {
+				case "cancel":
+					cancel()
+				case "shutdown":
+					m.Shutdown()
+				case "stop":
+					if err := m.Stop(t.Context(), "owner", i.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for range 6 {
+					item := <-results
+					switch outcome {
+					case "recover":
+						if item.State != "running" || item.Problem != "" {
+							t.Fatal(item)
+						}
+					case "dependency":
+						if item.Problem != "app_wsl" {
+							t.Fatal(item)
+						}
+					case "stop":
+						if item.State != "busy" {
+							t.Fatal("stale state", item)
+						}
+					default:
+						if item.Problem != "app_timeout" || time.Since(start) != 9*time.Second {
+							t.Fatal(item, time.Since(start))
+						}
+					}
+				}
+				if outcome == "recover" || outcome == "dependency" {
+					if time.Since(start) != 10350*time.Millisecond || f.calls.Load() != 2 {
+						t.Fatal(time.Since(start), f.calls.Load())
+					}
+				} else {
+					time.Sleep(10 * time.Second)
+					if f.calls.Load() != 1 {
+						t.Fatal("unwanted follow-up", f.calls.Load())
+					}
+					if outcome == "stop" {
+						items, err := m.List(t.Context(), "owner")
+						if err != nil || len(items) != 1 || items[0].State != "stopped" {
+							t.Fatal("not refreshed after stop", items, err)
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestWSLQueueAndRecoveryShareDeadline(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		f := &timedStatus{fakeRuntime: &fakeRuntime{}, location: "wsl", delay: time.Minute}
+		m := New(dir, f)
+		defer m.Shutdown()
+		for _, name := range []string{"A", "B", "C"} {
+			preparedEditor(t, m, name)
+		}
+		start := time.Now()
+		items, err := m.List(t.Context(), "owner")
+		// Two checks and their retries fill both slots for 14s. The
+		// third gets the final second, without a fresh retry budget.
+		if err != nil || len(items) != 3 || time.Since(start) != 15*time.Second || f.calls.Load() != 5 {
+			t.Fatal(err, items, time.Since(start), f.calls.Load())
+		}
+		for _, item := range items {
+			if item.Problem != "app_timeout" || item.State != "error" {
+				t.Fatal(item)
+			}
 		}
 	})
 }

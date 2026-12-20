@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,9 @@ type record struct {
 	Instance
 	Owner    string `json:"owner"`
 	Prepared bool   `json:"prepared"`
+	// Only a newly created record proves no engine operation has been
+	// attempted. Legacy records and a failed start can also lack a volume.
+	Unstarted bool `json:"unstarted,omitempty"`
 }
 
 type Status struct {
@@ -77,7 +81,8 @@ type Runtime interface {
 
 type slot struct {
 	sync.Mutex
-	changing atomic.Bool
+	revision atomic.Uint64 // odd during start/stop, even otherwise
+	readers  atomic.Int32
 	view     *View // protected by Manager.mu, independently of lifecycle locking
 }
 
@@ -148,7 +153,7 @@ func (m *Manager) Create(owner, name, template string) (Instance, error) {
 	if owner == "" || !valid(i) {
 		return Instance{}, ErrInvalid
 	}
-	return i, m.save(record{Instance: i, Owner: owner})
+	return i, m.save(record{Instance: i, Owner: owner, Unstarted: m.Location() == "wsl"})
 }
 
 func (m *Manager) lookup(owner, id string) (record, *slot, error) {
@@ -179,8 +184,9 @@ func (m *Manager) lookup(owner, id string) (record, *slot, error) {
 // Share only concurrent reads, never cached results. Each WSL status check
 // starts several processes. Tabs must share the same budget, and cancellation
 // of one HTTP request must not invalidate another tab's result.
-func (m *Manager) statusProbe(i Instance) <-chan singleflight.Result {
-	return m.probes.DoChan(i.ID, func() (any, error) {
+func (m *Manager) statusProbe(i Instance, s *slot, revision uint64) <-chan singleflight.Result {
+	key := i.ID + ":" + strconv.FormatUint(revision, 10)
+	return m.probes.DoChan(key, func() (any, error) {
 		queued, done := context.WithTimeout(m.probeCtx, 15*time.Second)
 		defer done()
 		select {
@@ -189,23 +195,33 @@ func (m *Manager) statusProbe(i Instance) <-chan singleflight.Result {
 		case <-queued.Done():
 			return false, ErrTimeout
 		}
-		// Starting the default WSL distro can take longer than an entire
-		// hot check. Allow one longer call on first use or after idle,
-		// without starting a separate WSL process to check for cold boots.
-		budget := 5 * time.Second
+		// Queueing, the first read and any recovery share the same deadline
+		// and slot. Never replay a write or start a separate WSL probe.
 		wsl := m.Location() == "wsl"
-		if wsl {
-			m.mu.Lock()
-			if time.Since(m.lastWSLProbe) >= 8*time.Second {
-				budget = 10 * time.Second
+		m.mu.Lock()
+		cold := wsl && time.Since(m.lastWSLProbe) >= 8*time.Second
+		m.mu.Unlock()
+		check := func(limit time.Duration) (bool, error) {
+			if queued.Err() != nil || s.revision.Load() != revision || s.readers.Load() == 0 {
+				return false, ErrTimeout
 			}
-			m.mu.Unlock()
+			ctx, cancel := context.WithTimeout(queued, limit)
+			defer cancel()
+			running, err := m.runtime.Running(ctx, i)
+			if ctx.Err() != nil {
+				return false, ErrTimeout
+			}
+			return running, err
 		}
-		ctx, cancel := context.WithTimeout(queued, budget)
-		defer cancel()
-		running, err := m.runtime.Running(ctx, i)
-		if ctx.Err() != nil {
-			return false, ErrTimeout
+		budget := 5 * time.Second
+		if cold {
+			budget = 10 * time.Second
+		}
+		running, err := check(budget)
+		if cold && err == ErrTimeout {
+			// docker.short can expire while WSL is still starting. Leave
+			// some headroom for the HTTP handler to return per-app results.
+			running, err = check(4 * time.Second)
 		}
 		if wsl && err == nil {
 			m.mu.Lock()
@@ -227,6 +243,11 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 	}
 	var partial error
 	var probes sync.WaitGroup
+	type snapshot struct {
+		slot     *slot
+		revision uint64
+	}
+	var snapshots []snapshot
 	slots := make(chan struct{}, 4)
 	out = make([]Status, 0, len(entries))
 	for _, e := range entries {
@@ -245,8 +266,13 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 		}
 		out = append(out, Status{Instance: r.Instance, State: "stopped"})
 		item := &out[len(out)-1]
-		if s.changing.Load() {
+		revision := s.revision.Load()
+		snapshots = append(snapshots, snapshot{s, revision})
+		if revision%2 != 0 {
 			item.State = "busy"
+			continue
+		}
+		if r.Unstarted && !r.Prepared && revision == 0 {
 			continue
 		}
 		slots <- struct{}{}
@@ -256,8 +282,10 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 				item.State, item.Problem = "error", ErrTimeout.Error()
 				return
 			}
+			s.readers.Add(1)
+			defer s.readers.Add(-1)
 			select {
-			case result := <-m.statusProbe(r.Instance):
+			case result := <-m.statusProbe(r.Instance, s, revision):
 				if result.Err != nil {
 					item.State, item.Problem = "error", result.Err.Error()
 				} else if result.Val == true {
@@ -269,22 +297,68 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 		})
 	}
 	probes.Wait()
+	// A slow sibling can keep a completed result in the list across a
+	// start or stop. Discard it and let the existing busy refresh re-read.
+	for j, snap := range snapshots {
+		if snap.slot.revision.Load() != snap.revision {
+			out[j].State, out[j].Problem = "busy", ""
+		}
+	}
 	return out, partial
 }
 
-func (m *Manager) Start(ctx context.Context, owner, id string) error {
+// Lock before consuming the fresh-record marker. Never write an older
+// unprepared snapshot over a volume prepared by an overlapping start.
+func (m *Manager) lockInstance(owner, id string, changing bool) (record, *slot, error) {
 	r, s, err := m.lookup(owner, id)
+	if err != nil {
+		return record{}, nil, err
+	}
+	if !s.TryLock() {
+		return record{}, nil, ErrBusy
+	}
+	previous := s.revision.Load()
+	if changing || r.Unstarted {
+		s.revision.Add(1)
+	}
+	if !r.Prepared && previous != 0 {
+		r, _, err = m.lookup(owner, id)
+	}
+	if err == nil && r.Unstarted {
+		r.Unstarted = false
+		err = m.save(r)
+	}
+	if err != nil {
+		s.unlockInstance()
+		return record{}, nil, err
+	}
+	return r, s, nil
+}
+
+func (s *slot) unlockInstance() {
+	if s.revision.Load()%2 != 0 {
+		s.revision.Add(1)
+	}
+	s.Unlock()
+}
+
+func (m *Manager) Start(ctx context.Context, owner, id string) error {
+	r, s, err := m.lockInstance(owner, id, true)
 	if err != nil {
 		return err
 	}
-	if !s.TryLock() {
-		return ErrBusy
-	}
-	defer s.Unlock()
-	s.changing.Store(true)
-	defer s.changing.Store(false)
-	defer m.probes.Forget(id)
+	defer s.unlockInstance()
+	// The first explicit start can now be the call that wakes WSL.
+	// Retry only this read-only preflight, never Prepare or Start.
 	running, err := m.runtime.Running(ctx, r.Instance)
+	if err == ErrTimeout && ctx.Err() == nil && m.Location() == "wsl" {
+		retry, cancel := context.WithTimeout(ctx, 10*time.Second)
+		running, err = m.runtime.Running(retry, r.Instance)
+		if retry.Err() != nil {
+			err = ErrTimeout
+		}
+		cancel()
+	}
 	if err != nil || running {
 		return err
 	}
@@ -301,17 +375,11 @@ func (m *Manager) Start(ctx context.Context, owner, id string) error {
 }
 
 func (m *Manager) Stop(ctx context.Context, owner, id string) error {
-	r, s, err := m.lookup(owner, id)
+	r, s, err := m.lockInstance(owner, id, true)
 	if err != nil {
 		return err
 	}
-	if !s.TryLock() {
-		return ErrBusy
-	}
-	defer s.Unlock()
-	s.changing.Store(true)
-	defer s.changing.Store(false)
-	defer m.probes.Forget(id)
+	defer s.unlockInstance()
 	m.mu.Lock()
 	view := s.view
 	m.mu.Unlock()
@@ -337,14 +405,11 @@ func (m *Manager) Open(ctx context.Context, owner, id string) (*View, error) {
 }
 
 func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View, error) {
-	r, s, err := m.lookup(owner, id)
+	r, s, err := m.lockInstance(owner, id, false)
 	if err != nil {
 		return nil, err
 	}
-	if !s.TryLock() {
-		return nil, ErrBusy
-	}
-	defer s.Unlock()
+	defer s.unlockInstance()
 	m.mu.Lock()
 	unavailable := m.closed || s.view != nil
 	m.mu.Unlock()

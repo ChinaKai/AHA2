@@ -141,10 +141,11 @@ export function bindAppResources(): void {
     if (!panel.isConnected || visit !== currentVisit || visit.reload !== reload) return;
     window.clearTimeout(visit.timer);
     const current = ++generation;
+    if (inventory?.instances.length === 0) list.textContent = local("正在读取应用…","Loading apps…");
     const active = () => panel.isConnected && current === generation && visit === currentVisit && currentVisit.reload === reload;
     visit.timer = window.setTimeout(() => {
       if (!active()) return;
-      if (!inventory) list.textContent = "";
+      if (!inventory?.instances.length) list.textContent = "";
       loading.textContent = local("正在检查应用状态。Windows 上首次启动 WSL 可能需要几秒钟。", "Checking apps. Starting WSL on Windows can take a few seconds.");
       loading.hidden = false;
     }, 1500);
@@ -163,7 +164,7 @@ export function bindAppResources(): void {
       if (!active()) return;
       window.clearTimeout(currentVisit.timer);
       loading.hidden = true;
-      if (!inventory) list.textContent = "";
+      if (!inventory?.instances.length) list.textContent = "";
       const failure = error as {name?: string; code?: string};
       alert.textContent = problem(failure.name === "TimeoutError" || failure.name === "AbortError" ? "app_timeout" : failure.code);
     }
@@ -178,6 +179,11 @@ export function bindAppResources(): void {
     if (!button || !item || !row) return;
     const action = button.dataset.act;
     if (action === "stop" && !confirm(local("停止后会丢失未保存的内容。确认停止？", "Unsaved changes will be lost. Stop this app?"))) return;
+    // A pending list may still describe the app before this operation.
+    // Its response must not re-enable controls until the write settles.
+    generation++;
+    window.clearTimeout(currentVisit.timer);
+    loading.hidden = true;
     const request = Symbol();
     if (action === "open") currentVisit.openRequest = request;
     row.querySelectorAll("button").forEach(el => el.disabled = true);
