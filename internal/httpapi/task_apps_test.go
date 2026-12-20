@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/auth"
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/hostedapp"
 	"github.com/coder/websocket"
 )
@@ -69,12 +70,16 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 	}
 	task := createHardwareAPITask(t, h.database)
 	other := createCoreTaskInProject(t, h, task, "workspace-write")
+	var firstTurn domain.Turn
 	issue := func(otherTask bool) string {
 		current := task
 		if otherTask {
 			current = other
 		}
 		turn := createCoreTurn(t, h.database, current, "main", "batch-"+current.ID)
+		if !otherTask {
+			firstTurn = turn
+		}
 		return h.issue(current.ID, "main", turn.ID)
 	}
 	token, foreign := issue(false), issue(true)
@@ -90,12 +95,10 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = service.hostedApps.Start(t.Context(), owner, a.ID); err != nil {
-		t.Fatal(err)
-	}
-	share := func(action, grant string) string {
+
+	setShare := func(taskID, action, grant string) string {
 		t.Helper()
-		response := requestJSON(t, client, "POST", server.URL+"/api/v1/tasks/"+task.ID+"/apps", map[string]string{"action": action, "id": a.ID, "grant": grant}, proof)
+		response := requestJSON(t, client, "POST", server.URL+"/api/v1/tasks/"+taskID+"/apps", map[string]string{"action": action, "id": a.ID, "grant": grant}, proof)
 		var result struct {
 			Instances []hostedapp.Shared `json:"instances"`
 		}
@@ -111,6 +114,7 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 		t.Fatal("missing owner instance")
 		return ""
 	}
+	share := func(action, grant string) string { return setShare(task.ID, action, grant) }
 	mcp := server.URL + "/api/v1/agent/core/mcp"
 	list := func(cred string, count int) {
 		t.Helper()
@@ -137,6 +141,35 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 	denied(foreign, "app_open", q)
 	denied(token, "app_open", map[string]any{"id": b.ID, "grant": grant})
 	denied(token, "app_open", map[string]any{"id": a.ID, "grant": grant, "command": "invalid"})
+	status, _, schemas := coreMCPToolsList(t, mcp, token)
+	for _, tool := range appTools() {
+		if status != 200 || schemas[tool.Name]["additionalProperties"] != false {
+			t.Fatal("missing app tool", tool.Name)
+		}
+	}
+	check := coreMCPCallTool(t, mcp, token, "app_status", q)
+	if check.IsError || !strings.Contains(check.Text, `"running":false`) {
+		t.Fatal("passive startup")
+	}
+	cold := coreMCPCallTool(t, mcp, token, "app_open", q)
+	var initial hostedapp.TaskResult
+	if cold.IsError || json.Unmarshal([]byte(cold.Text), &initial) != nil || initial.Session == "" {
+		t.Fatal("cold open failed")
+	}
+	if r := coreMCPCallTool(t, mcp, foreign, "app_open", q); !r.IsError || strings.Contains(r.Text, "app_busy") || strings.Contains(r.Text, task.ID) {
+		t.Fatal("holder disclosed without grant")
+	}
+	otherGrant := setShare(other.ID, "share", "")
+	otherArgs := map[string]any{"id": a.ID, "grant": otherGrant}
+	busy := func(name string, args any) {
+		t.Helper()
+		r := coreMCPCallTool(t, mcp, foreign, name, args)
+		if !r.IsError || !strings.Contains(r.Text, "app_busy") || !strings.Contains(r.Text, task.ID) || len(r.Content) > 1 {
+			t.Fatal("expected scoped busy", name)
+		}
+	}
+	busy("app_open", otherArgs)
+	busy("app_action", map[string]any{"id": a.ID, "grant": otherGrant, "session": "stale", "sequence": 1, "gesture": map[string]any{"type": "text", "text": "forbidden"}})
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	ws, _, err := websocket.Dial(ctx, server.URL+"/api/v1/apps/"+a.ID+"/stream", &websocket.DialOptions{HTTPClient: client, HTTPHeader: http.Header{"Origin": {server.URL}}})
@@ -169,7 +202,7 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 		return body
 	}
 	opened := call("app_open", q)
-	if opened.Next != 1 || opened.Session == "" {
+	if opened.Next != 1 || opened.Session != initial.Session {
 		t.Fatal("session")
 	}
 	q["session"] = opened.Session
@@ -198,6 +231,16 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 	}
 	call("app_observe", q)
 	share("revoke", grant)
+	otherOpen := func() string {
+		t.Helper()
+		r := coreMCPCallTool(t, mcp, foreign, "app_open", otherArgs)
+		var session hostedapp.TaskResult
+		if r.IsError || json.Unmarshal([]byte(r.Text), &session) != nil || session.Session == "" || session.Next != 1 {
+			t.Fatal("second Task could not open")
+		}
+		return session.Session
+	}
+	second := otherOpen()
 	action["sequence"] = 3
 	denied(token, "app_action", action)
 	denied(token, "app_observe", q)
@@ -209,9 +252,26 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 	fresh := share("share", "")
 	denied(token, "app_action", action)
 	denied(token, "app_open", map[string]any{"id": a.ID, "grant": grant})
+	if r := coreMCPCallTool(t, mcp, foreign, "app_close", map[string]any{"id": a.ID, "grant": otherGrant, "session": second}); r.IsError {
+		t.Fatal("second close")
+	}
 	q = map[string]any{"id": a.ID, "grant": fresh}
 	q["session"] = call("app_open", q).Session
 	call("app_close", q)
 	denied(token, "app_observe", q)
 	list(token, 1)
+	q = map[string]any{"id": a.ID, "grant": fresh}
+	call("app_open", q)
+	ws.CloseNow()
+	busy("app_open", otherArgs)
+	from := firstTurn.Status
+	firstTurn.Status = domain.TurnFailed
+	if err := h.database.UpdateTurn(h.ctx, firstTurn, from); err != nil {
+		t.Fatal(err)
+	}
+	// No follow-up call by the failed Turn. The idle watcher must release it.
+	time.Sleep(1500 * time.Millisecond)
+	if otherOpen() == second {
+		t.Fatal("reused stale session")
+	}
 }

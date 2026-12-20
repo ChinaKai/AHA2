@@ -83,7 +83,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 
 				size := agyCachedMCPToolBytes(t, tool)
 				listSize := mcpToolListBytes(t, tool)
-				if tool.Name == "aha_knowledge_write" || tool.Name == "knowledge_submit" ||
+				if tool.Name == "app_open" || tool.Name == "app_action" || tool.Name == "aha_knowledge_write" || tool.Name == "knowledge_submit" ||
 					tool.Name == "desktop_action" || tool.Name == "browser_action" ||
 					tool.Name == "aha_takeover_remote_task" || tool.Name == "aha_task_config" ||
 					tool.Name == "channel_outreach" {

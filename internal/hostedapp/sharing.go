@@ -88,6 +88,9 @@ func (m *Manager) SetShare(owner, task, id string, enable bool, expected string)
 			return ErrBusy
 		}
 		s.revoking[expected] = true
+		if pending := s.opening; pending != nil && pending.grant == expected {
+			pending.cancel()
+		}
 		m.mu.Unlock()
 		defer func() { m.mu.Lock(); delete(s.revoking, expected); m.mu.Unlock() }()
 	}
@@ -180,53 +183,92 @@ type TaskRequest struct {
 	Gesture  *Gesture `json:"gesture,omitempty"`
 }
 type TaskResult struct {
-	Running bool   `json:"running"`
-	Session string `json:"session,omitempty"`
-	Next    int64  `json:"next_sequence,omitempty"`
-	Frame   []byte `json:"-"`
+	Running  bool   `json:"running"`
+	Session  string `json:"session,omitempty"`
+	Next     int64  `json:"next_sequence,omitempty"`
+	Frame    []byte `json:"-"`
+	BusyTask string `json:"-"` // API must check peer visibility before disclosing
 }
 type taskConnector interface {
 	ConnectTask(context.Context, Instance) (Pipe, error)
 }
 
-// TaskCall cannot start/stop containers. The authenticated owner opens
-// the instance when sharing. Requests are scoped to one Turn and grant.
+type taskOpening struct {
+	task, grant string
+	cancel      context.CancelFunc
+}
+
+// Only Task views participate. A View is the lease, so a delayed Close can
+// remove only its own entry. The slot mutex serializes creation and gestures.
+func (m *Manager) taskHolder(s *slot) (*View, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for v := range s.views {
+		if v.task != "" {
+			return v, v.task
+		}
+	}
+	if s.opening != nil {
+		return nil, s.opening.task
+	}
+	return nil, ""
+}
+
 func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q TaskRequest, active func(context.Context) bool) (TaskResult, error) {
 	var result TaskResult
-	if task == "" || turn == "" || q.Grant == "" || active == nil {
+	if task == "" || turn == "" || q.Grant == "" || active == nil || ctx.Err() != nil || !active(ctx) {
 		return result, ErrUnknown
 	}
-	// Check before acquiring the slot too, so a busy unshared app is invisible.
-	first, _, err := m.lookup(owner, q.ID)
-	if err != nil || first.Grants[task] != q.Grant {
-		return result, ErrUnknown
-	}
-	r, s, err := m.lockRecord(owner, q.ID, false)
-	if err != nil {
-		return result, err
-	}
-	defer s.unlockInstance()
-	if r.Phase != "" || r.Grants[task] != q.Grant || !active(ctx) {
+	first, slot, err := m.lookup(owner, q.ID)
+	if err != nil || first.Phase != "" || first.Grants[task] != q.Grant {
 		return result, ErrUnknown
 	}
 	permitted := func() bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		return !s.revoking[q.Grant] && !m.closed
+		return !slot.revoking[q.Grant] && !m.closed
 	}
-	if !permitted() {
-		return result, ErrUnknown
+	r, s, err := m.lockRecord(owner, q.ID, false)
+	if err == ErrBusy {
+		_, holder := m.taskHolder(slot)
+		current, _, e := m.lookup(owner, q.ID)
+		if e != nil || current.Phase != "" || current.Grants[task] != q.Grant || !permitted() {
+			return result, ErrUnknown
+		}
+		return TaskResult{BusyTask: holder}, ErrBusy
+	}
+	if err != nil {
+		return result, err
 	}
 	m.mu.Lock()
-	var view *View
-	for v := range s.views {
-		if v.task == task && v.turn == turn && v.Context.Err() == nil {
-			view = v
-			break
-		}
-	}
+	s.taskDone = make(chan struct{})
 	m.mu.Unlock()
-	if op == "app_status" || op == "app_open" && view == nil {
+	defer func() {
+		m.mu.Lock()
+		s.unlockInstance()
+		close(s.taskDone)
+		s.taskDone = nil
+		m.mu.Unlock()
+	}()
+	allowed := func() bool { return ctx.Err() == nil && active(ctx) && permitted() }
+	if r.Phase != "" || r.Grants[task] != q.Grant || !allowed() {
+		return result, ErrUnknown
+	}
+	view, holder := m.taskHolder(s)
+	if view != nil && view.Context.Err() != nil {
+		view.Close()
+		view, holder = nil, ""
+	}
+	if holder != "" && (holder != task || view == nil || view.turn != turn) {
+		if op != "app_status" {
+			return TaskResult{BusyTask: holder}, ErrBusy
+		}
+		view = nil
+	}
+	if op == "app_status" {
+		if r.Unstarted && !r.Prepared {
+			return result, nil
+		}
 		driver, err := m.resolve(ctx, r)
 		if err != nil {
 			return result, err
@@ -235,40 +277,45 @@ func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q 
 		if err != nil {
 			return result, err
 		}
-		if op == "app_status" {
-			if view != nil {
+		if !allowed() {
+			return TaskResult{}, ErrUnknown
+		}
+		if view != nil {
+			if result.Running && view.Context.Err() == nil {
 				result.Session, result.Next = view.session, view.next
+			} else {
+				view.Close()
 			}
-			return result, nil
 		}
-		if !result.Running {
-			return result, ErrStopped
-		}
-		connector, ok := driver.(taskConnector)
-		if !ok {
-			return result, ErrUpgrade
+		return result, nil
+	}
+	newView := op == "app_open" && view == nil
+	if newView {
+		if s.revision.Load()%2 == 0 {
+			s.revision.Add(1)
 		}
 		life, cancel := context.WithTimeout(m.probeCtx, 30*time.Minute)
+		m.mu.Lock()
+		s.opening = &taskOpening{task, q.Grant, cancel}
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			s.opening = nil
+			m.mu.Unlock()
+		}()
 		stop := context.AfterFunc(ctx, cancel)
-		pipe, err := connector.ConnectTask(life, r.Instance)
-		if err != nil {
-			stop()
+		go watchTurn(life, cancel, active)
+		view, err = m.openTask(life, cancel, owner, task, turn, r, s, allowed)
+		if !stop() || err != nil || !allowed() || life.Err() != nil {
 			cancel()
+			if view != nil {
+				view.Close()
+			}
+			if err == nil {
+				err = ErrUnknown
+			}
 			return result, err
 		}
-		view = &View{Pipe: pipe, Context: life, cancel: cancel, manager: m, slot: s, owner: owner, task: task, turn: turn, session: nonce(), next: 1}
-		if !m.admit(view) {
-			stop()
-			view.Close()
-			return result, ErrStopped
-		}
-		var hello [7]byte
-		view.Serve(func() { _, err = io.ReadFull(view, hello[:]) })
-		if !stop() || err != nil || string(hello[:]) != "AHA-T1\n" || !active(ctx) {
-			view.Close()
-			return result, ErrUpgrade
-		}
-		go view.watchTurn(active)
 	}
 	if view == nil || op != "app_open" && q.Session != view.session {
 		return result, ErrUnknown
@@ -292,7 +339,7 @@ func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q 
 	default:
 		return result, ErrInvalid
 	}
-	if !active(ctx) || !permitted() {
+	if !allowed() {
 		view.Close()
 		return result, ErrUnknown
 	}
@@ -311,7 +358,7 @@ func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q 
 		}
 		result.Frame, err = ReadFrame(view)
 	})
-	if !interrupt() || err != nil || result.Frame == nil || view.Context.Err() != nil || !active(ctx) || !permitted() {
+	if !interrupt() || err != nil || result.Frame == nil || view.Context.Err() != nil || !allowed() {
 		view.Close()
 		if op == "app_action" {
 			return TaskResult{}, ErrInterrupted
@@ -319,21 +366,102 @@ func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q 
 		return TaskResult{}, ErrStream
 	}
 	if ack[0] != 1 {
+		if newView {
+			view.Close()
+		}
 		return TaskResult{}, ErrBusy
 	}
 	return result, nil
 }
 
-func (v *View) watchTurn(active func(context.Context) bool) {
-	tick := time.NewTicker(2 * time.Second)
+// The caller holds the lifecycle lock. Share and status never reach here.
+func (m *Manager) openTask(life context.Context, cancel context.CancelFunc, owner, task, turn string, r record, s *slot, allowed func() bool) (*View, error) {
+	valid := func() bool { return life.Err() == nil && allowed() }
+	if !valid() {
+		return nil, ErrUnknown
+	}
+	if _, docker := m.runtime.(Docker); docker && r.Target.Engine == "" {
+		return nil, ErrLegacy
+	}
+	if r.Unstarted {
+		r.Unstarted = false
+		if err := m.save(r); err != nil {
+			return nil, err
+		}
+	}
+	driver, err := m.ensureRunning(life, r, valid)
+	if err != nil {
+		return nil, err
+	}
+	if !valid() {
+		return nil, ErrUnknown
+	}
+	connector, ok := driver.(taskConnector)
+	if !ok {
+		return nil, ErrUpgrade
+	}
+	timeout := time.AfterFunc(30*time.Second, cancel)
+	defer timeout.Stop()
+	pipe, err := connector.ConnectTask(life, r.Instance)
+	if err != nil {
+		return nil, err
+	}
+	view := &View{Pipe: monitorTaskPipe(pipe, cancel), Context: life, cancel: cancel, manager: m, slot: s, owner: owner, task: task, turn: turn, session: nonce(), next: 1}
+	if !valid() || !m.admit(view) {
+		view.Close()
+		return nil, ErrBusy
+	}
+	var hello [7]byte
+	view.Serve(func() { _, err = io.ReadFull(view, hello[:]) })
+	if err != nil || string(hello[:]) != "AHA-T1\n" {
+		view.Close()
+		return nil, ErrUpgrade
+	}
+	return view, nil
+}
+
+// Keep a read pending between gestures so an idle docker exec exit releases
+// the session without waiting for another call or sending synthetic input.
+type taskPipe struct {
+	Pipe
+	reader *io.PipeReader
+	done   chan struct{}
+}
+
+func monitorTaskPipe(pipe Pipe, cancel context.CancelFunc) *taskPipe {
+	r, w := io.Pipe()
+	p := &taskPipe{pipe, r, make(chan struct{})}
+	go func() {
+		defer close(p.done)
+		_, err := io.Copy(w, pipe)
+		w.CloseWithError(err)
+		cancel()
+	}()
+	return p
+}
+func (p *taskPipe) Read(data []byte) (int, error) { return p.reader.Read(data) }
+func (p *taskPipe) Close() error {
+	p.reader.Close()
+	return p.Pipe.Close()
+}
+func (p *taskPipe) Wait() error {
+	<-p.done
+	if w, ok := p.Pipe.(interface{ Wait() error }); ok {
+		return w.Wait()
+	}
+	return nil
+}
+
+func watchTurn(ctx context.Context, cancel context.CancelFunc, active func(context.Context) bool) {
+	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
 		select {
-		case <-v.Context.Done():
+		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if !active(v.Context) {
-				v.Close()
+			if !active(ctx) {
+				cancel()
 				return
 			}
 		}

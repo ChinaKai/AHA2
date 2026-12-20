@@ -118,7 +118,7 @@ func (s *Service) coreMCPDetail() domain.MCPServer {
 	now := s.now().UTC()
 	descriptions := map[string]string{
 		"app_list":               "查看 owner 共享给本 Task 的应用。",
-		"app_open":               "连接获共享的运行中应用，返回应用画面。",
+		"app_open":               "按需启动并打开获共享的应用，返回画面。同一实例仅限一个 Task，忙时不排队。",
 		"app_observe":            "读取共享应用的当前画面。",
 		"app_action":             "给获共享的应用发送一次键鼠或文本操作。",
 		"app_status":             "查看共享应用状态和本轮连接。",

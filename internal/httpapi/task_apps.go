@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -58,11 +59,11 @@ func appTools() []mcpTool {
 	var tools []mcpTool
 	for _, spec := range []struct{ name, description string }{
 		{"app_list", "List only apps the owner has shared with this Task. Returns id and grant."},
-		{"app_open", "Connect to a running shared app with its current grant. Returns session, next_sequence and 1280×800 app image. The owner can interact simultaneously."},
+		{"app_open", "Open a shared app with its current grant. Starts it if stopped, reuses this Turn’s session. Only one Task at a time (app_busy, no queue). Owner may interact concurrently. Returns session, next_sequence and 1280×800 app image."},
 		{"app_status", "Check running state and this Turn's session and next_sequence. No container controls."},
 		{"app_observe", "Read a fresh application image including related dialogs. No host desktop."},
 		{"app_action", "Send one gesture with next_sequence as sequence. Returns updated image and next_sequence. Never replay uncertain input. click requires x,y,code 1 left/2 middle/3 right/4 up/5 down. move requires x,y. key uses X11 evdev code (Enter 36, S 39, Tab 23) and optional ctrl/shift/alt. text commits 1-64 printable characters."},
-		{"app_close", "Disconnect this Turn's view without stopping the app or revoking the share."},
+		{"app_close", "Release this Turn's session for another Task. Keeps the app running and shared."},
 	} {
 		fields := map[string]any{}
 		var required []string
@@ -86,7 +87,11 @@ func appTools() []mcpTool {
 }
 
 func (s *Server) agentApp(ctx context.Context, claims agentapi.Claims, call app.AgentCallContext, name string, raw json.RawMessage) (any, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	timeout := 30 * time.Second
+	if name == "app_open" {
+		timeout = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var args map[string]any
 	var q hostedapp.TaskRequest
@@ -123,6 +128,12 @@ func (s *Server) agentApp(ctx context.Context, claims agentapi.Claims, call app.
 		value = map[string]any{"instances": items}
 	} else {
 		result, err := s.hostedApps.TaskCall(ctx, owner, call.Task.ID, call.Turn.ID, name, q, active)
+		if err == hostedapp.ErrBusy && result.BusyTask != "" && active(ctx) {
+			// Use the same visibility boundary as task_get, including pet restrictions.
+			if _, e := s.app.AgentCoreTaskGet(ctx, claims, result.BusyTask); e == nil {
+				return nil, fmt.Errorf("%w (task_id=%s)", err, result.BusyTask)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}

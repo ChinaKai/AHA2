@@ -90,6 +90,8 @@ type slot struct {
 	sync.Mutex
 	revision atomic.Uint64 // odd during start/stop, even otherwise
 	readers  atomic.Int32
+	taskDone chan struct{}   // protected by Manager.mu; owner may join an in-flight Task operation
+	opening  *taskOpening    // protected by Manager.mu, before the first frame
 	revoking map[string]bool // protected by Manager.mu
 	views    map[*View]bool  // protected by Manager.mu, independently of lifecycle locking
 }
@@ -428,15 +430,51 @@ func (s *slot) unlockInstance() {
 	s.Unlock()
 }
 
+// An owner opening the instance can join a Task's in-flight startup or
+// gesture. Never wait behind a stop/delete, or queue another Task's input.
+func (m *Manager) lockOwnerOpen(ctx context.Context, owner, id string, changing bool) (record, *slot, error) {
+	r, s, err := m.lockInstance(owner, id, changing)
+	if err != ErrBusy {
+		return r, s, err
+	}
+	_, slot, e := m.lookup(owner, id)
+	if e != nil {
+		return record{}, nil, e
+	}
+	m.mu.Lock()
+	done := slot.taskDone
+	m.mu.Unlock()
+	if done == nil {
+		return record{}, nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return record{}, nil, ErrTimeout
+	case <-done:
+		return m.lockInstance(owner, id, changing)
+	}
+}
+
 func (m *Manager) Start(ctx context.Context, owner, id string) error {
-	r, s, err := m.lockInstance(owner, id, true)
+	r, s, err := m.lockOwnerOpen(ctx, owner, id, true)
 	if err != nil {
 		return err
 	}
 	defer s.unlockInstance()
+	_, err = m.ensureRunning(ctx, r, func() bool { return ctx.Err() == nil })
+	return err
+}
+
+// Called under the instance lock. A Task must still be authorized after each
+// potentially slow preflight and before crossing a lifecycle boundary.
+func (m *Manager) ensureRunning(ctx context.Context, r record, allowed func() bool) (Runtime, error) {
+	if !allowed() {
+		return nil, ErrUnknown
+	}
 	// The first explicit start can now be the call that wakes WSL.
 	// Retry only this read-only preflight, never Prepare or Start.
 	var driver Runtime
+	var err error
 	check := func(ctx context.Context) (bool, error) {
 		driver, err = m.resolve(ctx, r)
 		if err != nil {
@@ -454,11 +492,18 @@ func (m *Manager) Start(ctx context.Context, owner, id string) error {
 		cancel()
 	}
 	if err != nil || running {
-		return err
+		return driver, err
 	}
-	return m.prepareStart(ctx, driver, r)
+	if !allowed() {
+		return nil, ErrUnknown
+	}
+	return driver, m.prepareChecked(ctx, driver, r, allowed)
 }
 func (m *Manager) prepareStart(ctx context.Context, driver Runtime, r record) error {
+	return m.prepareChecked(ctx, driver, r, func() bool { return ctx.Err() == nil })
+}
+
+func (m *Manager) prepareChecked(ctx context.Context, driver Runtime, r record, allowed func() bool) error {
 	if err := driver.Prepare(ctx, r.Instance, r.Prepared); err != nil {
 		return err
 	}
@@ -467,6 +512,9 @@ func (m *Manager) prepareStart(ctx context.Context, driver Runtime, r record) er
 		if err := m.save(r); err != nil {
 			return err
 		}
+	}
+	if !allowed() {
+		return ErrUnknown
 	}
 	return driver.Start(ctx, r.Instance)
 }
@@ -503,7 +551,7 @@ func (m *Manager) Open(ctx context.Context, owner, id string) (*View, error) {
 }
 
 func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View, error) {
-	r, s, err := m.lockInstance(owner, id, false)
+	r, s, err := m.lockOwnerOpen(ctx, owner, id, false)
 	if err != nil {
 		return nil, err
 	}
