@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -69,7 +70,8 @@ type Runtime interface {
 
 type slot struct {
 	sync.Mutex
-	view *View
+	changing atomic.Bool
+	view     *View
 }
 
 type Manager struct {
@@ -171,11 +173,10 @@ func (m *Manager) List(ctx context.Context, owner string) ([]Status, error) {
 			return nil, err
 		}
 		item := Status{Instance: r.Instance, State: "stopped"}
-		if !s.TryLock() {
+		if s.changing.Load() {
 			item.State = "busy"
 		} else {
 			running, err := m.runtime.Running(ctx, r.Instance)
-			s.Unlock()
 			if err != nil {
 				item.State = "error"
 				item.Problem = err.Error()
@@ -197,6 +198,8 @@ func (m *Manager) Start(ctx context.Context, owner, id string) error {
 		return ErrBusy
 	}
 	defer s.Unlock()
+	s.changing.Store(true)
+	defer s.changing.Store(false)
 	running, err := m.runtime.Running(ctx, r.Instance)
 	if err != nil || running {
 		return err
@@ -222,6 +225,8 @@ func (m *Manager) Stop(ctx context.Context, owner, id string) error {
 		return ErrBusy
 	}
 	defer s.Unlock()
+	s.changing.Store(true)
+	defer s.changing.Store(false)
 	if s.view != nil {
 		s.view.cancel()
 	}

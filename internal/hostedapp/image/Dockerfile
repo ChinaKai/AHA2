@@ -17,7 +17,7 @@ ENV AHA_PROGRAM=mousepad
 FROM common AS wechat
 USER root
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    curl libasound2 libnss3 libgbm1 libxss1 libxkbcommon-x11-0 libxcb-icccm4 \
+    curl libatomic1 libasound2 libnss3 libgbm1 libxss1 libxkbcommon-x11-0 libxcb-icccm4 \
     libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-cursor0 \
     libgl1 libegl1 libpulse0 libsecret-1-0 libnotify4 && rm -rf /var/lib/apt/lists/* && \
     curl --fail --proto '=https' --output /tmp/wechat.deb https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb && \

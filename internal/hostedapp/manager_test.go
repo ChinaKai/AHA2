@@ -156,3 +156,37 @@ func TestFrameBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type pausedStatus struct {
+	*fakeRuntime
+	reading chan struct{}
+	resume  chan struct{}
+}
+
+func (f *pausedStatus) Running(ctx context.Context, i Instance) (bool, error) {
+	close(f.reading)
+	<-f.resume
+	return true, nil
+}
+
+func TestListingDoesNotReserveInput(t *testing.T) {
+	f := &pausedStatus{&fakeRuntime{running: map[string]bool{}}, make(chan struct{}), make(chan struct{})}
+	m := New(t.TempDir(), f)
+	item, err := m.Create("owner", "sample", "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.running[item.ID] = true
+	done := make(chan error, 1)
+	go func() { _, err := m.List(t.Context(), "owner"); done <- err }()
+	<-f.reading
+	view, err := m.Open(t.Context(), "owner", item.ID)
+	close(f.resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
