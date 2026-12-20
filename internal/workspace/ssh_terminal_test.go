@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -80,6 +81,31 @@ func TestWorkspaceTerminalSSHRequiresAbsoluteRoot(t *testing.T) {
 	} {
 		if _, err := sshTerminalCommand(test.platform, test.root); err == nil {
 			t.Errorf("accepted invalid %s workspace directory %q", test.platform, test.root)
+		}
+	}
+}
+
+func TestWorkspaceTerminalSSHChildBoundary(t *testing.T) {
+	if _, err := exec.LookPath("/bin/sh"); err != nil {
+		t.Skip("POSIX shell required")
+	}
+	root := t.TempDir()
+	child := "app ' module"
+	if err := os.Mkdir(filepath.Join(root, child), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []string{"escape", "../parent", "/tmp", child} {
+		script, err := sshTerminalAtCommand("linux", root, repo)
+		if err == nil {
+			cmd := exec.Command("/bin/sh", "-c", script)
+			cmd.Env = []string{"SHELL=/bin/true"}
+			err = cmd.Run()
+		}
+		if (repo == child) != (err == nil) {
+			t.Errorf("%s: %v", repo, err)
 		}
 	}
 }

@@ -46,6 +46,7 @@ type Manager struct {
 }
 
 type Info struct {
+	CWD    string `json:"cwd,omitempty"`
 	ID     string `json:"id"`
 	Number int    `json:"number"`
 }
@@ -90,6 +91,11 @@ func (m *Manager) runReaper(stop <-chan struct{}) {
 }
 
 func (m *Manager) Create(ctx context.Context, scope Scope, expires time.Time, initial bool, start func(context.Context) (Process, error)) (Info, error) {
+	return m.CreateAt(ctx, scope, expires, initial, "", start)
+}
+
+// CreateAt records the launch directory without changing the workspace scope.
+func (m *Manager) CreateAt(ctx context.Context, scope Scope, expires time.Time, initial bool, cwd string, start func(context.Context) (Process, error)) (Info, error) {
 	m.reap()
 	startCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -123,7 +129,7 @@ func (m *Manager) Create(ctx context.Context, scope Scope, expires time.Time, in
 	var id [24]byte
 	_, _ = rand.Read(id[:])
 	s := &Session{
-		Info: Info{ID: hex.EncodeToString(id[:]), Number: number}, scope: scope, expires: expires,
+		Info: Info{CWD: cwd, ID: hex.EncodeToString(id[:]), Number: number}, scope: scope, expires: expires,
 		notify: make(chan struct{}), done: make(chan struct{}), cancelStart: cancel,
 	}
 	m.sessions[s.ID] = s

@@ -354,6 +354,9 @@ func TestWorkspaceTerminalOwnerLANWebSocketLifecycle(t *testing.T) {
 	check(http.MethodPost, base, size, lan, fixture.client, 403, "workspace_terminal_lan_locked")
 	check(http.MethodPost, base, `{"cols":80,"rows":24,"cwd":"/"}`, nil, fixture.client, 400, "workspace_terminal_invalid_size")
 	check(http.MethodPost, base+"?root=/", size, nil, fixture.client, 400, "workspace_terminal_invalid_target")
+	for _, repo := range []string{"../outside", "/absolute", ".git", "not-a-repo", "symlink"} {
+		check(http.MethodPost, base, `{"cols":80,"rows":24,"repo":"`+repo+`"}`, nil, fixture.client, 400, "workspace_terminal_invalid_target")
+	}
 	const enableLAN = `{"workspace_terminal_lan":true}`
 	const disableLAN = `{"workspace_terminal_lan":false}`
 	const externalSetting = `{"workspace_terminal_external_origin":"HTTPS://PROXY.Example:443/"}`

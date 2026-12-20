@@ -98,7 +98,7 @@ async function buildModules() {
   const importers = {
     "app.js": ["api", "i18n", "icons", "lazy_page", "pet_approvals", "pet_workbench", "pet_desk", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "hardware_panel", "terminal_assets", "desktop_panel", "hardware_terminal", "task_tools", "markdown", "conversation_ui", "assistant", "backends", "ui_helpers", "model_health", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "hardware_resources", "browser_resources", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "channels", "resources", "mail_task", "task_channel_panel", "task_channel_handoff", "mail_cards", "mail_resources", "command_palette", "onboarding", "mcp_page", "project_list", "workspace_viewer", "workspace_terminal"],
     "project_list.js": ["api", "i18n", "icons"],
-    "workspace_viewer.js": ["api", "i18n", "icons", "workspace_terminal"],
+    "workspace_viewer.js": ["markdown", "api", "i18n", "icons", "workspace_terminal"],
     "workspace_terminal.js": ["api", "i18n", "icons", "terminal_assets"],
     "model_add.js": ["backends"],
     "model_add_dialog.js": ["api", "backends", "i18n", "icons", "model_add", "ui_helpers"],

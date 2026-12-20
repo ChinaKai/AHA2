@@ -6,6 +6,7 @@ import {icon} from "./icons.js";
 import type {SecuritySettings} from "./types.js";
 
 interface SessionInfo {
+  cwd?: string;
   id: string;
   number: number;
 }
@@ -38,6 +39,10 @@ const copy = {
     unsplit: "取消分屏",
     collapse: "收起终端",
     expand: "展开终端",
+    createExpand: "新建并展开终端",
+    atRoot: "在工作区根目录新建终端",
+    atRepo: "在 {path} 新建终端",
+    inputPane: "输入目标",
     maximize: "最大化终端",
     restore: "恢复终端高度",
     resize: "拖动调整高度，双击恢复默认高度",
@@ -83,6 +88,10 @@ const copy = {
     unsplit: "Close split view",
     collapse: "Collapse terminal",
     expand: "Expand terminal",
+    createExpand: "Create and expand terminal",
+    atRoot: "New terminal at workspace root",
+    atRepo: "New terminal in {path}",
+    inputPane: "Input target",
     maximize: "Maximize terminal",
     restore: "Restore terminal height",
     resize: "Drag to resize, double-click to reset the height",
@@ -297,7 +306,7 @@ function makeTerminalView(endpoint: string, session: SessionInfo, cwd: string, s
   };
 }
 
-function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {refresh(): Promise<void>; shortcut(event: KeyboardEvent): void; dispose(): void} {
+function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {repository(value: string): void; refresh(): Promise<void>; shortcut(event: KeyboardEvent): void; dispose(): void} {
   const element = document.createElement("section");
   element.className = "wv-terminal";
   element.setAttribute("aria-label", label("title"));
@@ -309,6 +318,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
       <a class="wv-term-lock" href="/#other" target="_blank" rel="noopener" hidden>${label("locked")}</a>
       <div class="wv-term-tabs" role="tablist" aria-label="${label("sessions")}"></div>
       <div class="wv-term-actions">
+        <button type="button" data-wvt-repo hidden></button>
         <button type="button" data-wvt-new aria-label="${label("new")}" title="${label("new")}">＋</button>
         <button type="button" data-wvt-split>▥</button>
         <button type="button" data-wvt-max>⤢</button>
@@ -328,6 +338,8 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
   const feedback = element.querySelector<HTMLElement>(".wv-term-feedback")!;
   const tabs = element.querySelector<HTMLElement>(".wv-term-tabs")!;
   const actions = element.querySelector<HTMLElement>(".wv-term-actions")!;
+  const repoButton = actions.querySelector<HTMLButtonElement>("[data-wvt-repo]")!;
+  let repository = "";
   const newButton = actions.querySelector<HTMLButtonElement>("[data-wvt-new]")!;
   const splitButton = actions.querySelector<HTMLButtonElement>("[data-wvt-split]")!;
   const maxButton = actions.querySelector<HTMLButtonElement>("[data-wvt-max]")!;
@@ -413,6 +425,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
       dot.className = "wv-term-dot";
       const title = document.createElement("span");
       title.textContent = nameOf(session);
+      pick.title = session.cwd || cwd;
       pick.append(dot, title);
       if (ssh) {
         const badge = document.createElement("span");
@@ -451,8 +464,17 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
     toggleButton.disabled = !ready && !locked;
     toggleButton.setAttribute("aria-expanded", String(open));
     buttonLabel(toggleButton, locked ? "settings" : open ? "collapse" : "expand");
+    if (ready && !locked && !open && !sessions.length && !explicitlyClosed) {
+      buttonLabel(toggleButton, "createExpand");
+      element.querySelector(".wv-term-brand")!.textContent = label("createExpand");
+    } else element.querySelector(".wv-term-brand")!.textContent = label("title");
+    repoButton.hidden = !repository;
+    repoButton.textContent = "+ " + repository.split("/").pop();
+    repoButton.title = label("atRepo", {path: repository});
+    repoButton.setAttribute("aria-label", repoButton.title);
+    buttonLabel(newButton, repository ? "atRoot" : "new");
     if (!locked) toggleButton.title += " (Ctrl+`)";
-    newButton.disabled = busy || refreshing || sessions.length >= 6;
+    repoButton.disabled = newButton.disabled = busy || refreshing || sessions.length >= 6;
     splitButton.setAttribute("aria-pressed", String(split));
     buttonLabel(splitButton, split ? "unsplit" : "split");
     maxButton.setAttribute("aria-pressed", String(maximized));
@@ -463,6 +485,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
     panels[1].hidden = !split;
     panels.forEach((panel, i) => {
       panel.classList.toggle("focused", i === focused);
+      panel.dataset.target = split && i === focused ? label("inputPane") : "";
       const id = i === 1 && !split ? "" : selection[i];
       const child = panel.querySelector(".wv-term-view");
       const view = views.get(id);
@@ -471,7 +494,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
       if (!open || !id) return;
       const session = sessions.find(item => item.id === id);
       if (!session) return;
-      const active = view || makeTerminalView(endpoint, session, cwd, ssh, () => { void refresh(); });
+      const active = view || makeTerminalView(endpoint, session, session.cwd || cwd, ssh, () => { void refresh(); });
       views.set(id, active);
       active.show(panel);
     });
@@ -548,7 +571,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
     }
   }
 
-  async function create(initial = false): Promise<void> {
+  async function create(initial = false, repo = ""): Promise<void> {
     if (!ready || locked || busy || refreshing || disposed) return;
     if (!initial) setExpanded(true);
     busy = true;
@@ -556,7 +579,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
     render();
     try {
       const info = await api.request<SessionInfo>(endpoint, {
-        method: "POST", body: JSON.stringify({cols: 80, rows: 24, initial}),
+        method: "POST", body: JSON.stringify({cols: 80, rows: 24, initial, repo: repo || undefined}),
       });
       if (disposed) return;
       explicitlyClosed = false;
@@ -641,6 +664,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
     const target = event.target as Element;
     if (target.closest(".wv-term-toggle") || !target.closest("a, button, .wv-term-tab")) toggle();
   });
+  repoButton.onclick = () => { if (repository) void create(false, repository); };
   newButton.addEventListener("click", () => { void create(); });
   splitButton.addEventListener("click", () => {
     split = !split;
@@ -720,6 +744,7 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
   render();
   return {
     refresh,
+    repository(value) { repository = value; render(); },
     shortcut(event: KeyboardEvent) {
       if (locked || !ready) return;
       event.preventDefault();
@@ -736,7 +761,8 @@ function mountDrawer(host: HTMLElement, endpoint: string, layoutKey: string): {r
   };
 }
 
-export function workspaceTerminals(slot: HTMLElement, endpointFor: (workspace: string) => string): {show(workspace: string): void} {
+export function workspaceTerminals(slot: HTMLElement, endpointFor: (workspace: string) => string): {show(workspace: string): void; repository(value: string): void} {
+  let repository = "";
   const drawers = new Map<string, {host: HTMLElement; drawer: ReturnType<typeof mountDrawer>}>();
   let active: ReturnType<typeof mountDrawer> | undefined;
   let current = "";
@@ -761,6 +787,7 @@ export function workspaceTerminals(slot: HTMLElement, endpointFor: (workspace: s
   window.addEventListener("pagehide", dispose);
   window.addEventListener("keydown", shortcut, true);
   return {
+    repository(value) { repository = value; active?.repository(value); },
     show(workspace) {
       if (current === workspace && active) {
         refresh();
@@ -789,6 +816,7 @@ export function workspaceTerminals(slot: HTMLElement, endpointFor: (workspace: s
     }
     for (const {host} of drawers.values()) host.hidden = host !== entry.host;
     active = entry.drawer;
+    active.repository(repository);
     refresh();
   }
 }

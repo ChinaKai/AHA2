@@ -379,9 +379,10 @@ func (s *Server) workspaceTerminalCreate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var size struct {
-		Cols    int  `json:"cols"`
-		Rows    int  `json:"rows"`
-		Initial bool `json:"initial"`
+		Cols    int    `json:"cols"`
+		Rows    int    `json:"rows"`
+		Initial bool   `json:"initial"`
+		Repo    string `json:"repo"`
 	}
 	if decodeJSONLimit(r, &size, 1024) != nil || !validTerminalSize(size.Cols, size.Rows) {
 		writeError(w, http.StatusBadRequest, "workspace_terminal_invalid_size")
@@ -392,10 +393,18 @@ func (s *Server) workspaceTerminalCreate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	login, _ := sessionFromContext(r.Context())
+	if size.Repo != "" {
+		var err error
+		target, err = s.app.TerminalRepository(r.Context(), target, r.PathValue("id"), size.Repo)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "workspace_terminal_invalid_target")
+			return
+		}
+	}
 	scope := target.Scope(login)
 	logger := s.workspaceTerminalLogger(r, target)
 	stage := "create"
-	info, err := s.workspaceTerminals.Create(r.Context(), scope, login.ExpiresAt, size.Initial, func(ctx context.Context) (workspaceterminal.Process, error) {
+	info, err := s.workspaceTerminals.CreateAt(r.Context(), scope, login.ExpiresAt, size.Initial, target.Directory(), func(ctx context.Context) (workspaceterminal.Process, error) {
 		stage = "start_local"
 		if target.UsesSSH() {
 			stage = "start_ssh"

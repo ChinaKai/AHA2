@@ -185,6 +185,7 @@ try {
         return answer({tasks: projectFixture ? [] : [task], counts: {status: {active: 1}, project: {p: 1}, device: {local: 1}}});
       }
       if (path === "/api/v1/tasks/viewer-task") return answer({task, turns: [], agents: [{agent_id: "main", title: "Main", role: "main", backend: "stub", status: "idle", wire_model: "stub"}], hardware: []});
+      if (path.endsWith("/channel-routes")) return answer({destinations: [], routes: [], contacts: [], members: []});
       if (path.endsWith("/conversation")) return answer({conversation: {items: []}});
       if (path === "/api/v1/assistant") return answer({assistant: {enabled: false}});
       const direct = path.match(/^\/api\/v1\/workspaces\/([^/]+)\/viewer\/([^/]+)$/);
@@ -263,6 +264,12 @@ try {
           : [entry("docs", "directory"), entry("README.md", "file"), entry(".env", "file", true)]});
       }
       if (view === "diff") {
+        if (url.searchParams.get("scope") === "pair") {
+          assert.equal(url.searchParams.get("repo"), childRepository);
+          assert.equal(url.searchParams.get("commit"), head);
+          assert.equal(url.searchParams.get("base"), older);
+          return answer(url.searchParams.has("path") ? {text: patch.replace("+new", "+pair change")} : {files: [{path: "example.ts", added: 1, deleted: 1}]});
+        }
         if (url.searchParams.get("path") === childRepository) {
           return answer({text: "@@ -1 +1 @@\n-Subproject commit " + older + "\n+Subproject commit " + head + "\n"});
         }
@@ -505,14 +512,15 @@ try {
   await page.locator(".task-card [data-task-open]").click();
   const link = page.getByRole("link", {name: "Open Workspace"});
   await link.waitFor();
-  assert.equal(await link.textContent(), "");
+  assert.equal(await link.textContent(), "Files");
+  assert.equal(await link.locator(".task-tool-label").isVisible(), true);
   assert.equal(await link.getAttribute("title"), "Open Workspace");
   assert.equal(await link.getAttribute("aria-label"), "Open Workspace");
   assert.deepEqual(await link.evaluate(anchor => {
     const {width, height} = anchor.getBoundingClientRect();
-    const neighbor = anchor.nextElementSibling.getBoundingClientRect();
-    return [width, height, neighbor.width, neighbor.height];
-  }), [36, 36, 36, 36]);
+    const neighbor = anchor.parentElement.querySelector("[data-task-tool]").getBoundingClientRect();
+    return [Math.round(width) === anchor.scrollWidth && width > 36, height, neighbor.width > 36 && anchor.getBoundingClientRect().right <= neighbor.left, neighbor.height];
+  }), [true, 28, true, 28]);
   await link.focus();
   await page.keyboard.press("Shift+Tab");
   await page.keyboard.press("Tab");
@@ -707,6 +715,22 @@ try {
   await viewer.getByRole("button", {name: "Close all"}).click();
   await viewer.getByText("Select a file or a change to preview it.").waitFor();
   assert.equal(new URL(viewer.url()).searchParams.has("file"), false);
+  await viewer.keyboard.press("Control+p");
+  await viewer.locator("[data-wv-quick]").fill("README");
+  await viewer.locator("[data-wv-quick]").press("Enter");
+  await viewer.getByText("<script>literal only</script>", {exact: false}).waitFor();
+  await viewer.locator("[data-wv-line]").fill("2");
+  await viewer.locator("[data-wv-line]").press("Enter");
+  assert.equal(await viewer.locator(".wv-current-line").getAttribute("data-line"), "2");
+  await viewer.locator('[data-wv-action="md"]').click();
+  await viewer.locator(".wv-md").waitFor();
+  assert.equal(await viewer.locator(".wv-md script, .wv-md img").count(), 0);
+  await viewer.locator('[data-wv-action="md"]').click();
+  await viewer.locator('[data-wv-action="wide"]').click();
+  await viewer.locator(".wv-wide").waitFor();
+  await viewer.keyboard.press("Escape");
+  assert.equal(await viewer.locator(".wv-wide").count(), 0);
+  await viewer.locator("[data-wv-quick]").fill("");
   await viewer.locator('[data-wv-path="README.md"]').click();
   await viewer.getByText("<script>literal only</script>", {exact: false}).waitFor();
   const beforeSwitch = desktop.queries.length;
@@ -729,6 +753,7 @@ try {
   await repositorySelect.selectOption("");
   await fileRow.waitFor();
   assert.equal(await childSource.count(), 0);
+  await rootSource.waitFor();
   await previewTab.click();
   await rootSource.waitFor();
   await repositorySelect.selectOption(childRepository);
@@ -850,6 +875,14 @@ try {
   assert.ok(fileQuery && !fileQuery.query.has("branch"));
   assert.equal(await branchSelect.inputValue(), orphanRef);
   assert.ok(desktop.queries.every(({method}) => method === "GET"));
+  await viewer.goto(origin + "/workspace-viewer?task=" + task.id);
+  await viewer.locator("[data-wv-pair]").first().click();
+  await viewer.locator('[data-wv-scope="pair"]').click();
+  await viewer.getByText("+pair change", {exact: true}).waitFor();
+  assert.equal(await repositorySelect.inputValue(), childRepository);
+  assert.equal(await viewer.locator("[data-wv-index]").innerText(), "0/2");
+  await viewer.locator('[data-wv-action="next"]').click();
+  assert.equal(await viewer.locator("[data-wv-index]").innerText(), "1/2");
   await desktop.ctx.close();
 
   const mobile = await context(390, "zh-CN");
@@ -858,7 +891,9 @@ try {
   await narrow.locator(".task-card [data-task-open]").click();
   const mobileLink = narrow.getByRole("link", {name: "打开工作区"});
   await mobileLink.waitFor();
-  assert.equal(await mobileLink.textContent(), "");
+  assert.equal(await mobileLink.textContent(), "工作区");
+  assert.equal(await mobileLink.locator(".task-tool-label").isVisible(), false);
+  assert.equal(await mobileLink.locator(".task-tool-icon").isVisible(), true);
   assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await narrow.goto(origin + "/workspace-viewer?task=plain&tab=changes&file=README.md&scope=commit");
   await narrow.getByText("非 Git 工作区").waitFor();
@@ -961,6 +996,8 @@ try {
     await settings.getByText(labels.saved).waitFor();
     await settings.reload();
     await externalOrigin.waitFor();
+    // The settings shell mounts before the asynchronous security read.
+    await settings.locator('#workspace-terminal-settings-form [name="workspace_terminal_lan"]:checked').waitFor();
     assert.equal(await externalOrigin.inputValue(), "https://proxy.example");
     assert.equal(await toggle.isChecked(), true);
     await page.bringToFront();
@@ -968,7 +1005,7 @@ try {
     const left = drawer.locator('[data-pane="0"]');
     const right = drawer.locator('[data-pane="1"]');
     const terminalToggle = drawer.locator(".wv-term-toggle");
-    await drawer.getByRole("button", {name: labels.expand}).waitFor();
+    await drawer.getByRole("button", {name: locale === "zh-CN" ? "新建并展开终端" : "Create and expand terminal", exact: true}).waitFor();
     assert.equal(await terminalToggle.getAttribute("aria-expanded"), "false");
     assert.equal(terminal.terminalRequests.filter(({method}) => method === "POST").length, 0);
     const assertAligned = async () => {
@@ -1010,7 +1047,7 @@ try {
       await page.getByRole("button", {name: "Reset file sidebar width"}).click();
       assert.equal((await side.boundingBox()).width, originalWidth);
     }
-    await drawer.getByRole("button", {name: labels.expand}).waitFor();
+    await drawer.getByRole("button", {name: locale === "zh-CN" ? "新建并展开终端" : "Create and expand terminal", exact: true}).waitFor();
     for (const tag of ["input", "textarea", "div"]) {
       const allowed = await page.evaluate(tag => {
         const input = document.createElement(tag);
@@ -1068,9 +1105,9 @@ try {
 
     const switcher = page.getByRole("combobox", {name: labels.switcher});
     await switcher.selectOption("ssh-workspace");
-    await drawer.getByRole("button", {name: labels.expand}).waitFor();
+    await drawer.getByRole("button", {name: locale === "zh-CN" ? "新建并展开终端" : "Create and expand terminal", exact: true}).waitFor();
     assert.equal(terminal.terminalRequests.filter(({method}) => method === "POST").length, 2);
-    await drawer.getByRole("button", {name: labels.expand}).click();
+    await drawer.getByRole("button", {name: locale === "zh-CN" ? "新建并展开终端" : "Create and expand terminal", exact: true}).click();
     await drawer.getByRole("tab", {name: labels.ssh}).waitFor();
     assert.equal(await drawer.getByRole("tab").count(), 1);
     await left.getByText(/PTY fixture for pty-3/).waitFor();
@@ -1114,7 +1151,7 @@ try {
   failures.failTerminal("POST", "workspace_terminal_check_failed", 503);
   const errorsPage = await failures.ctx.newPage();
   await errorsPage.goto(origin + "/workspace-viewer?task=" + task.id);
-  await errorsPage.getByRole("button", {name: "Expand terminal", exact: true}).click();
+  await errorsPage.getByRole("button", {name: "Create and expand terminal", exact: true}).click();
   const feedback = errorsPage.locator(".wv-term-feedback");
   await errorsPage.getByText("Terminal access could not be verified. Try again.", {exact: true}).waitFor();
   await errorsPage.getByRole("button", {name: "Refresh", exact: true}).click();

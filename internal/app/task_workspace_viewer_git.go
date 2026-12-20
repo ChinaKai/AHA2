@@ -636,7 +636,7 @@ func (git viewerGit) head(ctx context.Context) (string, error) {
 }
 
 func readViewerDiff(ctx context.Context, source viewerFS, task domain.Task, req WorkspaceViewerRequest, repos viewerRepositories) (viewerContent, error) {
-	if req.Scope != "uncommitted" && req.Scope != "base" && req.Scope != "commit" {
+	if req.Scope != "uncommitted" && req.Scope != "base" && req.Scope != "commit" && req.Scope != "pair" {
 		return viewerContent{}, ErrViewerRevision
 	}
 	isGit, err := source.gitMarker(ctx)
@@ -685,6 +685,8 @@ func readViewerDiff(ctx context.Context, source viewerFS, task domain.Task, req 
 	var command []string
 	var pointerPreview string
 	switch req.Scope {
+	case "pair":
+		command = append(append([]string{"diff"}, args...), "--ignore-submodules=none", req.Base, req.Commit)
 	case "uncommitted":
 		tracked, err := git.checked(ctx, viewerDiffLimit, append([]string{"ls-files", "-z", "--stage"}, paths...)...)
 		if err != nil {

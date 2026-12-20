@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"path"
 	"regexp"
@@ -26,6 +27,10 @@ type SSHTerminal struct {
 }
 
 func (runner *SSHRunner) StartTerminal(ctx context.Context, root string, cols, rows int) (*SSHTerminal, error) {
+	return runner.StartTerminalAt(ctx, root, "", cols, rows)
+}
+
+func (runner *SSHRunner) StartTerminalAt(ctx context.Context, root, repo string, cols, rows int) (*SSHTerminal, error) {
 	platform, err := runner.remotePlatform(ctx)
 	if err != nil {
 		var probe sshPlatformProbeError
@@ -34,7 +39,7 @@ func (runner *SSHRunner) StartTerminal(ctx context.Context, root string, cols, r
 		}
 		return nil, fmt.Errorf("detect SSH target platform: %w", terminalSSHConnectionError(err))
 	}
-	command, err := sshTerminalCommand(platform, root)
+	command, err := sshTerminalAtCommand(platform, root, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -99,6 +104,18 @@ func sshTerminalCommand(platform, root string) (string, error) {
 	// because fish also interprets them within single quotes.
 	quotedRoot := strings.ReplaceAll(shellQuote(root), `\`, `'\\'`)
 	return `exec /bin/sh -c 'cd "$1" && exec "${SHELL:-/bin/sh}" -il' sh ` + quotedRoot, nil
+}
+
+// Verify the physical child directory inside the same shell that starts the PTY.
+func sshTerminalAtCommand(platform, root, repo string) (string, error) {
+	if repo == "" {
+		return sshTerminalCommand(platform, root)
+	}
+	if strings.HasPrefix(strings.ToLower(platform), "windows") || !path.IsAbs(root) || !fs.ValidPath(repo) || repo == "." || strings.ContainsAny(root+repo, "\x00\n\r") || strings.ContainsAny(repo, "\\:") {
+		return "", errors.New("invalid terminal repository")
+	}
+	quote := func(s string) string { return strings.ReplaceAll(shellQuote(s), `\`, `'\\'`) }
+	return `exec /bin/sh -c 'cd -P "$1" && parent=$(pwd -P) && cd -P "./$2" && [ "$(pwd -P)" = "${parent%/}/$2" ] && exec "${SHELL:-/bin/sh}" -il' sh ` + quote(root) + " " + quote(repo), nil
 }
 
 func startSSHPTY(client *ssh.Client, command string, cols, rows int) (*SSHTerminal, error) {

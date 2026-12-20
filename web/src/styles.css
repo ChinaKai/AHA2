@@ -4661,6 +4661,21 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
 }
 
 .wv-drawers { flex: none; min-width: 0; }
+.wv-find:not([hidden]) { display: grid; padding: 5px; gap: 4px; font-size: 12px; }
+.wv-find input[type=search] { min-width: 0; width: 100%; }
+.wv-find input[type=checkbox] { width: auto; }
+.wv-branch select { direction: rtl; text-align: left; }
+.wv-branch option { direction: ltr; }
+.wv-wide .wv-content { position: fixed; inset: 0; z-index: 100; background: var(--color-surface-raised); }
+.wv-content-head .wv-badge { max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wv-toolbar [data-wv-line] { width: 76px; }
+.wv-code [data-line]::before { content: attr(data-line); display: inline-block; width: 5ch; margin-right: 2ch; text-align: right; color: var(--muted); user-select: none; }
+.wv-code .wv-comment { color: var(--muted); }
+.wv-code .wv-string { color: var(--color-success-ink); }
+.wv-code .wv-keyword { color: var(--color-accent-ink); font-weight: bold; }
+.wv-code .wv-current-line { background: var(--color-accent-soft); }
+.wv-md { font-family: inherit; overflow-wrap: anywhere; }
+.wv-md pre { overflow: auto; }
 /* workspace-viewer:end */
 
 /* workspace-terminal:start */
@@ -4723,6 +4738,11 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
   .wv-term-pane-head { gap: 4px; padding-inline: 5px; }
   .wv-term-screen { margin-inline: 3px; }
 }
+.wv-term-actions [data-wvt-repo] { width: auto; max-width: min(10em, 22vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wv-term-pane.focused { box-shadow: inset 0 0 0 2px #58a6ff; }
+.wv-term-pane.focused .wv-term-pane-head { background: #183552; }
+.wv-term-pane[data-target]:not([data-target=""])::after { content: attr(data-target); position: absolute; bottom: 2px; right: 8px; background: #204b77; color: white; font-size: 10px; padding: 1px 4px; pointer-events: none; }
+.wv-term-cwd { color: #e6edf3; direction: rtl; text-align: left; }
 /* workspace-terminal:end */
 
 /* Pet workbench progress table */

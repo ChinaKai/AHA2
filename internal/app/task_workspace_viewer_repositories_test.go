@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -424,6 +425,24 @@ func TestWorkspaceViewerGitlinkChanges(t *testing.T) {
 		}
 		assertPreview("commit", old, newHead)
 		assertPreview("base", old, newHead)
+		comparison := WorkspaceViewerRequest{View: "diff", Repo: child, Scope: "pair", Base: old, Commit: newHead}
+		pair := read(comparison).(viewerComparison)
+		if len(pair.Files) != 1 || pair.Files[0].Path != "code.txt" {
+			t.Fatalf("child comparison: %+v", pair)
+		}
+		comparison.Path = "code.txt"
+		if diff := read(comparison).(viewerContent); !strings.Contains(diff.Text, "+two") || !strings.Contains(diff.Text, "-one") {
+			t.Fatal(diff)
+		}
+		for _, bad := range []string{"--all", parentBase, "HEAD", old[:8]} {
+			comparison.Base = bad
+			if _, err := readWorkspaceView(t.Context(), source, domain.Task{}, "", "", comparison); err == nil {
+				t.Errorf("accepted base %q", bad)
+			}
+		}
+		if runViewerFixtureGit(t, childDir, "rev-parse", "HEAD") != newHead || runViewerFixtureGit(t, dir, "rev-parse", "HEAD") != commit {
+			t.Fatal("comparison moved a checkout")
+		}
 		t.Log("pointer-only commit and baseline both list the changed gitlink and show its full IDs")
 
 		writeViewerFixture(t, childDir, "code.txt", "dirty child worktree\n")
@@ -556,4 +575,69 @@ func TestWorkspaceViewerGitlinksSurviveLargeDirectoryScan(t *testing.T) {
 			t.Fatalf("read registered submodule: %+v, %v", read, err)
 		}
 	})
+}
+
+func TestWorkspaceTerminalNativeChild(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux PTY")
+	}
+	f := newCollaborationDuplicateFixture(t)
+	root, err := f.service.WorkspaceTerminalTarget(t.Context(), f.task.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := root.Directory()
+	runViewerFixtureGit(t, dir, "init", "-b", "main")
+	child := filepath.Join(dir, "application")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	runViewerFixtureGit(t, child, "init", "-b", "main")
+	writeViewerFixture(t, child, "source", "first")
+	runViewerFixtureGit(t, child, "add", "source")
+	runViewerFixtureGit(t, child, "commit", "-m", "first")
+	runViewerFixtureGit(t, dir, "add", "application")
+	target, err := f.service.TerminalRepository(t.Context(), root, f.task.ID, "application")
+	if err != nil || target.Directory() != child || target.Scope(domain.Session{}) != root.Scope(domain.Session{}) {
+		t.Fatalf("target %s %v", target.Directory(), err)
+	}
+	t.Setenv("SHELL", "/bin/sh")
+	proc, err := f.service.StartWorkspaceTerminal(t.Context(), target, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Close()
+	if _, err := proc.Write([]byte("pwd -P\n")); err != nil {
+		t.Fatal(err)
+	}
+	output := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var text string
+		for !strings.Contains(text, child) {
+			n, err := proc.Read(buf)
+			text += string(buf[:n])
+			if err != nil {
+				break
+			}
+		}
+		output <- text
+	}()
+	select {
+	case got := <-output:
+		if !strings.Contains(got, child) {
+			t.Errorf("cwd %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no child path")
+	}
+	if err := os.Rename(child, child+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.StartWorkspaceTerminal(t.Context(), target, 80, 24); !errors.Is(err, ErrViewerRepository) {
+		t.Errorf("replaced child: %v", err)
+	}
 }

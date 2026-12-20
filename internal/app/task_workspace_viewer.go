@@ -57,6 +57,11 @@ type viewerEntry struct {
 	Masked   bool      `json:"masked,omitempty"`
 }
 
+type viewerComparison struct {
+	Files     []viewerChange `json:"files"`
+	Truncated bool           `json:"truncated"`
+}
+
 type viewerTree struct {
 	Entries   []viewerEntry `json:"entries"`
 	Truncated bool          `json:"truncated"`
@@ -232,7 +237,7 @@ func readWorkspaceView(ctx context.Context, source viewerFS, task domain.Task, n
 			return map[string]bool{"available": true}, source.available(ctx)
 		}
 	case "tree", "file", "diff":
-		if !validViewerPath(req.Path, req.View == "tree") {
+		if !validViewerPath(req.Path, req.View == "tree" || req.View == "diff" && req.Scope == "pair") {
 			return nil, ErrViewerPath
 		}
 	default:
@@ -339,6 +344,29 @@ func readWorkspaceView(ctx context.Context, source viewerFS, task domain.Task, n
 			return viewerContent{Placeholder: "masked"}, nil
 		}
 		return source.file(ctx, req.Path)
+	}
+	if req.Scope == "pair" {
+		if req.Repo == "" || req.Branch != "" || !validViewerSHA(req.Base) || !validViewerSHA(req.Commit) {
+			return nil, ErrViewerRevision
+		}
+		git := viewerGit{source: source}
+		for _, id := range []string{req.Base, req.Commit} {
+			out, err := git.run(ctx, 1024, "merge-base", "--is-ancestor", id, "HEAD")
+			if err != nil {
+				return nil, err
+			}
+			if out.exit != 0 {
+				return nil, ErrViewerRevision
+			}
+		}
+		if req.Path == "" {
+			out, err := git.checked(ctx, viewerHistorySize, "diff", "--raw", "--numstat", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short", req.Base, req.Commit, "--")
+			if err != nil {
+				return nil, err
+			}
+			files, truncated := viewerChanges(out.records(), viewerListLimit, out.truncated)
+			return viewerComparison{files, truncated}, nil
+		}
 	}
 	return readViewerDiff(ctx, source, task, req, repos)
 }

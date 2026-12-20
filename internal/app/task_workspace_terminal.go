@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/workspace"
@@ -17,8 +20,9 @@ import (
 var ErrWorkspaceTerminalUnsupported = errors.New("workspace_terminal_unsupported")
 
 type WorkspaceTerminalTarget struct {
-	item domain.Workspace
-	root string
+	item       domain.Workspace
+	root       string
+	repository string
 }
 
 func (s *Service) WorkspaceTerminalTarget(ctx context.Context, taskID, workspaceID string) (WorkspaceTerminalTarget, error) {
@@ -52,7 +56,28 @@ func (s *Service) WorkspaceTerminalTarget(ctx context.Context, taskID, workspace
 	return WorkspaceTerminalTarget{item: item, root: root}, nil
 }
 
-func (target WorkspaceTerminalTarget) Directory() string { return target.root }
+func (target WorkspaceTerminalTarget) Directory() string {
+	if target.repository == "" {
+		return target.root
+	}
+	if target.UsesSSH() {
+		return path.Join(target.root, target.repository)
+	}
+	return filepath.Join(target.root, filepath.FromSlash(target.repository))
+}
+
+// Only accept a repository discovered and opened by the viewer for this
+// checkout. The login scope and terminal limit remain shared with the root.
+func (s *Service) TerminalRepository(ctx context.Context, target WorkspaceTerminalTarget, taskID, repo string) (WorkspaceTerminalTarget, error) {
+	if !validViewerRepositoryPath(repo) || strings.ContainsAny(repo, "\r\n") {
+		return target, ErrViewerRepository
+	}
+	if _, err := s.ReadWorkspaceViewerTarget(ctx, taskID, target.item.ID, WorkspaceViewerRequest{View: "state", Repo: repo, Availability: true}); err != nil {
+		return target, err
+	}
+	target.repository = repo
+	return target, nil
+}
 
 func (target WorkspaceTerminalTarget) WorkspaceID() string { return target.item.ID }
 
@@ -78,11 +103,27 @@ func (s *Service) StartWorkspaceTerminal(ctx context.Context, target WorkspaceTe
 			return nil, errors.New("workspace SSH credential unavailable")
 		}
 		runner := workspace.RunnerFor(item).(*workspace.SSHRunner)
-		process, err := runner.StartTerminal(ctx, target.root, cols, rows)
+		process, err := runner.StartTerminalAt(ctx, target.root, target.repository, cols, rows)
 		if err != nil {
 			return nil, err
 		}
 		return process, nil
 	}
-	return workspaceterminal.StartLocal(target.root, cols, rows)
+	dir := target.Directory()
+	if target.repository != "" {
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil || real != dir {
+			return nil, ErrViewerRepository
+		}
+		if runtime.GOOS == "linux" {
+			// Pin the directory across PTY launch, even if a parent gets renamed.
+			file, err := os.OpenInRoot(target.root, filepath.FromSlash(target.repository))
+			if err != nil {
+				return nil, ErrViewerRepository
+			}
+			defer file.Close()
+			dir = fmt.Sprintf("/proc/self/fd/%d", file.Fd())
+		}
+	}
+	return workspaceterminal.StartLocal(dir, cols, rows)
 }

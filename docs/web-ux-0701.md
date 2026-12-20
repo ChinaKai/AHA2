@@ -24,8 +24,8 @@
 |18|返回保留搜索、筛选，手动显示全部状态|completed_task。重复徽标待 4|
 |19|完成后重进六面板、筛选与工作区|独立绑定工具栏，重建输入区不重绑工具。completed_task、task_readonly_filter|
 |20|刷新或直开也能读，评审有证据|宽窄窗口直开完成态可切换面板。completed_task。评审待 3|
-|21|空目录提示与路径、刷新|入口回归见 19。内容待 2|
-|22|有文件的工作区，首次终端动作明确|待 2|
+|21|空目录提示与路径、刷新|普通目录仅显示文件入口，空目录提示带刷新。workspace_viewer|
+|22|有文件的工作区，首次终端动作明确|区分新建与展开，可切回源码。workspace_viewer|
 |23|渠道无默认选择，接管明确来源|待 5|
 |24|区分私聊、群聊、主动发送与错误|待 5|
 |25|设备输入目标与聊天区分|待 5|
@@ -39,15 +39,15 @@
 |33|从任务数或工作区名进入对应位置|待 4|
 |34|硬件切换保留位置、焦点并支持搜索|待 5|
 |35|USB ADB、SSH、串口、断开历史|待 5|
-|36|区分子模块指针与源码，分支尾部可见|待 2|
-|37|保留指针差异，跳转子仓比较提交|待 2|
-|38|快速找文件、跳行、高亮、预览和产物筛选|待 2|
-|39|仅新终端选择根或子仓|待 2|
-|40|长路径、当前输入分屏、历史范围|待 2|
-|41|差异序号和恢复视区|待 2|
-|42|区分历史和基线比较|待 2|
-|43|各仓独立基线，未比较有提示|待 2|
-|44|恢复仓库标签及滚动，失效可重试|待 2|
+|36|区分子模块指针与源码，分支尾部可见|按 gitlink 独立统计，分支保留尾部。WorkspaceViewerGitlinkChanges、workspace_viewer|
+|37|保留指针差异，跳转子仓比较提交|显示原指针，跳子仓并比较可达的两提交。内外仓 HEAD 未变，越界及非法版本测试通过。WorkspaceViewerGitlinkChanges|
+|38|快速找文件、跳行、高亮、预览和产物筛选|Ctrl+P 快速打开，按路径查找、行号、高亮、Markdown 惰性解析并移除图片。可切换隐藏构建产物。workspace_viewer|
+|39|仅新终端选择根或子仓|终端按所选仓库新建，已有会话目录不变。WorkspaceTerminalNativeChild、WorkspaceTerminalSSHChildBoundary、workspace_viewer|
+|40|长路径、当前输入分屏、历史范围|文件名和分支末尾优先，分屏提示当前输入目标，区分已加载历史。workspace_viewer|
+|41|差异序号和恢复视区|定位上一处、下一处，显示序号，放大后 Esc 恢复。workspace_viewer|
+|42|区分历史和基线比较|内容标记历史或基线，比对分支与当前检出分开。workspace_viewer|
+|43|各仓独立基线，未比较有提示|各仓分别记住选择，回退时说明未比较。workspace_viewer|
+|44|恢复仓库标签及滚动，失效可重试|恢复仓库活动标签、目录与滚动位置，失效内容移除并提供重试。workspace_viewer|
 
 ## 实跑记录
 
@@ -67,3 +67,9 @@ node "web/tests/$NAME.browser.mjs"
 - 浏览器覆盖 completed_task、task_list_live_refresh、task_detail_band、task_conversation_thinking_filter、task_readonly_filter。
 - 基线新增用例分别在 memory 未打开和筛选总数缺失处退出 1。首轮浏览器夹具缺 channel-routes、测试中途重建资源和导航没指定列表导致失败，补齐响应和导航，串行构建再验证。保留所有原断言。
 - MCP 与 HTTP 都进入 WaitAgentInbox。Codex 和 Claude 流式注入另有 claim/ack，Agy 等轮询后端走同一默认值。未修改流式通道、回放游标或 Turn 结束回收。空轮询实测 1.001 秒，非现场模型耗时。显式传入 20 秒仍会长等。
+
+### 2 多仓查看器与终端
+
+- Go 命令追加 `./internal/workspace ./internal/workspaceterminal`，PATTERN 为 `WorkspaceViewer|WorkspaceTerminal|TestTerminal|TestManager`。浏览器为 workspace_viewer。
+- 旧浏览器脚本预期无文字的 36px 图标，与基线现有带标签工具条冲突。按桌面和手机现有标签、实际相邻按钮及高度重测。等待异步设置读取后校验原值。补齐 channel-routes 夹具。修正前脚本退出 1，最终六种宽度通过。
+- 路径查找按现有树接口最多扫描 80 个目录，最多展示 100 条，仍可输入完整路径。语法着色只覆盖常见语言词法。子仓比较要求两个提交均可从子仓 HEAD 到达。终端记录的是启动目录，用户后续 cd 不跟踪。Linux 使用真实本机 PTY，SSH 使用隔离服务与启动命令测试，未连现场。Windows SSH 保留根目录入口。
