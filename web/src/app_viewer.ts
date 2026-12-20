@@ -16,7 +16,7 @@ for (const [first, row] of [
   [108, "AltRight"], [110, "Home ArrowUp PageUp ArrowLeft ArrowRight End ArrowDown PageDown Insert Delete"],
 ] as const) row.split(" ").forEach((code, i) => keys[code] = first + i);
 
-export function openAppViewer(item: {id: string; name: string}, reload: () => void): void {
+export function openAppViewer(item: {id: string; name: string; template: string}, reload: () => void): void {
   const dialog = document.createElement("dialog");
   dialog.className = "hosted-viewer";
   const close = local("关闭视图，应用继续运行","Close view and keep running");
@@ -92,18 +92,36 @@ export function openAppViewer(item: {id: string; name: string}, reload: () => vo
   };
   setFull();
   document.addEventListener("fullscreenchange", setFull);
-  get("[data-size]").onclick = event => {
-    const normal = screen.classList.toggle("actual-size");
-    (event.currentTarget as HTMLElement).textContent = normal ? local("适应窗口","Fit") : local("原尺寸","Actual size");
+  const size = get("[data-size]");
+  const setSize = (actual: boolean) => {
+    screen.classList.toggle("actual-size", actual);
+    size.textContent = actual ? local("适应窗口","Fit") : local("原尺寸","Actual size");
+  };
+  // A scaled-down 1280px editor makes ordinary body text unreadable on phones.
+  setSize(item.template === "editor" && window.innerWidth <= 640);
+  size.onclick = () => {
+    setSize(!screen.classList.contains("actual-size"));
     canvas.focus({preventScroll:true});
   };
   canvas.onblur = release;
   canvas.oncontextmenu = event => event.preventDefault();
+  const point = (event: MouseEvent) => {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: Math.min(1279, Math.max(0, Math.floor((event.clientX - rect.left) * 1280 / rect.width))),
+      y: Math.min(799, Math.max(0, Math.floor((event.clientY - rect.top) * 800 / rect.height))),
+    };
+  };
   canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = event => {
     if (!event.isPrimary || !status.hidden) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = Math.min(1279, Math.max(0, Math.floor((event.clientX - rect.left) * 1280 / rect.width)));
-    const y = Math.min(799, Math.max(0, Math.floor((event.clientY - rect.top) * 800 / rect.height)));
+    const {x, y} = point(event);
+    if (event.pointerType === "touch" && screen.classList.contains("actual-size")) {
+      // Let the browser pan. Only a completed tap becomes a click.
+      if (event.type === "pointerup") {
+        for (const down of [true,false]) send({type:"button",code:1,x,y,down});
+      }
+      return;
+    }
     if (event.type === "pointermove") {
       if (socket && socket.bufferedAmount < 8192) send({type:"move", x, y});
       return;
@@ -119,9 +137,7 @@ export function openAppViewer(item: {id: string; name: string}, reload: () => vo
   canvas.onwheel = event => {
     if (screen.classList.contains("actual-size")) return;
     event.preventDefault();
-    const rect = canvas.getBoundingClientRect();
-    const x = Math.min(1279, Math.max(0, Math.floor(event.offsetX*1280/rect.width)));
-    const y = Math.min(799, Math.max(0, Math.floor(event.offsetY*800/rect.height)));
+    const {x, y} = point(event);
     for (const down of [true,false]) send({type:"button",code:event.deltaY<0?4:5,down,x,y});
   };
   canvas.onkeydown = canvas.onkeyup = event => {
