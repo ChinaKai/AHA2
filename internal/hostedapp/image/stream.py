@@ -1,4 +1,5 @@
 """One docker exec per viewer. Only JPEG frames and bounded input events cross stdio."""
+from functools import lru_cache
 import io
 import json
 import os
@@ -12,23 +13,24 @@ from Xlib import X, display, error, protocol
 from Xlib.ext import xtest
 
 WIDTH, HEIGHT = 1280, 800
-checking = sys.argv[1:] == ["--ready"]
 was_ready = "/tmp/runtime/window-ready"
-for attempt in range(100):
-    try:
-        d = display.Display()
-        break
-    except (error.DisplayConnectionError, OSError):
-        if not checking:
-            raise
-        time.sleep(.1)
-else:
-    sys.exit(1)
-root = d.screen().root
-atom = d.intern_atom
-program = os.environ["AHA_PROGRAM"]
 held = set()
 desktop = False
+
+
+@lru_cache(maxsize=1)
+def window_hint():
+    # Nothing captured from the desktop while there is no target window.
+    image = Image.new("RGB", (WIDTH, HEIGHT), "#202936")
+    draw = ImageDraw.Draw(image)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 22)
+    except OSError:
+        font = ImageFont.load_default()
+    else:
+        draw.text((640, 375), "窗口不可见，请切到完整桌面检查任务栏和托盘。", font=font, anchor="mm")
+    draw.text((640, 425), "Switch to Desktop to check the taskbar and tray.", font=font, anchor="mm")
+    return image
 
 
 def windows():
@@ -73,14 +75,7 @@ def capture(initial):
                     win.map()
                     activate(win)
                     return None
-            # A tray-only client has withdrawn its window. Do not freeze a
-            # stale picture or silently switch to desktop mode.
-            placeholder = Image.new("RGB", (WIDTH, HEIGHT), "#202936")
-            draw = ImageDraw.Draw(placeholder)
-            font = ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 22)
-            draw.text((640, 375), "窗口已隐藏，请切到完整桌面，从托盘恢复。", font=font, anchor="mm")
-            draw.text((640, 425), "Switch to Desktop to restore the window from the tray.", font=font, anchor="mm")
-            return placeholder
+            return None
         active = root.get_full_property(atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
         if initial or not active or not len(active.value) or active.value[0] not in selected:
             activate(visible[-1], initial and program == "mousepad" and len(visible) == 1)
@@ -102,6 +97,18 @@ def capture(initial):
         if box[0] < box[2] and box[1] < box[3]:
             view.paste(screen.crop(box), box)
     return view
+
+
+def next_image(initial):
+    # X11 clients can disappear between enumeration and capture. Replace
+    # stale pixels immediately and refocus the target once it returns.
+    try:
+        image = capture(initial)
+    except (error.BadWindow, error.BadDrawable):
+        image = None
+    if image is None:
+        return window_hint(), True
+    return image, False
 
 
 def input_event(event, text_offset=0):
@@ -152,19 +159,14 @@ def stream():
             return
         if now >= next_frame:
             next_frame = now + .1
-            try:
-                image = capture(initial)
-            except (error.BadWindow, error.BadDrawable):
-                continue
-            if image is not None:
-                initial = False
-                if image != previous or now - last_frame > 4:
-                    out = io.BytesIO()
-                    image.save(out, "JPEG", quality=87, subsampling=0)
-                    data = out.getvalue()
-                    sys.stdout.buffer.write(struct.pack(">I", len(data)) + data)
-                    sys.stdout.buffer.flush()
-                    previous, last_frame = image, now
+            image, initial = next_image(initial)
+            if image != previous or now - last_frame > 4:
+                out = io.BytesIO()
+                image.save(out, "JPEG", quality=87, subsampling=0)
+                data = out.getvalue()
+                sys.stdout.buffer.write(struct.pack(">I", len(data)) + data)
+                sys.stdout.buffer.flush()
+                previous, last_frame = image, now
         # Limit each IME slice so frames, key release and disconnects get
         # serviced between chunks. Preserve event order and bound the queue.
         timeout = 0 if remaining or b"\n" in buf else max(0, next_frame - time.monotonic())
@@ -191,25 +193,50 @@ def stream():
             remaining, offset = remaining[4:], offset + 4
 
 
-if sys.argv[1:] == ["--check"]:
+def check_window():
     # Minimized clients are still managed. WeChat can withdraw its last
     # window into the system tray after its first successful launch.
-    sys.exit(0 if windows()[1] or (program == "wechat" and os.path.isfile(was_ready)) else 1)
-
-if checking:
-    for _ in range(200):
+    for _ in range(4):
         try:
-            if windows()[2]:
-                with open(was_ready, "w"):
-                    pass
-                sys.exit(0)
-        except error.BadWindow:
+            if windows()[1] or (program == "wechat" and os.path.isfile(was_ready)):
+                return True
+        except (error.BadWindow, error.BadDrawable):
             pass
-        time.sleep(.1)
-    sys.exit(1)
+        time.sleep(.08)
+    return False
 
-try:
-    stream()
-finally:
-    input_event({"type": "release"})
-    d.sync()
+
+if __name__ == "__main__":
+    checking = sys.argv[1:] == ["--ready"]
+    for attempt in range(100):
+        try:
+            d = display.Display()
+            break
+        except (error.DisplayConnectionError, OSError):
+            if not checking:
+                raise
+            time.sleep(.1)
+    else:
+        sys.exit(1)
+    root = d.screen().root
+    atom = d.intern_atom
+    program = os.environ["AHA_PROGRAM"]
+    if sys.argv[1:] == ["--check"]:
+        sys.exit(0 if check_window() else 1)
+    if checking:
+        for _ in range(200):
+            try:
+                if windows()[2]:
+                    with open(was_ready, "w"):
+                        pass
+                    sys.exit(0)
+            except error.BadWindow:
+                pass
+            time.sleep(.1)
+        sys.exit(1)
+
+    try:
+        stream()
+    finally:
+        input_event({"type": "release"})
+        d.sync()
