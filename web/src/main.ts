@@ -3765,15 +3765,15 @@ async function openTask(taskID: string, preview?: Task): Promise<void> {
     // Read-only mirrors use the same filter state as local Tasks: the control
     // and the request must always name the same categories.
     const categories: ConversationCategory[] = selectedConversationCategories();
-    let pagePromise = summary?.status === "draft"
+    const pagePromise = summary?.status === "draft"
       ? Promise.resolve(null)
       : api.agentConversation(taskID, "main", {limit: initialConversationPageSize, categories});
-    const detail = await api.task(taskID);
+    // Either body can fail first. Observe both promises from the start.
+    const [detail, initialPage] = await Promise.all([api.task(taskID), pagePromise, attachmentDrop]);
     if (!summary && version === taskOpenVersion) showTaskLoading(detail.task);
-    if (summary?.status === "draft" && detail.task.status !== "draft") {
-      pagePromise = api.agentConversation(taskID, "main", {limit: initialConversationPageSize, categories});
-    }
-    const [page] = await Promise.all([pagePromise, attachmentDrop]);
+    const page = summary?.status === "draft" && detail.task.status !== "draft"
+      ? await api.agentConversation(taskID, "main", {limit: initialConversationPageSize, categories})
+      : initialPage;
     if (version !== taskOpenVersion) return;
     detail.agents ||= [];
     detail.task.needs_decision = needsTaskDecision(detail.task, detail.memory);
@@ -4142,7 +4142,7 @@ async function refreshTaskRuntime(taskID: string): Promise<void> {
     if (!current()) return;
     api.resetTaskReads();
     // A heartbeat may immediately stop fallback after a failed read.
-    syncTaskClock(previous, false);
+    syncTaskClock(previous, "retry");
     throw error;
   } finally {
     if (current()) {
@@ -4175,7 +4175,7 @@ async function refreshTaskRuntime(taskID: string): Promise<void> {
   }
   let changed = taskRuntimeSignature(detail) !== previousSignature;
   if (applyPetSilentInspectionUpdate(state.taskConversation, page.conversation.updated_silent_inspection)) changed = true;
-  syncTaskClock(detail, hasActiveTaskTurn(previous));
+  syncTaskClock(detail, hasActiveTaskTurn(previous) ? "arm" : "keep");
   if (page.conversation.items?.length) {
     const seen = new Set(state.taskConversation.map(item => item.sequence));
     const appended = page.conversation.items.filter(item => !seen.has(item.sequence));
@@ -6720,18 +6720,18 @@ function runTaskClock(): void {
 
 // Healthy heartbeats carry no state. Bound silence for a running Turn,
 // without polling idle Tasks or competing with the disconnected fallback.
-function syncTaskClock(detail: TaskDetail, checkSettlement = true): void {
+function syncTaskClock(detail: TaskDetail, settlement: "arm" | "keep" | "retry" = "arm"): void {
+  const running = hasActiveTaskTurn(detail);
+  // afterTurnTerminal updates the Agent after publishing the Turn event.
+  // A second mixed snapshot must neither cancel nor restart the one-shot check.
+  const settling = events && !running && detail.turns?.length && (detail.latest_round?.status === "running"
+    || detail.agents.some(agent => ["active", "running", "starting", "preparing"].includes(agent.status)));
+  if (settling && (settlement === "keep" || (settlement === "retry" && taskCheckTimer !== null))) return;
   if (taskCheckTimer !== null) window.clearTimeout(taskCheckTimer);
   taskCheckTimer = null;
-  const running = hasActiveTaskTurn(detail);
   if (!events || !running) {
     if (taskClockFrame !== null) window.cancelAnimationFrame(taskClockFrame);
     taskClockFrame = null;
-    // afterTurnTerminal updates the Agent after publishing the Turn event.
-    // Allow one catch-up if we landed between those writes.
-    if (!events || !checkSettlement || !detail.turns?.length) return;
-    const settling = detail.latest_round?.status === "running"
-      || detail.agents.some(agent => ["active", "running", "starting", "preparing"].includes(agent.status));
     if (!settling) return;
   } else if (taskClockFrame === null) {
     taskClockSecond = -1;
@@ -6739,8 +6739,10 @@ function syncTaskClock(detail: TaskDetail, checkSettlement = true): void {
   }
   taskCheckTimer = window.setTimeout(() => {
     taskCheckTimer = null;
-    if (taskFallbackTimer === null && !taskRefreshPending) scheduleTaskRefresh(detail.task.id);
-  }, running ? 10_000 : 1_000);
+    // An opening stream can cancel fallback before its first tick. Always
+    // enqueue settlement, even if it has to follow an in-flight refresh.
+    if (settling || (taskFallbackTimer === null && !taskRefreshPending)) scheduleTaskRefresh(detail.task.id);
+  }, running || settlement === "retry" ? 10_000 : 1_000);
 }
 
 interface ConversationAnchor {

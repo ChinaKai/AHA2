@@ -124,3 +124,27 @@ test("a failed shared read reaches every waiter and is not cached", async t => {
   assert.equal(attempts, 2, "a retry after failure must issue a new request");
   assert.equal(retry.task.id, "task-2");
 });
+
+test("Task reads reject a failed 200 body for all waiters and release the shared read", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  for (const read of [() => api.task("sample"), () => api.agentConversation("sample", "main")]) {
+    let calls = 0;
+    const timeout = new DOMException("body deadline", "TimeoutError");
+    const payload = {task: {id: "sample"}, conversation: {items: []}};
+    globalThis.fetch = async () => {
+      if (++calls > 1) return Response.json(payload);
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode('{"partial":')); },
+        pull(controller) { controller.error(timeout); },
+      }), {status: 200});
+    };
+    const results = await Promise.allSettled([read(), read()]);
+    assert.equal(calls, 1);
+    for (const result of results) assert.equal(result.reason, timeout);
+    assert.deepEqual(await read(), payload);
+    assert.equal(calls, 2);
+  }
+  globalThis.fetch = async () => new Response(null, {status: 204});
+  assert.deepEqual(await api.request("/example"), {});
+});

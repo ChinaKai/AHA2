@@ -215,7 +215,9 @@ class APIClient {
     const key = `${this.readGeneration}\n${path}`;
     const existing = this.inFlightReads.get(key) as Promise<T> | undefined;
     if (existing) return existing;
-    const tracked = this.request<T>(path, {signal: AbortSignal.timeout(15_000)}).finally(() => {
+    // Task snapshots require a complete body. A timeout after the headers
+    // must reject the shared read before either half of the snapshot is used.
+    const tracked = this.send<T>(path, {signal: AbortSignal.timeout(15_000)}, "GET", true).finally(() => {
       if (this.inFlightReads.get(key) === tracked) this.inFlightReads.delete(key);
     });
     this.inFlightReads.set(key, tracked);
@@ -228,7 +230,7 @@ class APIClient {
     return writeHook && method !== "GET" && method !== "HEAD" ? writeHook(method, requestPath(path), send) : send();
   }
 
-  private async send<T>(path: string, options: RequestInit, method: string): Promise<T> {
+  private async send<T>(path: string, options: RequestInit, method: string, requireJSON = false): Promise<T> {
     const isWrite = method !== "GET" && method !== "HEAD";
     if (isWrite) this.readGeneration++;
     const observer = requestObserver;
@@ -244,7 +246,13 @@ class APIClient {
       const response = await fetch(path, {...options, headers, credentials: "same-origin", cache: "no-store"});
       status = response.status;
       ok = response.ok;
-      const body = await response.json().catch(() => ({})) as Record<string, unknown>;
+      const body = await response.json().catch(error => {
+        if (requireJSON && response.ok) {
+          ok = false;
+          throw error;
+        }
+        return {};
+      }) as Record<string, unknown>;
       if (!response.ok) {
         // Mail routes use {"ok":false,"error":{"code","message"}}; other routes
         // use a string error code. Normalize both so callers can branch on code.

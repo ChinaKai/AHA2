@@ -13,7 +13,7 @@ const {chromium} = await import(pathToFileURL(process.env.AHA_PLAYWRIGHT_MODULE 
 const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE});
 after(() => browser.close());
 
-function fixture({id, parallel, crossed}) {
+function fixture({id, parallel, crossed, finished, agentLag, openDelay}) {
   const json = (value, {status = 200} = {}) => {
     const body = structuredClone(value);
     return {ok: status < 400, status, json: async () => body};
@@ -53,6 +53,10 @@ function fixture({id, parallel, crossed}) {
       this.wait = new Promise(resolve => { this.release = resolve; });
     },
     async respond(part, data) {
+      if (this.timeoutPart === part && this.timeouts > 0) {
+        this.timeouts--;
+        return {ok: true, status: 200, json: async () => { throw new DOMException("body deadline", "TimeoutError"); }};
+      }
       const response = json(data);
       if (part === "detail" && this.crossDetail) {
         this.crossDetail = false;
@@ -91,13 +95,17 @@ function fixture({id, parallel, crossed}) {
   f.turns = [f.turn(1)];
   if (parallel) f.turns.push(f.turn(2, "worker"));
   for (let i = 1; i <= 20; i++) f.add("agent_message", f.turns[0], "history " + i);
+  if (finished) f.finish();
+  f.agentLag = agentLag;
   window.EventSource = class extends EventTarget {
     constructor(path) {
       super();
       this.path = path;
       if (path.includes("/tasks/")) {
         f.streams.push(this);
-        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+        const connected = () => this.dispatchEvent(new Event("open"));
+        if (openDelay) setTimeout(connected, openDelay);
+        else queueMicrotask(connected);
       }
     }
     close() { this.closed = true; }
@@ -543,4 +551,129 @@ test("continuous updates are batched without starving the end of the Turn", asyn
   const done = await snapshot(page);
   stopped(done);
   assert.equal(done.details, 3);
+});
+
+for (const openDelay of [999, 1200, 1999]) {
+  test(`settlement survives initial SSE open at ${openDelay}ms with no updates`, async t => {
+    const page = await open(t, {finished: true, agentLag: true, openDelay});
+    assert.match((await snapshot(page)).agent, /执行中/);
+    await page.evaluate(() => { fixture.agentLag = false; });
+    await page.clock.runFor(1800);
+    const done = await snapshot(page);
+    stopped(done);
+    assert.match(done.agent, /空闲/);
+    assert.match(done.hint, /发送给 main/);
+    assert.deepEqual([done.details, done.pages, done.durations], [2, 2, 1]);
+    await beats(page, 22);
+    assert.deepEqual(await snapshot(page), done);
+  });
+}
+
+test("a settled initial page needs no polling even with late SSE open", async t => {
+  const page = await open(t, {finished: true, openDelay: 1999});
+  await page.clock.runFor(1800);
+  await beats(page, 25);
+  const done = await snapshot(page);
+  stopped(done);
+  assert.deepEqual([done.details, done.pages], [1, 1]);
+});
+
+for (const delayed of [false, true]) {
+  test(`stale refresh ${delayed ? "overlapping" : "before"} the settlement deadline cannot consume it`, async t => {
+    const page = await open(t, {finished: true, agentLag: true});
+    await page.evaluate(hold => {
+      if (hold) fixture.hold("detail");
+      fixture.signal("update", ++fixture.cursor, "progress");
+    }, delayed);
+    await page.clock.runFor(250);
+    await page.evaluate(() => { fixture.agentLag = false; });
+    if (delayed) {
+      await page.clock.runFor(650);
+      assert.equal((await snapshot(page)).details, 2);
+      await page.evaluate(() => fixture.release());
+    }
+    await page.clock.runFor(700);
+    const done = await snapshot(page);
+    stopped(done);
+    assert.deepEqual([done.details, done.pages], [3, 3]);
+    await beats(page, 12);
+    assert.deepEqual(await snapshot(page), done);
+  });
+}
+
+test("a new Turn during a held settlement read keeps its clocks and composer", async t => {
+  const page = await open(t, {id: "task_pet", finished: true, agentLag: true, openDelay: 1200});
+  await page.evaluate(() => {
+    fixture.agentLag = false;
+    fixture.hold("detail");
+  });
+  await page.clock.runFor(1000);
+  assert.equal((await snapshot(page)).details, 2);
+  await page.evaluate(() => {
+    fixture.turns = [fixture.turn(2)];
+    fixture.signal("update", ++fixture.cursor, "turn_started");
+    fixture.release();
+  });
+  await page.clock.runFor(300);
+  const next = await snapshot(page);
+  assert.match(next.summary, /Turn 2.*1 active/);
+  assert.ok(next.live > 0 && next.interrupt);
+  assert.match(next.agent, /执行中/);
+  assert.match(next.hint, /排队/);
+  assert.equal(next.details, 3);
+});
+
+for (const part of ["detail", "page"]) {
+  test(`HTTP 200 with ${part} body timeouts recovers under heartbeats alone`, async t => {
+    const page = await open(t);
+    await page.evaluate(part => {
+      fixture.timeoutPart = part;
+      fixture.timeouts = 2;
+      fixture.finish();
+    }, part);
+    await beats(page, 11);
+    assert.equal(await page.evaluate(() => fixture.timeouts), 0);
+    await beats(page, 11);
+    const done = await snapshot(page);
+    stopped(done);
+    assert.equal(done.durations, 1);
+    assert.equal(done.details, 4);
+    await beats(page, 12);
+    assert.deepEqual(await snapshot(page), done);
+  });
+}
+
+test("a body timeout on the first settlement read still recovers after delayed open", async t => {
+  const page = await open(t, {finished: true, agentLag: true, openDelay: 1200});
+  await page.evaluate(() => {
+    fixture.agentLag = false;
+    fixture.timeoutPart = "page";
+    fixture.timeouts = 1;
+  });
+  await page.clock.runFor(1100);
+  assert.equal(await page.evaluate(() => fixture.timeouts), 0);
+  await beats(page, 11);
+  const done = await snapshot(page);
+  stopped(done);
+  assert.equal(done.details, 3);
+  await beats(page, 20);
+  assert.deepEqual(await snapshot(page), done);
+});
+
+test("opening page body failure is handled while detail is pending and allows retry", async t => {
+  const page = await open(t);
+  await page.evaluate(() => {
+    fixture.hold("detail");
+    fixture.timeoutPart = "page";
+    fixture.timeouts = 1;
+    document.querySelector('[data-task-band-open="other"]').click();
+  });
+  await page.clock.runFor(200);
+  assert.match(await page.locator("body").innerText(), /body deadline/);
+  await page.evaluate(() => {
+    fixture.release();
+    document.querySelector('[data-task="other"] [data-task-open]').click();
+  });
+  await page.clock.runFor(300);
+  assert.match((await snapshot(page)).summary, /Turn 9.*1 active/);
 });
