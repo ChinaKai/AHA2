@@ -2,7 +2,7 @@ import {api} from "./api.js";
 import {currentLocale, t} from "./i18n.js";
 import {icon} from "./icons.js";
 import {renderWorkspaceDetection} from "./ui_helpers.js";
-import type {Project, Workspace} from "./types.js";
+import type {Project, Task, Workspace} from "./types.js";
 
 interface WorkspaceEntry {
   escapeHTML: (value: string) => string;
@@ -179,7 +179,7 @@ export function renderProjectList({projects, workspaces, activeTaskCount, knowle
     return `<article class="list-row project-row" data-project="${escapeHTML(project.id)}">
       <div class="item-title"><span class="square-icon">${icon("projects")}</span><div><strong>${escapeHTML(project.name)}</strong><small>${projectTypeLabel(project.project_type)}${archived ? " · 渠道归档" : ""}</small></div><span class="row-actions">${projectWorkspaceAction(project, projectWorkspaces, entry)}${system ? `<span class="status warn">系统托管</span>` : ""}${archived ? `<span class="status warn">已归档</span><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button danger project-del" title="永久删除归档">${icon("close")}</button>` : system ? "" : `<button type="button" data-edit-project="${escapeHTML(project.id)}" class="icon-button" title="编辑项目">${icon("edit")}</button><button type="button" data-delete-project="${escapeHTML(project.id)}" class="icon-button project-del" title="删除项目">${icon("close")}</button>`}</span></div>
       <div class="chips">${projectWorkspaces.map(item => `<button type="button" class="link-button" data-workspace-focus="${escapeHTML(item.id)}">${item.locality === "remote" ? icon("server") : icon("monitor")}${escapeHTML([item.name, projectWorkspaceStatus(item), item.health === "error" ? label("health.error") : ""].filter(Boolean).join(" · "))}</button>`).join("") || (archived || system ? "<span>暂无 Workspace</span>" : `<button type="button" data-first-workspace>${t("flow.first")}</button>`)}</div>
-      <button type="button" class="project-task-count" data-project-tasks="${escapeHTML(project.id)}" title="${t("flow.link")}"><strong>${project.task_count ?? 0}</strong><small>${t("projects.taskLabel")} · ${label("activeTasks", {count: project.active_task_count ?? 0})}</small></button>
+      <button type="button" class="project-task-count" data-project-tasks="${escapeHTML(project.id)}" aria-haspopup="dialog" title="${t("flow.link")}"><strong>${project.task_count ?? 0}${icon("chevron-right")}</strong><small>${t("projects.taskLabel")} · ${label("activeTasks", {count: project.active_task_count ?? 0})}</small></button>
       ${projectWorkspaces.length ? `<div><strong>${projectWorkspaces.filter(item => item.health === "ready").length}/${projectWorkspaces.length}</strong><small>Workspace Ready</small></div>` : ""}
     </article>`;
   }).join("");
@@ -207,10 +207,163 @@ export function renderProjectWorkspaceRows(
   workspaces: Workspace[], archived: boolean, escapeHTML: (value: string) => string, allowTaskCreation: boolean,
 ): string {
   const rows = workspaces.map(item => `<article data-workspace-row="${escapeHTML(item.id)}" tabindex="-1" class="list-row ws-row ${item.read_only ? "read-only" : ""}">
-    <div class="item-title">${item.locality === "remote" ? icon("server") : icon("monitor")}<div><strong>${escapeHTML(item.name)}</strong><small>${escapeHTML(item.root_path)}</small></div></div>
+    <div class="item-title">${item.locality === "remote" ? icon("server") : icon("monitor")}<div><strong>${escapeHTML(item.name)}</strong><small>${escapeHTML(item.root_path)}</small></div>
+      <button type="button" class="workspace-task-link" data-workspace-tasks="${escapeHTML(item.id)}" aria-haspopup="dialog">${t("projects.viewTasks")}${icon("chevron-right")}</button></div>
     <div class="ws-meta"><small>${escapeHTML(item.transport)}${item.distro ? ` · ${escapeHTML(item.distro)}` : ""}</small><strong>${item.channel_retired ? "渠道归档只读" : item.read_only ? `只读 · ${escapeHTML(item.owner_device_id || "其他设备")}` : `本机 · ${escapeHTML(item.owner_device_id || t("flow.sync"))}`}</strong></div>
     ${archived ? "" : renderWorkspaceDetection(item)}
     ${archived ? `<span class="status warn">归档只读</span>` : item.read_only ? `<span class="row-actions workspace-remote-actions"><button type="button" data-takeover-workspace="${item.id}">${icon("copy")}接管到本机</button><button type="button" data-retire-remote-workspace="${item.id}" class="icon-button danger" title="移除孤立 Workspace">${icon("close")}</button></span><span class="status warn">远端只读</span>` : `<button data-detect="${item.id}">${icon("refresh")}${t("flow.detect")}</button><span class="row-actions">${allowTaskCreation && item.health === "ready" && !item.channel_retired && !item.system_builtin ? `<button type="button" data-new-task-workspace="${escapeHTML(item.id)}">${t("flow.new")}</button>` : ""}${item.active_runtime ? '<span class="status">运行工作区</span>' : ""}${item.system_builtin ? '<span class="status warn">系统内置</span>' : `<button type="button" data-edit-workspace="${item.id}" class="icon-button" title="编辑 Workspace">${icon("edit")}</button>${item.active_runtime ? "" : `<button type="button" data-delete-workspace="${item.id}" class="icon-button" title="删除 Workspace">${icon("close")}</button>`}`}</span>`}
   </article>`).join("");
   return rows;
+}
+
+export interface ProjectTaskSource {
+  project: Project;
+  workspace?: Workspace;
+  title: string;
+}
+
+// Keep the list and its continuation local to this instance. A detail visit
+// detaches the dialog without destroying its rows, scroll position or focus.
+export function openProjectTasks(source: ProjectTaskSource, active: boolean, {
+  escapeHTML, status, close, visit,
+}: Pick<WorkspaceEntry, "escapeHTML"> & {
+  status: (task: Task) => string;
+  close: () => void;
+  visit: (active: boolean, resume: () => void, task?: Task) => void;
+}): void {
+  const {project, workspace} = source;
+  const dialog = document.createElement("dialog");
+  dialog.className = "project-task-drawer";
+  dialog.setAttribute("aria-labelledby", "project-task-heading");
+  dialog.dataset.i18nIgnore = "";
+  dialog.innerHTML = `<header>
+    <div><small>${escapeHTML(workspace ? project.name + " · " + t("projects.workspaceTasks") : t("flow.link"))}</small>
+      <h2 id="project-task-heading">${escapeHTML(source.title)}</h2></div>
+    <button type="button" class="icon-button" data-drawer-close aria-label="${t("common.closeDialog")}">${icon("close")}</button>
+    </header>
+    <div class="project-task-tabs">
+      <button type="button" data-drawer-filter="all">${t("projects.all")} <span>—</span></button>
+      <button type="button" data-drawer-filter="active">${t("projects.active")} <span>—</span></button>
+    </div>
+    <div class="project-task-results"><div data-drawer-rows></div><div role="status"></div></div>
+    <footer><button type="button" data-drawer-all>${t("projects.openAll")}${icon("chevron-right")}</button></footer>`;
+  const results = dialog.querySelector<HTMLElement>(".project-task-results")!;
+  const rows = dialog.querySelector<HTMLElement>("[data-drawer-rows]")!;
+  const hint = dialog.querySelector<HTMLElement>('[role="status"]')!;
+  const tabs = [...dialog.querySelectorAll<HTMLButtonElement>("[data-drawer-filter]")];
+  const items = new Map<string, Task>();
+  let cursor = "";
+  let version = 0;
+  let loading = false;
+  let selected: HTMLElement | undefined;
+
+  async function load(append = false): Promise<void> {
+    if (append && loading) return;
+    const request = ++version;
+    const fromKeyboard = hint.querySelector("button:focus-visible") !== null;
+    const firstNew = append ? rows.childElementCount : 0;
+    loading = true;
+    if (!append) {
+      cursor = "";
+      selected = undefined;
+      items.clear();
+      rows.replaceChildren();
+      results.scrollTop = 0;
+    }
+    for (const tab of tabs) tab.setAttribute("aria-pressed", String((tab.dataset.drawerFilter === "active") === active));
+    if (fromKeyboard) {
+      hint.tabIndex = -1;
+      hint.focus({preventScroll: true});
+    }
+    hint.textContent = t("common.loading");
+    try {
+      const page = await api.tasks(project.id, {
+        search: "", searchProjects: [project.id], searchWorkspace: workspace?.id,
+        searchStatuses: active ? ["active"] : [], limit: 50, order: "attention", summary: true, cursor,
+      });
+      if (request !== version) return;
+      const counts = page.scope?.status;
+      if (!counts || page.tasks.some(item => item.project_id !== project.id ||
+          (workspace && item.workspace_id !== workspace.id) || (active && item.status !== "active"))) {
+        throw new Error("Unexpected task scope");
+      }
+      tabs[0].querySelector("span")!.textContent = String(Object.values(counts).reduce((a, b) => a + b, 0));
+      tabs[1].querySelector("span")!.textContent = String(counts.active || 0);
+      const next = page.has_more ? page.next_cursor : "";
+      cursor = next && next !== cursor ? next : "";
+      const chunk = page.tasks.map(task => {
+        if (items.has(task.id)) return "";
+        items.set(task.id, task);
+        return `<button type="button" data-drawer-task="${escapeHTML(task.id)}">
+          <span><small>${escapeHTML(task.code || task.id)}${task.read_only ? " · " + t("common.readOnly") : ""}</small>
+          <strong>${escapeHTML(task.title)}</strong></span>${status(task)}</button>`;
+      }).join("");
+      rows.insertAdjacentHTML("beforeend", chunk);
+      hint.innerHTML = cursor ? `<button type="button" data-drawer-more>${t("projects.more")}</button>`
+        : items.size ? "" : t(active ? "projects.noActive" : "projects.emptyTasks");
+    } catch (error) {
+      if (request !== version) return;
+      if ((error as {code?: string}).code === "invalid_cursor") cursor = "";
+      hint.innerHTML = `${t("projects.failed")} <button type="button" data-drawer-retry>${t("common.retry")}</button>`;
+    } finally {
+      if (request === version) {
+        loading = false;
+        if (fromKeyboard && document.activeElement === hint) {
+          const target = rows.children[firstNew] as HTMLElement | undefined;
+          (target || hint.querySelector("button") || tabs[active ? 1 : 0]).focus();
+        }
+      }
+    }
+  }
+
+  function show(target?: HTMLElement, scroll = 0): void {
+    document.getElementById("app")!.append(dialog);
+    dialog.showModal();
+    (target || tabs[active ? 1 : 0]).focus({preventScroll: true});
+    results.scrollTop = scroll;
+  }
+  function detach(): void {
+    dialog.close();
+    dialog.remove();
+  }
+  function dismiss(): void {
+    version++;
+    detach();
+    close();
+  }
+  dialog.oncancel = event => { event.preventDefault(); dismiss(); };
+  dialog.onclick = event => {
+    if (!(event.target instanceof Element)) return;
+    if (event.target === dialog) {
+      if (event.clientX < dialog.getBoundingClientRect().left) dismiss();
+      return;
+    }
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (button.hasAttribute("data-drawer-close")) return dismiss();
+    if (button.dataset.drawerFilter) {
+      const next = button.dataset.drawerFilter === "active";
+      if (next !== active) {
+        active = next;
+        void load();
+      }
+      return;
+    }
+    if (button.matches("[data-drawer-more], [data-drawer-retry]")) {
+      void load(Boolean(cursor));
+      return;
+    }
+    const task = items.get(button.dataset.drawerTask || "");
+    if (!task && !button.hasAttribute("data-drawer-all")) return;
+    if (task) {
+      selected?.removeAttribute("aria-current");
+      selected = button;
+      selected.setAttribute("aria-current", "true");
+    }
+    const scroll = results.scrollTop;
+    detach();
+    visit(active, () => show(button, scroll), task);
+  };
+  show();
+  void load();
 }

@@ -52,6 +52,33 @@ window.__created = null;
 window.__creates = [];
 const layoutProjects = new URLSearchParams(location.search).has("layout") ? ${JSON.stringify(layoutProjects)} : null;
 const flowFixture = new URLSearchParams(location.search).has("flow");
+const drawerFixture = new URLSearchParams(location.search).has("drawer");
+const sampleTitles = location.search.includes("en-US")
+  ? ["Check project filters on mobile", "Review the layout for very long workspace and repository names in the file viewer", "Test keyboard focus after closing the drawer",
+    "Align project statistics", "Check the quick open shortcut", "Test workspace switching", "Verify the empty project view", "Review the task status labels", "Check remote workspace links"]
+  : ["检查手机端项目筛选", "确认文件树能完整展示跨设备工作区和多仓项目中的长名称", "验证关闭抽屉后的键盘焦点",
+    "对齐项目统计列", "检查快速打开快捷键", "测试工作区切换", "核对空项目提示", "复核任务状态文案", "核对远程工作区链接"];
+const demoTasks = Array.from({length: drawerFixture ? 884 : 0}, (_, i) => ({
+  id: "demo-" + i, code: "task-" + (1000 + i), title: sampleTitles[i] || (i === 15 ? "LongTitle".repeat(10) : "Review layout " + (i + 1)),
+  project_id: "atlas", workspace_id: i % 2 ? "local-id" : "remote-id", status: i < 3 ? "active" : "completed",
+  ...(i % 2 ? {} : {read_only: true, owner_device_id: "peer"}),
+}));
+const previousTasks = Array.from({length: drawerFixture ? 60 : 0}, (_, i) => ({
+  id: "lens-" + i, code: "task-" + (2000 + i), title: "Lens " + i, status: "active",
+  project_id: "lens", workspace_id: "lens-ws",
+}));
+const demoCounts = {project:{atlas:884,lens:60}, device:{local:502,"remote:peer":442}, status:{active:63,completed:881}};
+const demoProjects = [
+  {id: "lens", name: "Lens", project_type: "folder", task_count: 60, active_task_count: 60},
+  {id: "atlas", name: "Atlas · Interface research", project_type: "git", task_count: 884, active_task_count: 3},
+  ...Array.from({length: 10}, (_, i) => ({id: "p-" + i, name: "Design " + i, project_type: "folder", task_count: 0})),
+  {id: "managed", name: "Design · " + "Channel".repeat(12), project_type: "channel", task_count: 0},
+];
+const demoWorkspaces = [
+  {id: "local-id", name: "Studio", project_id: "atlas"},
+  {id: "remote-id", name: "Studio", project_id: "atlas", read_only: true, owner_device_id: "peer"},
+  {id: "lens-ws", name: "Lens", project_id: "lens"},
+].map(w => ({...w, root_path: "/demo/" + w.id, transport: "native", health: "ready"}));
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 const TASKS = ${JSON.stringify(TASKS)};
 const COUNTS = ${JSON.stringify(COUNTS)};
@@ -73,6 +100,39 @@ window.fetch = async (input, init = {}) => {
     return json({enabled:true, index_ready:true, libraries:[{kind:"project", count:window.__expectedCount || 1}]});
   }
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
+  if (drawerFixture) {
+    if (path === "/api/v1/projects") {
+      window.__lists = (window.__lists || 0) + 1;
+      return json({projects: demoProjects, active_task_count:63});
+    }
+    if (path === "/api/v1/workspaces") return json({workspaces: demoWorkspaces});
+    if (path === "/api/v1/tasks") {
+      const query = url.searchParams;
+      if (!query.has("scope")) return json({tasks: previousTasks.slice(0, 50), counts: demoCounts});
+      const projects = query.getAll("search_project"), devices = query.getAll("search_device");
+      const statuses = query.getAll("search_status"), workspace = query.get("search_workspace");
+      const scoped = demoTasks.concat(previousTasks).filter(t =>
+        (!projects.length || projects.includes(t.project_id)) && (!workspace || t.workspace_id === workspace) &&
+        (!devices.length || devices.includes(t.read_only ? "remote:peer" : "local")) &&
+        (!query.get("q") || t.title.includes(query.get("q"))));
+      const hits = scoped.filter(t => !statuses.length || statuses.includes(t.status));
+      const status = {};
+      for (const item of scoped) status[item.status] = (status[item.status] || 0) + 1;
+      const start = Number(query.get("cursor")), end = start + Number(query.get("limit"));
+      if (window.__failOnce) {
+        window.__failOnce = false;
+        return json({error:"fixture_failed"}, 500);
+      }
+      if (window.__holdOnce) {
+        window.__holdOnce = false;
+        await new Promise(resolve => {window.__releaseSlow = resolve;});
+      }
+      return json({tasks: hits.slice(start, end), has_more: end < hits.length, next_cursor: String(end),
+        scope: {status, matched: hits.length}, counts: demoCounts});
+    }
+    const detail = demoTasks.find(t => path === "/api/v1/tasks/" + t.id);
+    if (detail) return json({task: detail, agents: [{agent_id:"main", role:"main", status:"idle", runtime_config_valid:true}], turns:[], memory:{}});
+  }
   if (path === "/api/v1/tasks" && method === "GET") {
     if (flowFixture && url.searchParams.has("scope")) {
       const statuses = url.searchParams.getAll("search_status");
@@ -169,7 +229,10 @@ window.fetch = async (input, init = {}) => {
   if (path.startsWith("/api/v1/")) return json({});
   return json({});
 };
-window.EventSource = class { constructor() {} close() {} addEventListener() {} };
+window.EventSource = class extends EventTarget {
+  constructor(url) { super(); if (url === "/api/v1/events") window.__events = this; }
+  close() {}
+};
 sessionStorage.setItem("aha2.navigation", JSON.stringify({view: "tasks"}));
 localStorage.setItem("aha2.sidebar-memo", JSON.stringify([
   {id: "memo-1", text: "Fix the flaky installer\\nIt fails on a clean machine.", done: false},
@@ -186,6 +249,9 @@ const server = createServer(async (request, response) => {
     if (name === "/" || name === "/index.html") {
       response.setHeader("Content-Type", "text/html");
       response.end(html);
+    } else if (name === "/assets/aha-logo.svg" || /^\/assets\/assistant\/[a-z0-9-]+\.png$/.test(name)) {
+      response.setHeader("Content-Type", name.endsWith(".svg") ? "image/svg+xml" : "image/png");
+      response.end(await readFile(resolve(root, "web/build", name.slice(1))));
     } else if (name === "/fixture.js") {
       response.setHeader("Content-Type", "text/javascript");
       response.end(bootstrap);
@@ -279,9 +345,11 @@ async function checkProjectLayout(page, lang) {
   await row.locator(".chips button").press("Tab");
   await checkFocus(row.locator(".project-task-count"));
   await page.keyboard.press("Enter");
+  await page.locator("[data-drawer-all]").click();
   await page.waitForFunction(() => document.querySelector(".task-search-status")?.textContent === "");
   assert.deepEqual(await visibleCodes(page), ["task-001", "task-002", "task-003", "task-004", "task-007"]);
-  await openList();
+  await page.locator("[data-project-return]").click();
+  await page.locator("[data-drawer-close]").click();
   await row.locator(".item-title strong").click();
   await page.locator("#back-projects").waitFor();
   for (const width of widths) {
@@ -317,12 +385,183 @@ async function checkProjectLayout(page, lang) {
   await page.keyboard.press("Tab");
   await checkFocus(active);
   await total.click();
+  await page.locator("[data-drawer-all]").click();
   await page.waitForFunction(() => document.querySelector(".task-search-status")?.textContent === "");
   assert.deepEqual(await visibleCodes(page), ["task-001", "task-002", "task-003", "task-004", "task-007"]);
 }
 
+async function checkDrawer(browser, width, lang) {
+  const mobile = width === 390;
+  const page = await browser.newPage({viewport:{width, height:820}, hasTouch:mobile, isMobile:mobile, reducedMotion:"reduce"});
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.setDefaultTimeout(6000);
+  const click = el => mobile ? el.tap() : el.click();
+  const drawer = page.locator(".project-task-drawer[open]");
+  const atlas = page.locator('[data-project-tasks="atlas"]:not([data-active-only])');
+  const results = drawer.locator(".project-task-results");
+  const items = drawer.locator("[data-drawer-task]");
+  const count = n => page.waitForFunction(n => document.querySelectorAll("[data-drawer-task]").length === n, n);
+  const nav = view => page.locator('[data-view="' + view + '"]:visible').first();
+  const stable = () => page.waitForFunction(() => document.querySelector(".task-search-status")?.textContent === "");
+  const checkFocus = async el => assert.ok(await el.evaluate(el => document.activeElement === el));
+  const shot = async name => {
+    if (!process.env.AHA_BROWSER_SCREENSHOT_DIR) return;
+    if (mobile) await page.waitForTimeout(250); // Allow Chromium's tap highlight to fade before capture.
+    await page.screenshot({path:resolve(output, name+"-"+width+"-"+lang+".png"), animations:"disabled"});
+  };
+  await page.goto(url + "?drawer&lang=" + lang + "#tasks", {waitUntil:"networkidle"});
+  await toggleFilter(page, "project", "lens", true);
+  await page.locator("#task-list-search").fill("Lens");
+  await stable();
+  await page.evaluate(() => window.scrollTo(0, 530));
+  const previous = await page.evaluate(() => window.scrollY);
+  assert.ok(previous > 0);
+  const original = async () => {
+    await stable();
+    assert.equal(await page.inputValue("#task-list-search"), "Lens");
+    for (const [kind, value] of [["project", "lens"], ["device", "local"], ["status", "open"]]) {
+      assert.ok(await page.isChecked('[data-task-filter="'+kind+'"] input[value="'+value+'"]'));
+    }
+    assert.equal((await visibleCodes(page))[0], "task-2000");
+    assert.equal(await page.evaluate(() => window.scrollY), previous);
+  };
+  await click(nav("projects"));
+  const managed = page.locator('[data-project-tasks="managed"]');
+  await managed.scrollIntoViewIfNeeded();
+  const sourceTop = await managed.evaluate(el => el.getBoundingClientRect().top);
+  await click(managed);
+  await drawer.getByText(lang === "en-US" ? "No tasks here yet." : "这里还没有任务。").waitFor();
+  assert.equal(await drawer.locator('[data-drawer-filter="all"] span').innerText(), "0");
+  await page.keyboard.press("Escape");
+  await checkFocus(managed);
+  assert.ok(Math.abs((await managed.evaluate(el => el.getBoundingClientRect().top)) - sourceTop) < 2);
+  await page.evaluate(() => {window.__holdOnce = true;});
+  await click(atlas);
+  await page.waitForFunction(() => !!window.__releaseSlow);
+  await click(drawer.locator('[data-drawer-filter="active"]'));
+  await count(3);
+  await page.evaluate(async () => {
+    window.__releaseSlow();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert.equal(await items.count(), 3);
+  assert.equal(await drawer.locator('[data-drawer-filter="all"] span').innerText(), "884");
+  assert.equal(await drawer.locator('[data-drawer-filter="active"] span').innerText(), "3");
+  assert.ok(await drawer.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return Math.abs(r.right - innerWidth) < 1 && (innerWidth === 390 ? r.left === 0 : r.width === 480) &&
+      el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight &&
+      getComputedStyle(document.documentElement).overflowY === "hidden" &&
+      [...el.querySelectorAll("button, strong")].every(b => b.scrollWidth <= b.clientWidth + 1);
+  }));
+  await page.keyboard.press("Control+k");
+  assert.equal(await page.locator("dialog[open]").count(), 1);
+  await shot("active");
+  if (!mobile) {
+    await page.mouse.click(50, 200);
+    await checkFocus(atlas);
+    await atlas.press("Enter");
+  } else await click(drawer.locator('[data-drawer-filter="all"]'));
+  await count(50);
+  await shot("all");
+  assert.ok(await items.nth(15).evaluate(el => el.scrollWidth <= el.clientWidth));
+  const local = drawer.locator('[data-drawer-task="demo-1"]');
+  await local.press("Enter");
+  await page.locator(".task-title-text").waitFor();
+  await page.locator(".task-detail-loading").waitFor({state:"detached"});
+  await page.locator("#message-form textarea").waitFor();
+  assert.equal(await page.locator("#message-form textarea:focus").count(), 0);
+  await page.keyboard.press("Escape");
+  await count(50);
+  await checkFocus(local);
+  await page.evaluate(() => {window.__failOnce = true;});
+  await click(drawer.locator("[data-drawer-more]"));
+  await click(drawer.locator("[data-drawer-retry]"));
+  await count(100);
+  const target = drawer.locator('[data-drawer-task="demo-62"]');
+  await target.scrollIntoViewIfNeeded();
+  const offset = await results.evaluate(el => el.scrollTop);
+  assert.ok(offset > 0);
+  for (const back of ["control", "browser"]) {
+    await click(target);
+    await page.locator(".remote-readonly").waitFor();
+    assert.equal(await drawer.count(), 0);
+    assert.equal(await page.locator("#message-form textarea:enabled").count(), 0);
+    if (back === "control") await click(page.locator("#back-tasks"));
+    else await page.goBack();
+    await count(100);
+    await checkFocus(target);
+    assert.equal(await target.getAttribute("aria-current"), "true");
+    assert.equal(await results.evaluate(el => el.scrollTop), offset);
+  }
+  const old = await page.evaluate(() => {
+    window.__events.dispatchEvent(new MessageEvent("update", {data: JSON.stringify({type:"task_changed"})}));
+    return window.__lists;
+  });
+  await page.waitForFunction(old => window.__lists > old, old);
+  assert.equal(await results.evaluate(el => el.scrollTop), offset);
+  if (width === 1470) {
+    for (let loaded = 100; loaded < 884; loaded += 50) {
+      await drawer.locator("[data-drawer-more]").click();
+      await count(Math.min(loaded + 50, 884));
+    }
+    assert.equal(await drawer.locator("[data-drawer-more]").count(), 0);
+    assert.equal(await items.count(), 884);
+    assert.equal(await items.last().getAttribute("data-drawer-task"), "demo-883");
+  }
+  await click(drawer.locator("[data-drawer-close]"));
+  await checkFocus(atlas);
+  await click(nav("tasks"));
+  await original();
+  await click(nav("projects"));
+  await click(page.locator('[data-project="atlas"] .item-title strong').first());
+  const remote = page.locator('[data-workspace-tasks="remote-id"]');
+  await remote.waitFor();
+  assert.ok(await remote.evaluate(el => el.getBoundingClientRect().right <= innerWidth));
+  await shot("metrics");
+  await click(remote);
+  await count(50);
+  assert.equal(await drawer.locator('[data-drawer-filter="all"] span').innerText(), "442");
+  assert.equal(await drawer.locator('[data-drawer-filter="active"] span').innerText(), "2");
+  assert.ok(await items.evaluateAll(nodes => nodes.every(el => Number(el.dataset.drawerTask.slice(5)) % 2 === 0)));
+  await click(drawer.locator('[data-drawer-filter="active"]'));
+  await count(2);
+  assert.match(await drawer.locator("h2").innerText(), /Studio.*peer/);
+  await shot("workspace");
+  const first = items.first();
+  await click(first);
+  await page.locator(".remote-readonly").waitFor();
+  await page.goBack();
+  await count(2);
+  await checkFocus(first);
+  assert.equal(await drawer.locator('[data-drawer-filter="active"]').getAttribute("aria-pressed"), "true");
+  await click(drawer.locator("[data-drawer-all]"));
+  await stable();
+  assert.deepEqual(await visibleCodes(page), ["task-1000","task-1002"]);
+  assert.match(await page.locator(".project-task-return").innerText(), /Studio.*peer/);
+  await shot("temporary");
+  await click(page.locator("[data-project-return]"));
+  await count(2);
+  await page.keyboard.press("Escape");
+  await checkFocus(remote);
+  await click(page.locator('[data-workspace-tasks="local-id"]'));
+  await count(50);
+  assert.equal(await drawer.locator('[data-drawer-filter="active"] span').innerText(), "1");
+  await click(drawer.locator("[data-drawer-all]"));
+  await stable();
+  await click(page.locator("[data-project-restore]"));
+  await page.locator("[data-project-restore]").waitFor({state:"detached"});
+  await original();
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
+  for (const [width, lang] of [[1470,"zh-CN"], [390,"zh-CN"], [761,"en-US"], [2100,"en-US"]]) {
+    await checkDrawer(browser, width, lang);
+  }
   for (const lang of ["zh-CN", "en-US"]) {
     const layout = await browser.newPage({reducedMotion: "reduce"});
     layout.setDefaultTimeout(8000);
@@ -413,6 +652,8 @@ try {
     const status = flow.locator('[data-task-filter="status"]');
     const waitForResults = () => flow.waitForFunction(() => document.querySelector(".task-search-status")?.textContent === "");
     await flow.locator("[data-active-only]").press("Enter");
+    await flow.locator('[data-drawer-filter="active"][aria-pressed="true"]').waitFor();
+    await flow.locator("[data-drawer-all]").press("Enter");
     await waitForResults();
     assert.equal(await status.locator("summary strong").innerText(), activeOnly);
     assert.ok((await status.locator("summary").getAttribute("title")).includes(activeOnly));
@@ -431,8 +672,13 @@ try {
     assert.equal(await status.locator('[value="active"]').count(), 0);
     assert.deepEqual(await visibleCodes(flow), ["task-001", "task-002", "task-003"]);
     assert.ok((await flow.evaluate(() => window.__statuses)).includes("draft"));
+    await flow.locator("[data-project-return]").click();
+    await flow.locator("[data-drawer-close]").click();
+    await flow.click("#back-projects");
     await openProject("project-2");
     await flow.locator("[data-active-only]").click();
+    await flow.locator('[data-drawer-filter="active"][aria-pressed="true"]').waitFor();
+    await flow.locator("[data-drawer-all]").click();
     await waitForResults();
     assert.equal(await status.locator("summary strong").innerText(), activeOnly);
     assert.deepEqual(await visibleCodes(flow), []);

@@ -1,3 +1,4 @@
+import type {ProjectTaskSource} from "./project_list.js";
 import {bindAgyAccounts, loadAgyAccounts, renderAgyAccounts} from "./agy_accounts.js";
 import {api, setAPIRequestObserver, workspaceViewerEndpoints} from "./api.js";
 import type {APIRequestSample} from "./api.js";
@@ -1400,7 +1401,7 @@ const scheduleTaskSearch = createDebouncer(180, () => void refreshTaskSearch());
 // Keep the filtered cursor separate from the global palette and task band.
 let taskScope: Awaited<ReturnType<typeof api.tasks>>["scope"];
 function scopedTasks(): boolean {
-  return Boolean(taskSearchQuery.trim() || state.taskProjectFilters.size || state.taskDeviceFilters.size || state.taskStatusFilters.size);
+  return Boolean((projectTaskVisit?.restoreFilters && projectTaskVisit.source.workspace) || taskSearchQuery.trim() || state.taskProjectFilters.size || state.taskDeviceFilters.size || state.taskStatusFilters.size);
 }
 
 function resetTaskSearch(): void {
@@ -1433,6 +1434,7 @@ async function refreshTaskSearch(append = false, silent = false): Promise<void> 
       const result = await api.tasks("", {
         search, order: taskListOrder,
         searchProjects: state.taskProjectFilters,
+        searchWorkspace: projectTaskVisit?.restoreFilters ? projectTaskVisit.source.workspace?.id : undefined,
         searchStatuses: taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
         searchDevices: state.taskDeviceFilters,
         limit: Math.min(target - items.length, maxListPageSize), cursor: cursor || undefined,
@@ -2377,6 +2379,8 @@ function syncViewHash(): void {
 // Switching the top-level view is shared by the sidebar, the palette and the
 // mobile search entry so every path resets the same per-view state.
 function switchView(nextView: View): void {
+  if (state.view === "tasks" && !state.selectedTask && !projectTaskVisit && nextView === "projects") parkedTaskScroll = window.scrollY;
+  leaveProjectVisit();
   if (nextView !== "pet-workbench") closePetWorkbenchDialogs();
   cancelTaskOpen();
   // Leaving a task detail stops its live tool panels like closeTaskDetail.
@@ -2513,6 +2517,8 @@ function commandPaletteAllItems(): CommandItem[] {
 }
 
 function openCommandPaletteProject(projectID: string): void {
+  if (state.view === "tasks" && !state.selectedTask && !projectTaskVisit) parkedTaskScroll = window.scrollY;
+  leaveProjectVisit();
   const project = state.projects.find(item => item.id === projectID) || null;
   state.view = "projects";
   state.selectedProject = project;
@@ -2577,7 +2583,10 @@ function openPetWorkbenchFor(intent: PetWorkbenchIntent | "overview"): void {
 }
 
 function navigateCommandPaletteItem(item: CommandItem): void | Promise<void> {
-  if (item.kind === "task") return openTask(item.target);
+  if (item.kind === "task") {
+    leaveProjectVisit();
+    return openTask(item.target);
+  }
   if (item.kind === "project" || item.kind === "workspace") openCommandPaletteProject(item.target);
   else if (item.kind === "page") {
     const view = viewFromName(item.target);
@@ -2586,7 +2595,7 @@ function navigateCommandPaletteItem(item: CommandItem): void | Promise<void> {
 }
 
 const commandPalette = createCommandPaletteController({
-  canOpen: () => Boolean(state.auth?.authenticated),
+  canOpen: () => Boolean(state.auth?.authenticated) && !document.querySelector(".project-task-drawer[open]"),
   items: commandPaletteAllItems,
   select: navigateCommandPaletteItem,
   afterFocus: focusPetWorkbenchTarget,
@@ -3192,6 +3201,7 @@ window.addEventListener("pointerdown", noteUserInteraction, {capture: true, pass
 window.addEventListener("keydown", noteUserInteraction, {capture: true});
 function persistNavigationState(): void {
   if (navigationRestoring) return;
+  if (projectTaskVisit) return;
   saveNavigationSnapshot({
     view: state.view, projectID: state.selectedProject?.id, taskID: state.selectedTask?.task.id,
     project: state.selectedProject || undefined, task: state.selectedTask?.task,
@@ -3588,6 +3598,7 @@ function cancelTaskOpen(): void {
 // feeds, put focus back on the row that opened the detail, and let a later list
 // refresh fall back to the list container when that row disappears.
 function closeTaskDetail(): void {
+  if (projectTaskVisit && !projectTaskVisit.restoreFilters) return returnFromProjectVisit();
   cancelTaskOpen();
   stopTaskToolPanels();
   const returnID = taskCardFocusReturnID;
@@ -3723,14 +3734,14 @@ async function probeTaskSharedControl(detail: TaskDetail, version: number): Prom
   }
 }
 
-async function openTask(taskID: string): Promise<void> {
+async function openTask(taskID: string, preview?: Task): Promise<void> {
   // Opening a Task takes priority over any idle warm-up or queued list refresh.
   cancelSecondaryPrefetch();
   secondaryPrefetchDone = true;
   const openStartedAt = performance.now();
   const version = ++taskOpenVersion;
   openingTaskID = taskID;
-  const summary = taskListItems().find(task => task.id === taskID) || state.tasks.find(task => task.id === taskID);
+  const summary = preview || taskListItems().find(task => task.id === taskID) || state.tasks.find(task => task.id === taskID);
   if (summary) showTaskLoading(summary);
   else resetTaskSharedControlState();
   try {
@@ -4314,6 +4325,157 @@ function pageHead(title: string, description: string, actions = ""): string {
   return `<header class="page-head"><div><h1>${title}</h1><p>${description}</p></div><div class="actions">${actions}</div></header>`;
 }
 
+// Project previews never use the Tasks page's search state. Only the explicit
+// full-page action borrows the list controls, restoring the parked result set
+// (including its cursor) before leaving that temporary view.
+function temporarilyFilterTasks(source: ProjectTaskSource, active: boolean): () => void {
+  const projects = state.taskProjectFilters, statuses = state.taskStatusFilters, devices = state.taskDeviceFilters;
+  const query = taskSearchQuery, items = taskSearchItems, page = taskSearchPage, scope = taskScope;
+  const error = taskSearchError, noMatch = taskLoadMoreNoMatch;
+  scheduleTaskSearch.cancel();
+  state.taskProjectFilters = new Set([source.project.id]);
+  state.taskStatusFilters = new Set(active ? ["active"] : []);
+  state.taskDeviceFilters = new Set();
+  state.taskOpenFilter = "";
+  taskSearchQuery = "";
+  resetTaskSearch();
+  return () => {
+    scheduleTaskSearch.cancel();
+    taskSearchVersion++;
+    state.taskProjectFilters = projects;
+    state.taskStatusFilters = statuses;
+    state.taskDeviceFilters = devices;
+    state.taskOpenFilter = "";
+    taskSearchQuery = query;
+    taskSearchItems = items;
+    taskSearchPage = {...page, loadingMore: false};
+    taskScope = scope;
+    taskSearchError = error;
+    taskSearchSilent = false;
+    taskLoadMoreNoMatch = noMatch;
+  };
+}
+
+interface ProjectTaskVisit {
+  id: number;
+  source: ProjectTaskSource;
+  resume: () => void;
+  restoreFilters?: () => void;
+  returning?: "drawer" | "tasks";
+}
+let projectTaskVisit: ProjectTaskVisit | undefined;
+let projectVisitID = 0;
+let parkedTaskScroll: number | undefined;
+
+function leaveProjectVisit(): void {
+  projectTaskVisit?.restoreFilters?.();
+  projectTaskVisit = undefined;
+}
+
+function returnFromProjectVisit(destination: "drawer" | "tasks" = "drawer"): void {
+  if (!projectTaskVisit || projectTaskVisit.returning) return;
+  projectTaskVisit.returning = destination;
+  history.back();
+}
+
+// Use the same URL for the child view. No hashchange, persisted task ID or
+// second history entry is needed when the browser or the back button returns.
+window.addEventListener("popstate", event => {
+  const visit = projectTaskVisit;
+  if (!visit || event.state?.projectTaskParent !== visit.id) return;
+  history.replaceState(event.state.previous, "");
+  cancelTaskOpen();
+  stopTaskToolPanels();
+  closeEvents();
+  clearTaskCardFocusReturn();
+  state.selectedTask = null;
+  resetTaskSharedControlState();
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  leaveProjectVisit();
+  if (visit.returning === "tasks") {
+    // Native history restores the project's scroll after popstate. Mount the
+    // parked list on the next frame so its own position wins.
+    requestAnimationFrame(() => {
+      if (state.view !== "tasks" || state.selectedTask || projectTaskVisit) return;
+      render();
+      void refreshTaskSearch();
+    });
+    return;
+  }
+  visit.resume();
+});
+
+function previewProjectTasks(button: HTMLElement): void {
+  const workspaceID = button.dataset.workspaceTasks;
+  const workspace = state.workspaces.find(item => item.id === workspaceID);
+  if (workspaceID && !workspace) return;
+  const project = state.projects.find(item => item.id === (workspace?.project_id || button.dataset.projectTasks));
+  if (!project) return;
+  const device = workspace?.read_only
+    ? t("tasks.mirrorHit", {device: workspace.owner_device_id || t("tasks.unknownDevice")})
+    : t("tasks.localHit");
+  const source = {project, workspace, title: workspace ? workspace.name + " · " + device : project.name};
+  const detail = state.selectedProject;
+  const active = button.hasAttribute("data-active-only");
+  const selector = workspace
+    ? `[data-workspace-tasks="${CSS.escape(workspace.id)}"]`
+    : `[data-project-tasks="${CSS.escape(project.id)}"]${active ? "[data-active-only]" : ":not([data-active-only])"}`;
+  const top = button.getBoundingClientRect().top;
+  const scroll = window.scrollY;
+  function restorePosition(): HTMLElement | null {
+    const entry = document.querySelector<HTMLElement>(selector);
+    window.scrollTo(0, entry ? window.scrollY + entry.getBoundingClientRect().top - top : scroll);
+    return entry;
+  }
+  projectListPage.loaded()?.openProjectTasks(source, active, {
+    escapeHTML,
+    status: task => `<span class="status ${statusClass(task.status)}">${escapeHTML(taskStatusText(task))}</span>`,
+    close: () => {
+      flushDeferredRender();
+      restorePosition()?.focus({preventScroll: true});
+    },
+    visit: (activeOnly, reopen, task) => {
+      const visit: ProjectTaskVisit = {
+        id: ++projectVisitID, source,
+        resume() {
+          state.view = "projects";
+          state.selectedProject = detail && (state.projects.find(item => item.id === detail.id) || detail);
+          state.dialogProjectID = detail?.id || "";
+          render();
+          restorePosition();
+          reopen();
+        },
+      };
+      projectTaskVisit = visit;
+      history.replaceState({projectTaskParent: visit.id, previous: history.state}, "");
+      history.pushState({projectTaskVisit: visit.id}, "");
+      if (task) {
+        void openTask(task.id, task).catch(error => {
+          if (projectTaskVisit !== visit) return;
+          setMessage("error", errorText(error));
+          returnFromProjectVisit();
+        });
+      } else {
+        visit.restoreFilters = temporarilyFilterTasks(source, activeOnly);
+        state.view = "tasks";
+        state.selectedProject = null;
+        render();
+        void ensureViewData("tasks").then(() => render());
+      }
+    },
+  });
+}
+
+function temporaryTaskBanner(): string {
+  if (!projectTaskVisit?.restoreFilters) return "";
+  const {project, workspace, title} = projectTaskVisit.source;
+  return `<div class="task-filter-hint project-task-return">
+    <span>${t("projects.temporary")} · ${escapeHTML(project.name)}${workspace ? " / " + escapeHTML(title) : ""}</span>
+    <button type="button" data-project-return>${t("projects.return")}</button>
+    <button type="button" data-project-restore>${t("projects.restore")}</button>
+  </div>`;
+}
+
 function projectsView(): string {
   const page = projectListPage.loaded();
   if (!page) {
@@ -4343,11 +4505,11 @@ function projectDetailView(project: Project): string {
     <header class="page-head"><div><button id="back-projects" class="back-link">← 返回项目列表</button><h1>${escapeHTML(project.name)}${archived ? ` <span class="status warn">已归档</span>` : system ? ` <span class="status warn">系统托管</span>` : ""}</h1><p>${projectTypeLabel(project.project_type)}${project.repository_identity ? ` · ${escapeHTML(project.repository_identity)}` : ""}${project.project_type === "git" && project.default_branch ? ` · 默认分支 ${escapeHTML(project.default_branch)}` : ""}${archived ? " · 渠道宿主历史只读" : ""}</p></div><div class="actions">${archived ? `<button type="button" data-channel-project-export="${escapeHTML(project.channel_instance_id || "")}">导出归档</button><button id="delete-project" class="danger">${icon("close")}永久删除</button>` : `<button data-dialog="workspace">${icon("plus")}添加 Workspace</button>${system ? "" : `<button type="button" data-edit-project-detail="${project.id}" class="icon-button" title="编辑项目">${icon("edit")}</button><button id="delete-project" class="danger">${icon("close")}删除项目</button>`}`}</div></header>
     <div class="metrics">
       <div><small>Workspace</small><strong>${workspaces.length}</strong></div>
-      <button type="button" data-project-tasks="${escapeHTML(project.id)}"><small>${t("projects.taskLabel")}</small><strong>${counts.task_count ?? 0}</strong></button>
-      <button type="button" data-project-tasks="${escapeHTML(project.id)}" data-active-only><small>活动任务</small><strong>${counts.active_task_count ?? 0}</strong></button>
+      <button type="button" aria-haspopup="dialog" data-project-tasks="${escapeHTML(project.id)}"><small>${t("projects.taskLabel")}</small><strong>${counts.task_count ?? 0}${icon("chevron-right")}</strong></button>
+      <button type="button" aria-haspopup="dialog" data-project-tasks="${escapeHTML(project.id)}" data-active-only><small>活动任务</small><strong>${counts.active_task_count ?? 0}${icon("chevron-right")}</strong></button>
       <div><small>Ready</small><strong>${workspaces.filter(item => item.health === "ready").length}</strong></div>
     </div>
-    <div class="panel"><div class="panel-head"><strong>Workspaces</strong><span>${t("flow.ready")}</span></div>${rows || `<div class="empty">${archived ? tr("暂无 Workspace") : `<button type="button" data-dialog="workspace">${t("flow.first")}</button>`}</div>`}</div>
+    <div class="panel project-workspaces"><div class="panel-head"><strong>Workspaces</strong><span>${t("flow.ready")}</span></div>${rows || `<div class="empty">${archived ? tr("暂无 Workspace") : `<button type="button" data-dialog="workspace">${t("flow.first")}</button>`}</div>`}</div>
     ${workspaceDialog()}${workspaceTakeoverDialog()}${projectDialog()}
   </section>`);
 }
@@ -5809,6 +5971,7 @@ function tasksPageHTML(): string {
   return `<section class="page">
     ${pageHead("任务", "Task 是长期目标，每条用户输入创建一个独立 Turn。", `<button data-dialog="task">${icon("plus")}创建任务</button>`)}
     <div data-onboarding-host></div>
+    ${temporaryTaskBanner()}
     <div class="task-search-bar"><input id="task-list-search" type="search" autocomplete="off" data-allow-rerender="true" placeholder="${t("tasks.search")}" aria-label="${t("tasks.search")}" value="${escapeHTML(taskSearchQuery)}"><span class="task-search-status" aria-live="polite">${escapeHTML(searchStatus)}</span></div>
     <div class="task-filters">
       ${taskFilterPopover("project", t("tasks.filter.project"), t("tasks.filter.project.all"), projectOptions)}
@@ -7325,6 +7488,7 @@ function restoreConversationImages(list: HTMLElement, images: Map<string, HTMLIm
 function renderUIScope(): string {
   if (state.selectedTask) return `task:${state.selectedTask.task.id}`;
   if (state.selectedProject) return `project:${state.selectedProject.id}`;
+  if (projectTaskVisit?.restoreFilters && state.view === "tasks") return "view:project-tasks";
   return `view:${state.view}`;
 }
 
@@ -7562,6 +7726,7 @@ function render(): void {
   // (logout) releases and aborts it before any other render path can return
   // early. A changed programmatic tab is followed on the preserved page.
   if (!state.auth?.authenticated) {
+    leaveProjectVisit();
     delete petWorkbenchSnapshots.overview;
     delete petWorkbenchSnapshots.records;
   }
@@ -7621,7 +7786,7 @@ function render(): void {
   // The snapshot and the address bar describe the same committed view. Doing
   // this here (not at the top of render) keeps the boot-time deep link intact
   // while still covering every navigation path that sets state.view directly.
-  syncViewHash();
+  if (!projectTaskVisit) syncViewHash();
   if (document.activeElement instanceof HTMLTextAreaElement && document.activeElement.closest("#message-form")) {
     state.renderPending = true;
     return;
@@ -7782,7 +7947,10 @@ function render(): void {
       }
     }
   }
-  if (preservePageUI) window.scrollTo(0, previousWindowScroll);
+  if (nextUIScope === "view:tasks" && !projectTaskVisit && parkedTaskScroll !== undefined) {
+    window.scrollTo(0, parkedTaskScroll);
+    parkedTaskScroll = undefined;
+  } else if (preservePageUI) window.scrollTo(0, previousWindowScroll);
   else window.scrollTo(0, 0);
   scrollConversationToBottom = false;
 }
@@ -7883,6 +8051,8 @@ function bindTaskListControls(root: ParentNode = document): void {
       setup(element);
     });
   };
+  each("[data-project-return]", button => button.onclick = () => returnFromProjectVisit());
+  each("[data-project-restore]", button => button.onclick = () => returnFromProjectVisit("tasks"));
   each("#task-list-search", element => {
     const input = element as HTMLInputElement;
     const update = () => {
@@ -8429,20 +8599,9 @@ function bindCommon(): void {
     const project = state.projects.find(item => item.id === button.dataset.openProjectWorkspaces);
     if (project) projectListPage.loaded()?.showProjectWorkspaces(project, state.workspaces, {escapeHTML, workspaceEntryHTML}, bindWorkspaceEntries);
   }));
-  document.querySelectorAll<HTMLElement>("[data-project-tasks]").forEach(button => button.onclick = event => {
+  document.querySelectorAll<HTMLElement>("[data-project-tasks], [data-workspace-tasks]").forEach(button => button.onclick = event => {
     event.stopPropagation();
-    const id = button.dataset.projectTasks!;
-    taskSearchQuery = "";
-    state.taskProjectFilters = new Set([id]);
-    state.taskStatusFilters = new Set(button.hasAttribute("data-active-only") ? ["active"] : []);
-    state.taskDeviceFilters.clear();
-    state.taskOpenFilter = "";
-    state.view = "tasks";
-    state.selectedProject = null;
-    state.selectedTask = null;
-    resetTaskSearch();
-    render();
-    void ensureViewData("tasks").then(() => render());
+    previewProjectTasks(button);
   });
   document.querySelectorAll<HTMLElement>("[data-new-task-workspace]").forEach(button => button.onclick = () => {
     const ws = state.workspaces.find(item => item.id === button.dataset.newTaskWorkspace);
@@ -9892,7 +10051,7 @@ async function performListRefresh(): Promise<void> {
     listPages.projects = {cursor: projects.next_cursor || "", hasMore: Boolean(projects.has_more), loadingMore: false};
     listPages.tasks = {cursor: tasks.next_cursor || "", hasMore: Boolean(tasks.has_more), loadingMore: false};
     commandPalette.rebuildIfOpen();
-    if (state.view === "tasks" && scopedTasks()) void refreshTaskSearch(false, true);
+    if (state.view === "tasks" && (!projectTaskVisit || projectTaskVisit.restoreFilters) && scopedTasks()) void refreshTaskSearch(false, true);
     const listPageVisible = state.view === "projects" || state.view === "tasks" || Boolean(state.selectedProject);
     if (state.selectedTask || openingTaskID) {
       // The list itself stays parked behind the detail; only the band follows
