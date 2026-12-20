@@ -51,7 +51,17 @@ export function openTaskApps(taskID: string) {
         const row = document.createElement("div");
         row.className = "task-app-row";
         const label = document.createElement("span");
-        label.textContent = [app.name,app.location,app.id.slice(0,8),app.grant ? local("已共享","Shared") : ""].filter(Boolean).join(" · ");
+        const name = document.createElement("strong");
+        name.textContent = app.name;
+        const info = document.createElement("small");
+        info.textContent = [app.location, app.id.slice(0,8)].filter(Boolean).join(" · ");
+        label.append(name, info);
+        if (app.grant) {
+          const state = document.createElement("small");
+          state.className = "browser-state ready";
+          state.textContent = local("已共享","Shared");
+          label.append(state);
+        }
         row.append(label);
         const button = (kind: string, text: string) => {
           const el = document.createElement("button");

@@ -40,7 +40,7 @@ export function renderResourcesPage(data: ResourcesPageData): string {
   // no horizontal padding, so keep the same shell here instead of styling the
   // section itself.
   return `<section class="page resources-page"><section class="resources-view">
-    <header class="page-head"><div><h1>${local("资源","Resources")}</h1><p>${local("管理硬件、邮件、浏览器和独立应用。应用仅供所有者使用。","Manage hardware, mail, browsers and standalone apps. Apps are for the owner only.")}</p></div>
+    <header class="page-head"><div><h1>${local("资源","Resources")}</h1><p>${local("管理硬件、邮件、浏览器和独立应用。所有者可在 Task 的共享控制中共享应用。","Manage hardware, mail, browsers and standalone apps. Owners can share apps from a Task’s Shared control panel.")}</p></div>
     <div class="resource-tabs" role="tablist" aria-label="${local("资源类型","Resource type")}">${tabButton(data.tab, "hardware", local("硬件","Hardware"), "hardware")}${tabButton(data.tab, "mail", local("邮件","Mail"), "mail")}${tabButton(data.tab, "browser", local("浏览器","Browsers"), "browser")}${tabButton(data.tab, "apps", local("应用","Apps"), "monitor")}</div></header>
     <div class="resources-panel" role="tabpanel">${panel}</div>
   </section></section>`;

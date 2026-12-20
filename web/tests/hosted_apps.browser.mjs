@@ -27,7 +27,7 @@ async function verify(target) {
   const item = {id:"notes", name:"Test editor", template:"editor", state:"stopped"};
   const writes = [], input = [], failures = [];
   let created = false, holdList, releaseList, abandoned = 0;
-  let simulateWSL = false;
+  let simulateWSL = false, scans = 0;
   const retries = [];
   let pending, release, listReads = 0, authenticated = 0, viewer;
   const directory = resolve(root, "web", target);
@@ -41,6 +41,7 @@ async function verify(target) {
     if (path === "/api/v1/workspaces") return json({workspaces:[]});
     if (path === "/api/v1/tasks") return json({tasks:[], counts:{}});
     if (path === "/api/v1/assistant") return json({assistant:{enabled:false}, messages:[], models:[], tools:[]});
+    if (path === "/api/v1/apps/environments" && ++scans===1) return json({environments:[{name:"WSL",problem:"app_wsl"}]});
     if (path === "/api/v1/apps/environments") return json({environments:[
       {id:"one",name:"WSL · One",platform:"linux/arm64"},
       {id:"two",name:"Docker Desktop",platform:"linux/amd64"},
@@ -97,7 +98,11 @@ async function verify(target) {
     await p.goto(base+"/#resources?tab=apps");
     if (!created) {
       await p.waitForSelector("[data-app-list] .empty-state");
+      assert.equal(scans,0,"listing enumerated environments");
       await p.click("[data-app-create]");
+      await p.getByText(/No compatible Docker/).waitFor();
+      assert.equal(await p.locator('dialog [type="submit"]').isDisabled(),true);
+      await p.click("[data-retry]");
       await p.fill('dialog input[name="name"]',item.name);
       const environments = p.locator('dialog select[name="environment"]');
       await p.waitForSelector('dialog select[name="environment"]:enabled');
@@ -115,6 +120,11 @@ async function verify(target) {
       releaseList();
       await p.waitForSelector("[data-app-id] .stopped");
       assert.equal(writes.length,0,"creating an editor started it");
+      await p.click("[data-app-create]");
+      await p.waitForSelector('dialog select[name="environment"]:enabled');
+      assert.equal(await environments.inputValue(),"two","last valid environment");
+      await p.keyboard.press("Escape");
+      await p.waitForSelector("dialog[open]",{state:"detached"});
       assert.equal(await p.locator("[data-app-id] .app-warning").count(),0);
     }
     await p.waitForSelector('[data-app-id="notes"]');
@@ -392,6 +402,11 @@ async function verify(target) {
     assert.ok(!writes.some(path=>path.endsWith("/purge")), "purge without matching name");
     await page.click('[data-act="restore"]');
     await page.waitForSelector("[data-app-id] .stopped");
+    item.state="sleeping";
+    await page.click("[data-app-refresh]");
+    await page.waitForSelector("[data-app-id] .sleeping");
+    assert.equal(scans,3,"status refresh enumerated environments");
+    if (failures.length) throw new Error(failures.join(", "));
     console.log(target+" passed: English, authenticated start, parallel viewers, reconnect, touch, mouse, IME, stale callbacks, WSL summary, timeout recovery, cancellation, bounded retries, polling");
   } finally {
     releaseList?.();

@@ -99,3 +99,21 @@ esac
 		t.Fatal(err, list)
 	}
 }
+
+func TestInventoryDoesNotWakeDistributions(t *testing.T) {
+	lookups := 0
+	running := func() (map[string]bool, error) { lookups++; return map[string]bool{"live": true}, nil }
+	var s Status
+	if s.skipSleeping(Endpoint{Kind: "desktop"}, running) || lookups != 0 {
+		t.Fatal("Desktop enumerated WSL")
+	}
+	if s.skipSleeping(Endpoint{Kind: "wsl", Distribution: "Live"}, running) {
+		t.Fatal("missed running WSL")
+	}
+	if !s.skipSleeping(Endpoint{Kind: "wsl", Distribution: "Other"}, running) || s.State != "sleeping" {
+		t.Fatal("would wake unrelated WSL")
+	}
+	if !s.skipSleeping(Endpoint{Kind: "wsl"}, func() (map[string]bool, error) { return nil, ErrWSL }) || s.Problem != "app_wsl" {
+		t.Fatal("enumeration failed open")
+	}
+}

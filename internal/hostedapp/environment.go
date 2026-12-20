@@ -59,6 +59,7 @@ func (e Endpoint) name() string {
 func distroName(s string) bool {
 	return s != "" && len(s) <= 512 && utf8.ValidString(s) && !strings.HasPrefix(s, "-") && !strings.ContainsAny(s, `/\":`) && strings.IndexFunc(s, unicode.IsControl) < 0
 }
+
 func localHost(e Endpoint) (string, bool) {
 	if e.Kind == "wsl" {
 		return "unix:///var/run/docker.sock", runtime.GOOS == "windows" && distroName(e.Distribution)
@@ -81,6 +82,7 @@ func localHost(e Endpoint) (string, bool) {
 	}
 	return "", false
 }
+
 func wslCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	root := os.Getenv("SystemRoot")
 	if !filepath.IsAbs(root) {
@@ -91,6 +93,7 @@ func wslCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	cmd.WaitDelay = 2 * time.Second
 	return cmd, nil
 }
+
 func distros(raw []byte) []Endpoint {
 	text := string(raw)
 	if len(raw) >= 2 && (raw[1] == 0 || binary.LittleEndian.Uint16(raw) == 0xfeff || strings.IndexByte(text, 0) >= 0) {
@@ -110,6 +113,46 @@ func distros(raw []byte) []Endpoint {
 	}
 	return out
 }
+
+// Running distributions can be listed without booting their guests. Never
+// fall back to invoking Docker in all distributions if enumeration fails.
+func runningWSL(ctx context.Context) (map[string]bool, error) {
+	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd, err := wslCommand(c, "--list", "--running", "--quiet")
+	if err != nil {
+		return nil, err
+	}
+	b, err := cmd.Output()
+	if c.Err() != nil {
+		return nil, ErrTimeout
+	}
+	if err != nil {
+		return nil, ErrWSL
+	}
+	out := map[string]bool{}
+	for _, d := range distros(b) {
+		out[strings.ToLower(d.Distribution)] = true
+	}
+	return out, nil
+}
+
+func (s *Status) skipSleeping(target Endpoint, running func() (map[string]bool, error)) bool {
+	if target.Kind != "wsl" {
+		return false
+	}
+	names, err := running()
+	if err != nil {
+		s.State, s.Problem = "error", err.Error()
+		return true
+	}
+	if !names[strings.ToLower(target.Distribution)] {
+		s.State = "sleeping"
+		return true
+	}
+	return false
+}
+
 func candidates(ctx context.Context) ([]Endpoint, error) {
 	switch runtime.GOOS {
 	case "windows":
@@ -136,14 +179,17 @@ func candidates(ctx context.Context) ([]Endpoint, error) {
 	}
 	return nil, ErrDocker
 }
+
 func socketExists(host string) bool {
 	stat, err := os.Stat(strings.TrimPrefix(host, "unix://"))
 	return err == nil && stat.Mode()&os.ModeSocket != 0
 }
+
 func digest(s string) string {
 	hash := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(hash[:])
 }
+
 func (d Docker) identify(ctx context.Context) (Endpoint, string, error) {
 	info, err := d.short(ctx, "info", "--format", "{{.ID}} {{.OSType}} {{.Architecture}}")
 	if err != nil {
@@ -164,6 +210,7 @@ func (d Docker) identify(ctx context.Context) (Endpoint, string, error) {
 	e.Engine = digest(parts[0])
 	return e, parts[1] + "/" + arch, nil
 }
+
 func supports(platform, template string) bool {
 	return platform == "linux/amd64" && (template == "editor" || template == "wechat") || platform == "linux/arm64" && template == "editor"
 }
@@ -198,13 +245,28 @@ func (m *Manager) Environments(ctx context.Context) []Environment {
 	}
 	return m.remember(results)
 }
+
 func (m *Manager) remember(results []Environment) []Environment {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Windows may offer both Desktop pipes. A failed alias is not a
+	// second unavailable engine when its other pipe is healthy.
+	desktopReady := false
+	for _, r := range results {
+		if r.Name == "Docker Desktop" && r.ID != "" {
+			desktopReady = true
+		}
+	}
 	seen := map[string]bool{}
 	out := []Environment{}
 	m.targets = map[string]Endpoint{}
 	for _, r := range results {
+		if r.Name == "Docker Desktop" && r.Problem != "" {
+			if desktopReady || seen["desktop-error"] {
+				continue
+			}
+			seen["desktop-error"] = true
+		}
 		if r.target.Engine != "" {
 			if seen[r.target.Engine] {
 				continue
@@ -218,6 +280,7 @@ func (m *Manager) remember(results []Environment) []Environment {
 	}
 	return out
 }
+
 func (m *Manager) selectTarget(ctx context.Context, id, template string) (Endpoint, error) {
 	m.mu.Lock()
 	target, ok := m.targets[id]
@@ -237,6 +300,7 @@ func (m *Manager) selectTarget(ctx context.Context, id, template string) (Endpoi
 	}
 	return e, nil
 }
+
 func (d Docker) checkVolume(ctx context.Context, i Instance) error {
 	metadata, err := d.short(ctx, "volume", "inspect", "--format", `{{index .Labels "io.aha2.hosted-app"}} {{.Driver}} {{if .Options}}1{{else}}0{{end}}`, volume(i))
 	if err == ErrTimeout || ctx.Err() != nil {
@@ -247,6 +311,7 @@ func (d Docker) checkVolume(ctx context.Context, i Instance) error {
 	}
 	return nil
 }
+
 func (m *Manager) resolve(ctx context.Context, r record) (Runtime, error) {
 	if _, ok := m.runtime.(Docker); !ok {
 		return m.runtime, nil

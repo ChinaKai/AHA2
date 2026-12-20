@@ -292,6 +292,7 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 	}
 	var partial error
 	var probes sync.WaitGroup
+	runningDistros := sync.OnceValues(func() (map[string]bool, error) { return runningWSL(ctx) })
 	type snapshot struct {
 		slot     *slot
 		revision uint64
@@ -345,6 +346,9 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 			defer func() { <-slots }()
 			if ctx.Err() != nil {
 				item.State, item.Problem = "error", ErrTimeout.Error()
+				return
+			}
+			if item.skipSleeping(r.Target, runningDistros) {
 				return
 			}
 			s.readers.Add(1)

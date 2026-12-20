@@ -127,6 +127,9 @@ func (s *Server) agentApp(ctx context.Context, claims agentapi.Claims, call app.
 			return nil, err
 		}
 		value, frame = result, result.Frame
+		if name == "app_close" {
+			value = map[string]bool{"closed": true}
+		}
 	}
 	data, _ := json.Marshal(value)
 	content := []map[string]any{{"type": "text", "text": string(data)}}

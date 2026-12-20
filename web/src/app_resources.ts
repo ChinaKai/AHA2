@@ -9,7 +9,7 @@ type Instance = {
   id: string;
   name: string;
   template: "editor" | "wechat";
-  state: "running" | "stopped" | "busy" | "checking" | "error" | "deleting" | "archived" | "purging";
+  state: "running" | "stopped" | "busy" | "checking" | "error" | "deleting" | "archived" | "purging" | "sleeping";
   problem?: string;
   location?: string;
   shared_count?: number;
@@ -63,6 +63,7 @@ export function renderAppResources(): string {
 function rows(data: Inventory, recovering = false): string {
   const location = data.location === "wsl" ? local("本机 WSL", "Local WSL") : local("本机 Linux","Local Linux");
   const states = {
+    sleeping: local("WSL 未运行","WSL not running"),
     archived: local("已删除 · 数据保留", "Deleted · Data kept"), deleting: local("删除未完成", "Deletion incomplete"), purging: local("清除未完成", "Purge incomplete"),
     running: local("运行中", "Running"), stopped: local("已停止", "Stopped"),
     checking: local("正在确认", "Checking"), busy: local("处理中", "Working"), error: local("不可用", "Unavailable"),
@@ -76,13 +77,14 @@ function rows(data: Inventory, recovering = false): string {
       <div class="hardware-resource-actions">
         ${item.state === "deleting" ? `<button data-act="delete">${local("重试删除","Retry deletion")}</button>` :
           item.state === "purging" ? `<button data-act="purge">${local("重试清除","Retry purge")}</button>` :
-          item.state === "archived" ? `<button data-act="restore">${local("恢复","Restore")}</button>
+          item.state === "archived" ? `<button data-act="bind">${local("核对环境","Verify environment")}</button><button data-act="restore">${local("恢复","Restore")}</button>
           <button data-act="purge">${local("彻底清除数据","Erase data permanently")}</button>` : `
         ${item.problem ? `<button type="button" data-act="bind">${local("核对环境","Verify environment")}</button>` : ""}
         <button type="button" data-act="start" ${item.state === "busy" || item.state === "running" ? "disabled" : ""}>${local("启动","Start")}</button>
         <button type="button" class="primary" data-act="open" ${item.state === "busy" ? "disabled" : ""}>${local("打开","Open")}</button>
         <button type="button" data-act="stop" ${item.state !== "running" && item.problem !== "app_launch" ? "disabled" : ""}>${local("停止","Stop")}</button>
         <details class="app-menu"><summary>${local("更多","More")}</summary>
+          ${item.problem ? "" : `<button data-act="bind">${local("核对环境","Verify environment")}</button>`}
           <button data-act="rename">${local("改名","Rename")}</button>
           <button data-act="rebuild">${local("保留数据重建","Rebuild and keep data")}</button>
           <button data-act="delete">${local("删除","Delete")}</button>
