@@ -1088,6 +1088,10 @@ class APIClient {
     return this.request("/api/v1/hardware/serial-ports");
   }
 
+  hostedApps(): Promise<import("./app_resources.js").Inventory> {
+    return this.readOnce("/api/v1/apps");
+  }
+
   hardwareResources(): Promise<{resources: HardwareResource[]}> {
     return this.request("/api/v1/hardware-resources");
   }

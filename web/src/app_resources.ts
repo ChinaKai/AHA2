@@ -12,7 +12,7 @@ type Instance = {
   state: "running" | "stopped" | "busy" | "error";
   problem?: string;
 };
-type Inventory = {partial?: boolean; instances: Instance[]; location: "linux" | "wsl"};
+export type Inventory = {partial?: boolean; instances: Instance[]; location: "linux" | "wsl"};
 
 function escape(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -125,7 +125,7 @@ export function bindAppResources(): void {
     if (!panel.isConnected) return;
     const current = ++generation;
     try {
-      const result = await api.request<Inventory>("/api/v1/apps");
+      const result = await api.hostedApps();
       if (!panel.isConnected || generation !== current) return;
       const warning = panel.querySelector<HTMLElement>("[data-app-partial]")!;
       warning.hidden = !result.partial;
