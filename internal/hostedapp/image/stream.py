@@ -7,7 +7,7 @@ import struct
 import sys
 import time
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from Xlib import X, display, error, protocol
 from Xlib.ext import xtest
 
@@ -70,12 +70,22 @@ def capture(initial):
         if not visible:
             for win in reversed(clients):
                 if win.id in selected:
+                    win.map()
                     activate(win)
-                    break
-            return None
+                    return None
+            # A tray-only client has withdrawn its window. Do not freeze a
+            # stale picture or silently switch to desktop mode.
+            placeholder = Image.new("RGB", (WIDTH, HEIGHT), "#202936")
+            draw = ImageDraw.Draw(placeholder)
+            font = ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 22)
+            draw.text((640, 375), "窗口已隐藏，请切到完整桌面，从托盘恢复。", font=font, anchor="mm")
+            draw.text((640, 425), "Switch to Desktop to restore the window from the tray.", font=font, anchor="mm")
+            return placeholder
         active = root.get_full_property(atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
-        if initial or (active and active.value[0] not in selected):
+        if initial or not active or not len(active.value) or active.value[0] not in selected:
             activate(visible[-1], initial and program == "mousepad" and len(visible) == 1)
+            if initial:
+                time.sleep(.08)
         for child in root.query_tree().children:
             attrs = child.get_attributes()
             if attrs.override_redirect and attrs.map_state == X.IsViewable:
@@ -94,7 +104,7 @@ def capture(initial):
     return view
 
 
-def input_event(event):
+def input_event(event, text_offset=0):
     kind = event["type"]
     if kind == "release":
         for code, key in held:
@@ -104,7 +114,7 @@ def input_event(event):
         # IME commits use spare keycodes inside this isolated X server. No
         # clipboard endpoint or host key injection is involved.
         for i, char in enumerate(event["text"]):
-            code = 220 + i % 32
+            code = 220 + (i + text_offset) % 32
             sym = ord(char)
             d.change_keyboard_mapping(code, [[sym if sym < 256 else 0x01000000 | sym]])
             d.sync()
@@ -132,6 +142,8 @@ def stream():
     initial = True
     previous = None
     buf = b""
+    remaining = ""
+    offset = 0
     next_frame = 0
     last_input = last_frame = time.monotonic()
     while True:
@@ -153,20 +165,30 @@ def stream():
                     sys.stdout.buffer.write(struct.pack(">I", len(data)) + data)
                     sys.stdout.buffer.flush()
                     previous, last_frame = image, now
-        if select.select([0], [], [], max(0, next_frame - time.monotonic()))[0]:
+        # Limit each IME slice so frames, key release and disconnects get
+        # serviced between chunks. Preserve event order and bound the queue.
+        timeout = 0 if remaining or b"\n" in buf else max(0, next_frame - time.monotonic())
+        if select.select([0], [], [], timeout)[0]:
             chunk = os.read(0, 4096)
             if not chunk:
                 return
             last_input = time.monotonic()
             buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                event = json.loads(line)
-                if event["type"] == "view":
-                    desktop = event["desktop"]
-                    previous, initial = None, True
-                else:
-                    input_event(event)
+            if len(buf) > 65536:
+                return
+        if not remaining and b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            event = json.loads(line)
+            if event["type"] == "view":
+                desktop = event["desktop"]
+                previous, initial = None, True
+            elif event["type"] == "text":
+                remaining, offset = event["text"], 0
+            else:
+                input_event(event)
+        if remaining:
+            input_event({"type": "text", "text": remaining[:4]}, offset)
+            remaining, offset = remaining[4:], offset + 4
 
 
 if sys.argv[1:] == ["--check"]:
