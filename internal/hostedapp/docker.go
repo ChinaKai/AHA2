@@ -218,9 +218,10 @@ type process struct {
 
 func (p *process) Close() error {
 	p.WriteCloser.Close()
-	p.ReadCloser.Close()
-	return p.cmd.Wait()
+	return p.ReadCloser.Close()
 }
+
+func (p *process) Wait() error { return p.cmd.Wait() }
 
 func (Docker) Connect(ctx context.Context, i Instance) (Pipe, error) {
 	id, running, err := container(ctx, i)
@@ -235,6 +236,9 @@ func (Docker) Connect(ctx context.Context, i Instance) (Pipe, error) {
 	if err != nil {
 		return nil, ErrStream
 	}
+	// Give the guest EOF so it can release held keys. WaitDelay still bounds
+	// shutdown if the CLI or WSL fails to propagate the disconnect.
+	cmd.Cancel = in.Close
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		in.Close()

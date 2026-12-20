@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -156,7 +157,7 @@ func (s *Server) hostedAppStream(w http.ResponseWriter, r *http.Request) {
 		ws.Close(websocket.StatusPolicyViolation, "authentication_required")
 		return
 	}
-	view, err := s.hostedApps.Open(r.Context(), login.OwnerID, hello.ID)
+	view, err := s.hostedApps.OpenLogin(r.Context(), login.OwnerID, hello.ID, login.ID)
 	if err != nil {
 		ws.Close(websocket.StatusPolicyViolation, err.Error())
 		return
@@ -165,20 +166,35 @@ func (s *Server) hostedAppStream(w http.ResponseWriter, r *http.Request) {
 	if !s.appLoginValid(view.Context, login) {
 		return
 	}
-	s.pumpAppView(ws, view, login)
+	view.Serve(func() { s.pumpAppView(ws, view, login) })
 }
 
 func (s *Server) pumpAppView(ws *websocket.Conn, view *hostedapp.View, login domain.Session) {
 	ctx, cancel := context.WithCancel(view.Context)
-	defer cancel()
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		view.Interrupt()
+		ws.CloseNow()
+		workers.Wait()
+	}()
+	// The guest sends a fresh frame at least every four seconds even if idle.
+	// A hung exec must not keep the input lease just because the tab is alive.
+	frames := make(chan struct{}, 1)
+	stalled := time.NewTimer(16 * time.Second)
+	defer stalled.Stop()
 	// Independent reads keep session expiry and stop effective even during a
 	// stalled frame, slow socket, or blocked stdin. Close tears down all pipes.
-	go func() {
+	workers.Go(func() {
 		defer cancel()
 		for {
 			frame, err := hostedapp.ReadFrame(view)
 			if err != nil || ctx.Err() != nil {
 				return
+			}
+			select {
+			case frames <- struct{}{}:
+			default:
 			}
 			deadline, done := context.WithTimeout(ctx, 5*time.Second)
 			err = ws.Write(deadline, websocket.MessageBinary, frame)
@@ -187,8 +203,8 @@ func (s *Server) pumpAppView(ws *websocket.Conn, view *hostedapp.View, login dom
 				return
 			}
 		}
-	}()
-	go func() {
+	})
+	workers.Go(func() {
 		defer cancel()
 		enc := json.NewEncoder(view)
 		for {
@@ -199,16 +215,26 @@ func (s *Server) pumpAppView(ws *websocket.Conn, view *hostedapp.View, login dom
 				return
 			}
 			event, ok := decodeAppInput(raw)
-			if !ok || !s.appLoginValid(ctx, login) || ctx.Err() != nil || enc.Encode(event) != nil {
+			if !ok || !s.appLoginValid(ctx, login) || ctx.Err() != nil {
+				return
+			}
+			// A guest that stops reading must not pin this owner indefinitely.
+			timeout := time.AfterFunc(4*time.Second, cancel)
+			err = enc.Encode(event)
+			if !timeout.Stop() || err != nil {
 				return
 			}
 		}
-	}()
+	})
 	check := time.NewTicker(time.Second)
 	defer check.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-frames:
+			stalled.Reset(16 * time.Second)
+		case <-stalled.C:
 			return
 		case <-check.C:
 			if !s.appLoginValid(ctx, login) {
@@ -217,3 +243,7 @@ func (s *Server) pumpAppView(ws *websocket.Conn, view *hostedapp.View, login dom
 		}
 	}
 }
+
+// Upgraded sockets outlive net/http Server.Shutdown. Drain their local execs
+// without stopping any application or discarding its in-memory drafts.
+func (s *Server) CloseAppViews() { s.hostedApps.Shutdown() }

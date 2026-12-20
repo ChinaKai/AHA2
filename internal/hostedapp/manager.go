@@ -52,7 +52,8 @@ type Status struct {
 	Problem string `json:"problem,omitempty"`
 }
 
-// A connection's context must be canceled to release a blocked read or write.
+// Close must interrupt both directions without waiting for the child process.
+// If the pipe also implements Wait, View calls it only after both pumps exit.
 type Pipe interface {
 	io.Reader
 	io.Writer
@@ -71,7 +72,7 @@ type Runtime interface {
 type slot struct {
 	sync.Mutex
 	changing atomic.Bool
-	view     *View
+	view     *View // protected by Manager.mu, independently of lifecycle locking
 }
 
 type Manager struct {
@@ -79,6 +80,7 @@ type Manager struct {
 	runtime Runtime
 	mu      sync.Mutex
 	slots   map[string]*slot
+	closed  bool
 }
 
 func New(dataDir string, driver Runtime) *Manager {
@@ -227,21 +229,31 @@ func (m *Manager) Stop(ctx context.Context, owner, id string) error {
 	defer s.Unlock()
 	s.changing.Store(true)
 	defer s.changing.Store(false)
-	if s.view != nil {
-		s.view.cancel()
+	m.mu.Lock()
+	view := s.view
+	m.mu.Unlock()
+	if view != nil {
+		view.Close()
 	}
 	return m.runtime.Stop(ctx, r.Instance)
 }
 
 type View struct {
 	Pipe
-	Context context.Context
-	cancel  context.CancelFunc
-	slot    *slot
-	once    sync.Once
+	Context         context.Context
+	cancel          context.CancelFunc
+	manager         *Manager
+	slot            *slot
+	owner, login    string
+	interrupt, once sync.Once
+	work            sync.Mutex
 }
 
 func (m *Manager) Open(ctx context.Context, owner, id string) (*View, error) {
+	return m.OpenLogin(ctx, owner, id, "")
+}
+
+func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View, error) {
 	r, s, err := m.lookup(owner, id)
 	if err != nil {
 		return nil, err
@@ -250,7 +262,10 @@ func (m *Manager) Open(ctx context.Context, owner, id string) (*View, error) {
 		return nil, ErrBusy
 	}
 	defer s.Unlock()
-	if s.view != nil {
+	m.mu.Lock()
+	unavailable := m.closed || s.view != nil
+	m.mu.Unlock()
+	if unavailable {
 		return nil, ErrBusy
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
@@ -259,18 +274,75 @@ func (m *Manager) Open(ctx context.Context, owner, id string) (*View, error) {
 		cancel()
 		return nil, err
 	}
-	v := &View{Pipe: pipe, Context: ctx, cancel: cancel, slot: s}
+	v := &View{Pipe: pipe, Context: ctx, cancel: cancel, slot: s, manager: m, owner: owner, login: login}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		v.Close()
+		return nil, ErrStopped
+	}
 	s.view = v
+	m.mu.Unlock()
+	context.AfterFunc(ctx, func() { v.Close() })
 	return v, nil
+}
+
+// Serve owns the reader and writer for the lifetime of the callback. The
+// callback joins its workers before returning, including on cancellation.
+func (v *View) Serve(fn func()) {
+	v.work.Lock()
+	defer v.work.Unlock()
+	if v.Context.Err() == nil {
+		fn()
+	}
+}
+
+func (v *View) Interrupt() {
+	v.interrupt.Do(func() {
+		v.cancel()
+		v.Pipe.Close()
+	})
 }
 
 func (v *View) Close() error {
 	v.once.Do(func() {
-		v.cancel()
-		v.Pipe.Close()
-		v.slot.Lock()
-		defer v.slot.Unlock()
-		v.slot.view = nil
+		v.Interrupt()
+		v.work.Lock()
+		defer v.work.Unlock()
+		if p, ok := v.Pipe.(interface{ Wait() error }); ok {
+			p.Wait()
+		}
+		v.manager.mu.Lock()
+		if v.slot.view == v {
+			v.slot.view = nil
+		}
+		v.manager.mu.Unlock()
 	})
 	return nil
+}
+
+// Revoke interrupts an owner's current views, optionally confined to one login.
+// Shutdown also prevents a pending Connect from admitting a new view.
+func (m *Manager) Revoke(owner, login string) { m.drain(owner, login, false) }
+func (m *Manager) Shutdown()                  { m.drain("", "", true) }
+
+func (m *Manager) drain(owner, login string, shutdown bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.closed = m.closed || shutdown
+	var views []*View
+	for _, s := range m.slots {
+		if v := s.view; v != nil && (shutdown || v.owner == owner && (login == "" || login == v.login)) {
+			views = append(views, v)
+		}
+	}
+	m.mu.Unlock()
+	for _, v := range views {
+		v.cancel()
+	}
+	for _, v := range views {
+		v.Close()
+	}
 }

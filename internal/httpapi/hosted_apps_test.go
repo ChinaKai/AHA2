@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,39 @@ import (
 	"github.com/coder/websocket"
 )
 
+// A blocked duplex pipe models docker exec when the guest is idle on stdout
+// and no longer consuming stdin. Wait must never overlap either operation.
+type blockedGuest struct {
+	net.Conn
+	writing chan struct{}
+	reading chan struct{}
+	waited  chan bool
+	active  atomic.Int32
+}
+
+func (b *blockedGuest) Read(data []byte) (int, error) {
+	b.active.Add(1)
+	defer b.active.Add(-1)
+	select {
+	case <-b.reading:
+	default:
+		close(b.reading)
+	}
+	return b.Conn.Read(data)
+}
+func (b *blockedGuest) Write(data []byte) (int, error) {
+	b.active.Add(1)
+	defer b.active.Add(-1)
+	close(b.writing)
+	return b.Conn.Write(data)
+}
+func (b *blockedGuest) Wait() error {
+	b.waited <- b.active.Load() == 0
+	return nil
+}
+
 type appFixture struct {
+	blocked *blockedGuest
 	started bool
 	input   chan appInput
 }
@@ -37,6 +70,11 @@ func (f *appFixture) Connect(ctx context.Context, _ hostedapp.Instance) (hosteda
 		return nil, hostedapp.ErrStopped
 	}
 	a, b := net.Pipe()
+	if f.blocked != nil {
+		f.blocked.Conn = a
+		context.AfterFunc(ctx, func() { b.Close() })
+		return f.blocked, nil
+	}
 	context.AfterFunc(ctx, func() { b.Close() })
 	go func() {
 		var frame bytes.Buffer
@@ -52,13 +90,26 @@ func (f *appFixture) Connect(ctx context.Context, _ hostedapp.Instance) (hosteda
 }
 
 func TestHostedAppOwnerStream(t *testing.T) {
+	for _, why := range []string{"logout", "expiry", "stop", "password", "shutdown", "disconnect", "blocked"} {
+		t.Run(why, func(t *testing.T) { testHostedAppStream(t, why) })
+	}
+}
+
+func testHostedAppStream(t *testing.T, reason string) {
+	ttl := time.Hour
+	if reason == "expiry" {
+		ttl = 4 * time.Second
+	}
 	db, err := currentSchemaStoreTemplate.Open(t.Context(), filepath.Join(t.TempDir(), "app.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	service := New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), App: app.NewService(db, nil, app.StubExecutor{})})
+	service := New(Config{Store: db, Auth: auth.NewService(db, "setup-test", ttl), App: app.NewService(db, nil, app.StubExecutor{})})
 	fixture := &appFixture{input: make(chan appInput, 1)}
+	if reason == "blocked" {
+		fixture.blocked = &blockedGuest{writing: make(chan struct{}), reading: make(chan struct{}), waited: make(chan bool, 1)}
+	}
 	service.hostedApps = hostedapp.New(db.DataDir(), fixture)
 	server := httptest.NewServer(service.Handler())
 	defer server.Close()
@@ -117,6 +168,34 @@ func TestHostedAppOwnerStream(t *testing.T) {
 	denied(dial(server.URL, second.ID, csrf))
 	denied(dial(server.URL, first.ID, "bad"))
 	live := dial(server.URL, first.ID, csrf)
+	if b := fixture.blocked; b != nil {
+		if err := live.Write(ctx, websocket.MessageText, []byte(`{"type":"heartbeat"}`)); err != nil {
+			t.Fatal(err)
+		}
+		for _, entered := range []chan struct{}{b.reading, b.writing} {
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("worker not started")
+			}
+		}
+		finished := make(chan struct{})
+		go func() { service.CloseAppViews(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("draining blocked guest timed out")
+		}
+		select {
+		case clean := <-b.waited:
+			if !clean {
+				t.Fatal("Wait overlapped guest I/O")
+			}
+		default:
+			t.Fatal("child was not reaped")
+		}
+		return
+	}
 	if k, _, err := live.Read(ctx); err != nil || k != websocket.MessageBinary {
 		t.Fatal("expected image", err)
 	}
@@ -132,10 +211,38 @@ func TestHostedAppOwnerStream(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("input missing")
 	}
-	logout := requestJSON(t, client, "POST", server.URL+"/api/v1/auth/logout", struct{}{}, csrf)
-	logout.Body.Close()
+	switch reason {
+	case "password":
+		changed := requestJSON(t, client, "POST", server.URL+"/api/v1/auth/password", map[string]string{"current_password": "correct-horse-battery", "new_password": "new-test-password"}, csrf)
+		changed.Body.Close()
+		if changed.StatusCode != 200 {
+			t.Fatal(changed.StatusCode)
+		}
+	case "shutdown":
+		service.CloseAppViews()
+	case "disconnect":
+		live.CloseNow()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			again := dial(server.URL, first.ID, csrf)
+			kind, _, err := again.Read(ctx)
+			if err == nil && kind == websocket.MessageBinary {
+				again.CloseNow()
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("disconnect left the lease busy")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	case "logout":
+		logout := requestJSON(t, client, "POST", server.URL+"/api/v1/auth/logout", struct{}{}, csrf)
+		logout.Body.Close()
+	case "stop":
+		post("/"+first.ID+"/stop", csrf, struct{}{}, 200)
+	}
 	if _, _, err = live.Read(ctx); err == nil || ctx.Err() != nil {
-		t.Fatal("logout did not revoke the stream")
+		t.Fatal("stream still active after", reason)
 	}
 }
 

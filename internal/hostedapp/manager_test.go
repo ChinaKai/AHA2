@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeRuntime struct {
@@ -188,5 +189,62 @@ func TestListingDoesNotReserveInput(t *testing.T) {
 	view.Close()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStopDrainsBeforeReopen(t *testing.T) {
+	f := &fakeRuntime{running: map[string]bool{}, volumes: map[string]bool{}}
+	m := New(t.TempDir(), f)
+	i, err := m.Create("owner", "sample", "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if err = m.Start(ctx, "owner", i.ID); err != nil {
+		t.Fatal(err)
+	}
+	old, err := m.Open(ctx, "owner", i.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, drain := make(chan struct{}), make(chan struct{})
+	go old.Serve(func() {
+		close(entered)
+		<-old.Context.Done()
+		<-drain
+	})
+	<-entered
+	stopped := make(chan error, 1)
+	go func() { stopped <- m.Stop(ctx, "owner", i.ID) }()
+	select {
+	case <-old.Context.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop did not interrupt")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("returned during old I/O")
+	default:
+	}
+	close(drain)
+	select {
+	case err = <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop deadlocked")
+	}
+	if err = m.Start(ctx, "owner", i.ID); err != nil {
+		t.Fatal(err)
+	}
+	next, err := m.Open(ctx, "owner", i.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	old.Close()
+	if _, err = m.Open(ctx, "owner", i.ID); err != ErrBusy {
+		t.Fatal("late close lost new lease", err)
 	}
 }
