@@ -64,7 +64,11 @@ func (s *Service) handlePetTaskStatusChange(ctx context.Context, change store.Ta
 		}
 	}
 	s.petWorkStage("status-note")
-	note := s.petTaskStatusNote(ctx, *event)
+	// A reopen after completion has always been a text-only notice.
+	// Preserve the separate inspection even though the reopen goal event
+	// is now visible before the listener runs.
+	textOnly := change.From == domain.TaskCompleted && change.To == domain.TaskWaitingUser
+	note := s.petTaskStatusNote(ctx, *event, textOnly)
 	note.status, note.turnID = change.To, event.Turn.ID
 	note.wake.StatusRoundID = event.StatusRoundID
 	note.wake.EventSeq = event.Seq
@@ -107,9 +111,9 @@ type petStatusWake struct {
 
 // Only bind an item when the observation still describes the original
 // change. A later occurrence can even have the same status and Turn ID.
-func (s *Service) petTaskStatusNote(ctx context.Context, event store.PetTaskEvent) petStatusWake {
+func (s *Service) petTaskStatusNote(ctx context.Context, event store.PetTaskEvent, textOnly bool) petStatusWake {
 	message := s.petTaskStatusMessage(ctx, event.Task, event.Task.Status, event.Turn)
-	if event.Seq == 0 {
+	if textOnly || event.Seq == 0 {
 		return petStatusWake{message: message, wake: domain.PetWake{Kind: domain.PetWakeTaskStatus, Tracked: true}}
 	}
 	read, err := s.petTaskWakeRead(ctx, event.Task.ID)

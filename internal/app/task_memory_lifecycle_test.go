@@ -1,9 +1,12 @@
 package app
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
@@ -136,5 +139,80 @@ func TestTaskMemoryCarriesPersistedLinesIntoNextTurnPrompt(t *testing.T) {
 	}
 	if strings.Contains(last, "ended without updating this card") {
 		t.Fatal("a state card with only a line update was flagged as stale")
+	}
+}
+
+// Exercise the write API inside a running Turn, then inspect exactly what
+// the scheduler packed for the two Turns following a real reopen.
+func TestMemoryExecutorAcrossReopenAndPartialWrite(t *testing.T) {
+	f, project, workspace, _ := petGitFixture(t)
+	waitForTask(t, f.database, petTaskID, domain.TaskWaitingUser)
+	task, err := f.service.CreateTask(f.ctx, CreateTaskInput{
+		ProjectID: project.ID, WorkspaceID: workspace.ID, Title: "Memory handoff",
+		Request: "Check a simulated release", ModelID: f.model.ID, Isolation: "inplace",
+		CollaborationMode: "single", MaxAgents: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const old = "pre-close-step"
+	const waiting = "old-question"
+	const limit = "standing-fixture-limit"
+	const plan = "old-qa-plan"
+	const next = "new-scope-check"
+	f.service.executor = workspaceLoginTestExecutor(func(ctx context.Context, request ExecutionRequest) (ExecutionResult, error) {
+		if request.Turn.TaskID != task.ID {
+			return ExecutionResult{Reply: "unrelated"}, nil
+		}
+		var u MemoryUpdate
+		switch request.Turn.Sequence {
+		case 1:
+			title, owner, state, action := "original-qa", "self", "open", plan
+			u = MemoryUpdate{NextSteps: &[]string{old}, OpenQuestions: &[]string{waiting}, AddConstraints: []string{limit},
+				Lines: []domain.TaskLinePatch{{ID: "qa", Title: &title, Owner: &owner, State: &state, Plan: &action}}}
+		case 2:
+			u = MemoryUpdate{NextSteps: &[]string{next}}
+		default:
+			return ExecutionResult{Reply: "read"}, nil
+		}
+		claims := agentapi.Claims{TaskID: task.ID, AgentID: "main", TurnID: request.Turn.ID}
+		m, err := f.service.UpdateAgentMemory(ctx, claims, u)
+		if err != nil {
+			return ExecutionResult{}, err
+		}
+		if m.View == nil || m.View.Stale || m.View.NextSteps != domain.MemoryCurrent {
+			return ExecutionResult{}, fmt.Errorf("current turn did not see its own write: %+v", m.View)
+		}
+		return ExecutionResult{Reply: "saved"}, nil
+	})
+	for i := 1; i <= 3; i++ {
+		turn, err := f.service.SubmitMessage(f.ctx, task.ID, fmt.Sprintf("step %d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForTurn(t, f.database, turn.ID, domain.TurnSucceeded)
+		waitForTask(t, f.database, task.ID, domain.TaskWaitingUser)
+		saved, err := f.database.Turn(f.ctx, turn.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prompt := saved.PromptSnapshot
+		if i == 1 {
+			if err := f.service.CompleteTask(f.ctx, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.service.ReopenTask(f.ctx, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		for _, s := range []string{old, waiting, plan, "original-qa"} {
+			if strings.Contains(prompt, s) {
+				t.Fatalf("turn %d restored %q", i, s)
+			}
+		}
+		if !strings.Contains(prompt, limit) || strings.Contains(prompt, next) != (i == 3) {
+			t.Fatalf("turn %d lost the limit or supplied the wrong step", i)
+		}
 	}
 }

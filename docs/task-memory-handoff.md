@@ -8,12 +8,12 @@
 
 ```sh
 go test -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run '^TestMemoryHandoffExamples$'
-go test -p 8 -parallel 8 ./internal/app -run 'TestTaskMemoryCarriesPersistedLinesIntoNextTurnPrompt|TestMemoryPartialUpdatesSeparateFreshnessAndClear'
+go test -p 8 -parallel 8 ./internal/app -run 'TestTaskMemoryCarriesPersistedLinesIntoNextTurnPrompt|TestMemoryPartialUpdatesSeparateFreshnessAndClear|TestMemoryExecutorAcrossReopenAndPartialWrite'
 npm --prefix web run build
 node web/tests/task_memory.browser.mjs
 ```
 
-第一条命令用合成库分别读取 HTTP 详情和下一轮的 Turn 历史，对比当前视图，再从实际生成的 `EffectivePrompt` 取出「任务状态卡」。浏览器脚本重新运行同一用例，直接把响应里的记忆交给 Web 的 `renderTaskToolContent`，检查中文 360 px、英文 360 和 1280 px 下的可见文本、折叠区和溢出。第二条命令还用模拟执行器检查真实的两轮调度。完成状态下不会调度新一轮，A 只验证此时装配出的数据。E 在重开后读卡。
+第一条命令用合成库分别读取 HTTP 详情和下一轮的 Turn 历史，对比当前视图，再从实际生成的 `EffectivePrompt` 取出「任务状态卡」。浏览器脚本重新运行同一用例，直接把响应里的记忆交给 Web 的 `renderTaskToolContent`，检查中文 360 px、英文 360 和 1280 px 下的可见文本、折叠区和溢出。第二条命令还用模拟执行器检查真实调度。三轮用例在运行中调写入 API，完成后重开，只更新下一步，再检查第三轮持久化的 Prompt 快照。完成状态下不会调度新一轮，A 只验证此时装配出的数据。E 在重开后读卡。
 
 ## 样例对照
 

@@ -367,10 +367,9 @@ func TestPetWorkReopenToAConfirmedVersionIsOwedUntilShown(t *testing.T) {
 
 // The Owner ignores a followed Task the pet confirmed, completes it,
 // follows it again and reopens it.
-// The status listener runs inside the reopen's status write, before the
-// reopen reaches the goal timeline, so the note still reads the Task as
-// completed by its goal and lists no item: the pet gets the reopen as
-// text only. The Task's item is still owed from the reopen on: whatever
+// The pet gets the reopen as text only. Recording the goal event in
+// the status transaction must not let the note confirm the work item.
+// The Task's item is still owed from the reopen on: whatever
 // the note's Turn does, the next inspection shows the Task once, and then
 // the item is quiet.
 func TestPetWorkReopenAfterCompletionIsShownByTheNextInspection(t *testing.T) {
