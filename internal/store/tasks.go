@@ -709,6 +709,9 @@ func (s *Store) updateTaskStatus(ctx context.Context, id string, from, to domain
 		}
 		return fmt.Errorf("task status changed concurrently")
 	}
+	if to.Terminal() {
+		s.releaseResources(ctx, id, nil)
+	}
 	if listener != nil {
 		listener(ctx, change)
 	}
@@ -871,13 +874,15 @@ func (s *Store) deleteTask(ctx context.Context, id string, tombstone bool) error
 		return err
 	}
 	defer tx.Rollback()
-	hashes, err := s.deleteTaskTx(ctx, tx, id, tombstone)
+	resources := make(deletedTaskResources)
+	hashes, err := s.deleteTaskTx(ctx, tx, id, tombstone, resources)
 	if err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	resources.release(ctx, s)
 	s.removeOrphanedAttachmentBlobs(ctx, hashes)
 	s.removeTaskHardwareIOFiles(id)
 	return nil
@@ -895,7 +900,10 @@ func (s *Store) removeTaskHardwareIOFiles(taskIDs ...string) {
 // deleteTaskTx removes one Task and its restricting dependents inside the
 // caller's transaction. It returns the attachment hashes to prune after the
 // transaction commits, because blob removal must not happen on a rollback.
-func (s *Store) deleteTaskTx(ctx context.Context, tx *sql.Tx, id string, tombstone bool) ([]string, error) {
+func (s *Store) deleteTaskTx(ctx context.Context, tx *sql.Tx, id string, tombstone bool, resources deletedTaskResources) ([]string, error) {
+	if err := resources.capture(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	rows, _ := tx.QueryContext(ctx, `SELECT DISTINCT sha256 FROM attachments WHERE task_id=?`, id)
 	var hashes []string
 	if rows != nil {

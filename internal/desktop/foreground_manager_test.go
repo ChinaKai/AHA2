@@ -267,3 +267,41 @@ func TestForegroundStopKeepsGlobalReservationUntilInputReturns(t *testing.T) {
 	wantError(t, <-done, "not_shared")
 	shareForeground(t, m, "t2", "w2")
 }
+
+func TestRevokeConflictPreservesReplacementSession(t *testing.T) {
+	m := New(&foregroundFixture{})
+	ctx := context.Background()
+	shareForeground(t, m, "owner", "w1")
+	_, err := m.OpenWithMode(ctx, "next", "w2", "foreground", true)
+	var conflict *Error
+	if !errors.As(err, &conflict) || conflict.HolderTaskID != "owner" {
+		t.Fatalf("missing holder: %v", err)
+	}
+	m.Revoke("owner")
+	replacement := shareForeground(t, m, "owner", "w1")
+	m.RevokeConflict(ctx, conflict)
+	if current := m.Status("owner").Session; current == nil || current.ID != replacement.ID {
+		t.Fatal("stale conflict revoked a replacement")
+	}
+}
+
+func TestRevokeConflictCancelsPendingOpen(t *testing.T) {
+	entered := make(chan struct{})
+	m := New(&foregroundFixture{create: func(ctx context.Context) (Window, error) {
+		close(entered)
+		<-ctx.Done()
+		return Window{}, ctx.Err()
+	}})
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() { _, err := m.OpenWithMode(ctx, "old", "new-desktop", "foreground", true); done <- err }()
+	<-entered
+	_, err := m.OpenWithMode(ctx, "new", "w2", "foreground", true)
+	var conflict *Error
+	if !errors.As(err, &conflict) || conflict.HolderTaskID != "old" {
+		t.Fatalf("missing reservation holder: %v", err)
+	}
+	m.RevokeConflict(ctx, conflict)
+	shareForeground(t, m, "new", "w2")
+	wantError(t, <-done, "cancelled")
+}

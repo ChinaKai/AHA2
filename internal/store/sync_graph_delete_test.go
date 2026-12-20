@@ -396,6 +396,9 @@ func TestDeleteWorkspaceWithSyncTombstoneRollsBackSharedSnapshotReference(t *tes
 		t.Fatal(err)
 	}
 
+	database.SetTaskResourceReleaser(func(_ context.Context, id string, _ []domain.BrowserTaskGrant) {
+		t.Fatalf("rolled-back delete released resources for %s", id)
+	})
 	if err := database.DeleteWorkspaceWithSyncTombstone(ctx, targetWorkspace.ID); !errors.Is(err, ErrWorkspaceInUse) {
 		t.Fatalf("delete with a shared snapshot error=%v, want ErrWorkspaceInUse", err)
 	}
@@ -476,8 +479,13 @@ func TestDeleteWorkspaceWithSyncTombstoneDeletesTasksAtomically(t *testing.T) {
 	if err := database.ClaimLocalWorkspaces(ctx, "device-owner"); err != nil {
 		t.Fatal(err)
 	}
+	released := map[string]int{}
+	database.SetTaskResourceReleaser(func(_ context.Context, id string, _ []domain.BrowserTaskGrant) { released[id]++ })
 	if err := database.DeleteWorkspaceWithSyncTombstone(ctx, first.WorkspaceID); err != nil {
 		t.Fatal(err)
+	}
+	if len(released) != 2 || released[first.ID] != 1 || released[second.ID] != 1 {
+		t.Fatalf("wrong resources released: %v", released)
 	}
 	for _, taskID := range []string{first.ID, second.ID} {
 		if _, err := database.Task(ctx, taskID); !errors.Is(err, sql.ErrNoRows) {

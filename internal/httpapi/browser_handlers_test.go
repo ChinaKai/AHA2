@@ -21,7 +21,9 @@ import (
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/browser"
 	"github.com/ChinaKai/AHA2/internal/browser/browsertest"
+	"github.com/ChinaKai/AHA2/internal/desktop"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/hardware"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -39,6 +41,11 @@ type browserAPIFixture struct {
 
 func newBrowserAPIFixture(t *testing.T, host *browsertest.FakeHost) *browserAPIFixture {
 	t.Helper()
+	return newResourceAPIFixture(t, host, nil, nil)
+}
+
+func newResourceAPIFixture(t *testing.T, host *browsertest.FakeHost, screen *desktop.Manager, terminals *hardware.Manager) *browserAPIFixture {
+	t.Helper()
 	ctx := context.Background()
 	database, err := currentSchemaStoreTemplate.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
@@ -50,7 +57,7 @@ func newBrowserAPIFixture(t *testing.T, host *browsertest.FakeHost) *browserAPIF
 	appService := app.NewService(database, nil, app.StubExecutor{})
 	agents := agentapi.NewCapabilities()
 	server := httptest.NewServer(New(Config{
-		Store: database, Auth: authService, App: appService, Browser: service,
+		Store: database, Auth: authService, App: appService, Browser: service, Desktop: screen, Hardware: terminals,
 		AgentCapabilities: agents,
 	}).Handler())
 	t.Cleanup(server.Close)

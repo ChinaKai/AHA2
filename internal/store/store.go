@@ -66,8 +66,9 @@ type Store struct {
 	dataDir string
 	path    string
 
-	statusMu       sync.RWMutex
-	statusListener TaskStatusListener
+	statusMu             sync.RWMutex
+	statusListener       TaskStatusListener
+	releaseTaskResources TaskResourceReleaser
 
 	// legacyRootsMu guards the optional eager legacy knowledge-root gate. The
 	// app wires it from the live vault switch; a nil guard keeps the historical

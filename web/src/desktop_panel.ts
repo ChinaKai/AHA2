@@ -1358,9 +1358,16 @@ function applyStatus(state: PanelState, status: Status): void {
 function fail(binding: Binding, error: unknown, announce = false): void {
   if (!current(binding)) return;
   const {state} = binding;
-  const typed = error as Error & {status?: number; code?: string};
+  const typed = error as Error & {status?: number; code?: string; body?: {occupied_by?: {task_code?: string; task_title?: string}}};
   state.error = error instanceof Error ? error.message : String(error);
   if (typed.code && errorMessages[typed.code]) state.error = errorMessages[typed.code];
+  if (typed.code === "desktop_foreground_in_use" || typed.code === "desktop_window_in_use") {
+    const holder = typed.body?.occupied_by;
+    const code = holder?.task_code?.trim();
+    const title = holder?.task_title?.trim();
+    const name = code && title ? `${code}（${title}）` : code || title;
+    if (name) state.error = typed.code === "desktop_window_in_use" ? `此窗口正由 ${name} 共享` : `桌面共享正被 ${name}占用`;
+  }
   state.observation = null;
   binding.lastStatusAt = 0;
   const controlConflict = ["desktop_owner_control", "desktop_agent_control", "desktop_claim_required"].includes(typed.code || "");

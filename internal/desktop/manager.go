@@ -27,7 +27,12 @@ const SurfaceElementID = "$surface"
 // ObservationTTL is how long an observation can authorize an action.
 const ObservationTTL = observationTTL
 
-type Error struct{ Code string }
+type Error struct {
+	Code         string
+	HolderTaskID string `json:"-"`
+	sessionID    string
+	reservation  string
+}
 
 func (e *Error) Error() string  { return e.Code }
 func failure(code string) error { return &Error{Code: "desktop_" + code} }
@@ -197,12 +202,26 @@ func (m *Manager) Windows(ctx context.Context) ([]Window, error) {
 	return windows, err
 }
 
-func (m *Manager) foregroundAvailableLocked() bool {
-	if m.runningForeground != "" || len(m.pendingForeground) != 0 || len(m.capturing) != 0 {
-		return false
+func (m *Manager) occupiedLocked(code, taskID string) *Error {
+	err := &Error{Code: "desktop_" + code, HolderTaskID: taskID, reservation: m.pendingForeground[taskID]}
+	if entry := m.sessions[taskID]; entry != nil {
+		err.sessionID = entry.ID
 	}
-	// Every session is foreground now, so any live session occupies the input.
-	return len(m.sessions) == 0
+	return err
+}
+
+// The slot remains busy until any dispatched native operation has exited.
+func (m *Manager) foregroundConflictLocked() error {
+	for id := range m.sessions {
+		return m.occupiedLocked("foreground_in_use", id)
+	}
+	for id := range m.pendingForeground {
+		return m.occupiedLocked("foreground_in_use", id)
+	}
+	if m.runningForeground != "" || len(m.capturing) != 0 {
+		return failure("foreground_in_use")
+	}
+	return nil
 }
 
 func (m *Manager) OpenWithMode(ctx context.Context, taskID, windowID, mode string, confirmed bool) (Status, error) {
@@ -238,9 +257,9 @@ func (m *Manager) open(ctx context.Context, taskID, windowID, mode string, confi
 		m.mu.Unlock()
 		return Status{}, failure("session_exists")
 	}
-	if !m.foregroundAvailableLocked() {
+	if err := m.foregroundConflictLocked(); err != nil {
 		m.mu.Unlock()
-		return Status{}, failure("foreground_in_use")
+		return Status{}, err
 	}
 	if len(m.sessions) >= 128 {
 		m.mu.Unlock()
@@ -283,7 +302,7 @@ func (m *Manager) open(ctx context.Context, taskID, windowID, mode string, confi
 	}
 	for _, entry := range m.sessions {
 		if entry.Window.ID == windowID {
-			return Status{}, failure("window_in_use")
+			return Status{}, m.occupiedLocked("window_in_use", entry.TaskID)
 		}
 	}
 	if len(m.sessions) >= 128 {
@@ -376,6 +395,44 @@ func (m *Manager) Stop(taskID, sessionID string) (Status, error) {
 func (m *Manager) Revoke(taskID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.revokeLocked(taskID)
+}
+
+// RevokeConflict only revokes the reservation/session seen before the task lookup.
+// A reopened task may have received a fresh grant in the meantime.
+func (m *Manager) RevokeConflict(ctx context.Context, conflict *Error) {
+	id := conflict.HolderTaskID
+	m.mu.Lock()
+	entry := m.sessions[id]
+	if (entry != nil && entry.ID != conflict.sessionID) || m.pendingForeground[id] != conflict.reservation {
+		m.mu.Unlock()
+		return
+	}
+	m.revokeLocked(id)
+	m.mu.Unlock()
+	// Do not overlap native input or desktop creation with a cancelled worker.
+	ctx, cancel := context.WithTimeout(ctx, operationTTL)
+	defer cancel()
+	for {
+		m.mu.Lock()
+		draining := conflict.reservation != "" && m.pendingForeground[id] == conflict.reservation
+		if entry != nil {
+			draining = draining || (entry.operationID != "" && m.runningForeground == entry.operationID) ||
+				(entry.captureID != "" && m.capturing[entry.Window.ID] == entry.captureID)
+		}
+		m.mu.Unlock()
+		if !draining {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func (m *Manager) revokeLocked(taskID string) {
 	if cancel := m.pendingCancel[taskID]; cancel != nil {
 		cancel()
 	}

@@ -105,26 +105,26 @@ func (s *Service) revokeWindow(ctx context.Context, actor string, grant domain.B
 	return s.Grant(ctx, grant.ID)
 }
 
-func (s *Service) releaseWindow(ctx context.Context, actor string, grant domain.BrowserTaskGrant) (GrantView, error) {
+func (s *Service) releaseHostWindow(ctx context.Context, grant domain.BrowserTaskGrant) error {
 	session, err := s.store.BrowserSession(ctx, grant.SessionID)
 	if err != nil {
-		return GrantView{}, err
+		return err
 	}
 	if session.Active() {
 		if s.host == nil {
-			return GrantView{}, conflict("browser_host_unavailable", "%s", hostErrorMessage("browser_host_unavailable"))
+			return conflict("browser_host_unavailable", "%s", hostErrorMessage("browser_host_unavailable"))
 		}
 		current, err := s.host.Session(ctx, grant.ProfileID)
 		if err != nil && Code(err) != "browser_session_not_found" {
-			return GrantView{}, sanitizeHostError(err)
+			return sanitizeHostError(err)
 		}
 		if err == nil && current.ID == session.HostSessionID {
 			if err := s.windowRequest(ctx, current, grant, "release"); err != nil {
-				return GrantView{}, err
+				return err
 			}
 		}
 	}
-	return s.revokeWindow(ctx, actor, grant, "released")
+	return nil
 }
 
 // Refresh against a fresh host snapshot under grantMu so an earlier poll
@@ -148,11 +148,11 @@ func (s *Service) reconcileWindows(ctx context.Context, session domain.BrowserSe
 		if !g.SharedWindow {
 			continue
 		}
-		task, err := s.store.Task(ctx, g.TaskID)
+		task, err := s.store.TaskResourceState(ctx, g.TaskID)
 		if err != nil {
 			return err
 		}
-		if g.Active(s.now()) && !task.Status.Terminal() && slices.Contains(current.WindowGrants, g.ID) && current.WindowTasks[g.ID] == g.TaskID {
+		if g.Active(s.now()) && !task.Status.Terminal() && !task.Retired && slices.Contains(current.WindowGrants, g.ID) && current.WindowTasks[g.ID] == g.TaskID {
 			live[g.ID] = true
 			continue
 		}

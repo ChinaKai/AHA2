@@ -694,6 +694,21 @@ func normalizeCapabilities(values []string) ([]string, error) {
 	return result, nil
 }
 
+// Recheck under grantMu after opening the host, in case the task ended in between.
+func (s *Service) checkGrantTask(ctx context.Context, taskID string) error {
+	task, err := s.store.TaskResourceState(ctx, taskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return notFound("browser_task_not_found", "Task 不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if task.Status.Terminal() || task.Retired {
+		return conflict("browser_task_ended", "已结束的任务不能打开共享浏览器")
+	}
+	return nil
+}
+
 func (s *Service) CreateGrant(ctx context.Context, actor, taskID, profileID string, capabilities []string, ttl time.Duration) (GrantView, error) {
 	return s.CreateGrantWithWindow(ctx, actor, taskID, profileID, capabilities, ttl, false)
 }
@@ -704,15 +719,8 @@ func (s *Service) CreateGrantWithWindow(ctx context.Context, actor, taskID, prof
 	if taskID == "" {
 		return GrantView{}, badRequest("browser_grant_invalid", "缺少 Task")
 	}
-	task, err := s.store.Task(ctx, taskID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return GrantView{}, notFound("browser_task_not_found", "Task 不存在")
-		}
+	if err := s.checkGrantTask(ctx, taskID); err != nil {
 		return GrantView{}, err
-	}
-	if shared && task.Status.Terminal() {
-		return GrantView{}, conflict("browser_task_ended", "已结束的任务不能开启分窗共享")
 	}
 	caps, err := normalizeCapabilities(capabilities)
 	if err != nil {
@@ -757,6 +765,9 @@ func (s *Service) CreateGrantWithWindow(ctx context.Context, actor, taskID, prof
 	// Serialize the host reservation and the corresponding grant transaction.
 	s.grantMu.Lock()
 	defer s.grantMu.Unlock()
+	if err := s.checkGrantTask(ctx, taskID); err != nil {
+		return GrantView{}, err
+	}
 	now := s.now()
 	current, err := s.store.BrowserSession(ctx, session.ID)
 	if err != nil || current.State == domain.BrowserSessionStateClosed {
@@ -771,6 +782,14 @@ func (s *Service) CreateGrantWithWindow(ctx context.Context, actor, taskID, prof
 		return GrantView{}, err
 	}
 	for _, holder := range holders {
+		// Retry a release that failed while the host was unreachable. Only
+		// a confirmed terminal/retired holder may be released implicitly.
+		if holder.TaskID != taskID && Code(s.checkGrantTask(ctx, holder.TaskID)) == "browser_task_ended" {
+			if _, err := s.revokeGrantLocked(ctx, "system", holder, false); err != nil {
+				return GrantView{}, err
+			}
+			continue
+		}
 		if holder.SharedWindow != shared || holder.SessionID != session.ID {
 			return GrantView{}, conflict("browser_profile_in_use", "请先结束当前授权，再切换独占或分窗模式")
 		}
@@ -923,10 +942,7 @@ func (s *Service) TransferProfileControl(ctx context.Context, actor, profileID, 
 	if targetTaskID == "" {
 		return GrantView{}, badRequest("browser_grant_invalid", "缺少目标 Task")
 	}
-	if _, err := s.store.Task(ctx, targetTaskID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return GrantView{}, notFound("browser_task_not_found", "Task 不存在")
-		}
+	if err := s.checkGrantTask(ctx, targetTaskID); err != nil {
 		return GrantView{}, err
 	}
 	caps, err := normalizeCapabilities(capabilities)
@@ -960,6 +976,9 @@ func (s *Service) TransferProfileControl(ctx context.Context, actor, profileID, 
 	now := s.now()
 	s.grantMu.Lock()
 	defer s.grantMu.Unlock()
+	if err := s.checkGrantTask(ctx, targetTaskID); err != nil {
+		return GrantView{}, err
+	}
 	current, err := s.store.BrowserSession(ctx, session.ID)
 	if err != nil || current.State == domain.BrowserSessionStateClosed {
 		return GrantView{}, conflict("browser_session_changed", "浏览器会话已关闭，请重新附加")
@@ -1087,8 +1106,43 @@ func (s *Service) RevokeGrant(ctx context.Context, actor, id string) (GrantView,
 	if err != nil {
 		return GrantView{}, err
 	}
+	return s.revokeGrantLocked(ctx, actor, grant, false)
+}
+
+// RevokeTaskGrants shares the owner release path. Deletion supplies a snapshot
+// from before the cascade, including an empty slice when no lease existed.
+func (s *Service) RevokeTaskGrants(ctx context.Context, taskID string, deletedGrants []domain.BrowserTaskGrant) error {
+	s.grantMu.Lock()
+	defer s.grantMu.Unlock()
+	grants := deletedGrants
+	if deletedGrants == nil {
+		var err error
+		grants, err = s.store.UnrevokedBrowserTaskGrants(ctx, taskID)
+		if err != nil {
+			return err
+		}
+	}
+	var failures []error
+	for _, grant := range grants {
+		if grant.TaskID != taskID || !grant.Active(s.now()) {
+			continue
+		}
+		if _, err := s.revokeGrantLocked(ctx, "system", grant, deletedGrants != nil); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (s *Service) revokeGrantLocked(ctx context.Context, actor string, grant domain.BrowserTaskGrant, deleted bool) (GrantView, error) {
 	if grant.RevokedAt.IsZero() && grant.SharedWindow {
-		return s.releaseWindow(ctx, actor, grant)
+		if err := s.releaseHostWindow(ctx, grant); err != nil {
+			return GrantView{}, err
+		}
+		if deleted {
+			return GrantView{}, nil
+		}
+		return s.revokeWindow(ctx, actor, grant, "released")
 	}
 	if grant.RevokedAt.IsZero() {
 		// Releasing the lease only revokes AHA's control. Install a released
@@ -1107,6 +1161,10 @@ func (s *Service) RevokeGrant(ctx context.Context, actor, id string) (GrantView,
 			switch {
 			case hostErr == nil:
 				hostFence = hostSession.Fence
+				// The cascade already freed the profile. A later grant may now own it.
+				if deleted && (hostSession.ID != hostSessionID || hostFence != s.fenceToken(grant)) {
+					return GrantView{}, nil
+				}
 				if hostFence == "shared" || strings.HasPrefix(hostFence, "browser_login_") {
 					// The expired Task lease no longer owns this session. Revoke
 					// its database row without replacing the Owner's login fence.
@@ -1128,6 +1186,12 @@ func (s *Service) RevokeGrant(ctx context.Context, actor, id string) (GrantView,
 			default:
 				return GrantView{}, sanitizeHostError(hostErr)
 			}
+		}
+		if deleted {
+			if fenced {
+				_ = s.host.ClearDownloads(ctx, grant.ProfileID, hostSessionID)
+			}
+			return GrantView{}, nil
 		}
 		if err := s.store.RevokeBrowserTaskGrant(ctx, grant.ID, s.now()); err != nil {
 			if fenced {
@@ -1245,11 +1309,10 @@ func (s *Service) authorize(ctx context.Context, grantID, capability, tabID stri
 	case domain.BrowserGrantStatusExpired:
 		return domain.BrowserTaskGrant{}, nil, forbidden("browser_grant_expired", "浏览器授权已过期")
 	}
-	if grant.SharedWindow {
-		task, err := s.store.Task(ctx, grant.TaskID)
-		if err != nil || task.Status.Terminal() {
-			return domain.BrowserTaskGrant{}, nil, forbidden("browser_grant_revoked", "任务已结束")
-		}
+	// An unreachable host can delay releasing its fence. Never let that
+	// extend the task's authority after completion or channel retirement.
+	if err := s.checkGrantTask(ctx, grant.TaskID); err != nil {
+		return domain.BrowserTaskGrant{}, nil, forbidden("browser_grant_revoked", "任务已结束或不可用")
 	}
 	if !grant.Has(capability) {
 		return domain.BrowserTaskGrant{}, nil, forbidden("browser_capability_denied",
