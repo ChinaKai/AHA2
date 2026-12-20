@@ -176,7 +176,7 @@ export function renderTaskToolContent(
     const scopeBar = scope ? `<div class="task-tool-context-scope"><small class="task-tool-panel-scope" title="${scope}">${scope}</small></div>` : "";
     return `${scopeBar}${contextHTML}`;
   }
-  if (tool === "memory") return `<div class="task-memory-tool">${renderTaskMemory(detail.memory, detail.turns || [])}</div>`;
+  if (tool === "memory") return `<div class="task-memory-tool">${renderTaskMemory(detail.memory, detail.turns || [], detail.task)}</div>`;
   if (tool === "hardware") return renderHardwarePanel(detail);
   if (tool === "mail") return mailHTML;
   return "";

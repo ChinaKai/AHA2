@@ -3,7 +3,7 @@ import {icon} from "./icons.js";
 import {currentLocale, t, tr} from "./i18n.js";
 import {CLAUDE_DEFAULT_EFFORT_LEVELS, DEFAULT_EFFORT_LEVELS, effortOptionsHTML, fastModeFieldHTML, isEffortToken, proxyOptionsHTML, runtimeBackendChoices, runtimeFieldsHTML, runtimeSelectionEffortLevels} from "./runtime_picker.js";
 import type {RuntimeSelection} from "./runtime_picker.js";
-import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskLiveInbox, TaskMemory, TaskUsageSummary, UsageGroup, Turn} from "./types.js";
+import type {AgyAccount, ClaudeAccount, CodexAccount, ConversationItem, MCPServer, Model, Skill, MemoryState, MemoryView, MemoryWrite, Task, TaskGoalChange, TaskActivity, TaskAgent, TaskContextDetail, TaskDetail, TaskLine, TaskLiveInbox, TaskMemory, TaskUsageSummary, UsageGroup, Turn} from "./types.js";
 import {stableTextSignature} from "./ui_helpers.js";
 
 export type TaskRealtimeState = "connecting" | "live" | "fallback";
@@ -603,6 +603,18 @@ export function renderTaskContextSummary(detail: TaskDetail): string {
   }).join("<br>") || "-";
 }
 
+function memoryTime(value?: string): string {
+  return formatDateTime(value, "minute");
+}
+
+function memoryMeta(...parts: (string | undefined)[]): string {
+  return parts.filter(Boolean).map(part => escapeHTML(part!)).join(" · ");
+}
+
+function memorySource(write?: MemoryWrite): string {
+  return memoryMeta(t("task.memory.agentNote"), write?.sequence ? `Turn #${write.sequence}` : "", memoryTime(write?.at) || t("task.memory.unknown"));
+}
+
 function renderTaskLines(lines: TaskLine[]): string {
   if (!lines.length) return "";
   const active = lines.filter(line => line.state !== "closed");
@@ -610,81 +622,143 @@ function renderTaskLines(lines: TaskLine[]): string {
   const list = (items: TaskLine[]) => items.length ? `<ul class="memory-list">${items.map(line => {
     const owner = line.owner === "other" && line.who ? line.who : t(`task.memory.${line.owner}`);
     const updated = memoryTime(line.updated_at);
-    return `<li><strong data-i18n-ignore>${escapeHTML(line.title)}</strong> · ${t(`task.memory.${line.state}`)}
-      <div>${t("task.memory.responsible")} <span data-i18n-ignore>${escapeHTML(owner)}</span>${updated ? `<time datetime="${escapeHTML(line.updated_at)}">${escapeHTML(updated)}</time>` : ""}</div>
+    return `<li><strong data-i18n-ignore>${escapeHTML(line.title)}</strong> · ${escapeHTML(t(`task.memory.${line.state}`))}
+      <div>${t("task.memory.responsible")} <span data-i18n-ignore>${escapeHTML(owner)}</span>
+        ${line.turn_sequence ? ` · Turn #${escapeHTML(String(line.turn_sequence))}` : ""}
+        ${updated ? `<time datetime="${escapeHTML(line.updated_at)}">${escapeHTML(updated)}</time>` : ` · ${t("task.memory.unknown")}`}</div>
       ${line.step ? `<div>${t("task.memory.step")} <span data-i18n-ignore>${escapeHTML(line.step)}</span></div>` : ""}
       ${line.blocker ? `<div>${t("task.memory.blocker")} <span data-i18n-ignore>${escapeHTML(line.blocker)}</span></div>` : ""}
-      ${line.plan ? `<div>${currentLocale() === "en-US" ? "How to unblock" : "怎么解"} <span data-i18n-ignore>${escapeHTML(line.plan)}</span></div>` : ""}</li>`;
+      ${line.plan ? `<div>${t("task.memory.plan")} <span data-i18n-ignore>${escapeHTML(line.plan)}</span></div>` : ""}</li>`;
   }).join("")}</ul>` : "";
   return `<section class="memory-section memory-lines"><header><strong>${t("task.memory.lines")}</strong></header>${list(active)}
     ${closed.length ? `<details><summary>${t("task.memory.closedCount", {count: closed.length})}</summary>${list(closed)}</details>` : ""}</section>`;
 }
 
-function memoryTime(value?: string): string {
-  return formatDateTime(value, "minute");
+function renderMemoryFacts(view: MemoryView): string {
+  const state = (value: string) => tr(({draft: "草稿", cancelled: "已取消", waiting_user: "等待用户"} as Record<string, string>)[value] || statusLabel(value));
+  const facts = [memoryMeta(t("task.memory.system"), state(view.task_status), memoryTime(view.task_at))];
+  const {last_main: last, current_main: current, review, merge} = view;
+  if (current) facts.push(memoryMeta(t("task.memory.now"), `Main #${current.sequence}`, state(current.status)));
+  if (last) facts.push(memoryMeta(t("task.memory.last"), `Main #${last.sequence}`, state(last.status), memoryTime(last.finished_at)));
+  if (view.review_decision) {
+    facts.push(memoryMeta(tr(view.review_decision === "skipped" ? "已跳过评审" : "需要评审"), view.review_task_id, memoryTime(view.review_decided_at)));
+  }
+  const evidence = (heading: string, detail: string) =>
+    `<details class="memory-evidence"><summary>${heading}</summary><div>${detail}</div></details>`;
+  if (review) {
+    const verdict = review.verdict === "APPROVE" ? "approve" : review.verdict === "REQUEST_CHANGES" ? "changes" : "unconfirmed";
+    facts.push(evidence(
+      memoryMeta(t("task.memory.reviewTask"), review.code || review.task_id, state(review.status), t(`task.memory.${verdict}`), review.head?.slice(0, 10) || t("task.memory.headMissing"), memoryTime(review.at)),
+      memoryMeta(review.task_id, review.head),
+    ));
+  }
+  if (merge) {
+    const from = merge.source_head.slice(0, 10);
+    const to = merge.target_head.slice(0, 10);
+    facts.push(evidence(
+      memoryMeta(t("task.memory.merged"), merge.strategy, t("task.memory.count", {count: merge.commits}), merge.source_head === merge.target_head ? from : `${from} → ${to}`, memoryTime(merge.at)),
+      memoryMeta(`${merge.source_head} → ${merge.target_head}`),
+    ));
+    if (review?.head && review.head !== merge.source_head) facts.push(t("task.memory.different"));
+  }
+  if (last?.status && last.status !== "succeeded") facts.push(t("task.memory.interrupted"));
+  return `<div class="memory-facts" data-i18n-ignore>${facts.map(text => `<div>${text}</div>`).join("")}</div>`;
 }
 
-function memoryList(items: string[], ordered: boolean): string {
-  if (!items.length) return `<p class="memory-empty">${tr("暂无")}</p>`;
-  const tag = ordered ? "ol" : "ul";
-  return `<${tag} class="memory-list">${items.map(item => `<li>${escapeHTML(item)}</li>`).join("")}</${tag}>`;
+function goalTimeline(events: TaskGoalChange[]): TaskGoalChange[][] {
+  const groups: TaskGoalChange[][] = [];
+  for (const event of events) {
+    const prior = groups.at(-1);
+    const agent = prior?.[0];
+    if (prior?.length === 1 && agent?.turn_id && !event.turn_id && agent.change_type === "complete" && event.change_type === "complete" &&
+        agent.task_id === event.task_id && agent.goal_after && agent.goal_after === event.goal_after && (!event.goal_before || event.goal_before === agent.goal_after)) {
+      prior.push(event);
+    } else {
+      groups.push([event]);
+    }
+  }
+  return groups.reverse();
 }
 
-// renderTaskMemory draws the Task state card. turns lets it say which Turn wrote
-// the card and flag one that a later Main Turn finished without updating: the
-// card is only useful if a reader can tell whether it is current.
-export function renderTaskMemory(memory?: TaskMemory, turns: Turn[] = []): string {
-  const labels: Record<string, string> = {
-    set: "设定", revise: "调整", pause: "暂停", resume: "恢复", complete: "完成", reopen: "重新打开",
+// Older servers supply only a shared write time and the latest round. That
+// time cannot date individual fields or resurrect actions across a reopen.
+function legacyMemoryView(memory: TaskMemory, turns: Turn[], task?: Task): MemoryView {
+  const main = turns.filter(turn => turn.agent_id === "main").sort((a, b) => b.sequence - a.sequence);
+  const terminal = ["succeeded", "failed", "interrupted", "blocked"];
+  const last = main.find(turn => (!turn.status || terminal.includes(turn.status)) && memoryTime(turn.finished_at));
+  const current = main.find(turn => turn.status && !terminal.includes(turn.status) && (!last || turn.sequence > last.sequence));
+  const closed = ["completed", "cancelled"].includes(task?.status || "") || memory.goal_history?.some(e => !e.turn_id && ["complete", "reopen"].includes(e.change_type));
+  const field = closed ? "history" : "unknown";
+  return {
+    task_status: task?.status || "", task_at: task?.updated_at, last_main: last, current_main: current,
+    stale: !!last && last.id !== memory.status_turn_id && (!current || current.id !== memory.status_turn_id),
+    status: field, next_steps: field, open_questions: field,
+    lines: Object.fromEntries((memory.lines || []).map(line => [line.id, field])),
   };
-  const history = [...(memory?.goal_history || [])].slice(-20);
-  const latestGoal = history[history.length - 1];
-  const goalMeta = latestGoal
-    ? `<small class="memory-meta">${escapeHTML([memoryTime(latestGoal.created_at), tr(labels[latestGoal.change_type] || latestGoal.change_type)].filter(Boolean).join(" · "))}${latestGoal.reason ? ` · ${escapeHTML(latestGoal.reason)}` : ""}</small>`
-    : "";
+}
 
-  const statusTurn = turns.find(turn => turn.id === memory?.status_turn_id);
-  const lastMain = turns
-    .filter(turn => turn.agent_id === "main" && Boolean(turn.finished_at))
-    .sort((left, right) => right.sequence - left.sequence)[0];
-  const stale = Boolean(lastMain) && lastMain.id !== (memory?.status_turn_id || "");
-  const updated = [statusTurn ? `Turn #${statusTurn.sequence}` : "", memoryTime(memory?.status_updated_at)].filter(Boolean).join(" · ");
-  const staleNote = stale
-    ? `<p class="memory-stale">${tr(memory?.status_turn_id ? "最近一轮结束时没有更新这张卡，内容可能已经过时。" : "Agent 还没有写过这张卡。")}</p>`
-    : "";
-
-  const constraints = memory?.constraints || [];
-  const constraintList = constraints.length
-    ? `<ul class="memory-list">${constraints.map(note => {
-        const when = memoryTime(note.created_at);
-        return `<li>${escapeHTML(note.text)}${when ? `<time>${escapeHTML(when)}</time>` : ""}</li>`;
-      }).join("")}</ul>`
-    : `<p class="memory-empty">${tr("暂无")}</p>`;
-
-  // Newest first: the change the reader is looking for is almost always the last one.
-  const timeline = [...history].reverse().map(event => {
-    const date = memoryTime(event.created_at);
+export function renderTaskMemory(memory: TaskMemory = {task_id: "", current_goal: ""}, turns: Turn[] = [], task?: Task): string {
+  const view = memory.view && (!task?.status || task.status === memory.view.task_status)
+    ? memory.view : legacyMemoryView(memory, turns, task);
+  const history = goalTimeline([...(memory.goal_history || [])].slice(-20));
+  const labels: Record<string, string> = {set: "设定", revise: "调整", pause: "暂停", resume: "恢复", complete: "完成", reopen: "重新打开"};
+  const source = (event: TaskGoalChange) => event.turn_id ? t("task.memory.agentNote") :
+    ["complete", "reopen"].includes(event.change_type) ? t("task.memory.system") : t("task.memory.source");
+  const timeline = history.map(group => {
+    const event = group[0];
     const before = event.goal_before && event.goal_before !== event.goal_after
-      ? `<details class="memory-goal-before"><summary>${tr("调整前的目标")}</summary><p>${escapeHTML(event.goal_before)}</p></details>`
-      : "";
+      ? `<details class="memory-goal-before"><summary>${tr("调整前的目标")}</summary><p>${escapeHTML(event.goal_before)}</p></details>` : "";
     return `<li class="memory-goal-event">
-      <div class="memory-goal-event-head"><span>${escapeHTML(tr(labels[event.change_type] || event.change_type))}</span>${date ? `<time>${escapeHTML(date)}</time>` : ""}</div>
-      <p class="memory-goal-reason">${escapeHTML(event.reason || "-")}</p>
+      <div class="memory-goal-event-head">${escapeHTML(tr(labels[event.change_type] || event.change_type))}</div>
+      ${group.map(item => `<p class="memory-goal-reason">${memoryMeta(source(item), memoryTime(item.created_at) || t("task.memory.unknown"), item.reason)}</p>`).join("")}
       <div class="memory-goal-transition"><strong>${escapeHTML(event.goal_after || "-")}</strong></div>${before}
     </li>`;
   }).join("");
-
-  const goalText = memory?.current_goal || "-";
+  const goalText = (task?.current_goal ?? memory.current_goal) || "-";
   const goalLong = goalText.length > 260 || goalText.split("\n").length > 5;
   const goalBody = `<p class="memory-goal-body${goalLong ? " clamped" : ""}">${escapeHTML(goalText)}</p>${goalLong ? `<button type="button" class="memory-goal-toggle" data-memory-goal-toggle aria-expanded="false">${tr("展开完整目标")}</button>` : ""}`;
-
+  const latest = history[0]?.at(-1);
+  const goalMeta = latest?.goal_after === goalText
+    ? memoryMeta(source(latest), memoryTime(latest.created_at), tr(labels[latest.change_type] || latest.change_type), latest.turn_id ? latest.reason : "") : t("task.memory.source");
+  const stale = view.stale && !["completed", "cancelled"].includes(view.task_status);
+  const hasWriting = memory.writes?.last || memory.status_turn_id;
+  const hasNotes = memory.status || memory.lines?.length || memory.next_steps?.length || memory.open_questions?.length || memory.constraints?.length || memory.goal_history?.some(event => event.turn_id);
+  const warning = hasWriting ? t("task.memory.stale") : hasNotes ? t("task.memory.noRecord") : tr("Agent 还没有写过这张卡。");
+  const legacyTurn = !memory.writes && turns.find(turn => turn.id === memory.status_turn_id);
+  const current: string[] = [], review: string[] = [], archive: string[] = [];
+  const bucket = (state?: MemoryState) => state === "history" ? archive : state === "current" ? current : review;
+  const field = (key: "status" | "next_steps" | "open_questions", title: string) => {
+    const value = memory[key];
+    const write = memory.writes?.[key];
+    if (!value?.length && !write) return;
+    const tag = key === "next_steps" ? "ol" : "ul";
+    const content = !value?.length ? `<p class="memory-empty">${t("task.memory.cleared")}</p>` : typeof value === "string"
+      ? `<p class="memory-status">${escapeHTML(value)}</p>`
+      : `<${tag} class="memory-list">${value.map(item => `<li>${escapeHTML(item)}</li>`).join("")}</${tag}>`;
+    bucket(view[key]).push(`<section class="memory-section"><header><strong>${tr(title)}</strong><small>${memorySource(write)}</small></header>${content}</section>`);
+  };
+  field("status", "现在到哪了");
+  field("open_questions", "等你决定");
+  field("next_steps", "下一步");
+  for (const items of [current, review, archive]) {
+    const lines = (memory.lines || []).filter(line => bucket(view.lines?.[line.id]) === items);
+    if (lines.length) items.push(renderTaskLines(lines));
+  }
+  const constraints = memory.constraints || [];
+  const limits = constraints.length ? `<section class="memory-section"><header><strong>${tr("已定的约束")}</strong></header>
+    <ul class="memory-list">${constraints.map(note => `<li>${escapeHTML(note.text)}<time>${memoryMeta(t("task.memory.agentNote"), memoryTime(note.created_at) || t("task.memory.unknown"))}</time></li>`).join("")}</ul>
+    ${constraints.length > 1 ? `<small class="memory-meta">${t("task.memory.scope")}</small>` : ""}</section>` : "";
   return `<div class="memory-card">
-    <section class="memory-goal"><header><strong>${tr("目标")}</strong></header>${goalBody}${goalMeta}</section>
-    <section class="memory-section"><header><strong>${tr("现在到哪了")}</strong>${updated ? `<small>${escapeHTML(updated)}</small>` : ""}</header>${staleNote}${memory?.status ? `<p class="memory-status">${escapeHTML(memory.status)}</p>` : `<p class="memory-empty">${tr("暂无")}</p>`}</section>
-    <section class="memory-section"><header><strong>${tr("下一步")}</strong></header>${memoryList(memory?.next_steps || [], true)}</section>
-    <section class="memory-section"><header><strong>${tr("已定的约束")}</strong></header>${constraintList}</section>
-    <section class="memory-section"><header><strong>${tr("等你决定")}</strong></header>${memoryList(memory?.open_questions || [], false)}</section>
-    ${renderTaskLines(memory?.lines || [])}
+    <section class="memory-goal">
+      ${view.task_status ? renderMemoryFacts(view) : ""}
+      <header><strong>${tr("目标")}</strong></header>${goalBody}<small class="memory-meta">${goalMeta}</small>
+      ${view.pet_goal ? `<small class="memory-meta">${t("task.memory.petGoal")}</small>` : ""}
+      ${legacyTurn ? `<small class="memory-meta">${memoryMeta(t("task.memory.agentNote"), `Turn #${legacyTurn.sequence}`, memoryTime(memory.status_updated_at))}</small>` : ""}
+      ${stale ? `<p class="memory-stale">${warning}</p>` : ""}
+    </section>
+    ${current.join("")}${limits}
+    ${review.length ? `<details class="memory-group" open><summary>${t("task.memory.previous")}</summary>${review.join("")}</details>` : ""}
+    ${archive.length ? `<details class="memory-group memory-archive"><summary>${t("task.memory.archived")}</summary>${archive.join("")}</details>` : ""}
   </div>
   <details class="memory-goal-timeline"><summary>${icon("chevron-right")}<strong>${tr("目标变更")}</strong><small>${t("task.memory.history", {count: history.length})}</small></summary>${timeline ? `<ol>${timeline}</ol>` : `<p class="memory-empty">${tr("尚无目标变更记录")}</p>`}</details>`;
 }

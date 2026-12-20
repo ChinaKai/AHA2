@@ -1031,10 +1031,38 @@ export interface ConversationPage {
   updated_silent_inspection?: ConversationItem;
 }
 
+export type MemoryState = "current" | "review" | "unknown" | "history" | "missing";
+
+export interface MemoryWrite {
+  turn_id?: string;
+  sequence?: number;
+  at: string;
+}
+
+export interface MemoryView {
+  task_status: string;
+  task_at?: string;
+  review_decision?: "skipped" | "required";
+  review_decided_at?: string;
+  review_task_id?: string;
+  last_main?: Pick<Turn, "id" | "sequence" | "status" | "finished_at">;
+  current_main?: Pick<Turn, "id" | "sequence" | "status">;
+  stale?: boolean;
+  pet_goal?: boolean;
+  status: MemoryState;
+  next_steps: MemoryState;
+  open_questions: MemoryState;
+  lines?: Record<string, MemoryState>;
+  review?: {task_id: string; code: string; status: string; verdict?: string; head?: string; at?: string};
+  merge?: {strategy: string; source_head: string; target_head: string; commits: number; at: string};
+}
+
 // The Task state card: what the Owner reads here and the next Turn reads in its
 // prompt. status, next_steps and open_questions describe "now" and are replaced
 // as a whole; constraints are the Owner's standing decisions.
 export interface TaskMemory {
+  view?: MemoryView;
+  writes?: Partial<Record<"status" | "next_steps" | "open_questions" | "last", MemoryWrite>>;
   task_id: string;
   current_goal: string;
   status?: string;
@@ -1049,6 +1077,7 @@ export interface TaskMemory {
 }
 
 export interface TaskLine {
+  turn_sequence?: number;
   id: string;
   title: string;
   owner: "self" | "owner" | "other";

@@ -1496,7 +1496,7 @@ test("built web contains responsive application", async () => {
   assert.match(css, /#hardware-clear-output, #hardware-copy-output/);
   assert.match(hardwarePanel, /const sendForm = root\.querySelector/);
   assert.doesNotMatch(script, /data-task-tab=|mobile-agent-strip|conversation-filters/);
-  assert.match(taskTools, /renderTaskMemory\(detail\.memory, detail\.turns \|\| \[\]\)/);
+  assert.match(taskTools, /renderTaskMemory\(detail\.memory, detail\.turns \|\| \[\], detail\.task\)/);
   assert.doesNotMatch(script, /data-realtime-state class=/);
   assert.match(script, /task-head-subline/);
   assert.match(taskTools, /id: "hardware",[^}]*iconName: "hardware"/);

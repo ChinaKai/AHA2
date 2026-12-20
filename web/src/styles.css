@@ -1336,10 +1336,19 @@ body.shared-stage-fullscreen .assistant-layer { display: none; }
 .hardware-send .terminal-toggle { min-height: 38px; padding: 0 9px; }
 .hardware-send button { min-height: 38px; }
 .hardware-inline-error { min-height: 18px; padding: 2px 8px 5px; background: #f8fafc; color: var(--red); font-size: 9px; }
-.memory-card { display: grid; gap: 0; border: 1px solid var(--line); background: #fff; }
+.memory-facts { display: grid; gap: 3px; margin-bottom: 10px; font-size: 10px; line-height: 1.5; color: var(--muted); }
+.memory-evidence > summary { cursor: pointer; }
+.memory-evidence > div { font-family: var(--font-mono); margin: 3px 0 3px 12px; }
+.memory-facts > :first-child { font-weight: 700; color: var(--text); }
+.memory-group { border-top: 1px solid var(--line); padding: 10px; }
+.memory-group > summary { font-size: 10px; color: #835700; cursor: pointer; font-weight: 600; }
+.memory-archive > summary { color: var(--muted); }
+.memory-group > section { margin-top: 10px; }
+.memory-card, .memory-goal-timeline { overflow-wrap: anywhere; }
+.memory-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; border: 1px solid var(--line); background: #fff; }
 .memory-card > section { padding: 10px; border-top: 1px solid var(--line); }
 .memory-card > section:first-child { border-top: 0; }
-.memory-card header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.memory-card header { display: flex; flex-wrap: wrap; row-gap: 2px; align-items: baseline; justify-content: space-between; column-gap: 12px; margin-bottom: 6px; }
 .memory-card header strong { font-size: 11px; }
 .memory-card header small, .memory-meta, .memory-empty { color: var(--muted); font-size: 9px; }
 .memory-goal p, .memory-status { margin: 0; font-size: 10px; line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -1351,7 +1360,7 @@ body.shared-stage-fullscreen .assistant-layer { display: none; }
 .memory-stale { margin: 0 0 6px; padding: 5px 7px; border-left: 2px solid #c98a00; background: #fff8e6; color: #7a5300; font-size: 9px; line-height: 1.45; }
 .memory-list { margin: 0; padding-left: 16px; font-size: 10px; line-height: 1.55; }
 .memory-list li { overflow-wrap: anywhere; }
-.memory-list li time { margin-left: 8px; color: var(--muted); font-size: 9px; white-space: nowrap; }
+.memory-list li time { margin-left: 8px; color: var(--muted); font-size: 9px; }
 .memory-goal-timeline { margin-top: 14px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
 .memory-goal-timeline > summary { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 10px; cursor: pointer; }
 .memory-goal-timeline > summary::-webkit-details-marker { display: none; }
