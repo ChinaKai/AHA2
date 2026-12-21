@@ -16,6 +16,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,7 +32,23 @@ import (
 // Manager, authenticated HTTP actions, socket flow control and built Web panel.
 type feedbackFixture struct {
 	desktopFixture
-	scenario string
+	scenario     string
+	captureDelay time.Duration
+	mu           sync.Mutex
+	actions      []string
+}
+
+func (p *feedbackFixture) ActForeground(ctx context.Context, w desktop.Window, a desktop.Action, o desktop.Observation) error {
+	if p.scenario == "recovery-key" {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		event := a.Kind
+		if a.Kind == "key" && slices.Equal(a.Keys, []string{"LEFT"}) {
+			event = "key:LEFT"
+		}
+		p.actions = append(p.actions, event)
+	}
+	return p.desktopFixture.ActForeground(ctx, w, a, o)
 }
 
 // Delay only a completed HTTP observation, outside the manager's capture epoch.
@@ -44,11 +62,11 @@ func (w delayedPreviewWriter) WriteHeader(status int) {
 }
 
 func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, o desktop.FrameOptions) (desktop.Observation, error) {
-	if p.scenario == "slow-capture" {
+	if p.captureDelay > 0 {
 		select {
 		case <-ctx.Done():
 			return desktop.Observation{}, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(p.captureDelay):
 		}
 	}
 	frame, _ := p.ObserveForeground(ctx, w)
@@ -105,9 +123,26 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
 	if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-fallback" {
-		for _, scenario := range []string{"normal", "slow-capture", "slow-response"} {
-			t.Run(scenario, func(t *testing.T) {
-				runDesktopFeedback(t, &feedbackFixture{scenario: scenario}, desktop.Window{ID: "fixture"}, .5, .5)
+		for _, scenario := range []struct {
+			name      string
+			captureMS int
+		}{
+			{"normal", 0}, {"slow-capture", 100}, {"slow-response", 0}, {"recovery-key", 100},
+			{"capture-175", 175}, {"capture-195", 195}, {"capture-220", 220},
+		} {
+			t.Run(scenario.name, func(t *testing.T) {
+				p := &feedbackFixture{scenario: scenario.name, captureDelay: time.Duration(scenario.captureMS) * time.Millisecond}
+				if scenario.name == "recovery-key" {
+					t.Cleanup(func() {
+						p.mu.Lock()
+						defer p.mu.Unlock()
+						t.Logf("actions executed by provider: %v", p.actions)
+						if !slices.Equal(p.actions, []string{"scroll", "scroll", "key:LEFT"}) {
+							t.Error("unexpected input order or duplicate")
+						}
+					})
+				}
+				runDesktopFeedback(t, p, desktop.Window{ID: "fixture"}, .5, .5)
 			})
 		}
 		return
@@ -163,7 +198,7 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 		cookies[c.Name] = c.Value
 	}
 	// Only the ephemeral browser context gets the test login, via stdin.
-	data, _ := json.Marshal(map[string]any{"origin": server.URL, "id": task.ID, "csrf": csrf, "cookies": cookies, "x": x, "y": y})
+	data, _ := json.Marshal(map[string]any{"recoveryKey": fallback && sim.scenario == "recovery-key", "origin": server.URL, "id": task.ID, "csrf": csrf, "cookies": cookies, "x": x, "y": y})
 	cmd := exec.CommandContext(ctx, "node", filepath.Join("..", "..", "web", "tests", "desktop_feedback.mjs"))
 	cmd.Stdin = bytes.NewReader(data)
 	cmd.Stdout = os.Stdout

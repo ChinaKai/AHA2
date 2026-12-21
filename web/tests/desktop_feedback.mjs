@@ -5,7 +5,7 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import {json} from "node:stream/consumers";
 
-const {origin, id, csrf, cookies, x, y} = await json(process.stdin);
+const {origin, id, csrf, cookies, x, y, recoveryKey} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
 const fallback = process.env.AHA_DESKTOP_FEEDBACK === "http-fallback";
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
@@ -26,7 +26,7 @@ async function measure() {
   await page.goto(origin);
   const source = await readFile(resolve(build, "desktop_panel.js"), "utf8");
   const apiPath = source.match(/from "(\.\/api\.js[^"]*)"/)[1];
-  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback}) => {
+  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback, recoveryKey}) => {
     const {api} = await import(apiPath);
     api.setCSRF(csrf);
     const desktop = await import("/desktop_panel.js");
@@ -52,10 +52,11 @@ async function measure() {
       if (!this.isConnected) stats.decode.push(performance.now() - start);
     };
     const fetch = window.fetch;
-    if (fallback) Object.assign(stats, {reads: [], receipts: [], inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0, sequence: -1, visibleChanges: [], parityChanges: []});
+    if (fallback) Object.assign(stats, {reads: [], replies: [], receipts: [], inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0, sequence: -1, visibleChanges: [], parityChanges: []});
     window.fetch = async (...args) => {
       if (fallback && String(args[0]).includes("/observation?")) {
         const index = stats.reads.push("pending") - 1;
+        if (recoveryKey && stats.replies.length === 2) stats.recoveryRead = index;
         const response = await fetch(...args);
         stats.reads[index] = response.status;
         if (response.status === 409) {
@@ -67,17 +68,26 @@ async function measure() {
       if (fallback) {
         const payload = JSON.parse(args[1].body);
         stats.receipts.push(payload.observation_id);
-        stats.wheelTotal += payload.delta_y;
+        stats.wheelTotal += payload.delta_y || 0;
         stats.maxInFlight = Math.max(stats.maxInFlight, ++stats.inFlight);
       }
       stats.starts.push(performance.now());
       const response = await fetch(...args);
       if (!response.ok) stats.failed = response.status;
       if (window.lag) await new Promise(resolve => setTimeout(resolve, window.lag));
-      if (fallback) stats.inFlight--;
+      if (fallback) {
+        stats.inFlight--;
+        stats.replies.push({status: response.status, at: performance.now()});
+      }
       return response;
     };
     const image = document.querySelector("#desktop-image");
+    if (recoveryKey) image.addEventListener("keydown", event => {
+      if (event.key === "ArrowLeft") stats.key = {
+        focused: document.activeElement === image, trusted: event.isTrusted, inFlight: stats.inFlight,
+        pending: stats.reads[stats.recoveryRead] === "pending", at: performance.now(),
+      };
+    }, true);
     for (const name of ["pointerup", "wheel"]) image.addEventListener(name, event => {
       stats.inputs.push(performance.now());
       // Chromium converts wheel injection to CSS pixels at the current DPR.
@@ -132,7 +142,7 @@ async function measure() {
     }
     requestAnimationFrame(paint);
     desktop.bindDesktopPanel(detail, () => {});
-  }, {id, csrf, apiPath, x, y, fallback});
+  }, {id, csrf, apiPath, x, y, fallback, recoveryKey});
   await page.waitForFunction(() => stats.color);
   const snapshot = () => page.evaluate(() => ({...stats, now: performance.now()}));
   if (fallback) {
@@ -142,6 +152,32 @@ async function measure() {
     const box = await surface.boundingBox();
     await page.mouse.move(box.x + box.width*x, box.y + box.height*y);
     await page.evaluate(() => window.lag = 110);
+    if (recoveryKey) {
+      await page.mouse.wheel(0, 120);
+      await page.mouse.wheel(0, 120);
+      // Synchronize on completed writes AND an in-flight recovery read.
+      await page.waitForFunction(() => stats.reads.includes(409) && stats.inFlight === 0 &&
+        stats.replies.length === 2 && stats.replies.every(reply => reply.status === 200) &&
+        stats.reads[stats.recoveryRead] === "pending" && performance.now() - stats.replies[1].at >= 22,
+        null, {polling: 2, timeout: 3000});
+      await page.keyboard.press("ArrowLeft");
+      const keyState = await snapshot();
+      const key = keyState.key;
+      const delay = key.at - keyState.replies[1].at;
+      const dispatch = keyState.starts[2] - key.at;
+      console.log({key, afterAckMS: delay, dispatchMS: dispatch, writes: keyState.starts.length,
+        error: await page.locator("#desktop-error").textContent()});
+      assert.ok(key.trusted && key.focused && key.pending && key.inFlight === 0);
+      assert.equal(keyState.starts.length, 3, "key must dispatch before the recovery image arrives");
+      assert.ok(dispatch >= 0 && dispatch < 50);
+      await page.waitForFunction(() => stats.sequence === 3 && stats.inFlight === 0, null, {timeout: 3000});
+      const end = await snapshot();
+      console.log({shown: end.sequence, peak: end.maxInFlight, replies: end.replies.map(reply => reply.status)});
+      assert.deepEqual(end.replies.map(reply => reply.status), [200, 200, 200]);
+      assert.equal(end.maxInFlight, 1);
+      assert.ok(!end.failed && !end.invalidFrame);
+      return;
+    }
     const start = await snapshot();
     for (let i = 0; i < 32; i++) {
       await page.mouse.wheel(0, 120);
