@@ -77,7 +77,7 @@ GET /api/v1/agent/tasks/{task}	httpapi	internal/httpapi/server.go	agentTaskStatu
 GET /api/v1/agy-accounts	httpapi	internal/httpapi/server.go	listAgyAccounts	owner_session	v2:55818a461ddf	pending	pending	pending	pending	pending
 GET /api/v1/agy-accounts/login/{id}	httpapi	internal/httpapi/server.go	agyAccountLoginStatus	owner_session	v2:819f03c3c0fc	pending	pending	pending	pending	pending
 GET /api/v1/apps	httpapi	internal/httpapi/server.go	listHostedApps	owner_session	v2:65f6a16ea6d1	pending	pending	pending	pending	pending
-GET /api/v1/apps/{id}/stream	httpapi	internal/httpapi/server.go	hostedAppStream	owner_session	v2:71260c420653	pending	pending	pending	pending	pending
+GET /api/v1/apps/{id}/stream	httpapi	internal/httpapi/server.go	hostedAppStream	owner_session	v2:b5da412ed40a	pending	pending	pending	pending	pending
 GET /api/v1/assistant	httpapi	internal/httpapi/server.go	ownerAssistant	owner_session	v2:271691ce0fcf	pending	pending	pending	pending	pending
 GET /api/v1/assistant/hints	httpapi	internal/httpapi/server.go	ownerAssistantHints	owner_session	v2:ec7c76aa2ec9	pending	pending	pending	pending	pending
 GET /api/v1/auth/status	httpapi	internal/httpapi/server.go	authStatus	transport_auth	v2:d34e4b7b5fa0	pending	pending	pending	pending	pending
@@ -196,7 +196,7 @@ GET /api/v1/tasks/{id}	httpapi	internal/httpapi/server.go	taskDetail	owner_sessi
 GET /api/v1/tasks/{id}/agents	httpapi	internal/httpapi/server.go	taskAgents	owner_session	v2:cfa37b0ac113	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/agents/{agent}/context	httpapi	internal/httpapi/server.go	agentContext	owner_session	v2:a069666bf827	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/agents/{agent}/conversation	httpapi	internal/httpapi/server.go	agentConversation	owner_session	v2:96c67a060367	pending	pending	pending	pending	pending
-GET /api/v1/tasks/{id}/apps	httpapi	internal/httpapi/server.go	taskApps	owner_session	v2:e7a6f6f4e89b	pending	pending	pending	pending	pending
+GET /api/v1/tasks/{id}/apps	httpapi	internal/httpapi/server.go	taskApps	owner_session	v2:31ca032d5dde	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/attachments/{attachment}	httpapi	internal/httpapi/server.go	taskAttachmentContent	owner_or_agent	v2:d1c665dc5d3a	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser	httpapi	internal/httpapi/browser_handlers.go	taskBrowser	owner_session	v2:318d6d95a563	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	listTaskBrowserGrants	owner_session	v2:6156b6b3694a	pending	pending	pending	pending	pending
@@ -209,7 +209,7 @@ GET /api/v1/tasks/{id}/desktop/observation	httpapi	internal/httpapi/desktop_hand
 GET /api/v1/tasks/{id}/desktop/stream	httpapi	internal/httpapi/desktop_handlers.go	desktopStream	owner_session	v2:75fe87525d6b	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop/targets	httpapi	internal/httpapi/desktop_handlers.go	desktopTargets	owner_session	v2:4bcbc6f681c3	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop/windows	httpapi	internal/httpapi/desktop_handlers.go	desktopWindows	owner_session	v2:f4e7cf8ce0b9	pending	pending	pending	pending	pending
-GET /api/v1/tasks/{id}/events	httpapi	internal/httpapi/server.go	taskEvents	owner_session	v2:af552a5f5f05	pending	pending	pending	pending	pending
+GET /api/v1/tasks/{id}/events	httpapi	internal/httpapi/server.go	taskEvents	owner_session	v2:2d3f3923fa55	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/hardware	httpapi	internal/httpapi/server.go	taskHardware	owner_session	v2:e56929133f56	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/hardware/{hardware}/host-key	httpapi	internal/httpapi/server.go	hardwareSSHHostKey	owner_session	v2:d02348639236	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/hardware/{hardware}/terminal	httpapi	internal/httpapi/server.go	hardwareTerminal	owner_session	v2:dacd69b5f559	pending	pending	pending	pending	pending
@@ -442,7 +442,7 @@ POST /api/v1/tasks	httpapi	internal/httpapi/server.go	createTask	owner_session	v
 POST /api/v1/tasks/{id}/agents/{agent}/messages	httpapi	internal/httpapi/server.go	submitAgentMessage	owner_session	v2:d063035c2f26	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/compact	httpapi	internal/httpapi/server.go	compactAgentSession	owner_session	v2:bcd9debb54db	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/agents/{agent}/session/reset	httpapi	internal/httpapi/server.go	resetAgentSession	owner_session	v2:f71c034cdbd0	pending	pending	pending	pending	pending
-POST /api/v1/tasks/{id}/apps	httpapi	internal/httpapi/server.go	taskApps	owner_session	v2:e7a6f6f4e89b	pending	pending	pending	pending	pending
+POST /api/v1/tasks/{id}/apps	httpapi	internal/httpapi/server.go	taskApps	owner_session	v2:31ca032d5dde	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/attachments	httpapi	internal/httpapi/server.go	uploadTaskAttachment	owner_session	v2:d0e0aeabd5de	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/browser-grants	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:c97c37221192	pending	pending	pending	pending	pending
 POST /api/v1/tasks/{id}/browser-sessions	httpapi	internal/httpapi/browser_handlers.go	createTaskBrowserGrant	owner_session	v2:c97c37221192	pending	pending	pending	pending	pending

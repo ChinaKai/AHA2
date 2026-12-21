@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -160,6 +161,62 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 			t.Fatal("unexpected access", name, result.Status)
 		}
 	}
+	// A cursor beyond the history must not suppress an unnumbered live hint.
+	streamCtx, stopStream := context.WithTimeout(t.Context(), 90*time.Second)
+	defer stopStream()
+	req, _ := http.NewRequestWithContext(streamCtx, "GET", server.URL+"/api/v1/tasks/"+task.ID+"/events?after=9999999", nil)
+	stream, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	reader := bufio.NewScanner(stream.Body)
+	global, stopGlobal := h.service.Hub().SubscribeAll()
+	defer stopGlobal()
+	peers, stopPeers := h.service.Hub().Subscribe(other.ID)
+	defer stopPeers()
+	local, stopLocal := h.service.Hub().Subscribe(task.ID)
+	defer stopLocal()
+	expectOpens := func(events <-chan domain.Event, want int) {
+		t.Helper()
+		count := 0
+		for len(events) > 0 {
+			if e := <-events; e.Type == "app_opened" {
+				count++
+			}
+		}
+		if count != want {
+			t.Fatalf("got %d open notifications, want %d", count, want)
+		}
+	}
+	readOpen := func() hostedapp.TaskOpen {
+		t.Helper()
+		expectOpens(local, 1)
+		expectOpens(global, 0)
+		expectOpens(peers, 0)
+		for reader.Scan() {
+			if strings.HasPrefix(reader.Text(), "id:") {
+				t.Fatal("replayable id")
+			}
+			if reader.Text() != "event: app_opened" {
+				continue
+			}
+			if !reader.Scan() {
+				break
+			}
+			var hint struct {
+				hostedapp.TaskOpen
+				ID string `json:"id"`
+			}
+			// Reject any additional data such as a grant, session or frame.
+			if !strictAppJSON([]byte(strings.TrimPrefix(reader.Text(), "data: ")), &hint) || hint.ID != a.ID || hint.TaskID != task.ID || !hint.Fresh() {
+				t.Fatal("unexpected open payload")
+			}
+			return hint.TaskOpen
+		}
+		t.Fatal("no live open", reader.Err())
+		return hostedapp.TaskOpen{}
+	}
 	denied(foreign, "app_open", q)
 	denied(token, "app_open", map[string]any{"id": b.ID, "grant": grant})
 	denied(token, "app_open", map[string]any{"id": a.ID, "grant": grant, "command": "invalid"})
@@ -173,11 +230,14 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 	if check.IsError || !strings.Contains(check.Text, `"running":false`) {
 		t.Fatal("passive startup")
 	}
+	expectOpens(local, 0)
+	expectOpens(peers, 0)
 	cold := coreMCPCallTool(t, mcp, token, "app_open", q)
 	var initial hostedapp.TaskResult
 	if cold.IsError || json.Unmarshal([]byte(cold.Text), &initial) != nil || initial.Session == "" {
 		t.Fatal("cold open failed")
 	}
+	firstOpen := readOpen()
 	if r := coreMCPCallTool(t, mcp, foreign, "app_open", q); !r.IsError || strings.Contains(r.Text, "app_busy") || strings.Contains(r.Text, task.ID) {
 		t.Fatal("holder disclosed without grant")
 	}
@@ -216,7 +276,7 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 			t.Fatal(err)
 		}
 	}
-	send(map[string]string{"id": a.ID, "csrf": proof})
+	send(map[string]any{"id": a.ID, "csrf": proof, "follow": firstOpen})
 	if typ, _, err := ws.Read(ctx); err != nil || typ != websocket.MessageBinary {
 		t.Fatal("owner frame", err)
 	}
@@ -232,7 +292,13 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 		}
 		return body
 	}
+	expectOpens(local, 0)
+	expectOpens(peers, 0)
 	opened := call("app_open", q)
+	if again := readOpen(); again.OpenedAt <= firstOpen.OpenedAt {
+		t.Fatal("missing repeated open")
+	}
+	stream.Body.Close()
 	if opened.Next != 1 || opened.Session != initial.Session {
 		t.Fatal("session")
 	}
@@ -261,6 +327,16 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 		t.Fatal("sequence")
 	}
 	call("app_observe", q)
+	expectOpens(local, 0)
+	history, err := h.database.EventsAfter(h.ctx, "task", task.ID, 0, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range history {
+		if e.Type == "app_opened" {
+			t.Fatal("stored open in history")
+		}
+	}
 	share("revoke", grant)
 	summary(task.ID, false)
 	otherOpen := func() string {
@@ -305,5 +381,30 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 	time.Sleep(1500 * time.Millisecond)
 	if otherOpen() == second {
 		t.Fatal("reused stale session")
+	}
+	// Reconnecting from zero must not replay that open. The subscription
+	// must also stop delivering new app hints after logout.
+	replayCtx, stopReplay := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopReplay()
+	replayReq, _ := http.NewRequestWithContext(replayCtx, "GET", server.URL+"/api/v1/tasks/"+other.ID+"/events", nil)
+	replay, err := client.Do(replayReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replay.Body.Close()
+	if replay.StatusCode != 200 {
+		t.Fatal("reconnect", replay.StatusCode)
+	}
+	logout := requestJSON(t, client, "POST", server.URL+"/api/v1/auth/logout", struct{}{}, proof)
+	logout.Body.Close()
+	otherOpen()
+	scan := bufio.NewScanner(replay.Body)
+	for scan.Scan() {
+		if scan.Text() == "event: app_opened" {
+			t.Fatal("replayed or delivered after logout")
+		}
+	}
+	if scan.Err() != nil {
+		t.Fatal(scan.Err())
 	}
 }

@@ -191,15 +191,16 @@ func (s *Server) hostedAppStream(w http.ResponseWriter, r *http.Request) {
 	kind, raw, err := ws.Read(ctx)
 	cancel()
 	var hello struct {
-		ID   string `json:"id"`
-		CSRF string `json:"csrf"`
+		ID     string              `json:"id"`
+		CSRF   string              `json:"csrf"`
+		Follow *hostedapp.TaskOpen `json:"follow,omitempty"`
 	}
 	if err != nil || kind != websocket.MessageText || !strictAppJSON(raw, &hello) || hello.ID != r.PathValue("id") ||
 		hello.CSRF == "" || subtle.ConstantTimeCompare([]byte(hello.CSRF), []byte(login.CSRFToken)) != 1 || !s.appLoginValid(r.Context(), login) {
 		ws.Close(websocket.StatusPolicyViolation, "authentication_required")
 		return
 	}
-	view, err := s.hostedApps.OpenLogin(r.Context(), login.OwnerID, hello.ID, login.ID)
+	view, err := s.hostedApps.OpenViewer(r.Context(), login.OwnerID, hello.ID, login.ID, hello.Follow)
 	if err != nil {
 		ws.Close(websocket.StatusPolicyViolation, err.Error())
 		return
@@ -229,10 +230,17 @@ func (s *Server) pumpAppView(ws *websocket.Conn, view *hostedapp.View, login dom
 	// stalled frame, slow socket, or blocked stdin. Close tears down all pipes.
 	workers.Go(func() {
 		defer cancel()
+		first := true
 		for {
 			frame, err := hostedapp.ReadFrame(view)
 			if err != nil || ctx.Err() != nil {
 				return
+			}
+			if first {
+				if !view.FirstOwnerFrame() {
+					return
+				}
+				first = false
 			}
 			select {
 			case frames <- struct{}{}:

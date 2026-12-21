@@ -242,7 +242,7 @@ async function checkEditorSwitch(page, chat, inputs) {
   await page.keyboard.press("Backspace");
 }
 
-async function check(base, target, width, language, petOn, sharing = false) {
+async function check(base, target, width, language, petOn, sharing = false, following = false) {
   const zh = language === "zh-CN";
   const context = await browser.newContext({viewport:{width,height:width<500?844:920},locale:language,hasTouch:true});
   const page = await context.newPage();
@@ -252,7 +252,10 @@ async function check(base, target, width, language, petOn, sharing = false) {
   const grants = new Map();
   const summaries = [], writes = [];
   let holdSummary, holdWrite, lists = 0, desktop = false, browserShared = false;
-  if (sharing) {
+  const serverTime = () => (Date.now()+60000)*1000; // client and server clocks differ
+  let holdFrame = false;
+  const follows = [];
+  if (sharing || following) {
     grants.set("A/notes",randomUUID());
     empty = false;
   }
@@ -314,7 +317,7 @@ async function check(base, target, width, language, petOn, sharing = false) {
         if (holdSummary) await holdSummary;
         return send({shared});
       } else lists++;
-      return send({instances:empty?[]:apps.map(app=>({...app,state:sharing?"stopped":"running",grant:grants.get(task.id+"/"+app.id)}))});
+      return send({server_time_us:serverTime(),instances:empty?[]:apps.map(app=>({...app,state:sharing?"stopped":"running",grant:grants.get(task.id+"/"+app.id)}))});
     }
     return send({});
   });
@@ -346,7 +349,8 @@ async function check(base, target, width, language, petOn, sharing = false) {
       if ("csrf" in e) {
         assert.ok(e.csrf===csrf && socket.url().endsWith("/"+e.id+"/stream"));
         sockets.push(socket);
-        socket.send(frame);
+        follows.push(e.follow);
+        if (!holdFrame) socket.send(frame);
       } else inputs.push(e);
     });
   });
@@ -376,6 +380,159 @@ async function check(base, target, width, language, petOn, sharing = false) {
       assert.equal(await page.locator(tab).getAttribute("aria-description"),active?(zh?"已共享":"Shared"):null);
       assert.equal(await page.locator(tab).evaluate(b=>b.classList.contains("connected")),active);
     };
+    if (following) {
+      const selected = () => page.waitForSelector('[data-task-app-action="revoke"]:enabled');
+      const emit = async (stamp = serverTime(), id = "notes", task_id = "A", type = "app_opened") => {
+        await page.evaluate(([type, data]) => window.taskEvents.dispatchEvent(new MessageEvent(type, {data:JSON.stringify(data)})),
+          [type, {task_id,id,opened_at_us:stamp}]);
+        return stamp;
+      };
+      const count = async n => {
+        for (let i=0; i<100 && sockets.length<n; i++) await delay(10);
+        assert.equal(sockets.length,n);
+      };
+      const idle = async n => {
+        await delay(100);
+        assert.equal(await viewer.count(),0);
+        assert.equal(sockets.length,n);
+        assert.equal(starts.length,0);
+      };
+      const hidden = value => page.evaluate(value=>{
+        Object.defineProperty(document,"hidden",{value,configurable:true});
+        document.dispatchEvent(new Event("visibilitychange"));
+      },value);
+      const select = id => page.selectOption(".task-app-controls select",id);
+      const openPanel = async () => { await click(tab); await surface("apps"); await selected(); };
+      const collapsed = await emit();
+      await openPanel();
+      await emit(collapsed);
+      await emit(serverTime()-11000000);
+      await emit(serverTime(),"notes","B");
+      await emit(serverTime(),"extra");
+      await emit(serverTime(),"notes","A","update");
+      await surface("display");
+      await emit();
+      await delay(60);
+      const away = serverTime();
+      await surface("apps");
+      await selected();
+      await emit(away); // first delivery after returning to the same selection
+      await idle(0);
+      await select("extra");
+      await emit(serverTime(),"extra"); // selected, but no grant
+      const previous = serverTime();
+      await select("notes");
+      await emit(previous);
+      await hidden(true);
+      await emit();
+      await hidden(false);
+      await idle(0);
+      holdFrame=true;
+      await emit();
+      await count(1);
+      await surface("browser");
+      await surface("apps");
+      await selected();
+      sockets[0].send(frame);
+      await idle(1);
+      await emit();
+      await count(2);
+      await select("extra");
+      await select("notes");
+      sockets[1].send(frame);
+      await idle(2);
+      await emit();
+      await count(3);
+      await hidden(true);
+      await hidden(false);
+      sockets[2].send(frame);
+      await idle(3);
+      await emit();
+      await count(4);
+      await action("revoke");
+      await page.waitForSelector('[data-task-app-action="share"]:enabled');
+      sockets[3].send(frame);
+      await emit();
+      await idle(4);
+      await action("share");
+      await selected();
+      await delay(80);
+      await emit();
+      await count(5);
+      await sockets[4].close({code:1008,reason:"app_stopped"});
+      await idle(5);
+      assert.ok(await page.locator('[data-task-app-action="open"]').isVisible());
+      if (width>900) {
+        await chat.click();
+        await page.keyboard.type("draft-keep");
+        await chat.evaluate(el=>el.setSelectionRange(2,5,"backward"));
+      }
+      const first = await emit();
+      await count(6);
+      assert.deepEqual(follows[5],{task_id:"A",opened_at_us:first});
+      await emit(first);
+      await emit();
+      if (width<=900) await action("open"); // join the pending connection
+      sockets[5].send(frame);
+      await ready();
+      await fits(".hosted-window header");
+      if (width>900) {
+        assert.deepEqual(await chat.evaluate(el=>[document.activeElement===el,el.value,el.selectionStart,el.selectionEnd,el.selectionDirection]),
+          [true,"draft-keep",2,5,"backward"]);
+        await Promise.all([page.keyboard.type("keyboard",{delay:25}), delay(55).then(()=>emit())]);
+        assert.equal(await chat.inputValue(),"drkeyboard-keep");
+        assert.ok(await chat.evaluate(el=>document.activeElement===el));
+      }
+      assert.equal(inputs.filter(i=>i.type!=="heartbeat").length,0);
+      await click("[data-pop]");
+      const placement = await viewer.boundingBox();
+      await emit();
+      assert.deepEqual(await viewer.boundingBox(),placement);
+      await click("[data-minimize]");
+      const minimized = await emit();
+      assert.ok(!await viewer.isVisible());
+      assert.equal(sockets.length,6);
+      await click("[data-restore-app]");
+      const late = serverTime();
+      await click(".hosted-viewer [data-close]");
+      await emit(minimized);
+      await emit(late);
+      const beforeReconnect = serverTime();
+      await delay(50);
+      await page.evaluate(()=>{for(const name of ["error","open"]) window.taskEvents.dispatchEvent(new Event(name));});
+      await emit(first);
+      await selected();
+      await emit(beforeReconnect);
+      await idle(6);
+      await emit();
+      await count(7);
+      await click(tab);
+      await page.waitForSelector("#desktop-tool",{state:"detached"});
+      sockets[6].send(frame);
+      await openPanel();
+      await idle(7);
+      if (width>900) {
+        await click("#pin-task-tool");
+        await page.evaluate(()=>{window.oldSource=window.taskEvents;});
+        await click('[data-task-band-open="B"]');
+        await page.waitForSelector('#desktop-tool[data-task-id="B"]');
+        await click('[data-task-band-open="A"]');
+        await selected();
+        await page.evaluate(stamp=>window.oldSource.dispatchEvent(new MessageEvent("app_opened",{
+          data:JSON.stringify({task_id:"A",id:"notes",opened_at_us:stamp}),
+        })),serverTime());
+        await idle(7);
+      }
+      holdFrame=false;
+      await action("open");
+      await ready();
+      await count(8);
+      assert.deepEqual(starts,["apps/notes/start"]);
+      assert.equal(follows[7],undefined);
+      assert.deepEqual(errors,[]);
+      console.log(target,width,language,"live follow, cancellation, chat, layout and manual fallback passed");
+      return;
+    }
     if (sharing) {
       const changed = (type="app_grant_changed") => page.evaluate(type=>window.taskEvents.dispatchEvent(new MessageEvent("update",{
         data:JSON.stringify({type,sequence:window.seq=(window.seq||0)+1}),
@@ -748,6 +905,9 @@ try {
     });
     await new Promise(ok=>server.listen(0,"127.0.0.1",ok));
     try {
+      for (const width of [1440,320]) {
+        await check("http://127.0.0.1:"+server.address().port,target,width,"zh-CN",false,false,true);
+      }
       for (const width of [1440,320]) for (const lang of ["zh-CN","en-US"]) {
         await check("http://127.0.0.1:"+server.address().port,target,width,lang,false,true);
       }

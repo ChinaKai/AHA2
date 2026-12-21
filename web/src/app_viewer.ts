@@ -17,7 +17,8 @@ for (const [first, row] of [
 ] as const) row.split(" ").forEach((code, i) => keys[code] = first + i);
 
 type App = {id: string; name: string; template: string};
-type Panel = {taskCode?: string; stage: HTMLElement; accepts: (id: string) => boolean; render: () => void};
+type Panel = {taskCode?: string; stage: HTMLElement; accepts: (id: string) => boolean; render: () => void; closed: () => void};
+type Follow = {openedAt: number; signal: AbortSignal; visible: () => boolean};
 type Viewer = {
   inline: (stage: HTMLElement) => boolean; origin?: string; release: () => void; close: () => void;
   update: () => void; reveal: () => boolean;
@@ -111,13 +112,19 @@ export function revealAppViewer(id: string) {
   return viewers.get(id)?.reveal() ?? false;
 }
 
-export function appPanel(taskID: string, taskCode: string | undefined, stage: HTMLElement, accepts: Panel["accepts"], render: Panel["render"]) {
-  panels.set(taskID, {taskCode, stage, accepts, render});
+export function appPanel(taskID: string, taskCode: string | undefined, stage: HTMLElement, accepts: Panel["accepts"], render: Panel["render"], closed: Panel["closed"]) {
+  panels.set(taskID, {taskCode, stage, accepts, render, closed});
   const inline = () => Array.from(viewers.values()).find(view => view.inline(stage));
   const update = () => viewers.forEach(view => { if (view.origin === taskID) view.update(); });
   const closeInline = () => inline()?.close();
   return {
     closeInline, update,
+    follow(item: App, openedAt: number, signal: AbortSignal, visible: () => boolean) {
+      // A floating, minimized or connecting viewer already owns this id.
+      if (viewers.has(item.id) || starts.has(item.id) || !accepts(item.id)) return false;
+      createViewer(item, taskID, undefined, {openedAt, signal, visible});
+      return viewers.has(item.id);
+    },
     pause() {
       if (appGap && stage.contains(appGap.viewer)) appGap.cancel();
       inline()?.release();
@@ -214,11 +221,15 @@ function keepInputClear(surface: HTMLElement) {
   };
 }
 
-export function openAppViewer({id, name, template}: App, origin?: string, reload?: () => void) {
-  // Never retain a Task grant in the owner viewer.
-  const item = {id, name, template};
+export function openAppViewer(item: App, origin?: string, reload?: () => void) {
   if (revealAppViewer(item.id)) return;
   if (origin && !panels.get(origin)?.accepts(item.id)) return;
+  createViewer(item, origin, reload);
+}
+
+function createViewer({id, name, template}: App, origin?: string, reload?: () => void, follow?: Follow) {
+  // Never retain a Task grant in the owner viewer.
+  const item = {id, name, template};
   const root = document.createElement("section");
   root.className = "hosted-viewer";
   root.setAttribute("role", "region");
@@ -269,7 +280,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
   let tap: {id:number; x:number; y:number; left:number; top:number; start:number} | undefined;
   const cancelTap = () => { tap = undefined; };
   const held = new Set<number>();
-  const release = () => { held.clear(); cancelTap(); send({type: "release"}); };
+  const release = () => { held.clear(); cancelTap(); if (!follow) send({type: "release"}); };
   screen.onscroll = cancelTap;
   canvas.onlostpointercapture = event => { if (event.buttons) release(); else cancelTap(); };
   window.addEventListener("blur", release);
@@ -517,7 +528,9 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       if (socket !== ws || !alive) { ws.close(); return; }
-      ws.send(JSON.stringify({id:item.id,csrf:api.csrfToken()}));
+      ws.send(JSON.stringify({id:item.id, csrf:api.csrfToken(),
+        follow: follow && {task_id:origin, opened_at_us:follow.openedAt},
+      }));
       if (desktop) send({type:"view",desktop});
       heartbeat = window.setInterval(() => send({type:"heartbeat"}), 5000);
     };
@@ -527,6 +540,15 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
       try {
         const bitmap = await createImageBitmap(new Blob([event.data], {type:"image/jpeg"}));
         if (ws === socket && serial === frame && alive) {
+          if (follow) {
+            if (follow.signal.aborted || !follow.visible() || !home()?.accepts(item.id)) {
+              bitmap.close();
+              leave();
+              return;
+            }
+            finishFollow();
+            present();
+          }
           context.drawImage(bitmap, 0, 0);
           if (!status.hidden) state("");
           attempts = 0;
@@ -536,6 +558,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     };
     ws.onclose = event => {
       if (ws !== socket || !alive) return;
+      if (follow) return leave();
       socket = undefined;
       release();
       clearInterval(heartbeat);
@@ -594,7 +617,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     layout();
   };
   const present = () => {
-    release();
+    if (root.isConnected) release();
     const parent = floating ? document.body : home()?.stage;
     if (!parent) return;
     const scroll = [screen.scrollLeft,screen.scrollTop];
@@ -641,14 +664,24 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     }
   };
   const visibility = () => { if (document.hidden) release(); };
+  // Until the first frame, the pending socket belongs to this exact
+  // visible selection. Afterwards it is an independent owner connection.
+  let followTimer = 0;
+  const finishFollow = () => {
+    clearTimeout(followTimer);
+    follow?.signal.removeEventListener("abort", leave);
+    follow = undefined;
+  };
   const leave = () => {
     if (!alive) return;
     alive = false;
+    release();
+    finishFollow();
     restorePet?.();
     if (appGap?.viewer === root) appGap.cancel();
     viewers.delete(item.id);
+    for (const panel of panels.values()) if (panel.accepts(item.id)) panel.closed();
     if (!viewers.size) document.removeEventListener("mousedown", switchAppEditor, true);
-    release();
     probe?.abort();
     window.removeEventListener("pagehide", leave);
     window.removeEventListener("aha-logout", leave);
@@ -674,6 +707,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
   viewers.set(item.id, {
     inline: stage => stage.contains(root) || fallbackParent === stage, origin, release, close: leave, update,
     reveal() {
+      if (follow) return true;
       if (!back.hidden || !retry.hidden) {
         leave();
         return false;
@@ -684,6 +718,10 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
       return true;
     },
   });
-  present();
-  connect();
+  if (follow) {
+    follow.signal.addEventListener("abort", leave, {once:true});
+    followTimer = window.setTimeout(leave, 10000);
+  } else present();
+  try { connect(); }
+  catch { leave(); }
 }

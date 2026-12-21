@@ -401,3 +401,85 @@ func TestOwnerWaitDeadline(t *testing.T) {
 		s.unlockInstance()
 	})
 }
+
+func TestTaskOpenFollow(t *testing.T) {
+	ctx := t.Context()
+	m, d, q, _ := sharedEditors(t)
+	open := func() TaskOpen {
+		t.Helper()
+		result, err := m.TaskCall(ctx, "owner", "A", "turn", "app_open", q, liveTurn)
+		if err != nil || result.Open.TaskID != "A" || !result.Open.Fresh() {
+			t.Fatal("missing fresh open", err)
+		}
+		q.Session = result.Session
+		return result.Open
+	}
+	reject := func(o TaskOpen) {
+		t.Helper()
+		if view, err := m.OpenViewer(ctx, "owner", q.ID, "login", &o); err != ErrUnknown || view != nil {
+			t.Fatal("unexpected owner admission", err)
+		}
+	}
+	first := open()
+	second := open()
+	reject(TaskOpen{TaskID: "B", OpenedAt: first.OpenedAt})
+	if _, err := m.TaskCall(ctx, "owner", "A", "turn", "app_close", q, liveTurn); err != nil {
+		t.Fatal(err)
+	}
+	// Close and a second open must not discard a valid pending join.
+	v, err := m.OpenViewer(ctx, "owner", q.ID, "login", &first)
+	if err != nil || !v.FirstOwnerFrame() {
+		t.Fatal("owner first frame", err)
+	}
+	pending, err := m.OpenViewer(ctx, "owner", q.ID, "other-login", &second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.SetShare("owner", "A", q.ID, false, q.Grant); err != nil {
+		t.Fatal(err)
+	}
+	if err = m.SetShare("owner", "A", q.ID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	reject(second)
+	if pending.FirstOwnerFrame() {
+		t.Fatal("late first frame after revoke")
+	}
+	if v.Context.Err() != nil || d.starts.Load() != 1 {
+		t.Fatal("owner interrupted or app restarted")
+	}
+	items, err := m.SharedApps("owner", "A", false)
+	if err != nil || len(items) != 1 {
+		t.Fatal("re-share", err)
+	}
+	q.Grant, q.Session = items[0].Grant, ""
+	latest := open()
+	if err = m.Stop(ctx, "owner", q.ID); err != nil {
+		t.Fatal(err)
+	}
+	reject(latest)
+	if v.Context.Err() == nil || d.starts.Load() != 1 {
+		t.Fatal("stop did not hold")
+	}
+	if err = m.Start(ctx, "owner", q.ID); err != nil {
+		t.Fatal(err)
+	}
+	reject(latest)
+	if d.starts.Load() != 2 {
+		t.Fatal("unexpected start")
+	}
+}
+
+func TestTaskOpenExpired(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, d, q, _ := sharedEditors(t)
+		result, err := m.TaskCall(t.Context(), "owner", "A", "turn", "app_open", q, liveTurn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(11 * time.Second)
+		if _, err = m.OpenViewer(t.Context(), "owner", q.ID, "login", &result.Open); err != ErrUnknown || d.starts.Load() != 1 {
+			t.Fatal("expired", err)
+		}
+	})
+}

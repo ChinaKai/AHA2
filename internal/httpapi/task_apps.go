@@ -11,10 +11,12 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/app"
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/hostedapp"
 )
 
 func (s *Server) taskApps(w http.ResponseWriter, r *http.Request) {
+	serverTime := time.Now().UnixMicro()
 	w.Header().Set("Cache-Control", "no-store")
 	login, _ := sessionFromContext(r.Context())
 	task, err := s.store.Task(r.Context(), r.PathValue("id"))
@@ -60,7 +62,7 @@ func (s *Server) taskApps(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]bool{"shared": len(items) != 0})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"instances": items})
+	writeJSON(w, 200, map[string]any{"instances": items, "server_time_us": serverTime})
 }
 
 func appTools() []mcpTool {
@@ -146,6 +148,13 @@ func (s *Server) agentApp(ctx context.Context, claims agentapi.Claims, call app.
 			return nil, err
 		}
 		value, frame = result, result.Frame
+		if name == "app_open" {
+			// No durable sequence, global broadcast, grant, session or image.
+			s.app.Hub().PublishTaskOnly(call.Task.ID, domain.Event{
+				Type: "app_opened", AggregateID: call.Task.ID,
+				Data: map[string]any{"task_id": call.Task.ID, "id": q.ID, "opened_at_us": result.Open.OpenedAt},
+			})
+		}
 		if name == "app_close" {
 			value = map[string]bool{"closed": true}
 		}

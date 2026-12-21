@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -88,6 +89,11 @@ func (m *Manager) SetShare(owner, task, id string, enable bool, expected string)
 			return ErrBusy
 		}
 		s.revoking[expected] = true
+		for v := range s.views {
+			if v.pendingGrant == expected {
+				v.cancel()
+			}
+		}
 		if pending := s.opening; pending != nil && pending.grant == expected {
 			pending.cancel()
 		}
@@ -127,6 +133,8 @@ func (m *Manager) SetShare(owner, task, id string, enable bool, expected string)
 }
 
 func (m *Manager) closeMatching(s *slot, task string) {
+	// Under the instance lock, invalidate even handshakes still in flight.
+	s.opens = slices.DeleteFunc(s.opens, func(o TaskOpen) bool { return task == "" || o.TaskID == task })
 	m.mu.Lock()
 	var views []*View
 	for v := range s.views {
@@ -182,12 +190,26 @@ type TaskRequest struct {
 	Sequence int64    `json:"sequence,omitempty"`
 	Gesture  *Gesture `json:"gesture,omitempty"`
 }
+
+// TaskOpen identifies a successful observation, never a login or a Task
+// session. A quick app_close or Turn exit must not cancel an owner joining it.
+type TaskOpen struct {
+	TaskID   string `json:"task_id"`
+	OpenedAt int64  `json:"opened_at_us"`
+}
+
+func (o TaskOpen) Fresh() bool {
+	age := time.Since(time.UnixMicro(o.OpenedAt))
+	return age >= 0 && age < 10*time.Second
+}
+
 type TaskResult struct {
-	Running  bool   `json:"running"`
-	Session  string `json:"session,omitempty"`
-	Next     int64  `json:"next_sequence,omitempty"`
-	Frame    []byte `json:"-"`
-	BusyTask string `json:"-"` // API must check peer visibility before disclosing
+	Open     TaskOpen `json:"-"`
+	Running  bool     `json:"running"`
+	Session  string   `json:"session,omitempty"`
+	Next     int64    `json:"next_sequence,omitempty"`
+	Frame    []byte   `json:"-"`
+	BusyTask string   `json:"-"` // API must check peer visibility before disclosing
 }
 type taskConnector interface {
 	ConnectTask(context.Context, Instance) (Pipe, error)
@@ -367,6 +389,16 @@ func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q 
 			view.Close()
 		}
 		return TaskResult{}, ErrBusy
+	}
+	if op == "app_open" {
+		result.Open = TaskOpen{TaskID: task, OpenedAt: time.Now().UnixMicro()}
+		// Two successive opens can race the same owner handshake. Keep a
+		// bounded window rather than invalidating the first on every open.
+		s.opens = slices.DeleteFunc(s.opens, func(o TaskOpen) bool { return !o.Fresh() })
+		if len(s.opens) == 16 {
+			s.opens = s.opens[1:]
+		}
+		s.opens = append(s.opens, result.Open)
 	}
 	return result, nil
 }

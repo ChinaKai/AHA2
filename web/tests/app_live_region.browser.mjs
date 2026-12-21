@@ -62,7 +62,10 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks" && method === "GET") {
     window.__listRequests++;
-    return json({tasks: [{...TASK, status: window.__status}], has_more: false, counts: {status: {active: 1}, project: {"project-1": 1}, device: {local: 1}}});
+    // Keep a visible card when the default list filters out the completed Task.
+    const tasks = [{...TASK, status: window.__status}];
+    if (window.__status === "completed") tasks.push({...TASK, id:"t-other", code:"task-496", title:"Other"});
+    return json({tasks, has_more: false, counts: {status: {active: 1, completed: tasks.length - 1}, project: {"project-1": tasks.length}, device: {local: tasks.length}}});
   }
   if (path === "/api/v1/tasks/" + TASK.id && method === "GET") {
     window.__taskRequests++;
@@ -171,6 +174,16 @@ try {
   await page.waitForTimeout(300);
   assert.deepEqual(await announcements(page), [], "an unchanged refresh announced");
   assert.equal(await appStatusText(page), "");
+
+  // A live application hint outside the panel must not announce, mount
+  // shared control or trigger a conversation refresh.
+  const beforeOpen = await taskRequests(page);
+  await page.evaluate(() => window.__emit("/api/v1/tasks/t-live/events", "app_opened",
+    {task_id:"t-live", id:"notes", opened_at_us:Date.now()*1000}));
+  await page.waitForTimeout(400);
+  assert.equal(await taskRequests(page), beforeOpen);
+  assert.equal(await page.locator("#desktop-tool,.hosted-viewer").count(), 0);
+  assert.deepEqual(await announcements(page), []);
 
   // Errors remain known: a failed send writes to the same region.
   await page.evaluate(() => { window.__failSend = true; });

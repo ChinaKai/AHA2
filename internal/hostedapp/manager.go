@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,6 +97,7 @@ type slot struct {
 	taskDone  chan struct{}
 	ownerWait chan struct{} // reserved for an owner joining this exact Task call
 
+	opens    []TaskOpen      // guarded by the instance lock
 	opening  *taskOpening    // protected by Manager.mu, before the first frame
 	revoking map[string]bool // protected by Manager.mu
 	views    map[*View]bool  // protected by Manager.mu, independently of lifecycle locking
@@ -598,6 +600,7 @@ type View struct {
 	slot                *slot
 	owner, login        string
 	task, turn, session string
+	pendingGrant        string // guarded by Manager.mu until the first owner frame
 	next                int64
 	interrupt, once     sync.Once
 	work                sync.Mutex
@@ -626,11 +629,27 @@ func passiveCheck(ctx context.Context, r record) error {
 }
 
 func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View, error) {
+	return m.OpenViewer(ctx, owner, id, login, nil)
+}
+
+// An automatic join must still refer to the same live share. Check before
+// consulting the engine, under the lock shared with stop, revoke and rebuild.
+func (m *Manager) OpenViewer(ctx context.Context, owner, id, login string, follow *TaskOpen) (*View, error) {
 	r, s, err := m.lockInstance(ctx, owner, id, ownerConnect)
 	if err != nil {
 		return nil, err
 	}
 	defer s.unlockInstance()
+	var grant string
+	if follow != nil {
+		grant = r.Grants[follow.TaskID]
+		m.mu.Lock()
+		revoking := s.revoking[grant]
+		m.mu.Unlock()
+		if grant == "" || revoking || !follow.Fresh() || !slices.Contains(s.opens, *follow) {
+			return nil, ErrUnknown
+		}
+	}
 	if err := passiveCheck(ctx, r); err != nil {
 		return nil, err
 	}
@@ -651,7 +670,7 @@ func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View
 		cancel()
 		return nil, err
 	}
-	v := &View{Pipe: pipe, Context: ctx, cancel: cancel, slot: s, manager: m, owner: owner, login: login}
+	v := &View{Pipe: pipe, Context: ctx, cancel: cancel, slot: s, manager: m, owner: owner, login: login, pendingGrant: grant}
 	if !m.admit(v) {
 		v.Close()
 		return nil, ErrBusy
@@ -661,7 +680,7 @@ func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View
 func (m *Manager) admit(v *View) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || len(v.slot.views) >= 16 {
+	if m.closed || v.slot.revoking[v.pendingGrant] || len(v.slot.views) >= 16 {
 		return false
 	}
 	if v.slot.views == nil {
@@ -669,6 +688,18 @@ func (m *Manager) admit(v *View) bool {
 	}
 	v.slot.views[v] = true
 	context.AfterFunc(v.Context, func() { v.Close() })
+	return true
+}
+
+// FirstOwnerFrame commits an automatic join. Revocation cancels pending
+// joins, but an established owner stream no longer depends on the grant.
+func (v *View) FirstOwnerFrame() bool {
+	v.manager.mu.Lock()
+	defer v.manager.mu.Unlock()
+	if v.Context.Err() != nil || v.slot.revoking[v.pendingGrant] {
+		return false
+	}
+	v.pendingGrant = ""
 	return true
 }
 

@@ -10113,6 +10113,22 @@ function openEvents(taskID: string, after = 0): void {
     reconnecting = true;
     startTaskFallback(taskID);
   });
+  // This hint is live only. Never queue it behind a render, load a panel,
+  // or refresh the conversation while the owner is typing.
+  const opened = new Map<string, number>();
+  const onTask = () => events === source && state.selectedTask?.task.id === taskID
+    && !state.selectedTask.task.read_only && !state.taskDetailLoading && state.taskTool === "browser"
+    && (!openingTaskID || openingTaskID === taskID);
+  events.addEventListener("app_opened", event => {
+    if (events !== source || reconnecting || state.selectedTask?.task.id !== taskID) return;
+    let hint: {task_id: string; id: string; opened_at_us: number};
+    try { hint = JSON.parse((event as MessageEvent).data); }
+    catch { return; }
+    if (hint?.task_id !== taskID || typeof hint.id !== "string" || !Number.isSafeInteger(hint.opened_at_us)
+      || hint.opened_at_us <= (opened.get(hint.id) ?? 0)) return;
+    opened.set(hint.id, hint.opened_at_us);
+    if (onTask() && !document.hidden) desktopTaskPage.loaded()?.followTaskApp(taskID, hint.id, hint.opened_at_us, onTask);
+  });
   events.addEventListener("update", event => {
     if (events !== source || state.selectedTask?.task.id !== taskID) return;
     noteTaskStreamSignal(taskID);

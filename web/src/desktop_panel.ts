@@ -2239,6 +2239,12 @@ function setSurface(binding: Binding, surface: string, manual = true): void {
   }
 }
 
+export function followTaskApp(taskID: string, id: string, openedAt: number, onTask: () => boolean): void {
+  if (active && current(active) && active.state.taskID === taskID && active.state.appMode && !active.state.remote) {
+    active.apps?.follow(id, openedAt, onTask);
+  }
+}
+
 export function refreshVisibleTaskApps(taskID: string): void {
   if (active && current(active) && active.state.taskID === taskID && active.state.appMode) active.apps?.refresh();
 }

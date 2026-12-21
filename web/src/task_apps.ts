@@ -6,7 +6,7 @@ import {appPanel, openAppViewer, revealAppViewer, startForViewer} from "./app_vi
 const local = (zh: string, en: string) => currentLocale() === "en-US" ? en : zh;
 export const taskAppLabel = () => local("应用", "Apps");
 type Item = {id: string; name: string; template: string; grant?: string; location?: string};
-type Response = {instances: Item[]};
+type Response = {instances: Item[]; server_time_us: number};
 
 // A change may finish after the panel closes. On return, fetch a fresh
 // snapshot after that write settles, without applying its old response.
@@ -56,12 +56,26 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
       : item.grant ? local("已共享 · 解除共享会断开 Task，应用继续运行。","Shared · Revoking disconnects the Task and keeps the app running.")
       : local("未共享 · 共享后 Task 可启动和操作此实例，访问其中的文件。","Not shared · Sharing lets this Task start the app and access its files.");
   };
-  const panel = appPanel(taskID, taskCode, stage, id => current() && !root.hidden && select.value === id, render);
+  // Use the server clock from the list, not the owner's wall clock. The
+  // request start gives a conservative lower bound for the local open time.
+  let clockOffset = NaN;
+  let since = performance.now();
+  let visit = new AbortController();
+  const resetVisit = () => {
+    since = performance.now();
+    visit.abort();
+    visit = new AbortController();
+  };
+  document.addEventListener("visibilitychange", resetVisit);
+  const panel = appPanel(taskID, taskCode, stage, id => current() && !root.hidden && select.value === id, render, () => {
+    since = performance.now();
+  });
   const run = async (action: "open" | "share" | "revoke" | "list") => {
     if (request || !current() || root.hidden) return;
     const item = selected();
     if (action !== "list" && !item) return;
     if (action === "open" && revealAppViewer(item!.id)) return;
+    if (action !== "list") resetVisit();
     const controller = request = new AbortController();
     const {signal} = controller;
     const valid = () => !signal.aborted && current() && !root.hidden;
@@ -75,9 +89,10 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
         return;
       }
       let result: Response;
+      if (action === "list") await changes.get(taskID)?.catch(() => {});
+      if (!valid()) return;
+      const started = performance.now();
       if (action === "list") {
-        await changes.get(taskID)?.catch(() => {});
-        if (!valid()) return;
         result = await api.request<Response>(path, {signal});
       } else {
         const change = api.request<Response>(path, {
@@ -88,11 +103,13 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
         finally { if (changes.get(taskID) === change) changes.delete(taskID); }
       }
       if (!valid() || refreshPending) return;
+      clockOffset = result.server_time_us / 1000 - started;
       items = result.instances;
       select.replaceChildren(...items.map(app => new Option(
         [app.name, app.location, app.id.slice(0,8), app.grant ? local("已共享","Shared") : ""].filter(Boolean).join(" · "), app.id,
       )));
       if (item && items.some(entry => entry.id === item.id)) select.value = item.id;
+      if (item?.id !== select.value || item?.grant !== selected()?.grant) resetVisit();
       if (item && item.id !== select.value) panel.closeInline();
       panel.update();
       changed(items.some(app => Boolean(app.grant)));
@@ -117,6 +134,7 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
     }
   };
   select.onchange = () => {
+    resetVisit();
     panel.closeInline();
     panel.update();
     render();
@@ -125,6 +143,7 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
   refresh.onclick = () => void run("list");
   share.onclick = () => void run(selected()?.grant ? "revoke" : "share");
   const pause = () => {
+    resetVisit();
     refreshPending = false;
     request?.abort();
     request = undefined;
@@ -132,11 +151,34 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
   };
   return {
     pause,
+    follow(id: string, openedAt: number, onTask: () => boolean) {
+      const item = selected();
+      const at = openedAt / 1000 - clockOffset;
+      if (!item?.grant || item.id !== id || changes.has(taskID) || !Number.isFinite(at) || at <= since) return;
+      const visible = () => onTask() && current() && performance.now() - at < 10000
+        && !document.hidden && !root.hidden && stage.getClientRects().length > 0
+        && !stage.childElementCount && !document.querySelector("dialog[open]");
+      if (visible() && panel.follow(item, openedAt, visit.signal, visible)) {
+        status.textContent = local("正在连接…","Connecting…");
+      }
+    },
     refresh() {
+      // This path handles stream reconnection and grant invalidation. A
+      // late hint from before either must not start a new connection.
+      since = performance.now();
       if (request) refreshPending = true;
       else void run("list");
     },
-    resume() { panel.update(); void run("list"); },
-    dispose() { pause(); panel.dispose(); },
+    resume() {
+      // Returning to the same selected value is still a new visit.
+      resetVisit();
+      panel.update();
+      void run("list");
+    },
+    dispose() {
+      document.removeEventListener("visibilitychange", resetVisit);
+      pause();
+      panel.dispose();
+    },
   };
 }

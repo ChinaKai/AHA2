@@ -55,6 +55,15 @@ func (h *EventHub) SubscribeAll() (<-chan domain.Event, func()) {
 }
 
 func (h *EventHub) Publish(taskID string, event domain.Event) {
+	h.publish(taskID, event, true)
+}
+
+// PublishTaskOnly skips the global list stream for private live hints.
+func (h *EventHub) PublishTaskOnly(taskID string, event domain.Event) {
+	h.publish(taskID, event, false)
+}
+
+func (h *EventHub) publish(taskID string, event domain.Event, global bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for channel := range h.subscribers[taskID] {
@@ -62,6 +71,9 @@ func (h *EventHub) Publish(taskID string, event domain.Event) {
 		case channel <- event:
 		default:
 		}
+	}
+	if !global {
+		return
 	}
 	for channel := range h.all {
 		select {

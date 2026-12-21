@@ -2162,6 +2162,18 @@ func (s *Server) taskEvents(writer http.ResponseWriter, request *http.Request) {
 		case <-request.Context().Done():
 			return
 		case event := <-channel:
+			// Live only. Do not assign an SSE id, advance the replay cursor or
+			// let a long-lived subscription outlast its owner login for this hint.
+			if event.Sequence == 0 && event.Type == "app_opened" && event.AggregateID == taskID {
+				login, _ := sessionFromContext(request.Context())
+				if !s.appLoginValid(request.Context(), login) {
+					return
+				}
+				data, _ := json.Marshal(event.Data)
+				_, _ = fmt.Fprintf(writer, "event: app_opened\ndata: %s\n\n", data)
+				flusher.Flush()
+				continue
+			}
 			if event.Sequence <= cursor {
 				continue
 			}
