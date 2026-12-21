@@ -180,6 +180,8 @@ function requestPath(path: string): string {
   return query < 0 ? path : path.slice(0, query);
 }
 
+export type DesktopActionInit = RequestInit & {checkDesktopInput?: () => void};
+
 class APIClient {
   private csrf = "";
   // One page load used to issue the same Task detail and conversation request
@@ -251,6 +253,13 @@ class APIClient {
     let status = 0;
     let ok = false;
     try {
+      // A desktop input may expire during the write hook or header setup.
+      // Keep its final check local and out of the fetch options.
+      if (method === "POST" && path.endsWith("/desktop/actions")) {
+        const {checkDesktopInput, ...init} = options as DesktopActionInit;
+        options = init;
+        checkDesktopInput?.();
+      }
       const response = await fetch(path, {...options, headers, credentials: "same-origin", cache: "no-store"});
       status = response.status;
       ok = response.ok;

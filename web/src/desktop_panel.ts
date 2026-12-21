@@ -1,7 +1,7 @@
 import {mountTaskApps, taskAppLabel} from "./task_apps.js";
 import {formatDateTime} from "./date_time.js";
 import {layoutPixels, layoutRect} from "./ui_helpers.js";
-import {api} from "./api.js";
+import {api, type DesktopActionInit} from "./api.js";
 import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
 import {hasActiveBrowserTarget, hasActiveDesktopTarget, type SharedControlProbe} from "./shared_control_state.js";
@@ -122,8 +122,9 @@ interface BrowserPanelHandle {
   granted: () => boolean;
   fullscreen: () => boolean;
 }
-interface PendingInput {
-  kind: InputKind; payload: Record<string, unknown>; target: string; until: number;
+interface InputDeadline { until: number; monotonicUntil: number }
+interface PendingInput extends InputDeadline {
+  kind: InputKind; payload: Record<string, unknown>; target: string;
 }
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
@@ -133,7 +134,7 @@ interface Binding {
   read: AbortController | null; write: AbortController | null; epoch: number;
   removeVisibility: () => void;
   changingTarget?: boolean;
-  chooserActive: boolean; inputKind: InputKind | null; inputs: PendingInput[]; gesture: Gesture | null;
+  inputGeneration: number; chooserActive: boolean; inputKind: InputKind | null; inputs: PendingInput[]; gesture: Gesture | null;
   touchPointers: Map<number, {x: number; y: number}>; touchGesture: TouchGesture | null;
   touchBounds?: DOMRectReadOnly;
   wheelQueue: WheelQueue; scrollSpeedIndex: number;
@@ -1468,10 +1469,15 @@ function schedule(binding: Binding): void {
   }, foreground(binding.state) && !binding.socket ? Math.max(120, frameOptions(binding).interval_ms) : 2500);
 }
 
-async function request<T>(binding: Binding, suffix: string, signal: AbortSignal, payload?: object): Promise<T> {
-  return api.request<T>(`/api/v1/tasks/${encodeURIComponent(binding.state.taskID)}/desktop${suffix}`, {
-    signal, ...(payload ? {method: "POST", body: JSON.stringify(payload)} : {}),
-  });
+async function request<T>(binding: Binding, suffix: string, signal: AbortSignal, payload?: object,
+  checkDesktopInput?: () => void): Promise<T> {
+  const path = `/api/v1/tasks/${encodeURIComponent(binding.state.taskID)}/desktop${suffix}`;
+  const options: DesktopActionInit = {signal, ...(payload ? {method: "POST", body: JSON.stringify(payload)} : {})};
+  if (checkDesktopInput) {
+    checkDesktopInput();
+    options.checkDesktopInput = checkDesktopInput;
+  }
+  return api.request<T>(path, options);
 }
 
 async function poll(binding: Binding, windows = false, feedback = false, afterAction = ""): Promise<void> {
@@ -1630,7 +1636,7 @@ function refreshBetweenInputs(binding: Binding, kind: InputKind | null, early?: 
   const continuous = kind === "scroll" || kind === "move";
   if (binding.gesture || binding.touchGesture?.mode === "pending" || !actionable(state)) return false;
   const head = inputs[0];
-  const remaining = head ? head.until - Date.now() : pendingInputLifetimeMS;
+  const remaining = head ? inputRemaining(head) : pendingInputLifetimeMS;
   const age = Date.now() - state.observedAt;
   if (binding.socket) {
     // Two consecutive scroll/move ACKs on the same aging image can keep
@@ -1708,7 +1714,7 @@ function waitForPreview(binding: Binding, budget: number, mode: "stream" | "http
         // on a subsequent merge. The same read still releases it on arrival.
         if (!awaitingFirst) return;
         awaitingFirst = false;
-        const left = binding.inputs[0].until - Date.now() - dispatchReserveMS;
+        const left = inputRemaining(binding.inputs[0]) - dispatchReserveMS;
         if (left <= 0) return release();
         window.clearTimeout(timer);
         timer = window.setTimeout(release, left);
@@ -1720,7 +1726,10 @@ function waitForPreview(binding: Binding, budget: number, mode: "stream" | "http
   return true;
 }
 
-async function mutate(binding: Binding, suffix: string, payload: object, busy: string, urgent = false): Promise<void> {
+const expiredBeforeSend = Symbol("expired desktop input");
+
+async function mutate(binding: Binding, suffix: string, payload: object, busy: string, urgent = false,
+  deadline?: InputDeadline): Promise<void> {
   if (!current(binding) || binding.state.remote || (binding.write && !urgent)) return;
   const {state} = binding;
   window.clearTimeout(binding.timer);
@@ -1735,6 +1744,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   const controller = new AbortController();
   binding.write = controller;
   binding.inputKind = kind;
+  const generation = binding.inputGeneration;
   let confirmed = false;
   let early: Promise<void> | undefined;
   let earlyTimer = 0;
@@ -1765,7 +1775,13 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
     const actionID = kind ? randomID() : "";
     if (kind) payload = {...payload, view_id: binding.viewID, action_id: actionID};
     binding.latestActionID = actionID;
-    const pendingReply = request<{status: Status}>(binding, suffix, controller.signal, payload);
+    // Updating the panel or preparing the request can consume the last
+    // few milliseconds after dequeue. Only a pre-send refusal is certain.
+    const checkDesktopInput = deadline ? () => {
+      if (!valid() || document.hidden || binding.inputGeneration !== generation ||
+          !actionable(state, true) || inputRemaining(deadline) <= 0) throw expiredBeforeSend;
+    } : undefined;
+    const pendingReply = request<{status: Status}>(binding, suffix, controller.signal, payload, checkDesktopInput);
     // After a long collision, start near dispatch to use the gap before
     // the next wheel. Only the manager's stamp proves ordering.
     const slowScroll = binding.slowPreview && kind === "scroll";
@@ -1808,6 +1824,10 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   } catch (error) {
     if (valid()) {
       if (binding.previewRead) pauseObservation(binding);
+      if (error === expiredBeforeSend) {
+        discardPendingInput(binding);
+        return;
+      }
       if (draftSubmitted) state.inputDraft = sentText + state.inputDraft;
       fail(binding, error, true);
       if (suffix === "/switch") {
@@ -1869,6 +1889,7 @@ function cancelGesture(binding: Binding): void {
 }
 
 function cancelPendingInput(binding: Binding): void {
+  binding.inputGeneration++;
   clearFeedbackWait(binding);
   binding.continuousFrame = undefined;
   binding.inputs.length = 0;
@@ -1890,19 +1911,33 @@ function pointerReady(binding: Binding): boolean {
     ["click", "move", "scroll"].includes(binding.inputKind)));
 }
 
+function inputDeadline(state: PanelState): InputDeadline {
+  // Retain the wall-clock receipt limit as well as the monotonic event age.
+  return {monotonicUntil: performance.now() + pendingInputLifetimeMS,
+    until: Math.min(Date.now() + pendingInputLifetimeMS, state.observedAt + 25000)};
+}
+
+function inputRemaining(deadline: InputDeadline): number {
+  return Math.min(deadline.until - Date.now(), deadline.monotonicUntil - performance.now());
+}
+
+function discardPendingInput(binding: Binding): void {
+  cancelPendingInput(binding);
+  binding.state.error = binding.state.actionError = "画面或控制状态已变化，本次输入未发送";
+}
+
 // Only unsent physical events may wait, never a failed/uncertain request.
 // Keep the exact displayed receipt, even if newer frames have arrived.
 function flushNextInput(binding: Binding): boolean {
   const next = binding.inputs.shift();
   if (!next) return false;
   const {state} = binding;
-  if (document.hidden || !actionable(state) || Date.now() >= next.until ||
+  if (document.hidden || !actionable(state) || inputRemaining(next) <= 0 ||
       !inputAllowed(state, next.kind) || inputTarget(state.observation!) !== next.target) {
-    cancelPendingInput(binding);
-    state.error = state.actionError = "画面或控制状态已变化，本次输入未发送";
+    discardPendingInput(binding);
     return false;
   }
-  void mutate(binding, "/actions", next.payload, "正在操作目标软件...");
+  void mutate(binding, "/actions", next.payload, "正在操作目标软件...", false, next);
   return true;
 }
 
@@ -1914,7 +1949,8 @@ function pauseObservation(binding: Binding): void {
   binding.state.loading = false;
 }
 
-function performInput(binding: Binding, kind: InputKind, fields: Record<string, unknown> = {}, observationID?: string): void {
+function performInput(binding: Binding, kind: InputKind, fields: Record<string, unknown> = {}, observationID?: string,
+  deadline?: InputDeadline): void {
   const {state} = binding;
   if (!current(binding)) return;
   if (!inputAllowed(state, kind)) {
@@ -1950,7 +1986,7 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     observation_id: frame.id, kind, element_id: "$surface"};
   const paced = binding.feedbackTimer !== undefined && (kind === "scroll" || kind === "move");
   if (!binding.write && !binding.inputs.length && !paced) {
-    void mutate(binding, "/actions", payload, "正在操作目标软件...");
+    void mutate(binding, "/actions", payload, "正在操作目标软件...", false, deadline);
     return;
   }
   const target = inputTarget(frame);
@@ -1972,7 +2008,7 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     updateDOM(binding);
     return;
   }
-  binding.inputs.push({kind, payload, target, until: Math.min(Date.now() + pendingInputLifetimeMS, state.observedAt + 25000)});
+  binding.inputs.push({kind, payload, target, ...(deadline ?? inputDeadline(state))});
   binding.releaseOnInput?.();
 }
 
@@ -2330,6 +2366,7 @@ function bindInput(binding: Binding): void {
     if (foreground(state) && inputAllowed(state, "click")) event.preventDefault();
   });
   listen(binding, image, "wheel", event => {
+    const deadline = inputDeadline(state);
     if (event.ctrlKey || event.metaKey) {
       if (!event.deltaY) return;
       event.preventDefault();
@@ -2344,7 +2381,7 @@ function bindInput(binding: Binding): void {
     setVirtualPointer(binding, point.x, point.y);
     const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? image.clientHeight : 1;
     const clamp = (value: number) => Math.max(-2400, Math.min(2400, value * scale));
-    performInput(binding, "scroll", {...point, delta_x: clamp(event.deltaX), delta_y: clamp(event.deltaY)});
+    performInput(binding, "scroll", {...point, delta_x: clamp(event.deltaX), delta_y: clamp(event.deltaY)}, undefined, deadline);
   }, {passive: false});
   listen(binding, image, "keydown", event => {
     if (document.activeElement !== image) return;
@@ -2698,7 +2735,7 @@ export function bindDesktopPanel(
   const state = stateFor(detail);
   state.remote = Boolean(detail.task.read_only);
   const binding: Binding = {root, state, taskCode: detail.task.code, notify, timer: 0, read: null, write: null, epoch: 0,
-    removeVisibility: () => {}, chooserActive: false, inputKind: null, inputs: [], gesture: null, refreshWindows: false,
+    removeVisibility: () => {}, inputGeneration: 0, chooserActive: false, inputKind: null, inputs: [], gesture: null, refreshWindows: false,
     touchPointers: new Map(), touchGesture: null,
     wheelQueue: {pendingX: 0, pendingY: 0, clientX: 0, clientY: 0, timer: 0}, scrollSpeedIndex: 1,
     mouseOpen: false, mouseDrag: null, mouseSuppressClick: false,
