@@ -87,9 +87,13 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     client.setCSRF(csrf);
   },{csrf});
   await page.evaluate(installWheelMeter);
+  if (process.env.AHA2_VIEW_CHECKS === "http-overflow") {
+    await page.evaluate(() => { window.savedSocket = WebSocket; window.WebSocket = undefined; });
+  }
   await page.evaluate(async task => {
     const {mountBrowserTaskPanel} = await import("/browser_task_panel.js");
-    window.panelHandle=mountBrowserTaskPanel({container:panel,selector,taskID:task,notify:()=>{},onChange:()=>{}});
+    window.notices = [];
+    window.panelHandle=mountBrowserTaskPanel({container:panel,selector,taskID:task,notify:(_,msg)=>notices.push(msg),onChange:()=>{}});
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d",{willReadFrequently:true});
     window.stats={frames:0,latencies:[],last:""};
@@ -121,6 +125,10 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   const readWheel = await trackWheelDelivery(page, remote);
   if (process.env.AHA2_VIEW_CHECKS === "wheel") return checkWheelBackpressure(page,remote,scope,tab,grant,readWheel,x,y);
   if (process.env.AHA2_VIEW_CHECKS === "regions") return checkRegions(page,remote,x,y);
+  if (process.env.AHA2_VIEW_CHECKS === "drag") return checkDragCancel(page,remote,tab,x,y,false);
+  if (process.env.AHA2_VIEW_CHECKS === "drag-disconnect") return checkDragCancel(page,remote,tab,x,y,true);
+  if (process.env.AHA2_VIEW_CHECKS === "drag-targets") return checkDragTargets(page,remote,scope,grant,tab,x,y);
+  if (process.env.AHA2_VIEW_CHECKS === "http-overflow") return checkHTTPOverflow(page,remote,scope,grant,tab,x,y);
   if (legacy) return checkLegacy(page, remote, x, y);
   if (process.env.AHA2_VIEW_CHECKS === "cancel") return checkCancel(page, remote, tab, x, y);
   if (["handoff", "handoff-late"].includes(process.env.AHA2_VIEW_CHECKS)) {
@@ -301,10 +309,9 @@ async function checkInputs(page, remote, tab, grant, x, y) {
   await page.mouse.move(x,y);
   await remote.evaluate(()=>events.length=0);
   await page.mouse.down();
-  await remote.waitForFunction(()=>events.some(e=>e[0]==="mousedown"),null,{timeout:3000}).catch(async err=>{
-    console.log("before blur",Boolean(tab.view),await remote.evaluate(()=>[events,innerWidth,innerHeight]));
-    throw err;
-  });
+  assert.ok(await page.evaluate(() => document.querySelector("#desktop-browser-stage").hasPointerCapture(1)));
+  await drained(page);
+  assert.equal(await remote.evaluate(() => events.filter(e => e[0] === "mousedown").length), 0);
   const oldView=tab.view;
   assert.ok(oldView);
   const fallback = page.waitForResponse(r => r.url().endsWith("/frame") && r.ok(), {timeout:5000});
@@ -380,7 +387,8 @@ async function checkCancel(page, remote, tab, x, y) {
     });
     await page.mouse.move(x, y);
     await page.mouse.down();
-    await frame.waitForFunction(() => trace.held, null, {timeout:3000});
+    assert.ok(await page.evaluate(() => document.querySelector("#desktop-browser-stage").hasPointerCapture(1)));
+    const connection = await page.evaluate(() => wheels.view);
     await page.mouse.move(x+1, y+1);
     const before = tab.view;
     assert.ok(before);
@@ -392,16 +400,17 @@ async function checkCancel(page, remote, tab, x, y) {
     });
     await page.mouse.up();
     await waitUntil(() => tab.view, "reconnect after cancellation");
-    await sleep(350);
+    await page.waitForFunction(n => wheels.view > n, connection, {timeout:10000});
     await page.mouse.click(x, y);
-    await frame.waitForFunction(() => trace.up === 2, null, {timeout:3000});
+    await drained(page);
+    await frame.waitForFunction(() => trace.up === 1, null, {timeout:3000});
     const normal = await frame.evaluate(() => trace);
     console.log(embedded ? "iframe" : "top", "before local up / after next click", JSON.stringify([cancelled, normal]));
     results.push({cancelled, normal});
   }
   for (const {cancelled, normal} of results) {
-    assert.deepEqual(cancelled, {down:1, up:1, click:0, delegated:0, held:false, capture:false, active:false});
-    assert.deepEqual(normal, {down:2, up:2, click:1, delegated:1, held:false});
+    assert.deepEqual(cancelled, {down:0, up:0, click:0, delegated:0, held:false, capture:false, active:false});
+    assert.deepEqual(normal, {down:1, up:1, click:1, delegated:1, held:false});
   }
 }
 
@@ -549,7 +558,7 @@ async function checkHandoff(page, remote, tab, delayC) {
 function installWheelMeter() {
   function counter() { return {events:0, positive:0, negative:0}; }
   const stats = window.wheels = {
-    raw:counter(), sent:counter(), ack:counter(), queuedMax:0, outstandingMax:0, merged:0,
+    view:0, hovers:0, raw:counter(), sent:counter(), ack:counter(), queuedMax:0, outstandingMax:0, merged:0,
   };
   function add(key, dy) {
     const c = stats[key];
@@ -590,6 +599,8 @@ function installWheelMeter() {
     }
     send(raw) {
       const msg = JSON.parse(raw);
+      if (msg.type === "ack" && msg.seq === 1) stats.view++;
+      if (msg.type === "input" && msg.action.kind === "hover") stats.hovers++;
       if (msg.type === "input" && msg.action.kind === "scroll") {
         add("sent", msg.action.delta_y);
         connections.get(this).set(msg.seq, msg.action.delta_y);
@@ -801,7 +812,253 @@ async function checkRegions(page, remote, x, y) {
     return {full, after:panelHandle.inputBacklog()};
   }, {x,y});
   assert.deepEqual(pressure.full, {queued:64, unconfirmed:4, http:0});
-  assert.deepEqual(pressure.after, pressure.full);
+  assert.deepEqual(pressure.after, {queued:0, unconfirmed:4, http:0});
   await page.waitForFunction(() => panelHandle.inputBacklog().queued === 0, null, {timeout:3000});
   console.log("wheel queue bounded and cleared", JSON.stringify(pressure));
+}
+
+async function drained(page) {
+  await page.waitForFunction(() => {
+    const {queued, http, unconfirmed} = panelHandle.inputBacklog();
+    return !(queued || http || unconfirmed);
+  }, null, {timeout:10000});
+}
+
+async function checkDragCancel(page, remote, tab, x, y, disconnect) {
+  const results = [];
+  for (const kind of ["document", "trusted", "native"]) {
+    await remote.evaluate(kind => {
+      window.dragListeners?.abort();
+      const signal = (window.dragListeners = new AbortController()).signal;
+      document.body.innerHTML = '<div id="source" style="position:fixed;inset:0 50% 0 0;user-select:none">Drag</div>' +
+        '<button id="destination" style="position:fixed;inset:0 0 0 50%">Drop</button>';
+      const src = document.querySelector("#source");
+      const dest = document.querySelector("#destination");
+      const state = window.dragState = {down:0,up:0,held:false,moves:0,hover:0,starts:0,ends:0,drops:0,clicks:0};
+      src.draggable = kind === "native";
+      src.onpointerdown = e => {
+        state.down++;
+        if (kind === "trusted") src.setPointerCapture(e.pointerId);
+        if (kind !== "native") state.held = true;
+      };
+      document.addEventListener("pointermove", e => {
+        if (state.held) state.moves++;
+        if (e.buttons === 0 && e.target === dest) state.hover++;
+      }, {signal});
+      document.addEventListener("pointerup", e => {
+        if (kind === "trusted" && !e.isTrusted) return;
+        if (state.held) state.up++;
+        state.held = false;
+      }, {signal});
+      document.addEventListener("click", () => state.clicks++, {capture:true, signal});
+      src.ondragstart = e => { e.dataTransfer.setData("text/plain", "local"); state.starts++; };
+      src.ondragend = () => state.ends++;
+      dest.ondragover = e => e.preventDefault();
+      dest.ondrop = e => { e.preventDefault(); state.drops++; };
+    }, kind);
+    const drag = async () => {
+      await page.mouse.move(x-120,y);
+      await page.mouse.down();
+      await page.mouse.move(x+120,y,{steps:10});
+      await page.mouse.move(x+130,y);
+    };
+    await drag();
+    await drained(page);
+    const old = tab.view;
+    assert.ok(old);
+    const active = await remote.evaluate(() => dragState);
+    const connection = await page.evaluate(() => wheels.view);
+    if (disconnect) old.close();
+    else await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await waitUntil(() => tab.view !== old, "closed old view");
+    await page.waitForFunction(n => wheels.view > n, connection, {timeout:10000});
+    await page.mouse.up();
+    const cancelled = await remote.evaluate(() => dragState);
+    const hover = await page.evaluate(() => wheels.hovers);
+    await page.mouse.move(x+90,y+10);
+    await page.waitForFunction(n => wheels.hovers > n, hover, {timeout:4000});
+    await drained(page);
+    const moved = await remote.evaluate(() => dragState);
+    await page.mouse.click(x+90,y+10);
+    await drained(page);
+    const clicked = await remote.evaluate(() => dragState);
+    console.log("drag cancel", kind, JSON.stringify({active,cancelled,moved,clicked}));
+    results.push({kind, active, cancelled, moved, clicked});
+    if (kind !== "native") {
+      await drag();
+      await page.mouse.up();
+      await drained(page);
+      const normal = await remote.evaluate(() => dragState);
+      assert.ok(normal.moves > 0 && !normal.held);
+      assert.deepEqual([normal.down, normal.up], [1,1]);
+    }
+  }
+  for (const {kind,active,cancelled,moved,clicked} of results) {
+    assert.deepEqual([active.down, active.starts, cancelled.down, cancelled.starts], [0,0,0,0], kind);
+    assert.equal(cancelled.held, false, kind);
+    assert.equal(cancelled.down, cancelled.up + cancelled.ends, kind);
+    assert.equal(cancelled.starts, cancelled.ends, kind);
+    assert.equal(cancelled.drops, 0, kind);
+    assert.equal(cancelled.clicks, 0, kind);
+    assert.equal(moved.moves, cancelled.moves, kind);
+    assert.ok(moved.hover > cancelled.hover, kind);
+    assert.equal(clicked.clicks, 1, kind);
+    assert.equal(clicked.drops, 0, kind);
+  }
+  await page.mouse.move(x-120,y);
+  await page.mouse.down();
+  await page.mouse.move(x+120,y,{steps:10});
+  await page.mouse.up();
+  await drained(page);
+  const normal = await remote.evaluate(() => dragState);
+  console.log("native drop", JSON.stringify(normal));
+  assert.deepEqual([normal.starts, normal.ends, normal.drops, normal.clicks], [1,1,1,1]);
+}
+
+async function checkHTTPOverflow(page, remote, scope, grant, tab, x, y) {
+  assert.ok(!tab.view);
+  const requests = [];
+  page.on("request", req => {
+    if (req.url().endsWith("/actions")) {
+      requests.push({tab:req.url().split("/").at(-2),dy:req.postDataJSON().delta_y});
+    }
+  });
+  await page.evaluate(() => {
+    const post = client.ownerBrowserAction.bind(client);
+    const seen = window.posts = {requests:0,busy:0,peak:0};
+    client.ownerBrowserAction = async (...args) => {
+      seen.requests++;
+      seen.peak = Math.max(seen.peak, ++seen.busy);
+      try {
+        const reply = await post(...args);
+        if (seen.requests === 1) await new Promise(resolve => { window.releaseReply = resolve; });
+        if (window.delayNext) {
+          window.delayNext = false;
+          await new Promise((_, reject) => {
+            window.rejectOld = () => reject(Object.assign(new Error("late old tab failure"), {status:403}));
+          });
+        }
+        return reply;
+      } finally {
+        seen.busy--;
+      }
+    };
+  });
+  await page.evaluate(({x,y}) => {
+    window.step = offset => document.querySelector("#desktop-browser-stage").dispatchEvent(new WheelEvent("wheel", {
+      clientX:x+offset,clientY:y,deltaY:48,bubbles:true,cancelable:true,
+    }));
+    step(0);
+  }, {x,y});
+  await page.waitForFunction(() => !!window.releaseReply);
+  await remote.waitForFunction(() => scrollY === 48, null, {timeout:3000});
+  const pressure = await page.evaluate(() => {
+    for (let i=0; i<64; i++) step(i%2 ? -40 : 40);
+    const full = panelHandle.inputBacklog();
+    step(60);
+    return {full,after:panelHandle.inputBacklog(), notice:window.notices.at(-1)};
+  });
+  await page.evaluate(() => releaseReply());
+  await drained(page);
+  const result = await page.evaluate(() => posts);
+  const distance = await remote.evaluate(() => scrollY);
+  console.log("HTTP overflow", JSON.stringify({pressure,result,distance}));
+  assert.deepEqual(pressure.full, {queued:64,http:1,unconfirmed:0});
+  assert.deepEqual(pressure.after, {queued:0,http:1,unconfirmed:0});
+  assert.match(pressure.notice, /频繁|过载/);
+  assert.deepEqual(result,{requests:1,busy:0,peak:1});
+  assert.equal(distance,48);
+  assert.equal(requests.length,1);
+  await page.evaluate(() => step(0));
+  await drained(page);
+  await remote.waitForFunction(() => scrollY === 96,null,{timeout:3000});
+  assert.deepEqual(await page.evaluate(() => posts),{requests:2,busy:0,peak:1});
+  console.log("HTTP recovered once at 96 px");
+  // Leave a real, already executed HTTP write unacknowledged across a
+  // switch. A late failure cannot reset the new target or replay the queue.
+  await page.evaluate(() => {
+    window.delayNext = true;
+    step(0);
+  });
+  await page.waitForFunction(() => !!window.rejectOld);
+  await remote.waitForFunction(() => scrollY === 144);
+  await page.evaluate(() => {
+    for (let i=0; i<65; i++) step(i%2 ? -40 : 40);
+  });
+  const url = remote.url()+"?new-target";
+  const id = await page.evaluate(async ({grant,url}) => (await client.openTaskBrowserTab(grant,url)).tab.id, {grant,url});
+  const button = page.locator('[data-browser-tab="'+id+'"]');
+  await button.click();
+  await page.waitForFunction(id => document.querySelector('[data-browser-tab="'+id+'"]')?.getAttribute("aria-pressed") === "true"
+    && document.querySelector("#desktop-browser-frame")?.naturalWidth > 0 && stats.last === "red", id);
+  const other = [...scope.tabs.values()].find(t => t.page.url() === url);
+  assert.ok(other);
+  const waiting = await page.evaluate(() => {
+    step(0);
+    return {slot:panelHandle.inputBacklog(), counts:posts};
+  });
+  assert.deepEqual(waiting.slot, {queued:1,http:1,unconfirmed:0});
+  assert.deepEqual(waiting.counts, {requests:3,busy:1,peak:1});
+  await page.evaluate(() => rejectOld());
+  await drained(page);
+  await other.page.waitForFunction(() => scrollY === 48, null, {timeout:3000});
+  assert.equal(await remote.evaluate(() => scrollY), 144);
+  assert.deepEqual(await page.evaluate(() => posts), {requests:4,busy:0,peak:1});
+  assert.equal(await page.locator("#desktop-browser-control-toggle").getAttribute("aria-pressed"),"true");
+  assert.deepEqual(requests.map(req => req.dy), [48,48,48,48]);
+  assert.equal(new Set(requests.slice(0,3).map(req => req.tab)).size, 1);
+  assert.equal(requests[3].tab, id);
+  assert.notEqual(requests[0].tab, id);
+  assert.equal(await page.evaluate(() => typeof WebSocket), "undefined");
+  console.log("stale HTTP reply isolated, requests 3+1, old 144 px, new 48 px, peak 1");
+  await page.evaluate(() => { window.WebSocket = savedSocket; });
+  await page.waitForFunction(() => wheels.view > 0, null, {timeout:6000});
+  await page.evaluate(() => step(0));
+  await drained(page);
+  await other.page.waitForFunction(() => scrollY === 96, null, {timeout:3000});
+  assert.equal(requests.length,4);
+  assert.equal(await remote.evaluate(() => scrollY),144);
+  console.log("WS resumed after HTTP overload, one new 48 px action, no HTTP replay");
+}
+
+// Use exclusive control so both real pages remain available for inspection
+// after the lease is revoked.
+async function checkDragTargets(page, remote, session, grant, tab, x, y) {
+  assert.ok(!session.window, "run drag-targets with AHA2_VIEW_WINDOW=0");
+  const watch = target => target.evaluate(() => {
+    window.pointerLog = [];
+    for (const name of ["pointerdown","pointerup","click","drop"]) {
+      addEventListener(name, e => pointerLog.push(e.type), true);
+    }
+  });
+  const start = async () => {
+    await page.mouse.move(x-50,y);
+    await page.mouse.down();
+    await page.mouse.move(x+50,y,{steps:5});
+    assert.ok(await page.evaluate(() => document.querySelector("#desktop-browser-stage").hasPointerCapture(1)));
+  };
+  await watch(remote);
+  await start();
+  const url = remote.url()+"?switch-while-held";
+  const id = await page.evaluate(async ({grant,url}) => (await client.openTaskBrowserTab(grant,url)).tab.id, {grant,url});
+  await page.locator('[data-browser-tab="'+id+'"]').evaluate(button => button.click());
+  const other = [...session.tabs.values()].find(t => t.page.url() === url);
+  await waitUntil(() => !tab.view && other?.view, "new target");
+  await page.waitForFunction(() => wheels.view >= 2);
+  await watch(other.page);
+  await page.mouse.up();
+  await drained(page);
+  assert.deepEqual(await remote.evaluate(() => pointerLog), []);
+  assert.deepEqual(await other.page.evaluate(() => pointerLog), []);
+  await page.mouse.click(x,y);
+  await drained(page);
+  assert.deepEqual(await other.page.evaluate(() => pointerLog), ["pointerdown","pointerup","click"]);
+  await start();
+  await page.evaluate(grant => client.releaseTaskBrowserGrant(grant),grant);
+  await waitUntil(() => !other.view,"revoked view");
+  await page.mouse.up();
+  await drained(page);
+  assert.deepEqual(await remote.evaluate(() => pointerLog), []);
+  assert.deepEqual(await other.page.evaluate(() => pointerLog), ["pointerdown","pointerup","click"]);
+  console.log("held gestures discarded on tab switch and lease revocation");
 }
