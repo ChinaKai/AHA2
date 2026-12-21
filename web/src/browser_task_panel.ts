@@ -801,7 +801,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     controlQueue.length = 0;
     window.clearTimeout(legacyClickTimer);
     legacyClickTimer = 0;
-    controlInFlight = null;
+    // Keep the HTTP write slot until its own promise settles. An old
+    // generation may release the slot, never restore its queue or UI.
     lastClick = null;
     wheelFraction = null;
     window.clearTimeout(controlHoverTimer);
@@ -908,8 +909,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (!deferClick) lastClick = null;
     }
     if (controlQueue.length >= BROWSER_CONTROL_MAX_QUEUE) {
-      if (socket) socket.close();
-      controlNotice("操作太频繁，请稍后再试");
+      resetControlInput();
+      if (socketReady) socket?.close();
+      controlNotice("操作太频繁，已取消未发送的操作，请核对页面");
       return false;
     }
     state.controlNotice = "";
@@ -988,8 +990,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     } catch (error) {
       if (ticket.generation === controlGeneration) handleControlFailure(error);
     } finally {
-      if (controlInFlight === ticket) controlInFlight = null;
-      if (ticket.generation === controlGeneration && controlQueue.length) void pumpControl();
+      if (controlInFlight === ticket) {
+        controlInFlight = null;
+        if (controlQueue.length) void pumpControl();
+      }
     }
   };
 
@@ -1005,7 +1009,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       controlNotice("输入内容过长");
       return;
     }
-    for (const action of browserTextActions(value)) enqueueControl(action);
+    for (const action of browserTextActions(value)) if (!enqueueControl(action)) break;
   };
 
   // The second press supplies clickCount=2. The first press is already
