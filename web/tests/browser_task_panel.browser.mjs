@@ -1514,6 +1514,24 @@ try {
   const scrollAction = await page.evaluate(start => window.__actions.slice(start).find(action => action.kind === "scroll"), beforeWheel);
   assert.ok(scrollAction.delta_y > 0);
 
+  // HTTP can have only one action in flight. A segment crossing the
+  // per-call limit must keep its original x until every chunk is sent.
+  await page.evaluate(({x,y}) => {
+    window.__actions = [];
+    const stage = document.querySelector("#desktop-browser-stage");
+    const wheel = (at, deltaY) => stage.dispatchEvent(new WheelEvent("wheel", {
+      clientX:at, clientY:y, deltaY, bubbles:true, cancelable:true,
+    }));
+    wheel(x - 30, 9200);
+    wheel(x + 30, -2400);
+    wheel(x + 30, 300);
+  }, center);
+  await waitFor(page, () => window.__actions.filter(a => a.kind === "scroll").length >= 5);
+  const chunks = await page.evaluate(() => window.__actions.filter(a => a.kind === "scroll"));
+  assert.deepEqual(chunks.map(a => a.delta_y), [4000, 4000, 1200, -2400, 300]);
+  assert.ok(chunks.slice(0,3).every(a => a.x === chunks[0].x));
+  assert.ok(chunks[3].x > chunks[0].x && chunks[3].x === chunks[4].x);
+
   // A frame without the CSS viewport must not send coordinate input: image
   // pixels are not a safe fallback when a device scale factor is unknown.
   await page.waitForTimeout(300); // let the scroll settle

@@ -21,6 +21,8 @@ export interface BrowserTaskPanelOptions {
 }
 
 export interface BrowserTaskPanelHandle {
+  // Counts only. Never expose typed content or key names in diagnostics.
+  inputBacklog: () => {queued: number; http: number; unconfirmed: number};
   dispose: () => void;
   pause: () => void;
   resume: () => void;
@@ -651,8 +653,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const controlQueue: {action: Input; width: number; height: number}[] = [];
   let controlInFlight: {generation: number} | null = null;
   let lastClick: {x: number; y: number; at: number} | null = null;
-  let controlWheel: {x: number; y: number; dx: number; dy: number} | null = null;
-  let controlWheelTimer = 0;
+  let wheelFraction: {x: number; y: number; width: number; height: number; dx: number; dy: number} | null = null;
   let controlHover: {x: number; y: number} | null = null;
   let controlHoverTimer = 0;
   let controlComposing = false;
@@ -802,9 +803,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     legacyClickTimer = 0;
     controlInFlight = null;
     lastClick = null;
-    window.clearTimeout(controlWheelTimer);
-    controlWheelTimer = 0;
-    controlWheel = null;
+    wheelFraction = null;
     window.clearTimeout(controlHoverTimer);
     controlHoverTimer = 0;
     controlHover = null;
@@ -873,7 +872,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const enqueueControl = (action: Input, deferClick = 0): boolean => {
     if (!controlReady()) return false;
-    if (action.kind !== "scroll" && controlWheel) flushControlWheel();
+    if (action.kind !== "scroll") wheelFraction = null;
     if (action.kind !== "hover") {
       window.clearTimeout(controlHoverTimer);
       controlHoverTimer = 0;
@@ -888,7 +887,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       && tail.action.x === action.x && tail.action.y === action.y) {
       const ax = tail.action.delta_x || 0, ay = tail.action.delta_y || 0;
       const bx = action.delta_x || 0, by = action.delta_y || 0;
-      if (ax * bx >= 0 && ay * by >= 0 && Math.abs(ax + bx) <= BROWSER_CONTROL_MAX_SCROLL
+      if (ax * by === ay * bx && ax * bx >= 0 && ay * by >= 0
+          && Math.abs(ax + bx) <= BROWSER_CONTROL_MAX_SCROLL
           && Math.abs(ay + by) <= BROWSER_CONTROL_MAX_SCROLL) {
         tail.action.delta_x = ax + bx;
         tail.action.delta_y = ay + by;
@@ -1019,7 +1019,6 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const queueControlClick = (point: BrowserPoint, kind: "click" | "context_click", pointerType: string): void => {
-    if (controlWheel) flushControlWheel();
     const touch = pointerType === "touch";
     if (kind === "context_click") lastClick = null;
     const second = kind === "click" && secondClick(point, touch);
@@ -1034,48 +1033,26 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     enqueueControl({kind: second ? "second_click" : kind, ...point});
   };
 
-  const flushControlWheel = (): void => {
-    window.clearTimeout(controlWheelTimer);
-    controlWheelTimer = 0;
-    const wheel = controlWheel;
-    if (!wheel) return;
-    const stepX = browserScrollStep(wheel.dx);
-    const stepY = browserScrollStep(wheel.dy);
-    if (stepX === 0 && stepY === 0) {
-      controlWheel = null;
-      return;
-    }
-    wheel.dx -= stepX;
-    wheel.dy -= stepY;
-    if (!enqueueControl({kind: "scroll", x: wheel.x, y: wheel.y, delta_x: stepX, delta_y: stepY})) {
-      controlWheel = null;
-      return;
-    }
-    if (Math.abs(wheel.dx) >= 1 || Math.abs(wheel.dy) >= 1) {
-      controlWheelTimer = window.setTimeout(() => {
-        controlWheelTimer = 0;
-        flushControlWheel();
-      }, 30);
-    } else {
-      controlWheel = null;
-    }
-  };
-
   const queueControlScroll = (point: BrowserPoint, dx: number, dy: number): void => {
-    if (!controlReady()) return;
-    if (controlWheel && (controlWheel.dx * dx < 0 || controlWheel.dy * dy < 0
-        || controlWheel.x !== point.x || controlWheel.y !== point.y)) flushControlWheel();
-    controlWheel ||= {x: point.x, y: point.y, dx: 0, dy: 0};
-    controlWheel.x = point.x;
-    controlWheel.y = point.y;
-    controlWheel.dx += dx;
-    controlWheel.dy += dy;
-    if (!controlWheelTimer) {
-      controlWheelTimer = window.setTimeout(() => {
-        controlWheelTimer = 0;
-        flushControlWheel();
-      }, socketReady ? 12 : 40);
+    if (!controlReady() || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    const {x, y} = point;
+    const width = state.frameViewportWidth, height = state.frameViewportHeight;
+    const rest = wheelFraction;
+    if (rest && rest.x === x && rest.y === y && rest.width === width && rest.height === height
+        && rest.dx * dx >= 0 && rest.dy * dy >= 0) {
+      dx += rest.dx;
+      dy += rest.dy;
     }
+    wheelFraction = null;
+    // Put every whole pixel in the ordered, bounded input queue now.
+    // A later coordinate or direction must never inherit an unsent chunk.
+    while (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) {
+      const stepX = browserScrollStep(dx), stepY = browserScrollStep(dy);
+      if (!enqueueControl({kind: "scroll", x, y, delta_x: stepX, delta_y: stepY})) return;
+      dx -= stepX;
+      dy -= stepY;
+    }
+    if (dx || dy) wheelFraction = {x, y, width, height, dx, dy};
   };
 
   // Hover is a best-effort pointer hint: one position at a time, skipped while
@@ -1351,7 +1328,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
       if (gesture.pointerType === "touch") {
         if (gesture.scrolling) {
-          flushControlWheel();
+          wheelFraction = null;
           return;
         }
         const distance = layoutPixels(Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY));
@@ -1399,7 +1376,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (controlGesture?.live) socket?.close();
       controlGesture = null;
       controlPointers.clear();
-      flushControlWheel();
+      wheelFraction = null;
     });
     stage.addEventListener("contextmenu", event => {
       if (isOverlayTarget(event.target)) return;
@@ -2878,6 +2855,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   window.addEventListener("resize", relayoutBookmarks);
 
   return {
+    inputBacklog: () => ({
+      queued: controlQueue.length, http: controlInFlight ? 1 : 0, unconfirmed: inputSent - inputAck,
+    }),
     dispose: () => {
       disposed = true;
       paused = true;
