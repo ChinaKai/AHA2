@@ -2665,3 +2665,61 @@ test("overlapping preview must follow the exact completed write and remain curre
     } finally { Date.now = now; globalThis.performance = clock; h.close(); }
   }
 });
+
+test("a stalled video stream paces only continuous input and releases on frame or deadline", async () => {
+  for (const reason of ["frame", "deadline", "blur", "lost", "expired", "key", "stop"]) {
+    const fixture = socketHarness("paced-stream-" + reason);
+    const {h} = fixture;
+    const now = Date.now;
+    let ms = now();
+    Date.now = () => ms;
+    const setTimer = window.setTimeout;
+    let release;
+    window.setTimeout = (fn, delay) => {
+      if (delay === 300) release = fn;
+      return setTimer(fn, delay);
+    };
+    try {
+      h.bind();
+      await flush();
+      const socket = fixture.ready();
+      socket.message(framePacket());
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      const wheel = () => image.fire("wheel", {clientX: 30, clientY: 50, deltaX: 0, deltaY: 120});
+      const writes = () => h.calls.filter(c => c.url.endsWith("/actions")).map(c => c.payload);
+      image.focus();
+      for (let n = 0; n < 2; n++) {
+        ms += 110;
+        wheel();
+        await flush();
+      }
+      assert.equal(writes().length, 2);
+      assert.equal(typeof release, "function");
+      if (reason === "key") {
+        image.fire("keydown", {key: "ArrowLeft"});
+        assert.equal(writes()[2].kind, "key");
+      } else {
+        wheel();
+        wheel();
+        assert.equal(writes().length, 2);
+        if (reason === "blur") image.fire("blur");
+        if (reason === "lost") socket.close();
+        if (reason === "stop") h.panel.querySelector("#desktop-stop").fire("click");
+        if (reason === "expired") ms += 401;
+        if (reason === "deadline") { ms += 300; release(); }
+      }
+      socket.message(framePacket({id: "next"}));
+      await flush();
+      release();
+      await flush();
+      const sent = writes();
+      const resumed = reason === "frame" || reason === "deadline";
+      assert.equal(sent.length, resumed || reason === "key" ? 3 : 2, reason);
+      if (resumed) {
+        assert.equal(sent[2].observation_id, "observation-1");
+        assert.equal(sent[2].delta_y, 240);
+      }
+    } finally { Date.now = now; fixture.close(); }
+  }
+});

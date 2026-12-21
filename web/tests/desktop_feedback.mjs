@@ -8,6 +8,7 @@ import {json} from "node:stream/consumers";
 const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
 const fallback = ["http-fallback", "http-boundary"].includes(process.env.AHA_DESKTOP_FEEDBACK);
+const slowWS = process.env.AHA_DESKTOP_FEEDBACK === "ws-slow";
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
@@ -45,7 +46,7 @@ async function measure() {
   await page.goto(origin);
   const source = await readFile(resolve(build, "desktop_panel.js"), "utf8");
   const apiPath = source.match(/from "(\.\/api\.js[^"]*)"/)[1];
-  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback, recoveryKey, trace}) => {
+  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback, recoveryKey, trace, slowWS}) => {
     const {api} = await import(apiPath);
     api.setCSRF(csrf);
     const desktop = await import("/desktop_panel.js");
@@ -73,7 +74,7 @@ async function measure() {
       if (!this.isConnected) stats.decode.push(performance.now() - start);
     };
     const fetch = window.fetch;
-    if (fallback) {
+    if (fallback || slowWS) {
       Object.assign(stats, {closedSockets: 0, reads: [], replies: [], receipts: [], wheelEnds: [], sentEnds: [],
         pageEvents: 0, pageDelta: 0, inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0,
         sequence: -1, visibleChanges: [], parityChanges: []});
@@ -94,7 +95,7 @@ async function measure() {
         return response;
       }
       if (!String(args[0]).endsWith("/actions")) return fetch(...args);
-      if (fallback) {
+      if (fallback || slowWS) {
         const payload = JSON.parse(args[1].body);
         stats.receipts.push(payload.observation_id);
         stats.wheelTotal += payload.delta_y || 0;
@@ -106,7 +107,7 @@ async function measure() {
       const response = await fetch(...args);
       if (!response.ok) stats.failed = response.status;
       if (window.lag) await new Promise(resolve => setTimeout(resolve, window.lag));
-      if (fallback) {
+      if (fallback || slowWS) {
         stats.inFlight--;
         stats.replies.push({status: response.status, at: performance.now()});
       }
@@ -133,7 +134,7 @@ async function measure() {
     for (const name of ["pointerup", "wheel"]) image.addEventListener(name, event => {
       stats.inputs.push(performance.now());
       // Chromium converts wheel injection to CSS pixels at the current DPR.
-      if (fallback && name === "wheel") {
+      if ((fallback || slowWS) && name === "wheel") {
         stats.inputDelta += event.deltaY;
         stats.wheelEnds.push(stats.inputDelta);
       }
@@ -159,6 +160,8 @@ async function measure() {
       return sequence;
     }
     let previous = "";
+    let patch;
+    stats.pixelUpdates = [];
     function paint() {
       requestAnimationFrame(paint);
       if (!image.complete || !image.naturalWidth || image.currentSrc !== image.src ||
@@ -169,7 +172,17 @@ async function measure() {
       const [red,,blue] = ctx.getImageData(0, 0, 1, 1).data;
       const color = Math.sign(red - blue);
       stats.drawn++;
-      if (fallback) {
+      if (!fallback && !slowWS) {
+        // The central color may repeat after an even number of actions.
+        // Compare a second small patch from the same painted image.
+        ctx.drawImage(image, 0, 0, image.naturalWidth/10, image.naturalHeight/10, 0, 0, 96, 54);
+        const pixels = ctx.getImageData(0, 0, 96, 54).data;
+        if (patch && (color !== stats.color || pixels.some((v, i) => v !== patch[i]))) {
+          stats.pixelUpdates.push(stats.inputs.length);
+        }
+        patch = pixels;
+      }
+      if (fallback || slowWS) {
         const sequence = readSequence(image.naturalWidth, image.naturalHeight);
         if (sequence < 0 || sequence < stats.sequence || sequence > stats.starts.length ||
             color !== (sequence % 2 ? 1 : -1)) stats.invalidFrame = true;
@@ -187,7 +200,7 @@ async function measure() {
     }
     requestAnimationFrame(paint);
     desktop.bindDesktopPanel(detail, () => {});
-  }, {id, csrf, apiPath, x, y, fallback, recoveryKey, trace});
+  }, {id, csrf, apiPath, x, y, fallback, recoveryKey, trace, slowWS});
   await page.waitForFunction(() => stats.color);
   const snapshot = () => page.evaluate(() => ({...stats, now: performance.now()}));
   if (fallback) {
@@ -347,6 +360,28 @@ async function measure() {
     }
     const end = await snapshot();
     assert.ok(!end.failed);
+    if (slowWS) {
+      await page.waitForTimeout(600);
+      const settled = await snapshot();
+      const applied = await page.evaluate(async () => (await fetch("/api/fixture/executed")).json());
+      const visible = end.visibleChanges.filter(v => v.input > start.inputs.length &&
+        v.input < end.inputs.length && v.sequence > start.starts.length);
+      const wheelWaits = end.wheelEnds.slice(start.wheelEnds.length).map((distance, i) =>
+        settled.starts[settled.sentEnds.findIndex(sent => sent >= distance)] - end.inputs[start.inputs.length+i]);
+      console.log(JSON.stringify({lag, visible: visible.map(v => v.sequence), lastInput: visible.at(-1)?.input - start.inputs.length,
+        writes: settled.starts.length-start.starts.length, peak: settled.maxInFlight,
+        events: end.inputs.length-start.inputs.length, delta: end.inputDelta-start.inputDelta,
+        executedDelta: applied.delta-start.inputDelta, maxWaitMS: Math.round(Math.max(...wheelWaits))}));
+      assert.equal(end.inputs.length-start.inputs.length, 50);
+      assert.ok(wheelWaits.every(ms => ms >= 0 && ms < 400));
+      assert.equal(settled.maxInFlight, 1);
+      assert.equal(settled.inFlight, 0);
+      assert.equal(settled.wheelTotal, end.inputDelta);
+      assert.deepEqual(applied, {actions: settled.starts.length, delta: end.inputDelta});
+      assert.ok(!settled.invalidFrame && !settled.failed);
+      assert.ok(visible.length >= 2 && visible.some(v => v.input > start.inputs.length + 25),
+        "the visible WS sequence must advance in the second half of the burst");
+    }
     bursts.push({lag, start, end});
   }
   const end = bursts.at(-1).end;
@@ -360,6 +395,15 @@ async function measure() {
     dispatch: distribution(waits), capture: distribution(end.capture), decode: distribution(end.decode),
     bursts: bursts.map(({lag, start, end}) => [lag, +((end.now-start.now)/1000).toFixed(2), rate(start,end,"bytes"),
       rate(start,end,"drawn"), rate(start,end,"changes"), end.starts.length-start.starts.length])});
+  for (const {start, end} of bursts) {
+    assert.ok(end.drawn - start.drawn >= 2, "WS burst did not display two fresh images");
+    if (!slowWS) {
+      const changes = end.pixelUpdates.filter(n => n > start.inputs.length && n < end.inputs.length);
+      console.log("WS visible changes before last event", changes.length);
+      assert.ok(changes.length >= 2 && changes.some(n => n > start.inputs.length + 25),
+        "visible WS pixels must keep changing before the last event");
+    }
+  }
 }
 
 try {

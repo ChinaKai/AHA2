@@ -124,7 +124,7 @@ interface PendingInput {
 }
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
-  latestActionID?: string;
+  latestActionID?: string; continuousFrame?: string; releaseOnFrame?: () => void;
   previewRead?: AbortController; captureBudgetMS: number; feedbackTimer?: number;
   read: AbortController | null; write: AbortController | null; epoch: number;
   removeVisibility: () => void;
@@ -1284,6 +1284,7 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
     updateDOM(binding);
     if (oldURL) { URL.revokeObjectURL(oldURL); binding.blobURLs.delete(oldURL); }
     ack(true);
+    binding.releaseOnFrame?.();
   } catch (error) {
     if (valid()) streamFailure(binding, error instanceof Error ? error.message : "视频帧不可用");
   } finally {
@@ -1591,6 +1592,7 @@ async function poll(binding: Binding, windows = false, feedback = false, afterAc
 function clearFeedbackWait(binding: Binding): void {
   window.clearTimeout(binding.feedbackTimer);
   binding.feedbackTimer = undefined;
+  binding.releaseOnFrame = undefined;
 }
 
 // The POST has already completed. Only pace continuous pointer events;
@@ -1598,18 +1600,27 @@ function clearFeedbackWait(binding: Binding): void {
 function refreshBetweenInputs(binding: Binding, kind: InputKind | null, early?: Promise<void>, deferToNextWrite = false): boolean {
   const {state, inputs} = binding;
   const continuous = kind === "scroll" || kind === "move";
-  const recovering = continuous && binding.captureBudgetMS > initialCaptureBudgetMS;
-  if ((!inputs.length && !recovering) || (binding.read && !early) || binding.socket || binding.gesture ||
-      binding.touchGesture?.mode === "pending" || !actionable(state)) return false;
+  if (binding.gesture || binding.touchGesture?.mode === "pending" || !actionable(state)) return false;
   const head = inputs[0];
+  const remaining = head ? head.until - Date.now() : pendingInputLifetimeMS;
+  const age = Date.now() - state.observedAt;
+  if (binding.socket) {
+    // Two consecutive scroll/move ACKs on the same aging image can keep
+    // superseding every capture. Yield one bounded slot to the live stream.
+    const id = continuous && binding.socketReady ? state.observation?.id : undefined;
+    const stuck = id && id === binding.continuousFrame && age >= normalCaptureLimitMS;
+    binding.continuousFrame = stuck ? undefined : id;
+    if (!stuck || (head && head.kind !== "scroll" && head.kind !== "move")) return false;
+    return waitForPreview(binding, Math.min(extendedCaptureLimitMS, remaining - pointerFlushMS), true);
+  }
+  const recovering = continuous && binding.captureBudgetMS > initialCaptureBudgetMS;
+  if ((!inputs.length && !recovering) || (binding.read && !early)) return false;
   // A collision can arrive while the next POST is in flight. Starting
   // another read only at ACK would repeat the same losing schedule.
   if (deferToNextWrite && head && continuous && binding.captureBudgetMS >= extendedCaptureLimitMS &&
       (head.kind === "scroll" || head.kind === "move")) return false;
-  const remaining = head ? head.until - Date.now() : pendingInputLifetimeMS;
   const canExtend = continuous && (!head || head.kind === "scroll" || head.kind === "move");
   const allowance = canExtend ? binding.captureBudgetMS : Math.min(normalCaptureLimitMS, binding.captureBudgetMS);
-  const age = Date.now() - state.observedAt;
   let budget = Math.min(allowance, remaining - pointerFlushMS);
   if (!early && allowance > normalCaptureLimitMS && age < 2 * pendingInputLifetimeMS) {
     // Prefer a fresh scroll batch for a long capture. Send an older one
@@ -1619,15 +1630,21 @@ function refreshBetweenInputs(binding: Binding, kind: InputKind | null, early?: 
     if (available < allowance / captureMargin || age < allowance) return false;
     budget = Math.min(budget, available);
   }
-  if (budget <= 0 || age < frameOptions(binding).interval_ms) return false;
+  if (age < frameOptions(binding).interval_ms) return false;
+  return waitForPreview(binding, budget, false, early);
+}
+
+function waitForPreview(binding: Binding, budget: number, streaming: boolean, early?: Promise<void>): boolean {
+  if (budget <= 0) return false;
   const release = () => {
     if (binding.feedbackTimer !== timer) return;
     clearFeedbackWait(binding);
-    if (current(binding) && !binding.write && inputs.length && !flushNextInput(binding)) updateDOM(binding);
+    if (current(binding) && !binding.write && binding.inputs.length && !flushNextInput(binding)) updateDOM(binding);
   };
   const timer = window.setTimeout(release, budget);
   binding.feedbackTimer = timer;
-  void (early || poll(binding, false, true)).finally(release);
+  if (streaming) binding.releaseOnFrame = release;
+  else void (early || poll(binding, false, true)).finally(release);
   return true;
 }
 
@@ -1737,7 +1754,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
       updateDOM(binding);
       if (binding.wheelQueue.pendingX || binding.wheelQueue.pendingY) scheduleWheelFlush(binding);
       if (binding.pointerDrag && binding.pointerQueue.dirty) schedulePointerMove(binding);
-      if (feedbackStarted) return; // The preview schedules its own next read.
+      if (feedbackStarted && !binding.socket) return; // HTTP schedules its own next read.
       // Retain operation errors until the next scheduled status refresh.
       if (suffix === "/switch" && state.error) void poll(binding);
       else if (state.error) schedule(binding);
@@ -1778,6 +1795,7 @@ function cancelGesture(binding: Binding): void {
 
 function cancelPendingInput(binding: Binding): void {
   clearFeedbackWait(binding);
+  binding.continuousFrame = undefined;
   binding.inputs.length = 0;
   cancelGesture(binding);
   cancelTouchGesture(binding);

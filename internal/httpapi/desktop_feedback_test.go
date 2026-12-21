@@ -136,6 +136,11 @@ func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, 
 
 func TestDesktopFeedbackLoopback(t *testing.T) {
 	mode := os.Getenv("AHA_DESKTOP_FEEDBACK")
+	if mode == "ws-slow" {
+		p := &feedbackFixture{scenario: mode, captureDelay: 100 * time.Millisecond, trace: os.Getenv("AHA_DESKTOP_TRACE") == "1"}
+		runDesktopFeedback(t, p, desktop.Window{ID: "fixture"}, .5, .5)
+		return
+	}
 	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
@@ -193,9 +198,9 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	handler := api.Handler()
 	mux.Handle("/api/", handler)
 	sim, synthetic := p.(*feedbackFixture)
-	fallback := synthetic && sim.scenario != ""
+	fallback := synthetic && sim.scenario != "" && sim.scenario != "ws-slow"
 	var upgrades atomic.Int32
-	if fallback {
+	if synthetic && sim.scenario != "" {
 		// Only aggregate synthetic input in the loopback fixture. Read after
 		// the burst so this measurement does not change request scheduling.
 		mux.HandleFunc("GET /api/fixture/executed", func(w http.ResponseWriter, _ *http.Request) {
@@ -203,6 +208,8 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 			defer sim.mu.Unlock()
 			writeJSON(w, http.StatusOK, map[string]any{"actions": len(sim.actions), "delta": sim.executedDelta})
 		})
+	}
+	if fallback {
 		if sim.scenario == "slow-response" {
 			mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/observation", func(w http.ResponseWriter, r *http.Request) {
 				handler.ServeHTTP(delayedPreviewWriter{w}, r)
