@@ -8,16 +8,19 @@ import (
 	"image"
 	"image/jpeg"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 type editorRuntime struct {
-	*fakeRuntime
-	start  func(context.Context, Instance) error
-	guests chan net.Conn
-	starts atomic.Int32
+	*mutableRuntime
+	beforeAction func()
+	start        func(context.Context, Instance) error
+	guests       chan net.Conn
+	starts       atomic.Int32
 }
 
 func (d *editorRuntime) Start(ctx context.Context, app Instance) error {
@@ -42,7 +45,11 @@ func (d *editorRuntime) ConnectTask(ctx context.Context, app Instance) (Pipe, er
 		jpeg.Encode(&frame, image.NewGray(image.Rect(0, 0, 1280, 800)), nil)
 		guest.Write([]byte("AHA-T1\n"))
 		decoder := json.NewDecoder(guest)
-		for decoder.Decode(&Gesture{}) == nil {
+		var g Gesture
+		for decoder.Decode(&g) == nil {
+			if g.Type != "observe" && d.beforeAction != nil {
+				d.beforeAction()
+			}
 			guest.Write([]byte{1})
 			binary.Write(guest, binary.BigEndian, uint32(frame.Len()))
 			guest.Write(frame.Bytes())
@@ -53,7 +60,10 @@ func (d *editorRuntime) ConnectTask(ctx context.Context, app Instance) (Pipe, er
 
 func sharedEditors(t *testing.T) (*Manager, *editorRuntime, TaskRequest, TaskRequest) {
 	t.Helper()
-	d := &editorRuntime{fakeRuntime: &fakeRuntime{running: map[string]bool{}, volumes: map[string]bool{}}, guests: make(chan net.Conn, 10)}
+	d := &editorRuntime{
+		mutableRuntime: &mutableRuntime{fakeRuntime: &fakeRuntime{running: map[string]bool{}, volumes: map[string]bool{}}},
+		guests:         make(chan net.Conn, 10),
+	}
 	m := New(t.TempDir(), d)
 	t.Cleanup(m.Shutdown)
 	app, err := m.Create("owner", "Notes", "editor")
@@ -230,4 +240,164 @@ func TestPassiveAppChecksKeepColdMarker(t *testing.T) {
 	if r, _, err := m.lookup("owner", a.ID); err != nil || r.Unstarted || !r.Prepared || d.starts.Load() != 1 {
 		t.Fatal("explicit open failed to prepare the instance")
 	}
+}
+
+// Suspend the owner at its wait select. The Task can finish and a competing
+// request can run before the owner gets scheduled again.
+type pausedOwner struct {
+	context.Context
+	once            sync.Once
+	waiting, resume chan struct{}
+}
+
+func (p *pausedOwner) Done() <-chan struct{} {
+	p.once.Do(func() {
+		close(p.waiting)
+		select {
+		case <-p.resume:
+		case <-p.Context.Done():
+		}
+	})
+	return p.Context.Done()
+}
+
+func TestOwnerOpenDuringGestures(t *testing.T) {
+	for _, op := range []string{"Start", "OpenLogin", "stop", "delete", "cancel", "revoke"} {
+		t.Run(op, func(t *testing.T) {
+			m, d, q, b := sharedEditors(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			held, release := make(chan struct{}), make(chan struct{})
+			d.beforeAction = sync.OnceFunc(func() {
+				close(held)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			})
+			first, err := m.TaskCall(ctx, "owner", "A", "1", "app_open", q, liveTurn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.Session, q.Sequence, q.Gesture = first.Session, first.Next, &Gesture{Type: "text", Text: "one"}
+			gesture := make(chan error, 1)
+			go func() {
+				_, err := m.TaskCall(ctx, "owner", "A", "1", "app_action", q, liveTurn)
+				gesture <- err
+			}()
+			select {
+			case <-held:
+			case err := <-gesture:
+				t.Fatal("gesture did not reach editor", err)
+			case <-ctx.Done():
+				t.Fatal("gesture timeout")
+			}
+
+			ownerCtx, stopOwner := context.WithCancel(ctx)
+			defer stopOwner()
+			owner := &pausedOwner{Context: ownerCtx, waiting: make(chan struct{}), resume: make(chan struct{})}
+			result := make(chan error, 1)
+			go func() {
+				if op == "OpenLogin" {
+					v, err := m.OpenLogin(owner, "owner", q.ID, "test")
+					if v != nil {
+						v.Close()
+					}
+					result <- err
+				} else {
+					result <- m.Start(owner, "owner", q.ID)
+				}
+			}()
+			select {
+			case <-owner.waiting:
+			case err := <-result:
+				t.Fatal("owner did not wait", err)
+			case <-ctx.Done():
+				t.Fatal("owner wait timeout")
+			}
+			if _, err := m.TaskCall(ctx, "owner", "B", "2", "app_open", b, liveTurn); err != ErrBusy {
+				t.Fatal("Task B", err)
+			}
+			if op == "cancel" {
+				stopOwner()
+			}
+			close(release)
+			if err := <-gesture; err != nil {
+				t.Fatal("first gesture", err)
+			}
+
+			var want error
+			switch op {
+			case "stop":
+				if err := m.Stop(ctx, "owner", q.ID); err != nil {
+					t.Fatal(err)
+				}
+				want = ErrBusy
+			case "delete":
+				// Even restoring the record must not revalidate the old Start.
+				for _, action := range []string{"delete", "restore"} {
+					if err := m.Manage(ctx, "owner", q.ID, action, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want = ErrBusy
+			case "cancel":
+				want = ErrTimeout
+			case "revoke":
+				if err := m.SetShare("owner", "A", q.ID, false, q.Grant); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				q.Sequence++
+				if _, err := m.TaskCall(ctx, "owner", "A", "1", "app_action", q, liveTurn); err != ErrBusy {
+					t.Errorf("second gesture overtook owner: %v", err)
+				}
+			}
+			close(owner.resume)
+			select {
+			case err := <-result:
+				if err != want {
+					t.Errorf("owner got %v, want %v", err, want)
+				}
+			case <-ctx.Done():
+				t.Fatal("owner timeout")
+			}
+			if d.starts.Load() != 1 {
+				t.Errorf("unexpected starts: %d", d.starts.Load())
+			}
+			switch op {
+			case "revoke":
+				if _, err := m.TaskCall(ctx, "owner", "B", "2", "app_open", b, liveTurn); err != nil {
+					t.Fatal("new holder", err)
+				}
+			case "Start", "OpenLogin", "cancel":
+				status, err := m.TaskCall(ctx, "owner", "A", "1", "app_status", TaskRequest{ID: q.ID, Grant: q.Grant}, liveTurn)
+				if err != nil || status.Session != first.Session || status.Next != 2 {
+					t.Errorf("session changed or input replayed: next=%d, err=%v", status.Next, err)
+				}
+			}
+		})
+	}
+}
+
+func TestOwnerWaitDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var s slot
+		if err := s.acquire(t.Context(), taskOperation); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := s.acquire(ctx, ownerConnect); err != ErrTimeout || ctx.Err() != context.DeadlineExceeded {
+			t.Fatal("owner wait did not respect deadline", err)
+		}
+		if err := s.acquire(t.Context(), lifecycleChange); err != ErrBusy {
+			t.Fatal("timed out owner released live Task", err)
+		}
+		s.unlockInstance()
+		if err := s.acquire(t.Context(), taskOperation); err != nil {
+			t.Fatal("timed out owner retained reservation", err)
+		}
+		s.unlockInstance()
+	})
 }

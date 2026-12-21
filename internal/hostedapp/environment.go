@@ -341,7 +341,7 @@ func (m *Manager) resolve(ctx context.Context, r record) (Runtime, error) {
 // Explicit recovery never creates a volume. Legacy records without positive
 // evidence of a fresh, untouched instance must prove ownership on the target.
 func (m *Manager) Bind(ctx context.Context, owner, id, selection string) error {
-	r, s, err := m.lockRecord(owner, id, true)
+	r, s, err := m.lockRecord(ctx, owner, id, lifecycleChange)
 	if err != nil {
 		return err
 	}

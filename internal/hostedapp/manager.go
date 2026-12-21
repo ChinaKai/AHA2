@@ -90,7 +90,12 @@ type slot struct {
 	sync.Mutex
 	revision atomic.Uint64 // odd during start/stop, even otherwise
 	readers  atomic.Int32
-	taskDone chan struct{}   // protected by Manager.mu; owner may join an in-flight Task operation
+	// admission protects the two channels and the nonblocking lock attempt.
+	// Never hold it over I/O, a blocking instance lock, or a channel wait.
+	admission sync.Mutex
+	taskDone  chan struct{}
+	ownerWait chan struct{} // reserved for an owner joining this exact Task call
+
 	opening  *taskOpening    // protected by Manager.mu, before the first frame
 	revoking map[string]bool // protected by Manager.mu
 	views    map[*View]bool  // protected by Manager.mu, independently of lifecycle locking
@@ -381,28 +386,83 @@ func (m *Manager) ListForPage(ctx context.Context, owner string, summary bool, r
 	return out, partial
 }
 
+type lockKind uint8
+
+const (
+	lifecycleChange lockKind = iota // Stop, Manage and Bind never wait
+	ownerStart
+	ownerConnect
+	taskOperation
+)
+
+// Publish a Task's completion signal atomically with acquisition. While an
+// owner waits, another Task operation must fail fast instead of overtaking
+// it. A lifecycle change may still win and invalidates that particular wait.
+func (s *slot) acquire(ctx context.Context, kind lockKind) error {
+	s.admission.Lock()
+	if kind != lifecycleChange && s.ownerWait != nil {
+		s.admission.Unlock()
+		return ErrBusy
+	}
+	if s.TryLock() {
+		if kind == taskOperation {
+			s.taskDone = make(chan struct{})
+		}
+		s.ownerWait = nil
+		s.admission.Unlock()
+		return nil
+	}
+	done := s.taskDone
+	if done == nil || (kind != ownerStart && kind != ownerConnect) {
+		s.admission.Unlock()
+		return ErrBusy
+	}
+	s.ownerWait = done
+	s.admission.Unlock()
+
+	select {
+	case <-ctx.Done():
+	case <-done:
+	}
+
+	s.admission.Lock()
+	defer s.admission.Unlock()
+	if s.ownerWait != done {
+		return ErrBusy
+	}
+	s.ownerWait = nil
+	if ctx.Err() != nil {
+		return ErrTimeout
+	}
+	if !s.TryLock() {
+		return ErrBusy
+	}
+	return nil
+}
+
 // Lock before consuming the fresh-record marker. Never write an older
 // unprepared snapshot over a volume prepared by an overlapping start.
-func (m *Manager) lockRecord(owner, id string, changing bool) (record, *slot, error) {
+func (m *Manager) lockRecord(ctx context.Context, owner, id string, kind lockKind) (record, *slot, error) {
 	r, s, err := m.lookup(owner, id)
 	if err != nil {
 		return record{}, nil, err
 	}
-	if !s.TryLock() {
-		return record{}, nil, ErrBusy
+	if err := s.acquire(ctx, kind); err != nil {
+		return record{}, nil, err
 	}
 	r, _, err = m.lookup(owner, id)
 	if err != nil {
-		s.Unlock()
+		s.unlockInstance()
 		return record{}, nil, err
 	}
-	if changing || r.Unstarted {
+	if kind == lifecycleChange || kind == ownerStart || r.Unstarted {
 		s.revision.Add(1)
 	}
 	return r, s, nil
 }
-func (m *Manager) lockInstance(owner, id string, changing bool) (record, *slot, error) {
-	r, s, err := m.lockRecord(owner, id, changing)
+
+func (m *Manager) lockInstance(ctx context.Context, owner, id string, kind lockKind) (record, *slot, error) {
+	r, s, err := m.lockRecord(ctx, owner, id, kind)
 	if err != nil {
 		return record{}, nil, err
 	}
@@ -412,7 +472,7 @@ func (m *Manager) lockInstance(owner, id string, changing bool) (record, *slot, 
 	if r.Phase != "" {
 		err = ErrUnknown
 	}
-	if err == nil && changing && r.Unstarted {
+	if err == nil && kind != ownerConnect && r.Unstarted {
 		r.Unstarted = false
 		err = m.save(r)
 	}
@@ -427,36 +487,17 @@ func (s *slot) unlockInstance() {
 	if s.revision.Load()%2 != 0 {
 		s.revision.Add(1)
 	}
+	s.admission.Lock()
+	if s.taskDone != nil {
+		close(s.taskDone)
+		s.taskDone = nil
+	}
 	s.Unlock()
-}
-
-// An owner opening the instance can join a Task's in-flight startup or
-// gesture. Never wait behind a stop/delete, or queue another Task's input.
-func (m *Manager) lockOwnerOpen(ctx context.Context, owner, id string, changing bool) (record, *slot, error) {
-	r, s, err := m.lockInstance(owner, id, changing)
-	if err != ErrBusy {
-		return r, s, err
-	}
-	_, slot, e := m.lookup(owner, id)
-	if e != nil {
-		return record{}, nil, e
-	}
-	m.mu.Lock()
-	done := slot.taskDone
-	m.mu.Unlock()
-	if done == nil {
-		return record{}, nil, err
-	}
-	select {
-	case <-ctx.Done():
-		return record{}, nil, ErrTimeout
-	case <-done:
-		return m.lockInstance(owner, id, changing)
-	}
+	s.admission.Unlock()
 }
 
 func (m *Manager) Start(ctx context.Context, owner, id string) error {
-	r, s, err := m.lockOwnerOpen(ctx, owner, id, true)
+	r, s, err := m.lockInstance(ctx, owner, id, ownerStart)
 	if err != nil {
 		return err
 	}
@@ -520,7 +561,7 @@ func (m *Manager) prepareChecked(ctx context.Context, driver Runtime, r record, 
 }
 
 func (m *Manager) Stop(ctx context.Context, owner, id string) error {
-	r, s, err := m.lockInstance(owner, id, true)
+	r, s, err := m.lockInstance(ctx, owner, id, lifecycleChange)
 	if err != nil {
 		return err
 	}
@@ -569,7 +610,7 @@ func passiveCheck(ctx context.Context, r record) error {
 }
 
 func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View, error) {
-	r, s, err := m.lockOwnerOpen(ctx, owner, id, false)
+	r, s, err := m.lockInstance(ctx, owner, id, ownerConnect)
 	if err != nil {
 		return nil, err
 	}

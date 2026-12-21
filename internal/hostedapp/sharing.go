@@ -228,7 +228,7 @@ func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q 
 		defer m.mu.Unlock()
 		return !slot.revoking[q.Grant] && !m.closed
 	}
-	r, s, err := m.lockRecord(owner, q.ID, false)
+	r, s, err := m.lockRecord(ctx, owner, q.ID, taskOperation)
 	if err == ErrBusy {
 		_, holder := m.taskHolder(slot)
 		current, _, e := m.lookup(owner, q.ID)
@@ -240,16 +240,7 @@ func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q 
 	if err != nil {
 		return result, err
 	}
-	m.mu.Lock()
-	s.taskDone = make(chan struct{})
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		s.unlockInstance()
-		close(s.taskDone)
-		s.taskDone = nil
-		m.mu.Unlock()
-	}()
+	defer s.unlockInstance()
 	allowed := func() bool { return ctx.Err() == nil && active(ctx) && permitted() }
 	if r.Phase != "" || r.Grants[task] != q.Grant || !allowed() {
 		return result, ErrUnknown

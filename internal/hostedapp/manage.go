@@ -98,7 +98,7 @@ func (m *Manager) closeViews(s *slot) { m.closeMatching(s, "") }
 // delete. A failed delete remains retryable and cannot be raced by Start.
 // Permanent removal requires a separate request against an archived record.
 func (m *Manager) Manage(ctx context.Context, owner, id, action, value string) error {
-	r, s, err := m.lockRecord(owner, id, true)
+	r, s, err := m.lockRecord(ctx, owner, id, lifecycleChange)
 	if err != nil {
 		return err
 	}
