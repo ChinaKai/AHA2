@@ -66,7 +66,7 @@ export function forgetEditor(tab) {
 // Walk out from the actual edit point. The iframe's own center may be
 // covered even when the field is visible, or vice versa. frameElement()
 // runs each check in the owning document, including cross-origin frames.
-async function projectEditor(frame, point) {
+async function projectEditor(frame, point, path) {
   if (frame.isDetached() || !frame.parentFrame()) return null;
   for (let parent = frame.parentFrame(); parent; parent = frame.parentFrame()) {
     const owner = await frame.frameElement();
@@ -80,7 +80,8 @@ async function projectEditor(frame, point) {
         const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
         // Only a positive axis-aligned mapping can be inferred from the
         // bounding rectangle. Do not guess for skew, rotation or reflection.
-        for (let n = el; n; n = n.parentElement || n.getRootNode().host) {
+        // Slotted light DOM is laid out by the shadow tree.
+        for (let n = el; n; n = n.assignedSlot || n.parentElement || n.getRootNode().host) {
           const s = getComputedStyle(n);
           if (s.rotate !== "none" || s.perspective !== "none" ||
               (s.scale !== "none" && s.scale.split(" ").some(v => parseFloat(v) <= 0))) return null;
@@ -105,37 +106,75 @@ async function projectEditor(frame, point) {
       await owner.dispose();
     }
     if (!point) return null;
+    path.push({frame:parent,point});
     frame = parent;
   }
   return point;
 }
 
-// elementFromPoint skips overlays with pointer-events:none. If Chromium
-// hits a different node when those layers participate, the clipboard target
-// cannot be confirmed. Query the same active surface, without changing CSS.
-async function surfaceHit(client, point) {
+// A pointer-transparent box can be a solid veil or just an empty outline.
+// Only on a CDP hit discrepancy, inspect all documents on the edit path:
+// accepting the frontmost outline alone could hide a second, opaque veil.
+function clearOverlays({x,y}) {
+  const roots = [document];
+  let remaining = 4096, found = false;
+  for (const root of roots) {
+    const nodes = document.createTreeWalker(root,NodeFilter.SHOW_ELEMENT);
+    for (let el; (el = nodes.nextNode());) {
+      if (--remaining < 0) return false;
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+      const style = getComputedStyle(el);
+      if (style.pointerEvents !== "none" || style.visibility !== "visible") continue;
+      const box = el.getBoundingClientRect();
+      if (x < box.left || x >= box.right || y < box.top || y >= box.bottom) continue;
+      // Prove that the point is inside the empty part of a plain box.
+      // Unknown paint, generated content and transformed borders fail closed.
+      if (!["DIV","SPAN"].includes(el.tagName) || el.shadowRoot || el.childNodes.length ||
+          style.backgroundColor !== "rgba(0, 0, 0, 0)" || style.backgroundImage !== "none" ||
+          style.boxShadow !== "none" || style.borderImageSource !== "none" ||
+          style.backdropFilter !== "none" || style.filter !== "none" ||
+          style.borderRadius !== "0px" || parseFloat(style.outlineOffset) < 0 ||
+          getComputedStyle(el,"::before").content !== "none" ||
+          getComputedStyle(el,"::after").content !== "none") return false;
+      for (let n = el; n; n = n.assignedSlot || n.parentElement || n.getRootNode().host) {
+        const s = getComputedStyle(n);
+        if (s.transform !== "none" || s.rotate !== "none" || s.scale !== "none" ||
+            s.perspective !== "none" || s.zoom !== "1") return false;
+      }
+      if (x-box.left <= parseFloat(style.borderLeftWidth) || box.right-x <= parseFloat(style.borderRightWidth) ||
+          y-box.top <= parseFloat(style.borderTopWidth) || box.bottom-y <= parseFloat(style.borderBottomWidth)) return false;
+      found = true;
+    }
+  }
+  return found ? true : null;
+}
+
+async function surfaceHit(client, path) {
+  const {point} = path.at(-1);
   const at = {x:Math.floor(point.x),y:Math.floor(point.y)};
   const [normal, painted] = await Promise.all([
     client.send("DOM.getNodeForLocation",at),
     client.send("DOM.getNodeForLocation",{...at,ignorePointerEventsNone:true}),
   ]);
-  return normal.backendNodeId > 0 && normal.backendNodeId === painted.backendNodeId &&
-    normal.frameId === painted.frameId;
+  if (!normal.backendNodeId || !painted.backendNodeId) return false;
+  if (normal.backendNodeId === painted.backendNodeId && normal.frameId === painted.frameId) return true;
+  const clear = await Promise.all(path.map(({frame,point})=>frame.evaluate(clearOverlays,point)));
+  return clear.includes(true) && !clear.includes(false);
 }
 
 async function checkEditorPosition(tab, editor, cell) {
-  if (editor.top) return true;
   const point = cell || editor.center;
-  const projected = await projectEditor(editor.frame,point);
+  const path = [{frame:editor.frame,point}];
+  const projected = editor.top ? point : await projectEditor(editor.frame,point,path);
   if (!projected) return false;
-  const {x,y,sx,sy} = projected;
+  const {x,y,sx=1,sy=1} = projected;
   const mapping = [sx,sy,x-point.x*sx,y-point.y*sy];
   if (!editor.mapping) editor.mapping = mapping;
   if (!mapping.every((v,i)=>Math.abs(v-editor.mapping[i]) < 0.001)) return false;
-  if (tab.view?.active()) return tab.view.surfaceHit(projected);
+  if (tab.view?.active()) return tab.view.surfaceHit(path);
   const client = await tab.page.context().newCDPSession(tab.page);
   try {
-    return await bounded(surfaceHit(client,projected));
+    return await bounded(surfaceHit(client,path));
   } finally {
     await client.detach().catch(()=>{});
   }
@@ -259,7 +298,7 @@ export async function openView({tab, session, response, id, valid, maxBytes, bin
   let pending, last, lastNative, serial = 0, resizeSerial = 0, lastSent = 0, lastInput = -Infinity;
   const view = {id, input, close, refresh, bindDocument, bindEditor, bindPaste,
     active: () => !closed && tab.view === view,
-    surfaceHit: point => !closed && client && bounded(surfaceHit(client,point)),
+    surfaceHit: path => !closed && client && bounded(surfaceHit(client,path)),
     owns: () => !closed && session.window.owns(page, client)};
   tab.view = view;
   response.once("close", close);

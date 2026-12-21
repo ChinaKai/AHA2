@@ -442,14 +442,11 @@ async function pasteAtFocus(editor, text, checkInput) {
         for (let index = 0; index < text.length; index++) {
           // Only after the first verified write can the page itself
           // advance focus within this exact, pre-existing set of cells.
-          let center;
-          if (!editor.top) {
-            center = await cells.evaluate(({group}, i) => {
-              const rect = group[i].getBoundingClientRect();
-              return {x:rect.x+rect.width/2, y:rect.y+rect.height/2};
-            },index);
-            if (!await editor.visible(center)) throw invalid("paste target covered");
-          }
+          const center = await cells.evaluate(({group}, i) => {
+            const rect = group[i].getBoundingClientRect();
+            return {x:rect.x+rect.width/2, y:rect.y+rect.height/2};
+          },index);
+          if (!await editor.visible(center)) throw invalid("paste target covered");
           checkInput(index > 0);
           const written = await cells.evaluate(({group,form,root,valid}, {index, char, center}) => {
             const cell = group[index];
@@ -457,7 +454,7 @@ async function pasteAtFocus(editor, text, checkInput) {
                 cell.readOnly || cell.disabled || !cell.checkVisibility()) return false;
             const rect = cell.getBoundingClientRect();
             const x = rect.x+rect.width/2, y = rect.y+rect.height/2;
-            if (center && (x !== center.x || y !== center.y)) return false;
+            if (x !== center.x || y !== center.y) return false;
             let hit = document.elementFromPoint(x,y);
             while (hit?.shadowRoot) {
               const child = hit.shadowRoot.elementFromPoint(x,y);
