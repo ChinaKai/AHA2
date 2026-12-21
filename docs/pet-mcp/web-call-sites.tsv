@@ -320,6 +320,7 @@ web/src/knowledge_vault.ts	GET/see-source	/api/v1/knowledge-vault/git/${action}	
 web/src/knowledge_vault_settings.ts	POST	/api/v1/settings/knowledge-vault/${action}	1
 web/src/main.ts	GET/see-source	/api/v1/events	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(item.task_id)}/attachments/${encodeURIComponent(item.id)}	1
+web/src/main.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(taskID)}/apps?summary=1	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(taskID)}/desktop	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${taskID}/events?after=${after}	1
 web/src/onboarding.ts	GET/see-source	/api/v1/${list}	1
