@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -34,6 +35,7 @@ type feedbackFixture struct {
 	desktopFixture
 	scenario      string
 	captureDelay  time.Duration
+	trace         bool
 	mu            sync.Mutex
 	actions       []string
 	executedDelta float64
@@ -51,6 +53,9 @@ func (p *feedbackFixture) ActForeground(ctx context.Context, w desktop.Window, a
 			event = "key:LEFT"
 		}
 		p.actions = append(p.actions, event)
+		if p.trace {
+			fmt.Printf("action %d %s %d\n", time.Now().UnixMilli(), event, len(p.actions))
+		}
 	}
 	return p.desktopFixture.ActForeground(ctx, w, a, o)
 }
@@ -66,6 +71,13 @@ func (w delayedPreviewWriter) WriteHeader(status int) {
 }
 
 func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, o desktop.FrameOptions) (desktop.Observation, error) {
+	if p.trace {
+		started := time.Now()
+		before := p.calls.Load()
+		defer func() {
+			fmt.Printf("capture %d %d %d %d %d\n", started.UnixMilli(), time.Now().UnixMilli(), before, p.calls.Load(), o.MaxWidth)
+		}()
+	}
 	if p.captureDelay > 0 {
 		select {
 		case <-ctx.Done():
@@ -123,19 +135,27 @@ func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, 
 }
 
 func TestDesktopFeedbackLoopback(t *testing.T) {
-	if mode := os.Getenv("AHA_DESKTOP_FEEDBACK"); mode != "synthetic" && mode != "http-fallback" {
+	mode := os.Getenv("AHA_DESKTOP_FEEDBACK")
+	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
-	if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-fallback" {
-		for _, scenario := range []struct {
+	if mode != "synthetic" {
+		type testCase struct {
 			name      string
 			captureMS int
-		}{
+		}
+		scenarios := []testCase{
 			{"normal", 0}, {"slow-capture", 100}, {"slow-response", 0}, {"recovery-key", 100},
 			{"capture-175", 175}, {"capture-195", 195}, {"capture-220", 220},
-		} {
+		}
+		if mode == "http-boundary" {
+			scenarios = []testCase{
+				{"retry-focus", 100}, {"capture-250", 250}, {"capture-270", 270}, {"capture-320", 320},
+			}
+		}
+		for _, scenario := range scenarios {
 			t.Run(scenario.name, func(t *testing.T) {
-				p := &feedbackFixture{scenario: scenario.name, captureDelay: time.Duration(scenario.captureMS) * time.Millisecond}
+				p := &feedbackFixture{trace: os.Getenv("AHA_DESKTOP_TRACE") == "1", scenario: scenario.name, captureDelay: time.Duration(scenario.captureMS) * time.Millisecond}
 				if scenario.name == "recovery-key" {
 					t.Cleanup(func() {
 						p.mu.Lock()
@@ -209,7 +229,10 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 		cookies[c.Name] = c.Value
 	}
 	// Only the ephemeral browser context gets the test login, via stdin.
-	data, _ := json.Marshal(map[string]any{"recoveryKey": fallback && sim.scenario == "recovery-key", "origin": server.URL, "id": task.ID, "csrf": csrf, "cookies": cookies, "x": x, "y": y})
+	data, _ := json.Marshal(map[string]any{
+		"retryFocus": fallback && sim.scenario == "retry-focus", "recoveryKey": fallback && sim.scenario == "recovery-key",
+		"origin": server.URL, "id": task.ID, "csrf": csrf, "cookies": cookies, "x": x, "y": y,
+	})
 	cmd := exec.CommandContext(ctx, "node", filepath.Join("..", "..", "web", "tests", "desktop_feedback.mjs"))
 	cmd.Stdin = bytes.NewReader(data)
 	cmd.Stdout = os.Stdout

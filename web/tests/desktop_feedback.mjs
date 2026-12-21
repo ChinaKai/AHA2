@@ -5,9 +5,9 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import {json} from "node:stream/consumers";
 
-const {origin, id, csrf, cookies, x, y, recoveryKey} = await json(process.stdin);
+const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-const fallback = process.env.AHA_DESKTOP_FEEDBACK === "http-fallback";
+const fallback = ["http-fallback", "http-boundary"].includes(process.env.AHA_DESKTOP_FEEDBACK);
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
@@ -15,18 +15,37 @@ const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_E
 async function measure() {
   const page = await browser.newPage({viewport: {width: 1440, height: 900}, deviceScaleFactor: 1.5});
   await page.context().addCookies(Object.entries(cookies).map(([name, value]) => ({name, value, url: origin})));
+  const trace = fallback && process.env.AHA_DESKTOP_TRACE === "1";
+  if (trace) page.on("console", msg => {
+    if (msg.text().startsWith("preview-test ")) console.log(msg.text());
+  });
   await page.route("**/*", async route => {
     const url = new URL(route.request().url());
     if (url.origin !== origin) return route.abort();
     if (url.pathname.startsWith("/api/")) return route.continue();
     if (url.pathname === "/") return route.continue();
     if (!/^\/[a-z0-9_]+\.(css|js)$/.test(url.pathname)) return route.abort();
+    // Only the opt-in synthetic diagnostic decorates the test copy of the module.
+    // Never export the binding, frame IDs, image contents or credentials.
+    if (trace && url.pathname === "/desktop_panel.js") {
+      const js = await readFile(resolve(build, "desktop_panel.js"), "utf8");
+      return route.fulfill({contentType: "text/javascript", body: js.replace(
+        "window.setTimeout(release, budget)", "(console.log('preview-test budget', Date.now(), budget, remaining),window.setTimeout(release, budget))"
+      ) + `
+      window.readDesktopProbe = event => {
+        const b = active;
+        if (!b) return {};
+        return {session: canAssist(b.state), allowed: inputAllowed(b.state, "scroll"), ready: pointerReady(b),
+          point: !!imagePoint(b, event), queued: b.inputs.length, writing: !!b.write,
+          mode: b.socketReady ? "ws" : b.socket ? "connecting" : "http"};
+      };`});
+    }
     return route.fulfill({path: resolve(build, url.pathname.slice(1))});
   });
   await page.goto(origin);
   const source = await readFile(resolve(build, "desktop_panel.js"), "utf8");
   const apiPath = source.match(/from "(\.\/api\.js[^"]*)"/)[1];
-  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback, recoveryKey}) => {
+  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback, recoveryKey, trace}) => {
     const {api} = await import(apiPath);
     api.setCSRF(csrf);
     const desktop = await import("/desktop_panel.js");
@@ -37,6 +56,8 @@ async function measure() {
     window.WebSocket = class extends WebSocket {
       constructor(...args) {
         super(...args);
+        if (fallback) this.addEventListener("close", () => { stats.closedSockets++; });
+        if (trace) this.addEventListener("close", () => console.log("preview-test close", Date.now()));
         this.addEventListener("message", ({data}) => {
           if (!(data instanceof ArrayBuffer)) return;
           stats.bytes += data.byteLength;
@@ -53,7 +74,7 @@ async function measure() {
     };
     const fetch = window.fetch;
     if (fallback) {
-      Object.assign(stats, {reads: [], replies: [], receipts: [], wheelEnds: [], sentEnds: [],
+      Object.assign(stats, {closedSockets: 0, reads: [], replies: [], receipts: [], wheelEnds: [], sentEnds: [],
         pageEvents: 0, pageDelta: 0, inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0,
         sequence: -1, visibleChanges: [], parityChanges: []});
       document.addEventListener("wheel", event => {
@@ -80,6 +101,7 @@ async function measure() {
         stats.sentEnds.push(stats.wheelTotal);
         stats.maxInFlight = Math.max(stats.maxInFlight, ++stats.inFlight);
       }
+      if (trace) console.log("preview-test dispatch",Date.now(),stats.starts.length+1);
       stats.starts.push(performance.now());
       const response = await fetch(...args);
       if (!response.ok) stats.failed = response.status;
@@ -91,6 +113,17 @@ async function measure() {
       return response;
     };
     const image = document.querySelector("#desktop-image");
+    if (trace) {
+      for (const type of ["focus","blur"]) image.addEventListener(type, () => console.log("preview-test",type,Date.now()));
+      document.addEventListener("wheel", event => {
+        const b = image.getBoundingClientRect();
+        const record = {t:Date.now(), hit:event.target===image, focused:document.activeElement===image,
+          xy:[event.clientX,event.clientY], rect:[b.x,b.y,b.width,b.height].map(Math.round),
+          ...window.readDesktopProbe(event)};
+        window.addEventListener("wheel", e => console.log("preview-test wheel", JSON.stringify({
+          ...record, prevented:e.defaultPrevented})), {once:true, passive:true});
+      }, {capture:true,passive:true});
+    }
     if (recoveryKey) image.addEventListener("keydown", event => {
       if (event.key === "ArrowLeft") stats.key = {
         focused: document.activeElement === image, trusted: event.isTrusted, inFlight: stats.inFlight,
@@ -154,7 +187,7 @@ async function measure() {
     }
     requestAnimationFrame(paint);
     desktop.bindDesktopPanel(detail, () => {});
-  }, {id, csrf, apiPath, x, y, fallback, recoveryKey});
+  }, {id, csrf, apiPath, x, y, fallback, recoveryKey, trace});
   await page.waitForFunction(() => stats.color);
   const snapshot = () => page.evaluate(() => ({...stats, now: performance.now()}));
   if (fallback) {
@@ -197,7 +230,11 @@ async function measure() {
       assert.ok(!end.failed && !end.invalidFrame);
       return;
     }
+    // Let the first rejected reconnect happen after the single focus call.
+    // Do not focus again. The browser must keep the HTTP image active.
+    if (retryFocus) await page.waitForFunction(() => stats.closedSockets >= 2, null, {timeout: 5000});
     const start = await snapshot();
+    const focused = await surface.evaluate(el => document.activeElement === el);
     for (let i = 0; i < 32; i++) {
       await page.mouse.wheel(0, 120);
       await page.waitForTimeout(75);
@@ -220,7 +257,7 @@ async function measure() {
     // Every input is positive. After 600 ms even the final event is past
     // its 400 ms lifetime. Unsent distance and unacknowledged POSTs differ.
     console.log(JSON.stringify({mode: "http-fallback", waitMS, ms: Math.round(end.now-start.now),
-      injected: 32, pageEvents: end.pageEvents, pageDelta: end.pageDelta, panelEvents: end.inputs.length,
+      focused, injected: 32, pageEvents: end.pageEvents, pageDelta: end.pageDelta, panelEvents: end.inputs.length,
       inputDelta: end.inputDelta, writes: end.starts.length, sentDelta: end.wheelTotal, inFlight: end.inFlight,
       settledEvents: settled.inputs.length, settledInput: settled.inputDelta, settledWrites: settled.starts.length,
       settledInFlight: settled.inFlight, applied, expiredOrDroppedDelta: settled.inputDelta-settled.wheelTotal,
@@ -229,6 +266,7 @@ async function measure() {
       last: visible.at(-1), parityChanges: end.parityChanges.filter(n => n < 32).length,
       maxInFlight: settled.maxInFlight, settledReads: settled.reads.length-end.reads.length,
       settledDelta: settled.wheelTotal}));
+    assert.ok(focused, "shared image lost focus before the burst");
     assert.equal(end.pageEvents, 32, "expected 32 browser wheel events before the cutoff");
     assert.equal(end.inputs.length, 32);
     assert.equal(end.inputDelta, end.pageDelta);
