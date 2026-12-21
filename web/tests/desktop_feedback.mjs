@@ -7,7 +7,7 @@ import {json} from "node:stream/consumers";
 
 const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus, upgradeCase, expiryCase} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-const fallback = ["http-fallback", "http-boundary", "http-delivery", "http-upgrade", "http-expiry"].includes(process.env.AHA_DESKTOP_FEEDBACK);
+const fallback = ["http-fallback", "http-boundary", "http-delivery", "http-upgrade", "http-expiry", "http-batch"].includes(process.env.AHA_DESKTOP_FEEDBACK);
 const slowWS = process.env.AHA_DESKTOP_FEEDBACK === "ws-slow";
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
@@ -96,9 +96,12 @@ async function measure() {
       };
       // Use only variables in scope at each site. Correlate reads by ordinal,
       // and report receipt comparisons as booleans without exposing IDs.
+      instrument("const recovering = continuous && binding.captureBudgetMS > initialCaptureBudgetMS;", `
+        console.log("preview-test ack", Date.now(), window.stats.starts.length, inputs.length, remaining,
+          !!binding.read, !!early, earlyPending, !!binding.slowPreview, binding.captureBudgetMS);`);
       instrument("timer = window.setTimeout(release, budget);", `
         console.log("preview-test budget", Date.now(), budget, binding.inputs.length ?
-          binding.inputs[0].until - Date.now() : pendingInputLifetimeMS, !!early);`);
+          binding.inputs[0].until - Date.now() : pendingInputLifetimeMS, !!early, mode);`);
       instrument("previewStarted = performance.now();", `
         const readNo = window.stats.reads.length + 1;
         console.log("preview-test read", Date.now(), readNo, window.stats.starts.length, !!afterAction);`);
@@ -296,15 +299,18 @@ async function measure() {
     const executed = () => page.evaluate(async () => (await fetch("/api/fixture/executed")).json());
     if (expiryCase) {
       const late = expiryCase === "expired";
-      // Hold the first successful reply until the crossed GET returns 409
-      // and its scheduled poll fires while the write still owns the panel.
+      const batchPoll = expiryCase === "batch-poll";
+      // The crossed GET schedules an idle poll. In the expiry cases let it
+      // fire during the POST. In batch-poll put it inside the next batch.
       await page.evaluate(late => {
-        window.lag = 0; // The held response already spans the slow capture and poll.
+        window.lag = 0; // The held response already spans the slow capture.
         window.holdReply = new Promise(resolve => window.releaseReply = resolve);
         const later = window.setTimeout.bind(window);
         window.setTimeout = (fn, delay, ...args) => {
-          if (delay === 120 && stats.reads[1] === 409 && stats.inFlight) {
+          if (delay === 120 && stats.reads[1] === 409 && stats.inFlight && !stats.pollDue) {
+            stats.pollDue = performance.now() + delay;
             return later(() => {
+              stats.pollTick = performance.now();
               fn(...args);
               stats.pollDuringWrite = stats.inFlight === 1 && stats.reads.length === 2;
             }, delay);
@@ -318,15 +324,18 @@ async function measure() {
           }, 0);
           return later(() => {
             stats.releaseAt = performance.now();
+            stats.readsAtRelease = stats.reads.length;
             fn(...args);
           }, delay);
         };
       }, late);
       await page.waitForFunction(() => stats.reads[1] === "pending", null, {timeout: 3000});
       await page.mouse.wheel(0, 120);
-      await page.waitForFunction(() => stats.pollDuringWrite && stats.heldStatus === 200, null, {timeout: 3000});
+      await page.waitForFunction(batch => (batch ? stats.pollDue : stats.pollDuringWrite) &&
+        stats.heldStatus === 200, batchPoll, {timeout: 3000});
       await page.mouse.wheel(0, 120);
-      await page.waitForFunction(() => stats.inputs.length === 2 && stats.inFlight === 1, null, {timeout: 3000});
+      await page.waitForFunction(batch => stats.inputs.length === 2 && stats.inFlight === 1 &&
+        (!batch || performance.now() >= stats.pollDue - 55), batchPoll, {polling: batchPoll ? 2 : "raf", timeout: 3000});
       await page.evaluate(() => window.releaseReply());
       await page.waitForFunction(() => stats.releaseAt, null, {timeout: 3000});
       await page.waitForTimeout(2400);
@@ -338,6 +347,7 @@ async function measure() {
       const first = end.visibleChanges.find(v => v.sequence === expected);
       const visibleMS = first ? Math.round(first.ms + end.inputs[0] - stopped) : null;
       console.log(JSON.stringify({expiryCase, callbackMS, age, visibleMS, reads: end.reads, shown: end.sequence,
+        pollTickMS: Math.round(end.pollTick - end.batchAt), readsAtRelease: end.readsAtRelease,
         inputs: end.inputDelta, sent: end.wheelTotal, writes: end.starts.length, peak: end.maxInFlight, applied}));
       assert.ok(await surface.evaluate(el => el.getClientRects().length && document.activeElement === el));
       assert.equal(end.reads[1], 409);
@@ -355,6 +365,11 @@ async function measure() {
       assert.ok(!end.invalidFrame && !end.failed);
       assert.equal(end.sequence, expected, "the last executed wheel must become visible without another input");
       assert.ok(first && visibleMS >= 0 && end.reads.slice(2).includes(200));
+      if (batchPoll) {
+        assert.ok(end.batchAt < end.pollTick && end.pollTick < end.releaseAt, "poll must fall inside batch wait");
+        assert.equal(end.readsAtRelease, 2, "idle GET must not race a queued wheel");
+        assert.equal(end.reads[2], 200);
+      }
       return;
     }
     if (upgradeCase) {

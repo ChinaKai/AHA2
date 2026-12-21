@@ -165,7 +165,7 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		runDesktopFeedback(t, p, desktop.Window{ID: "fixture"}, .5, .5)
 		return
 	}
-	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" && mode != "http-delivery" && mode != "http-upgrade" && mode != "http-expiry" {
+	if !slices.Contains([]string{"synthetic", "http-fallback", "http-boundary", "http-delivery", "http-upgrade", "http-expiry", "http-batch"}, mode) {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
 	if mode != "synthetic" {
@@ -187,6 +187,9 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		}
 		if mode == "http-expiry" {
 			scenarios = []testCase{{"on-time", 370}, {"expired", 370}}
+		}
+		if mode == "http-batch" {
+			scenarios = []testCase{{"batch-poll", 370}}
 		}
 		if mode == "http-upgrade" {
 			scenarios = []testCase{
@@ -223,7 +226,7 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 					want = []string{"key:LEFT"}
 				case "expired":
 					want = []string{"scroll"}
-				case "wheel-during", "wheel-after", "on-time":
+				case "wheel-during", "wheel-after", "on-time", "batch-poll":
 					want = []string{"scroll", "scroll"}
 				}
 				if want != nil {
@@ -276,7 +279,7 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	}
 	var upgradeCase, expiryCase string
 	if fallback {
-		if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-expiry" {
+		if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-expiry" || sim.scenario == "batch-poll" {
 			expiryCase = sim.scenario
 		}
 		// Hold only the second real upgrade until the page reaches the

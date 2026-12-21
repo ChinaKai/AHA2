@@ -2669,7 +2669,7 @@ test("overlapping preview must follow the exact completed write and remain curre
 test("long HTTP capture aligns a batch, never renews its oldest wheel and rejects late receipts", async () => {
   const now = Date.now, clock = globalThis.performance;
   for (const outcome of ["shown", "fast-ack", "no-merge", "reverse", "late", "expired", "blur", "stop", "surface", "key", "busy",
-    "batch-expired", "batch-read", "batch-revoked", "batch-blur", "batch-closed"]) {
+    "batch-poll", "batch-expired", "batch-read", "batch-revoked", "batch-blur", "batch-closed"]) {
     let ms = 0, reads = 0;
     const writes = [], timers = new Map();
     const status = foregroundStatus(foregroundSession());
@@ -2719,6 +2719,29 @@ test("long HTTP capture aligns a batch, never renews its oldest wheel and reject
         ms = 437;
         conflict.reject(Object.assign(new Error("overlap"), {code: "desktop_frame_superseded"}));
         await flush();
+        if (outcome === "batch-poll") {
+          await advance(470);
+          wheel();
+          ms = 490;
+          writes[0].reply.resolve({status});
+          await flush();
+          await advance(557); // Retry due 120 ms after the crossed GET.
+          assert.equal(reads, 2, "do not start an idle capture before the queued write");
+          assert.equal(writes.length, 1);
+          await advance(590); // The original 100 ms batch timer still fires.
+          assert.equal(writes.length, 2);
+          assert.equal(writes[1].payload.observation_id, "observation-1");
+          await advance(594);
+          assert.equal(reads, 3);
+          writes[1].reply.resolve({status});
+          await flush();
+          preview.resolve({observation: foregroundObservation({id: "fresh", image: "YmFy",
+            after_action_id: writes[1].payload.action_id})});
+          await flush();
+          assert.match(image.src, /YmFy$/);
+          assert.equal(writes.length, 2);
+          continue;
+        }
         await advance(570); // The scheduled poll returned while the first POST was pending.
         assert.equal(reads, 2);
         wheel();

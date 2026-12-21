@@ -1527,7 +1527,10 @@ async function poll(binding: Binding, windows = false, feedback = false, afterAc
     }
     const session = state.status?.session;
     const streaming = feedback ? Boolean(binding.socket) : ensureStream(binding);
-    if (!streaming && (state.status?.supported || state.status?.foreground_supported) && session &&
+    // A previous 409 can wake the idle poll during wheel coalescing.
+    // Keep status and WS retries, but let the queued write own the next GET.
+    const awaitingBatch = !feedback && !windows && binding.inputs.length > 0 && !!binding.releaseOnInput;
+    if (!streaming && !awaitingBatch && (state.status?.supported || state.status?.foreground_supported) && session &&
         !session.switching && !expired(session) && !binding.gesture && binding.touchGesture?.mode !== "pending") {
       const options = frameOptions(binding);
       const query = new URLSearchParams({session_id: session.id, view_id: binding.viewID,
