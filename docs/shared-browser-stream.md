@@ -14,6 +14,70 @@ Owner 在任务中选择一个标签，面板用同源 WebSocket 连接 `/api/v1
 
 Web 保留至多 4 个未确认 WS 输入，HTTP 串行写入，待发上限 64。过载时先清空未发送的操作、手势和定时器并提示。旧 HTTP 写仍占住唯一写入位置，直到请求结束。旧回执只能释放这个位置，不能更新新目标的状态。重连期间沿用 HTTP，首张有效 WS 帧解码后切换，后续输入等待在途 HTTP 操作完成。
 
+## 从 d8bcd7d9 开始的遮挡与首笔粘贴复验
+
+宿主在采集画面和实际写入前检查粘贴位置。嵌入页的坐标沿实际渲染路径换算。元素分配到插槽时，先沿 `assignedSlot` 进入开放影子树，再检查包住插槽的变换。旋转、透视等无法可靠换算时取消粘贴并提示。顶层和子页现在都检查允许点击穿透的图层，六格自动跳转也逐格检查。
+
+宿主比较 Chromium 常规命中与计入 `pointer-events:none` 后的命中。结果不同时才检查编辑点沿途各文档中的穿透层。只有能确认编辑点在简单透明空盒的边线以内，且没有其他可疑覆盖时才放行。判定依据是控件中心和页面布局，测试另从面板实际显示的图像核实像素。复杂内容、滤镜、变换边框等无法确认的情况会保守拒绝。额外检查每个文档最多遍历 4096 个元素，超过预算也拒绝。普通命中一致时不做这次遍历。
+
+### Linux Edge 回环对照
+
+使用合成页面和临时 Profile。Edge 158 无头和 Ozone 离屏有头分别跑 WS 和纯 HTTP。原版 d8bcd7d9 的下列四项每项四组均退出 1。产品修订 80cfe026，回归用例 eb7c4fac。
+
+| 用例 | 原版实收或现象 | 修订后 |
+| --- | --- | --- |
+| `layer-slot` | 插槽外旋转 180° 后，编辑中心从 (180,200) 变为 (460,320)。面板该点显示洋红色，顶层命中遮罩，子页仍聚焦并误收 6 字节 | 目标编号为 0，提示拒绝，误收 0 |
+| `layer-number` | 顶层数字框被不透明穿透层盖住，值从 123 变为 123456 | 遮挡期间保留 123，解除后一次新粘贴变为 1237 |
+| `layer-text` | 顶层 textarea 同样误收 14 字节 | 误收 0，遮挡解除后没有补写 |
+| `layer-border` | 子页输入框仍为蓝色，指针命中和焦点不变，只有远处边线却丢失目标编号 | 新粘贴一次，编号有效。再在边线层下加不透明遮罩时仍拒绝 |
+
+每组核对实际显示像素、焦点和内外层命中、发送次数、回执、字段值和编辑次数。无遮盖和局部遮盖只要不挡住编辑点都可用。另测 `layer-queued`，先暂扣宿主输入槽与面板替换图，再盖住顶层字段。旧请求返回过期，隐藏写入 0。首次开发夹具没有复原侧边遮罩的 left，四次退出 1，当时输入点仍可见。改为先核实遮罩矩形、颜色和焦点再放行，四次退出 0。
+
+`cells` 分别记录颜色到达时的目标编号、已显示画面的确认、首笔发出时的编号、六格编辑次数、换页后空值以及新键 w 的发送和实收。等待颜色和确认共用原 5 秒。`cells-early` 在蓝色已显示但聚焦画面尚未解码时尝试输入，四组均提示、发送 0、编辑 0。放行后新输入 ABCDEF 恰好六次编辑，换页无后缀，新 w 一次。`cells-covered` 在第一格写完后立即盖住第二格，四组只写入 A，解除后新粘贴 UVWXYZ 完整。
+
+排队切回和同名替换均实际观察到首段带原目标编号发出，换焦后旧字符为 0。单层和嵌套开放影子根均完整收到 4096、4097、8221 字节。内层换焦时 A/B 长度为 4096/0，下一次粘贴后为 4096/3。父框连续输入在子页刷新 23 次期间，停手时无头 HTTP 收到 39/40，其余三组 40/40，排空后均为 40/40。
+
+### 复验命令和 Windows 判读
+
+先按下文“复测方法”配置临时目录、可执行文件和 Playwright。Go 定向、race、vet、Web 构建、Web 29 项及两个面板脚本沿用“从 0c823297 开始的粘贴目标复验”中的命令，均退出 0。宿主 108 项通过，跳过 Windows 原生进程锁 1 项，两种模式的宿主定向各 2 项通过。以下为按场景合并的复跑命令，修正上述夹具后按模式和场景分别计数。
+
+```sh
+unset DISPLAY WAYLAND_DISPLAY AHA2_VIEW_LEGACY_HOST
+export AHA2_CHROMIUM_OZONE=1 AHA2_BROWSER_VIEW_TEST=1 AHA2_VIEW_WINDOW=1
+export AHA2_VIEW_DPR=0 AHA2_VIEW_WHEEL_DELAY_MS=0
+view_test() {
+  go test "$@" -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+}
+for h in 0 1; do
+  export AHA2_CHROMIUM_HEADED=$h
+  node --test --test-concurrency=8 --test-name-pattern="reject partial mouse gestures|shared windows isolate" browser-host/real-chromium.test.mjs
+  for name in layer-slot layer-text layer-number layer-border layer-queued cells cells-early cells-covered \
+    queued-clone queued-roundtrip queued-next queued-paste queued-short delayed-paste queued-bound queued-child \
+    shadow-paste shadow-nested shadow-focus paste paste-long paste-focus paste-unknown multiline \
+    occlusion occlusion-parts occlusion-sandbox occlusion-nested occlusion-middle occlusion-transparent occlusion-queued \
+    number number-queued same-pixels same-pixels-queued parent refocus replace parent-click document queued-key late-frame; do
+    for mode in "$name" "$name-http"; do
+      AHA2_VIEW_CHECKS=$mode view_test
+      echo "$h $mode exit=$?"
+    done
+  done
+  AHA2_VIEW_CHECKS=still-timeout view_test
+  for mode in paste-targets paste-targets-http drag-targets; do AHA2_VIEW_WINDOW=0 AHA2_VIEW_CHECKS=$mode view_test; done
+  for mode in only resize-overlap; do AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=$mode view_test; done
+done
+export AHA2_CHROMIUM_HEADED=0
+for mode in layer-slot layer-number-http layer-border layer-queued-http cells-early cells-http; do AHA2_VIEW_CHECKS=$mode view_test -race; done
+for spec in 0-0 1-70 0-300; do
+  AHA2_CHROMIUM_HEADED=${spec%-*} AHA2_VIEW_WHEEL_DELAY_MS=${spec#*-} AHA2_VIEW_CHECKS=1 view_test
+done
+```
+
+Linux 离屏有头、无头各 85 项分窗检查，合计 170 项退出 0。另有独占 6 项、真实链路 race 6 项和 DPR 2 改窗 4 项退出 0。改窗后 450 ms 四组都保持 1940×1220 且流在，触点 (485,305)。完整组无头 0 ms、有头 70 ms 停手一秒均到 4800 px，退出 0。无头 300 ms 负例一秒 4272 px，最终 4800 px，保留原断言退出 1。三组 socket、PNG 和输入均通过。滚轮倍率未改。
+
+Windows 复测使用下文“Windows 复验入口”。在两种模式下分别保留首轮和串行复跑的退出码。若颜色到了但未确认目标，记录 `paste frame`、提示以及发送次数。排队测试要核对首个请求和队列，再判换焦或替换结果。六格测试分别记录首次编辑、目标页旧后缀、新 w，不将未执行的步骤计为通过。
+
+1284 回报的 Windows Edge 160 数据属于旧版 6c65645e。共 174 次命令，143 次通过、31 次失败，包含复跑和压力负例。功能首轮有头 66/68、无头 54/68。有头两个首败复过，无头仍有 11 项串行失败。5 项未建立粘贴排队前提，3 项影子根首段未写，六格首轮漏新键、复跑首笔为空，paste 导航超时，still-timeout 未触发预定截图异常。无头 70/300 ms 完整组首轮都在点击阶段超时，串行复跑才获得有效滚动数据。旧版失败时没有直接记录粘贴目标编号，不能据此认定同一根因。新候选的 Windows 私有桌面、真实设备和局域网仍待验证。
+
 ## 从 6c65645e 开始的粘贴复验
 
 粘贴到 iframe 时，宿主从实际编辑控件中心逐层向上换算坐标，核对各层焦点、可见性和该位置命中的元素。还会比较 Chromium 在计入和忽略 `pointer-events:none` 层时的命中结果。截图前后和写入前都要核实目标，分段粘贴和自动跳格也要逐次检查。只遮住 iframe 中心而未遮住编辑位置，输入仍然有效。遮住编辑位置、坐标映射变化或无法确认时，面板会提示并取消旧操作。恢复后需要重新粘贴。这个检查按控件中心取样，不能判断每个字的可读性。对旋转、透视等无法可靠换算的嵌入页会保守拒绝。
@@ -422,7 +486,7 @@ AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=only view_test
 
 顶层导航会使旧画面、待用截图和 WS 连接失效，即使标签、地址、尺寸都不变。HTTP 使用 `X-AHA2-Document` 携带宿主分配的页面代次，后续输入随同原代次发送，宿主在操作执行前检查。面板在首次看到不同代次或不同视口时取消未完成的手势。WS 重新接通时保留 HTTP 写入顺序，不把按住的旧手势换到另一个文档提交。旧宿主没有页面代次，不能提供同样的 HTTP 保护，复测请使用配套的 Web、Go 和宿主。顶层导航通知可能包含站内历史记录变更，此时也会保守停流并重新连接。
 
-### Windows 复验入口（含 6c65645e 后的修订）
+### Windows 复验入口（含 d8bcd7d9 后的修订）
 
 原生窗口专项只在独立私有测试桌面运行。下面的原生窗口循环假定测试显示器为 DPR 1，实际为 DPR 2 时在该循环开始前把 AHA2_VIEW_DPR 设为 2。原生模式按测试窗边框换算目标外框尺寸，不会更改系统缩放。
 
@@ -436,6 +500,10 @@ $env:AHA2_BROWSER_VIEW_TEST = "1"
 $env:AHA2_VIEW_DPR = "0"
 $env:AHA2_VIEW_WHEEL_DELAY_MS = "0"
 $cases = @(
+    "layer-slot", "layer-slot-http", "layer-number", "layer-number-http",
+    "layer-text", "layer-text-http", "layer-border", "layer-border-http",
+    "layer-queued", "layer-queued-http", "cells-early", "cells-early-http",
+    "cells-covered", "cells-covered-http",
     "occlusion", "occlusion-http", "occlusion-nested", "occlusion-nested-http",
     "occlusion-middle", "occlusion-middle-http", "occlusion-transparent", "occlusion-transparent-http",
     "occlusion-queued", "occlusion-queued-http", "occlusion-parts", "occlusion-parts-http",
