@@ -103,6 +103,46 @@ function positionWindow(root: HTMLElement, handle: HTMLElement, grip: HTMLElemen
   return layout;
 }
 
+// Keep the inline input strip in place. A temporary CSS translation moves
+// the pet's hit area with its artwork, without changing its drag transform
+// or saved coordinates. Floating windows already sit above the pet.
+function keepInputClear(surface: HTMLElement) {
+  const panel = surface.closest<HTMLElement>(".task-apps");
+  const pet = document.getElementById("assistant-pet");
+  if (!panel || !pet) return;
+  const bar = surface.querySelector<HTMLElement>(".hosted-input")!;
+  const original = pet.style.translate;
+  let lift = 0;
+  const adjust = () => {
+    const strip = bar.getBoundingClientRect();
+    const box = pet.getBoundingClientRect();
+    // Recover the unshifted bounds even under UI zoom. Measuring only the
+    // current overlap would repeatedly undo and reapply our own change.
+    const scale = box.height / pet.offsetHeight || 1;
+    const bottom = box.bottom + lift * scale;
+    const overlaps = strip.height && box.height && box.right > strip.left && box.left < strip.right
+      && bottom > strip.top && bottom - box.height < strip.bottom;
+    const next = overlaps ? Math.round((bottom - strip.top) / scale) + 8 : 0;
+    if (next === lift) return;
+    lift = next;
+    pet.style.translate = lift ? `0 -${lift}px` : original;
+  };
+  const movement = new MutationObserver(adjust);
+  movement.observe(pet, {attributes:true, attributeFilter:["style"]});
+  const sizes = new ResizeObserver(adjust);
+  for (const element of [surface, bar, pet]) sizes.observe(element);
+  panel.addEventListener("scroll", adjust);
+  window.addEventListener("resize", adjust);
+  adjust();
+  return () => {
+    movement.disconnect();
+    sizes.disconnect();
+    panel.removeEventListener("scroll", adjust);
+    window.removeEventListener("resize", adjust);
+    if (lift) pet.style.translate = original;
+  };
+}
+
 export function openAppViewer({id, name, template}: App, origin?: string, reload?: () => void) {
   // Never retain a Task grant in the owner viewer.
   const item = {id, name, template};
@@ -193,6 +233,11 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     fallbackParent = undefined;
     setFull();
   };
+  let restorePet: (() => void) | undefined;
+  const syncInput = () => {
+    restorePet?.();
+    restorePet = root.classList.contains("full") ? undefined : keepInputClear(surface);
+  };
   const setFull = () => {
     const expanded = document.fullscreenElement === surface || root.classList.contains("expanded");
     full.innerHTML = icon(expanded ? "compress" : "expand");
@@ -201,6 +246,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     full.setAttribute("aria-label", full.title);
     full.setAttribute("aria-pressed",String(expanded));
     root.classList.toggle("full", expanded);
+    syncInput();
   };
   full.onclick = async () => {
     if (document.fullscreenElement === surface) await document.exitFullscreen();
@@ -483,6 +529,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     const scroll = [screen.scrollLeft,screen.scrollTop];
     parent.append(root);
     update();
+    syncInput();
     raise();
     home()?.render();
     screen.scrollTo(scroll[0],scroll[1]);
@@ -526,6 +573,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
   const leave = () => {
     if (!alive) return;
     alive = false;
+    restorePet?.();
     viewers.delete(item.id);
     release();
     probe?.abort();

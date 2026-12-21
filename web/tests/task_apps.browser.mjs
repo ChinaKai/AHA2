@@ -20,9 +20,62 @@ const tasks = ["A","B"].map(id => ({id,code:"task-"+id,title:"Editor "+id,status
   project_id:"project-"+id,workspace_id:"workspace-"+id,collaboration_mode:"single",max_agents:1,created_at:time,updated_at:time}));
 const apps = ["notes","extra"].map(id => ({id,name:id === "notes" ? "Notes" : "Draft",template:"editor",location:"Linux",state:"running"}));
 
-async function check(base, target, width, language) {
+// A touch can begin on the pet, open its panel on pointerup, then dispatch
+// a synthetic click on the field without focusing it. Use physical coordinates
+// throughout, including the left edge where an ordinary center click misses it.
+async function checkInput(page, inputs, pointer, width) {
+  const canvas = page.locator(".hosted-screen canvas");
+  const press = async (selector, point) => {
+    const control = page.locator(".hosted-input " + selector);
+    const box = await control.boundingBox();
+    const [x,y] = point || [box.x + box.width / 2, box.y + box.height / 2];
+    await control.evaluate((el, pointer) => {
+      const events = [];
+      const controller = new AbortController();
+      const types = ["pointerdown","pointerup","click","focusin"];
+      if (pointer === "touch") types.push("touchstart");
+      for (const type of types) {
+        document.addEventListener(type, e => {
+          events.push([type, el.contains(e.target), e.pointerType]);
+        }, {capture:true,signal:controller.signal});
+      }
+      window.finishInputTrace = () => {
+        controller.abort();
+        return {events, focused:document.activeElement === el, panel:!document.querySelector("#assistant-panel").hidden};
+      };
+    },pointer);
+    if (pointer === "touch") await page.touchscreen.tap(x,y);
+    else await page.mouse.click(x,y);
+    const trace = await page.evaluate(()=>{const result=window.finishInputTrace(); delete window.finishInputTrace; return result;});
+    const label = `${selector} ${pointer} (${x},${y}) ${JSON.stringify(trace)}`;
+    for (const type of ["pointerdown","pointerup","click","focusin",...(pointer==="touch"?["touchstart"]:[])]) {
+      const hits=trace.events.filter(e=>e[0]===type && e[1]);
+      assert.equal(hits.length,1,label);
+      if (type.startsWith("pointer")) assert.equal(hits[0][2],pointer,label);
+    }
+    assert.equal(trace.panel,false,label);
+    if (selector==='[type="submit"]') assert.ok(await canvas.evaluate(el=>document.activeElement===el),label);
+    else assert.ok(trace.focused,label);
+  };
+  const field = await page.locator(".hosted-input input").boundingBox();
+  await canvas.click();
+  await press("input",width===320 ? [40,756] : [field.x+10,field.y+field.height/2]);
+  await canvas.click();
+  await press("input");
+  const start = inputs.length;
+  await page.keyboard.insertText("笔记");
+  await press('[type="submit"]');
+  await press("[data-enter]");
+  await press("[data-back]");
+  for (let n=0; n<100 && !inputs.slice(start).some(e=>e.type==="key" && e.code===22 && !e.down); n++) await delay(10);
+  const sent=inputs.slice(start);
+  assert.deepEqual(sent.filter(e=>e.type==="text").map(e=>e.text),["笔记"]);
+  assert.deepEqual(sent.filter(e=>e.type==="key").map(e=>e.down?e.code:-e.code),[36,-36,22,-22]);
+}
+
+async function check(base, target, width, language, petOn) {
   const zh = language === "zh-CN";
-  const context = await browser.newContext({viewport:{width,height:width<500?844:920},locale:language,hasTouch:width<500});
+  const context = await browser.newContext({viewport:{width,height:width<500?844:920},locale:language,hasTouch:true});
   const page = await context.newPage();
   const csrf = randomUUID();
   const errors = [], starts = [], inputs = [], changes = [], sockets = [];
@@ -31,7 +84,7 @@ async function check(base, target, width, language) {
   page.setDefaultTimeout(5500);
   page.on("pageerror",e=>errors.push(e.message));
   const capture = async name => {
-    if (shots) await page.screenshot({path:resolve(shots,`${target}-apps-${width}-${name}.png`)});
+    if (shots) await page.screenshot({path:resolve(shots,`${target}-apps-${width}-${language}-${petOn?"visible":"off"}-${name}.png`)});
   };
   await page.route("**/api/v1/**",async route=>{
     const req = route.request();
@@ -40,7 +93,7 @@ async function check(base, target, width, language) {
     const send = json => route.fulfill({json});
     if (path==="auth/status") return send({authenticated:true,owner_id:"test",username:"tester",csrf_token:csrf});
     if (path==="settings/general") return send({general:{language}});
-    if (path==="assistant") return send({assistant:{enabled:false},messages:[],models:[],tools:[]});
+    if (path==="assistant") return send({assistant:{enabled:false,...(petOn?{}:{pet_enabled:false})},messages:[],models:[],tools:[]});
     if (path==="tasks") return send({tasks,counts:{}});
     if (path==="workspaces") return send({workspaces:tasks.map(t=>({id:t.workspace_id,project_id:t.project_id,name:"Lab "+t.id,transport:"native",health:"ready"}))});
     if (path==="projects") return send({projects:tasks.map(t=>({id:t.project_id,name:"Project "+t.id}))});
@@ -134,6 +187,23 @@ async function check(base, target, width, language) {
     const heights=await page.locator("[data-desktop-surface]").evaluateAll(els=>els.map(el=>el.offsetHeight));
     assert.equal(new Set(heights).size,1);
     if (width===1440) await capture("picker");
+    const pet = page.locator("#assistant-pet");
+    await pet.waitFor({state:petOn?"visible":"hidden"});
+    const petState = () => pet.evaluate(el=>({
+      transform:el.style.transform, offset:el.style.translate, saved:localStorage.getItem("aha2.pet.position.v1"),
+    }));
+    const original = await petState();
+    const restored = async (expected=original) => assert.deepEqual(await petState(),expected,"pet position not restored");
+    const unobstructed = async () => {
+      const blocked = await page.evaluate(() => {
+        const targets = document.querySelectorAll(".hosted-input :is(input,button), #assistant-pet:not([hidden])");
+        return [...targets].filter(el => {
+          const r=el.getBoundingClientRect();
+          return !el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+        }).map(el=>el.id || el.tagName);
+      });
+      assert.deepEqual(blocked,[],"inline controls and visible pet must both be clickable");
+    };
     await action("open");
     await ready();
     assert.equal(await page.locator(".task-app-stage .hosted-viewer").count(),1);
@@ -141,11 +211,12 @@ async function check(base, target, width, language) {
     assert.equal(sockets.length,1);
     for (const sel of [".task-apps",".task-app-controls",".hosted-window header",".hosted-input",".desktop-surface-switch"]) await fits(sel);
     if(width<500) await click(".hosted-window [data-size]");
+    await unobstructed();
     await capture("inline");
     await click(".hosted-screen canvas");
     await page.keyboard.press("Control+k");
     await page.keyboard.down("Shift");
-    if(width>=1200) {
+    if(width>=1100) {
       await chat.click();
       await page.keyboard.up("Shift");
       await page.keyboard.type("chat only");
@@ -154,17 +225,53 @@ async function check(base, target, width, language) {
       assert.deepEqual(inputs.filter(e=>e.type==="key").map(e=>e.down?e.code:-e.code),[37,45,-45,-37,50]);
       assert.ok(inputs.some(e=>e.type==="release"));
     } else await page.keyboard.up("Shift");
+    for (const pointer of ["mouse","touch"]) await checkInput(page,inputs,pointer,width);
+    assert.equal(await pet.isVisible(),petOn);
+    assert.equal(starts.length,1);
+    assert.equal(sockets.length,1);
+    if (width>=1100) {
+      assert.equal(await chat.inputValue(),"chat only");
+      await chat.click();
+      await page.keyboard.type("!");
+      assert.equal(await chat.inputValue(),"chat only!");
+    }
+    // Keep the original four full navigation scenarios. Run the other
+    // locale and the pet-off control through the same input checks.
+    const fullFlow = petOn && language === ([1440,390].includes(width) ? "zh-CN" : "en-US");
+    if (!fullFlow) {
+      let expected = original;
+      if (petOn && width===1440) {
+        // Rotation can change the natural dock point. The input guard
+        // must respect the new position without writing any preference.
+        for (const [w,h] of [[320,844],[1440,920]]) {
+          await page.setViewportSize({width:w,height:h});
+          await page.waitForFunction(w=>innerWidth===w,w);
+          await checkInput(page,inputs,w===320?"touch":"mouse",w);
+          await unobstructed();
+          assert.equal(sockets.length,1);
+        }
+        expected = {...original,transform:(await petState()).transform};
+      }
+      await click(".hosted-window [data-close]");
+      await restored(expected);
+      assert.deepEqual(errors,[]);
+      console.log(target,width,language,petOn?"visible":"off","mouse and touch passed");
+      return;
+    }
     await click(".hosted-window [data-mode]");
     if (width===320) await page.evaluate(()=>{HTMLElement.prototype.requestFullscreen = undefined;});
     await click(".hosted-window [data-full]");
     await page.waitForSelector(".hosted-viewer.full");
+    await restored();
     const fullscreen=await page.locator(".hosted-window").boundingBox();
     assert.ok(Math.abs(fullscreen.width-width)<2,"fullscreen clipped");
     if (width===1440) await capture("full");
     await click(".hosted-window [data-full]");
     await page.waitForSelector(".hosted-viewer:not(.full)");
+    await unobstructed();
     const field=page.locator(".hosted-input input");
-    await field.fill("我的草稿");
+    await field.click();
+    await page.keyboard.insertText("我的草稿");
     await field.evaluate(el=>{
       el.dispatchEvent(new CompositionEvent("compositionend",{data:"稿",bubbles:true}));
       const e=new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true});
@@ -172,6 +279,7 @@ async function check(base, target, width, language) {
     });
     await click("[data-pop]");
     await page.waitForSelector("body > .hosted-viewer.floating");
+    await restored();
     await fits(".hosted-window header");
     await capture("floating");
     if(width>=1000) {
@@ -193,13 +301,17 @@ async function check(base, target, width, language) {
     assert.equal(await viewer.count(),1);
     await click("[data-pop]");
     await page.waitForSelector(".task-app-stage .hosted-viewer");
+    await unobstructed();
     assert.equal(await field.inputValue(),"我的草稿");
     assert.equal(await page.locator(".hosted-viewer [data-mode]").innerText(),zh?"返回应用":"Back to app");
     await surface("display");
     assert.ok(!await viewer.isVisible());
+    await page.waitForFunction(()=>!document.querySelector("#assistant-pet").style.translate);
+    await restored();
     await surface("browser");
     await surface("apps");
     await page.waitForSelector('[data-task-app-action="revoke"]:enabled');
+    await unobstructed();
     assert.equal(await field.inputValue(),"我的草稿");
     assert.equal(sockets.length,1);
     assert.equal(starts.length,1);
@@ -226,6 +338,7 @@ async function check(base, target, width, language) {
       await click("[data-restore-app]");
       await click("[data-pop]");
       await page.waitForSelector(".task-app-stage .hosted-viewer");
+      await unobstructed();
       assert.equal(await field.inputValue(),"我的草稿");
       await chat.fill("keep focus");
       await sockets[0].close({code:4000});
@@ -236,6 +349,7 @@ async function check(base, target, width, language) {
       assert.equal(starts.length,1);
     }
     await page.selectOption(".task-app-controls select","extra");
+    await restored();
     assert.equal(await viewer.count(),0);
     pending=new Promise(done=>release=done);
     await action("open");
@@ -300,8 +414,9 @@ try {
     });
     await new Promise(ok=>server.listen(0,"127.0.0.1",ok));
     try {
-      for(const [width,lang] of [[1440,"zh-CN"],[1120,"en-US"],[390,"zh-CN"],[320,"en-US"]])
-        await check("http://127.0.0.1:"+server.address().port,target,width,lang);
+      for (const width of [1440,1120,390,320]) for (const lang of ["zh-CN","en-US"]) for (const petOn of [true,false]) {
+        await check("http://127.0.0.1:"+server.address().port,target,width,lang,petOn);
+      }
     } finally { server.close(); }
   }
 } finally {await browser.close();}
