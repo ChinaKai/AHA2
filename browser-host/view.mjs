@@ -116,6 +116,47 @@ async function projectEditor(frame, point, path) {
 // Only on a CDP hit discrepancy, inspect all documents on the edit path:
 // accepting the frontmost outline alone could hide a second, opaque veil.
 function clearOverlays({x,y}) {
+  // Compare the two branches where their painted paths diverge. A z-index
+  // inside a stacking context cannot outrank a sibling of that context.
+  // Restrict the comparison to ordinary positioned siblings. In particular
+  // a slotted, top-layer or 3D box need not follow DOM sibling order.
+  let hit = document.elementFromPoint(x,y);
+  while (hit?.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x,y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  if (!hit) return false;
+  const branch = node => {
+    const path = [];
+    for (let n = node; n; n = n.assignedSlot || n.parentElement || n.getRootNode().host) {
+      if (n.matches(":modal,:popover-open,:fullscreen")) return [];
+      path.push(n);
+    }
+    return path.reverse();
+  };
+  const editPath = branch(hit);
+  const behind = el => {
+    const other = branch(el);
+    let i = 0;
+    while (i < other.length && other[i] === editPath[i]) i++;
+    const back = other[i], front = editPath[i], parent = other[i-1];
+    if (!parent || !back || !front || back.parentElement !== parent || front.parentElement !== parent) return false;
+    const level = (node,leaf) => {
+      const s = getComputedStyle(node);
+      if (s.position === "static") return null;
+      if (s.zIndex !== "auto") return Number(s.zIndex);
+      // A positioned auto box may let descendants escape its paint level.
+      return node === leaf || s.position === "fixed" || s.position === "sticky" ? 0 : null;
+    };
+    const a = level(back,el), b = level(front,hit);
+    if (a === null || b === null) return false;
+    const style = getComputedStyle(parent);
+    if (style.transformStyle === "preserve-3d" || style.perspective !== "none") return false;
+    if (a !== b) return a < b;
+    if (/flex|grid|contents/.test(style.display)) return false;
+    return !!(back.compareDocumentPosition(front) & Node.DOCUMENT_POSITION_FOLLOWING);
+  };
   const roots = [document];
   let remaining = 4096, found = false;
   for (const root of roots) {
@@ -127,6 +168,7 @@ function clearOverlays({x,y}) {
       if (style.pointerEvents !== "none" || style.visibility !== "visible") continue;
       const box = el.getBoundingClientRect();
       if (x < box.left || x >= box.right || y < box.top || y >= box.bottom) continue;
+      if (behind(el)) continue;
       // Prove that the point is inside the empty part of a plain box.
       // Unknown paint, generated content and transformed borders fail closed.
       if (!["DIV","SPAN"].includes(el.tagName) || el.shadowRoot || el.childNodes.length ||

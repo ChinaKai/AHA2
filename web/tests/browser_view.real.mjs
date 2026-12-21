@@ -2767,7 +2767,7 @@ async function checkChildPaste(page,remote,mode) {
 async function checkLayers(page, remote, scope, mode) {
   const queued = mode === "layer-queued";
   const numeric = mode === "layer-number";
-  const child = mode === "layer-slot" || mode === "layer-border";
+  const child = mode === "layer-slot" || mode === "layer-border" || mode.endsWith("-frame");
   const slot = mode === "layer-slot";
   await remote.evaluate(({child,numeric,slot}) => {
     document.body.innerHTML = '<div id="marker" style="position:fixed;inset:0 0 auto;height:90px"></div>' +
@@ -2837,6 +2837,73 @@ async function checkLayers(page, remote, scope, mode) {
     console.log("layer paste",JSON.stringify({name,meter,actual}));
     return {meter,actual};
   };
+  if (mode.startsWith("layer-order")) {
+    await remote.evaluate(()=>{
+      wrap.style.zIndex="1";
+      mask.style.zIndex="0";
+      mask.style.pointerEvents="auto";
+      mask.style.display=border.style.display="block";
+      mask.style.top="100px";
+      marker.style.background="blue";
+    });
+    await waitForPasteFrame(page,"scroll0");
+    assert.deepEqual((await send("auto","1")).actual,["1",1]);
+    const snapshot=async()=>{
+      const png=await remote.screenshot({type:"png",timeout:3000});
+      const hit=await remote.evaluate(()=>[document.elementFromPoint(180,200)?.id,
+        editField.ownerDocument.activeElement===editField,editField.ownerDocument.hasFocus()]);
+      assert.deepEqual(hit,[child ? "sub":"field",true,true]);
+      return png;
+    };
+    const before=await snapshot();
+    await remote.evaluate(()=>mask.style.pointerEvents="none");
+    assert.ok(before.equals(await snapshot()),"pointer change altered PNG");
+    // Only after the byte comparison, change a separate marker to force a
+    // sample even if an unchanged picture triggers no screencast event.
+    const sample=async (color,covered)=>{
+      const point=await remote.evaluate(color=>{
+        marker.style.background=color;
+        return [180/innerWidth,200/innerHeight];
+      },color);
+      const image=await page.waitForFunction(({point,color,covered})=>{
+        const img=document.querySelector("#desktop-browser-frame");
+        if (!boundImage() || !img.complete || img.hidden) return;
+        const ctx=document.createElement("canvas").getContext("2d");
+        const rgb=(x,y)=>{
+          ctx.drawImage(img,Math.floor(x*img.naturalWidth),Math.floor(y*img.naturalHeight),1,1,0,0,1,1);
+          return [...ctx.getImageData(0,0,1,1).data].slice(0,3);
+        };
+        const [r,g,b]=rgb(.05,.05);
+        const flag=color==="lime" ? g>185&&b<65 : color==="red" ? r>185&&g<65 : g>185&&b>185;
+        const pixel=rgb(...point);
+        if (flag && pixel[2]>185 && (covered ? pixel[0]>185 : pixel[0]<65))
+          return {pixel,target:editorMeter.target};
+      },{point,color,covered},{timeout:5000});
+      const result=await image.jsonValue();
+      console.log("paint order",JSON.stringify({mode,color,...result}));
+      return result.target;
+    };
+    const back=await sample("lime",false);
+    const writes=[];
+    for (const digit of ["2","3","4"]) writes.push(await send("behind",digit));
+    await remote.evaluate(()=>mask.style.zIndex="2");
+    const front=await sample("red",true);
+    await snapshot();
+    const refused=await send("front","5");
+    await remote.evaluate(()=>mask.style.zIndex="0");
+    const restored=await sample("cyan",false);
+    const unchanged=await read();
+    const fresh=await send("fresh","6");
+    assert.ok(back>0 && front===0 && restored>0);
+    assert.deepEqual(writes.map(w=>w.actual),[["12",2],["123",3],["1234",4]]);
+    assert.deepEqual(refused.actual,["1234",4]);
+    assert.match(refused.meter.hint,/粘贴未发送/);
+    assert.deepEqual(unchanged,refused.actual);
+    assert.deepEqual(fresh.actual,["12346",5]);
+    assert.deepEqual([...writes,refused,fresh].map(({meter:m})=>[m.sent,m.ok,m.stale]),
+      [2,3,4,4,5].map(n=>[n,n,0]));
+    return;
+  }
   await phase("clear","blue");
   assert.deepEqual((await send("clear","1")).actual,["1",1]);
   await phase("side","lime");
