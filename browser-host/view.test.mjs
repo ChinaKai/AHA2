@@ -67,7 +67,10 @@ test("idle verification republishes unchanged pixels only when the paste target 
     t.mock.timers.tick(ms);
     await new Promise(resolve=>setImmediate(resolve));
   };
-  const client=Object.assign(new EventEmitter(),{send:async()=>({}),detach:async()=>{}});
+  const client=Object.assign(new EventEmitter(),{
+    send:async method=>method==="DOM.getNodeForLocation" ? {backendNodeId:7} : {},
+    detach:async()=>{},
+  });
   const pixels=Buffer.from([137,80,78,71]);
   let focused=1, reads=0;
   const page=Object.assign(new EventEmitter(),{
