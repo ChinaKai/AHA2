@@ -27,6 +27,26 @@ const viewers = new Map<string, Viewer>();
 const starts = new Map<string, Promise<unknown>>();
 let topWindow = 65;
 
+// Chromium can extend a Shift-click selection from the previous editor,
+// refocus its draft, or leave the new editor focused without a usable caret.
+// Only start a fresh caret when crossing between an app and Task chat.
+function switchAppEditor(event: MouseEvent) {
+  if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || !event.shiftKey ||
+      event.altKey || event.ctrlKey || event.metaKey) return;
+  const from = document.activeElement;
+  const to = event.target;
+  if (!(to instanceof HTMLInputElement || to instanceof HTMLTextAreaElement) || to === from || to.disabled) return;
+  const chat = "#message-form textarea";
+  if (!(from?.closest(".hosted-viewer") && to.matches(chat)) &&
+      !(from?.matches(chat) && to.matches(".hosted-input input"))) return;
+
+  const caret = document.caretPositionFromPoint?.(event.clientX, event.clientY);
+  const offset = caret?.offsetNode === to ? caret.offset : to.value.length;
+  event.preventDefault();
+  to.focus({preventScroll:true});
+  if (document.activeElement === to) to.setSelectionRange(offset, offset);
+}
+
 // Coalesce only explicit owner opens. Neither navigation nor a socket retry
 // enters this path, and each caller checks its own page before showing a view.
 export function startForViewer(id: string) {
@@ -575,6 +595,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     alive = false;
     restorePet?.();
     viewers.delete(item.id);
+    if (!viewers.size) document.removeEventListener("mousedown", switchAppEditor, true);
     release();
     probe?.abort();
     window.removeEventListener("pagehide", leave);
@@ -597,6 +618,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
   window.addEventListener("aha-logout", leave);
   window.addEventListener("resize", layout);
   document.addEventListener("visibilitychange", visibility);
+  if (!viewers.size) document.addEventListener("mousedown", switchAppEditor, true);
   viewers.set(item.id, {
     inline: stage => stage.contains(root) || fallbackParent === stage, origin, release, close: leave, update,
     reveal() {

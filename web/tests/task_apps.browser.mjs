@@ -73,6 +73,107 @@ async function checkInput(page, inputs, pointer, width) {
   assert.deepEqual(sent.filter(e=>e.type==="key").map(e=>e.down?e.code:-e.code),[36,-36,22,-22]);
 }
 
+// Shift-click can report a click and focusin on the right editor, then
+// select the previous draft or silently discard every subsequent key.
+async function checkEditorSwitch(page, chat, inputs) {
+  const field = page.locator(".hosted-input input");
+  const canvas = page.locator(".hosted-screen canvas");
+  const reach = async (control, shift, inset) => {
+    const r = await control.boundingBox();
+    if (shift) await page.keyboard.down("ShiftLeft");
+    await page.mouse.click(r.x + (inset ?? r.width / 2), r.y + r.height / 2, {delay:70});
+    if (shift) await page.keyboard.up("ShiftLeft");
+  };
+  const type = async text => {
+    for (const key of text) await page.keyboard.press(key);
+  };
+  const selection = el => [el === document.activeElement, el.selectionStart, el.selectionEnd];
+  const selectWithin = async control => {
+    await page.keyboard.press("Home");
+    await reach(control,true);
+    const [active,start,end] = await control.evaluate(selection);
+    assert.ok(active && start === 0 && end > start,"same-editor Shift selection");
+  };
+  const cross = async (target, text, wait, fromCanvas = false) => {
+    const other = target === chat ? field : chat;
+    const previous = await target.inputValue();
+    const draft = await other.inputValue();
+    await delay(50);
+    const start = inputs.length;
+    const trace = await target.evaluateHandle(el => {
+      const controller = new AbortController();
+      const events = [];
+      for (const type of ["pointerdown","focusout","focusin","pointerup","click","keyup","beforeinput","input","submit"]) {
+        document.addEventListener(type, e => {
+          if (type === "keyup" && e.key !== "Shift") return;
+          events.push([type,e.target === el]);
+        }, {capture:true, signal:controller.signal});
+      }
+      return () => { controller.abort(); return events; };
+    });
+    await reach(target,true);
+    await delay(wait);
+    assert.deepEqual(await target.evaluate(selection),[true,previous.length,previous.length]);
+    await type(text);
+    await delay(50);
+    const events = await trace.evaluate(finish=>finish());
+    await trace.dispose();
+    for (const type of ["pointerdown","focusin","pointerup","click","keyup"]) {
+      assert.deepEqual(events.filter(([kind])=>kind===type),[[type,true]]);
+    }
+    for (const type of ["beforeinput","input"]) {
+      const writes = events.filter(([kind])=>kind===type);
+      assert.equal(writes.length,text.length);
+      assert.ok(writes.every(([,hit])=>hit));
+    }
+    assert.ok(!events.some(([kind])=>kind==="submit"));
+    assert.equal(await target.inputValue(),previous+text);
+    assert.equal(await other.inputValue(),draft);
+    const end = previous.length + text.length;
+    assert.deepEqual(await target.evaluate(selection),[true,end,end]);
+    const remote = inputs.slice(start).filter(e=>e.type!=="heartbeat");
+    assert.deepEqual(remote,fromCanvas ? [{type:"key",code:50,down:true},{type:"release"}] : []);
+  };
+
+  // The divider keeps its full 9px drag surface, outside the field.
+  const divider = page.locator("#task-tool-resizer");
+  const handle = await divider.boundingBox();
+  const initial = await field.boundingBox();
+  const y = initial.y + initial.height / 2;
+  await page.mouse.move(handle.x+handle.width/2,y);
+  await page.mouse.down();
+  await page.mouse.move(handle.x-36,y,{steps:4});
+  await page.mouse.up();
+  assert.ok((await field.boundingBox()).width > initial.width + 20);
+  await divider.dblclick();
+  assert.ok(Math.abs((await field.boundingBox()).x-initial.x)<1);
+  for (const dx of [1,3,5]) {
+    await reach(chat,false);
+    await reach(field,false,dx);
+    assert.ok(await field.evaluate(el=>el===document.activeElement),"input left +"+dx);
+  }
+
+  await type("draft902");
+  await cross(chat,"tochat314",300);
+  await selectWithin(chat);
+  await cross(field,"toapp314",50);
+  await selectWithin(field);
+  for (const wait of [50,680]) {
+    await reach(chat,false);
+    await page.keyboard.press("Control+a");
+    await type("plain740");
+    await reach(field,false);
+    await page.keyboard.press("Control+a");
+    await type("EditA1");
+    const start = inputs.length;
+    await reach(page.locator('.hosted-input [type="submit"]'),false);
+    assert.ok(await canvas.evaluate(el=>document.activeElement===el));
+    await delay(60);
+    assert.deepEqual(inputs.slice(start).filter(e=>e.type==="text"),[{type:"text",text:"EditA1"}]);
+    await cross(chat,"aftershift740",wait,true);
+  }
+}
+
 async function check(base, target, width, language, petOn) {
   const zh = language === "zh-CN";
   const context = await browser.newContext({viewport:{width,height:width<500?844:920},locale:language,hasTouch:true});
@@ -234,6 +335,7 @@ async function check(base, target, width, language, petOn) {
       await chat.click();
       await page.keyboard.type("!");
       assert.equal(await chat.inputValue(),"chat only!");
+      await checkEditorSwitch(page,chat,inputs);
     }
     // Keep the original four full navigation scenarios. Run the other
     // locale and the pet-off control through the same input checks.

@@ -335,6 +335,10 @@
   .hosted-window [data-close] { margin-left: auto; }
   .hosted-input { padding: 5px; gap: 3px; }
 }
+/* Keep the input beyond the split panel's 9px resize handle. */
+@container ui-viewport (width > 900px) {
+  .task-app-stage .hosted-viewer:not(.full) .hosted-input { padding-left: 10px; }
+}
 .hosted-screen { display: grid; place-items: center; min-width: 0; position: relative; overflow: hidden; background: #202936; container-type: size; }
 .hosted-screen canvas { display: block; width: min(100cqw, 160cqh); height: auto; outline: none; touch-action: none; }
 .hosted-screen canvas:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
