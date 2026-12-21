@@ -31,10 +31,17 @@ func (p *nativeProvider) ObservePreview(ctx context.Context, window Window, opti
 		options.Quality < 35 || options.Quality > 85 {
 		return Observation{}, errors.New("desktop invalid_request")
 	}
-	result, err := p.foregroundCall(ctx, nativeRequest{Operation: "foreground_preview", WindowID: window.ID, Frame: &options})
+	result, err := p.foregroundCall(ctx, nativeRequest{Operation: "foreground_preview", WindowID: window.ID, Frame: &options,
+		Track: options.track, PreviousHash: options.previousHash, Surface: options.previousSurface})
 	if err == nil && (result.Observation.Window.ID != window.ID || result.Observation.Surface == "" ||
 		result.Observation.Mime != "image/jpeg") {
 		return Observation{}, errors.New("desktop observation target mismatch")
 	}
+	if result.Unchanged && (!options.compare || options.previousHash == "" || options.previousHash != result.PixelHash ||
+		options.previousSurface != result.Observation.Surface || result.Observation.Image != "" ||
+		result.Observation.ControlError != "" || result.Observation.CaptureError != "") {
+		return Observation{}, errors.New("desktop invalid preview comparison")
+	}
+	result.Observation.pixelHash, result.Observation.unchanged = result.PixelHash, result.Unchanged
 	return result.Observation, err
 }

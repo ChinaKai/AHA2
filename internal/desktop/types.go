@@ -64,6 +64,8 @@ type Element struct {
 }
 
 type Observation struct {
+	pixelHash     string
+	unchanged     bool
 	ID            string          `json:"id"`
 	SessionID     string          `json:"session_id"`
 	Revision      uint64          `json:"revision"`
@@ -117,9 +119,12 @@ type ForegroundProvider interface {
 }
 
 type FrameOptions struct {
-	MaxWidth  int `json:"max_width"`
-	MaxHeight int `json:"max_height"`
-	Quality   int `json:"quality"`
+	// Internal capture hints, never supplied by a Web request.
+	track, compare                bool
+	previousHash, previousSurface string
+	MaxWidth                      int `json:"max_width"`
+	MaxHeight                     int `json:"max_height"`
+	Quality                       int `json:"quality"`
 }
 
 // Preview dimensions may differ from Width/Height, which always remain the

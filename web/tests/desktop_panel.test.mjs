@@ -1175,9 +1175,9 @@ test("HTTP previews carry view and compressed options; independent actions reuse
     await flush();
     const query = new URL(h.calls.find(call => call.url.includes("/observation?")).url, "http://localhost").searchParams;
     assert.match(query.get("view_id"), /^[a-f0-9]{32}$/);
-    assert.equal(query.get("max_width"), "1280");
-    assert.equal(query.get("max_height"), "720");
-    assert.equal(query.get("quality"), "65");
+    assert.equal(query.get("max_width"), "1440");
+    assert.equal(query.get("max_height"), "810");
+    assert.equal(query.get("quality"), "76");
     h.panel.querySelector("#desktop-focus").fire("click");
     await flush();
     h.panel.querySelector("#desktop-focus").fire("click");
@@ -2255,7 +2255,7 @@ test("newer decode can overtake a stalled frame without a visual or receipt roll
 });
 
 test("immediate click, bounded serialized wheel and exact second click survive delayed HTTP only on the original surface", async () => {
-  for (const reason of ["ok", "blur", "failed", "replaced", "resized", "revoked", "lost", "expired", "overflow"]) {
+  for (const reason of ["ok", "blur", "failed", "replaced", "resized", "restricted", "revoked", "lost", "expired", "overflow"]) {
     const held = deferred();
     const fixture = socketHarness("held-" + reason, () => held.promise);
     const {h} = fixture;
@@ -2284,6 +2284,7 @@ test("immediate click, bounded serialized wheel and exact second click survive d
       if (reason === "lost") socket.close();
       if (reason === "expired") Date.now = () => now() + 500;
       if (reason === "replaced") socket.message(framePacket({id: "next", surface: "other"}));
+      if (reason === "restricted") socket.message(framePacket({id: "next", input_actions: ["focus"]}));
       if (reason === "resized") socket.message(framePacket({id: "next", width: 2500}));
       if (reason === "revoked") socket.message(JSON.stringify({type: "status", status: foregroundStatus(null)}));
       if (reason === "overflow") for (let i = 0; i < 100; i++) click();
@@ -2298,4 +2299,20 @@ test("immediate click, bounded serialized wheel and exact second click survive d
       else assert.equal(writes().length, 1, reason);
     } finally { Date.now = now; fixture.close(); }
   }
+});
+
+test("dense text is stable and failed promotions back off", () => {
+  let adaptive = {level: 1, slow: 0, fast: 0};
+  const run = (n, cycle, size) => {
+    for (let i = 0; i < n; i++) adaptive = desktop.adaptDesktopVideo(adaptive, cycle, size, 5);
+  };
+  run(40, 80, 450000);
+  assert.equal(adaptive.level, 1);
+  run(8, 80, 90000);
+  assert.equal(adaptive.level, 0);
+  run(2, 500, 600000);
+  run(15, 80, 90000);
+  assert.equal(adaptive.level, 1);
+  run(1, 80, 90000);
+  assert.equal(adaptive.level, 0);
 });

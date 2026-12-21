@@ -1,6 +1,6 @@
 import {mountTaskApps, taskAppLabel} from "./task_apps.js";
 import {formatDateTime} from "./date_time.js";
-import {layoutPixels, layoutRect, uiScale} from "./ui_helpers.js";
+import {layoutPixels, layoutRect} from "./ui_helpers.js";
 import {api} from "./api.js";
 import {t, tr} from "./i18n.js";
 import {icon} from "./icons.js";
@@ -37,8 +37,8 @@ interface Observation {
 }
 type VideoMode = "auto" | "quality" | "bandwidth";
 interface FrameOptions { max_width: number; max_height: number; quality: number; interval_ms: number }
-interface AdaptiveState { level: number; slow: number; fast: number }
-interface StreamFrame { observation: Observation; capture_ms: number; interval_ms: number; bytes: Uint8Array }
+interface AdaptiveState { level: number; slow: number; fast: number; probation?: number; recovery?: number }
+interface StreamFrame { idle: boolean; observation: Observation; capture_ms: number; interval_ms: number; bytes: Uint8Array }
 interface PanelState {
   taskID: string; remote: boolean; status: Status | null; windows: SharedWindow[];
   windowID: string; selectedID: string; observation: Observation | null; observedAt: number;
@@ -134,7 +134,7 @@ interface Binding {
   mousePadPointers: Map<number, {x: number; y: number}>; mousePadGesture: TouchGesture | null;
   refreshWindows: boolean;
   viewID: string; socket: WebSocket | null; socketKey: string; socketGeneration: number;
-  socketReady: boolean; socketTimer: number; retries: number; retryAt: number; retryKey: string;
+  changes: boolean; socketReady: boolean; socketTimer: number; retries: number; retryAt: number; retryKey: string;
   sequence: number; displayed: number; decoders: Map<HTMLImageElement, number>; blobURLs: Set<string>; imageURL: string;
   lastFrameAt: number; lastStatusAt: number; decodePending: number;
   pendingText: string | null;
@@ -152,7 +152,7 @@ interface Binding {
 
 const frameProfiles: FrameOptions[] = [
   {max_width: 1920, max_height: 1080, quality: 80, interval_ms: 80},
-  {max_width: 1280, max_height: 720, quality: 65, interval_ms: 100},
+  {max_width: 1440, max_height: 810, quality: 76, interval_ms: 100},
   {max_width: 960, max_height: 540, quality: 55, interval_ms: 160},
   {max_width: 640, max_height: 360, quality: 45, interval_ms: 250},
   {max_width: 320, max_height: 180, quality: 35, interval_ms: 500},
@@ -178,15 +178,27 @@ export function desktopPreviewSize(width: number, height: number, availableWidth
 
 export function adaptDesktopVideo(state: AdaptiveState, cycleMS: number, bytes: number, decodeMS: number): AdaptiveState {
   const profile = frameProfiles[state.level] || frameProfiles[1];
-  const slow = cycleMS > Math.max(350, profile.interval_ms * 2.5) || bytes > 300000 || decodeMS > 60;
-  const fast = cycleMS < Math.max(240, profile.interval_ms * 1.6) && bytes < 140000 && decodeMS < 30;
-  const next = {level: state.level, slow: slow ? state.slow + 1 : 0, fast: fast ? state.fast + 1 : 0};
-  if (next.slow >= 2 && next.level < frameProfiles.length - 1) return {level: next.level + 1, slow: 0, fast: 0};
-  if (next.fast >= 8 && next.level > 0) return {level: next.level - 1, slow: 0, fast: 0};
-  return next;
+  // Dense text can produce large JPEGs even over a fast link. A large
+  // payload alone says nothing about the rate at which it was delivered.
+  const slow = cycleMS > Math.max(260, profile.interval_ms * 2.5)
+    || (bytes > 400000 && cycleMS > profile.interval_ms + 110) || decodeMS > 60;
+  const fast = cycleMS < profile.interval_ms + 60 && bytes < 320000 && decodeMS < 30;
+  const probation = Math.max(0, (state.probation || 0) - 1);
+  const recovery = state.recovery || 8;
+  const next = {level: state.level, slow: slow ? state.slow + 1 : 0, fast: fast ? state.fast + 1 : 0, probation};
+  // If a promotion fails quickly, require a longer run of good frames
+  // before probing that tier again. Slow links can still downgrade promptly.
+  if (next.slow >= 2 && next.level < frameProfiles.length - 1) {
+    return {level: next.level + 1, slow: 0, fast: 0, recovery: probation ? Math.min(64, recovery * 2) : 8};
+  }
+  if (next.fast >= recovery && next.level > 0) {
+    return {level: next.level - 1, slow: 0, fast: 0, probation: 12, recovery};
+  }
+  return {...next, recovery: state.probation === 1 ? 8 : recovery};
 }
 
 export function desktopFrameOptions(mode: VideoMode, level = 1): FrameOptions {
+  if (mode === "auto" && level === 0) return {...frameProfiles[0], quality: 82};
   return {...frameProfiles[mode === "quality" ? 0 : mode === "bandwidth" ? 3 : Math.max(0, Math.min(4, level))]};
 }
 
@@ -208,7 +220,7 @@ export function parseDesktopFrame(buffer: ArrayBuffer): StreamFrame {
     || (size > 0 && (!Number.isInteger(observation.preview_width) || !Number.isInteger(observation.preview_height)
       || observation.preview_width! < 1 || observation.preview_height! < 1
       || observation.preview_width! > 1920 || observation.preview_height! > 1080))) throw new Error("视频帧格式无效");
-  return {observation, capture_ms: metadata.capture_ms, interval_ms: metadata.interval_ms,
+  return {idle: metadata.idle === true, observation, capture_ms: metadata.capture_ms, interval_ms: metadata.interval_ms,
     bytes: new Uint8Array(buffer, 4 + length, size)};
 }
 
@@ -840,9 +852,9 @@ function updateDOM(binding: Binding): void {
   const image = root.querySelector<HTMLImageElement>("#desktop-image")!;
   // The picture is the surface the Owner works on in both modes: foreground
   // sends gestures, background resolves a click to the element underneath.
-  image.tabIndex = actionable(state) ? 0 : -1;
+  image.tabIndex = pointerReady(binding) ? 0 : -1;
   image.classList.toggle("desktop-input-surface", true);
-  image.setAttribute("aria-disabled", String(!actionable(state)));
+  image.setAttribute("aria-disabled", String(!pointerReady(binding)));
   const mime = observation?.mime || "image/png";
   const hasImage = Boolean(observation && (binding.imageURL || (observation.image
     && ["image/png", "image/jpeg"].includes(mime) && /^[A-Za-z0-9+/=\r\n]+$/.test(observation.image)))
@@ -857,7 +869,7 @@ function updateDOM(binding: Binding): void {
   }
   const preview = root.querySelector<HTMLElement>("#desktop-preview")!;
   preview.hidden = !hasImage;
-  const scrollReady = hasImage && actionable(state) && inputAllowed(state, "scroll");
+  const scrollReady = hasImage && pointerReady(binding) && inputAllowed(state, "scroll");
   const clickReady = hasImage && pointerReady(binding) && inputAllowed(state, "click");
   const moveReady = hasImage && inputAllowed(state, "move") &&
     (Boolean(binding.pointerDrag || binding.mousePadGesture) || actionable(state));
@@ -1051,10 +1063,9 @@ function setDesktopStageFullscreen(binding: Binding, next: boolean): void {
 }
 
 function frameOptions(binding: Binding): FrameOptions {
-  const options = desktopFrameOptions(binding.state.videoMode, binding.state.adaptive.level);
-  const width = binding.root.querySelector<HTMLElement>("#desktop-preview")?.clientWidth;
-  if (width) options.max_width = Math.max(320, Math.min(options.max_width, Math.round(width * uiScale() * Math.min(window.devicePixelRatio || 1, 2))));
-  return options;
+  // The fitted CSS width is not the source resolution. Let the native
+  // capture fit both axes without upscaling, including when zoom or DPR changes.
+  return desktopFrameOptions(binding.state.videoMode, binding.state.adaptive.level);
 }
 
 function clearImage(binding: Binding): void {
@@ -1076,6 +1087,7 @@ function closeStream(binding: Binding): void {
   const socket = binding.socket;
   binding.socket = null;
   binding.socketReady = false;
+  binding.changes = false;
   binding.socketKey = "";
   if (socket) {
     socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
@@ -1086,7 +1098,6 @@ function closeStream(binding: Binding): void {
   binding.lastFrameAt = 0;
   binding.state.fps = 0;
   binding.state.transport = "预览已暂停";
-  cancelGesture(binding);
   clearImage(binding);
 }
 
@@ -1131,11 +1142,11 @@ function streamFailure(binding: Binding, message: string, terminal = false): voi
   if (!terminal && !binding.read && !binding.write) void poll(binding);
 }
 
-function recordFrame(binding: Binding, bytes: number, decodeMS: number, cycleMS: number): void {
+function recordFrame(binding: Binding, bytes: number, decodeMS: number, cycleMS: number, idle = false): void {
   const state = binding.state;
   state.cycleMS = cycleMS;
   state.fps = cycleMS > 0 ? 1000 / cycleMS : 0;
-  if (state.videoMode === "auto") state.adaptive = adaptDesktopVideo(state.adaptive, cycleMS, bytes, decodeMS);
+  if (!idle && state.videoMode === "auto") state.adaptive = adaptDesktopVideo(state.adaptive, cycleMS, bytes, decodeMS);
 }
 
 // Element ids are single-use receipts minted per capture, so every refresh
@@ -1207,11 +1218,13 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
       || frame.observation.control_error || frame.observation.capture_error)) {
       // A replacement surface invalidates even a gesture which pinned the old image.
       cancelPendingInput(binding);
+      binding.displayed = sequence - 1;
       binding.state.observedAt = 0;
     }
-    const ack = () => {
+    const ack = (displayed = false) => {
       if (valid() && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({
         type: "ack", frame_id: frame.observation.id, ...frameOptions(binding),
+        ...(displayed && binding.changes && binding.state.videoMode === "auto" ? {changes: true} : {}),
       }));
     };
     // A pointer-down pins the receipt until release. HTTP input runs on
@@ -1225,12 +1238,17 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
       binding.blobURLs.add(ownedURL);
       decoder = new Image();
       decoder.src = ownedURL;
-      await Promise.race([
-        decoder.decode(),
-        new Promise<never>((_, reject) => {
-          binding.decoders.set(decoder!, window.setTimeout(() => reject(new Error("视频帧解码超时")), 5000));
-        }),
-      ]);
+      try {
+        await Promise.race([
+          decoder.decode(),
+          new Promise<never>((_, reject) => {
+            binding.decoders.set(decoder!, window.setTimeout(() => reject(new Error("视频帧解码超时")), 5000));
+          }),
+        ]);
+      } catch (error) {
+        if (valid() && sequence <= binding.displayed) { ack(); return; }
+        throw error;
+      }
       if (!valid()) return;
       if (decoder.naturalWidth !== frame.observation.preview_width || decoder.naturalHeight !== frame.observation.preview_height) {
         throw new Error("视频帧分辨率不匹配");
@@ -1246,11 +1264,11 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
     binding.imageURL = ownedURL;
     ownedURL = "";
     acceptObservation(binding, frame.observation);
-    recordFrame(binding, frame.bytes.length, performance.now() - start, cycle);
+    recordFrame(binding, frame.bytes.length, performance.now() - start, cycle, frame.idle);
     binding.state.transport = "视频流";
     updateDOM(binding);
     if (oldURL) { URL.revokeObjectURL(oldURL); binding.blobURLs.delete(oldURL); }
-    ack();
+    ack(true);
   } catch (error) {
     if (valid()) streamFailure(binding, error instanceof Error ? error.message : "视频帧不可用");
   } finally {
@@ -1328,6 +1346,7 @@ function ensureStream(binding: Binding): boolean {
           }
           setStatus(binding, next);
           if (!valid()) return;
+          if (message.type === "ready") binding.changes = message.changes === true;
           binding.socketReady = true;
           state.transport = "视频流";
           updateDOM(binding);
@@ -1412,7 +1431,7 @@ function schedule(binding: Binding): void {
   binding.timer = window.setTimeout(() => {
     if (!current(binding)) { if (active === binding) stopDesktopPanel(); return; }
     void poll(binding);
-  }, foreground(binding.state) && !binding.socket ? Math.max(200, frameOptions(binding).interval_ms) : 2500);
+  }, foreground(binding.state) && !binding.socket ? Math.max(120, frameOptions(binding).interval_ms) : 2500);
 }
 
 async function request<T>(binding: Binding, suffix: string, signal: AbortSignal, payload?: object): Promise<T> {
@@ -1560,7 +1579,9 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
         session.controller !== reply.controller || session.window.id !== reply.window.id || session.switching ||
         reply.switching || expired(reply) || state.denied) {
         binding.lastStatusAt = 0;
-        cancelPendingInput(binding);
+        closeStream(binding);
+        state.observation = null;
+        state.observedAt = 0;
         return;
       }
       confirmed = true;
@@ -1645,7 +1666,7 @@ function cancelPendingInput(binding: Binding): void {
 }
 
 function inputTarget(o: Observation): string {
-  return JSON.stringify([o.session_id, o.revision, o.window.id, o.surface, o.width, o.height]);
+  return JSON.stringify([o.session_id, o.revision, o.window?.id, o.surface, o.width, o.height, o.input_actions]);
 }
 
 function pointerReady(binding: Binding): boolean {
@@ -1691,7 +1712,7 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     updateDOM(binding);
     return;
   }
-  const canWait = ["click", "scroll", "move"].includes(kind) && pointerReady(binding);
+  const canWait = ["click", "scroll", "move", "drag"].includes(kind) && pointerReady(binding);
   if (document.hidden || (!actionable(state) && !canWait) || (observationID && state.observation?.id !== observationID)) {
     state.error = state.busy ? "上一项操作尚未完成，本次输入未发送" : "画面或控制状态已变化，本次输入未发送";
     updateDOM(binding);
@@ -1717,12 +1738,13 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
   const target = inputTarget(frame);
   const tail = binding.inputs.at(-1);
   if (kind === "scroll" && tail?.kind === kind && tail.target === target &&
+    tail.payload.observation_id === frame.id && Number(tail.payload.delta_x) * Number(fields.delta_x) >= 0 &&
+    Number(tail.payload.delta_y) * Number(fields.delta_y) >= 0 &&
     tail.payload.x === fields.x && tail.payload.y === fields.y) {
     const dx = Number(fields.delta_x) + Number(tail.payload.delta_x);
     const dy = Number(fields.delta_y) + Number(tail.payload.delta_y);
     if (Math.abs(dx) <= 2400 && Math.abs(dy) <= 2400) {
-      if (!dx && !dy) binding.inputs.pop();
-      else Object.assign(tail.payload, {delta_x: dx, delta_y: dy});
+      Object.assign(tail.payload, {delta_x: dx, delta_y: dy});
       return;
     }
   }
@@ -2013,7 +2035,7 @@ function bindInput(binding: Binding): void {
       schedule(binding);
       if (gesture.mode === "pending" && !gesture.moved && Date.now() - gesture.startedAt <= 500) {
         const point = imagePointAt(binding, gesture.initialCenterX, gesture.initialCenterY);
-        if (point && actionable(state) && inputAllowed(state, "click")) {
+        if (point && pointerReady(binding) && inputAllowed(state, "click")) {
           setVirtualPointer(binding, point.x, point.y);
           performInput(binding, "click", {...point, button: "right"}, gesture.initialObservationID);
         }
@@ -2427,7 +2449,7 @@ export function bindDesktopPanel(
     mouseOpen: false, mouseDrag: null, mouseSuppressClick: false,
     pointerQueue: {x: 0, y: 0, timer: 0, dirty: false}, pointerDrag: null, pointerLocalAt: 0,
     mousePadPointers: new Map(), mousePadGesture: null,
-    viewID: randomID(), socket: null, socketKey: "", socketGeneration: 0, socketReady: false, socketTimer: 0,
+    viewID: randomID(), socket: null, socketKey: "", socketGeneration: 0, changes: false, socketReady: false, socketTimer: 0,
     retries: 0, retryAt: 0, retryKey: "", sequence: 0, displayed: 0, decoders: new Map(), blobURLs: new Set(),
     imageURL: "", lastFrameAt: 0, lastStatusAt: 0, decodePending: 0, pendingText: null, removeLayout: () => {},
     previewWidth: 0, previewHeight: 0, stageFullscreen: false, removePopover: () => {}, browserHandle: null, browserProbe: null,
@@ -2810,15 +2832,7 @@ export function stopDesktopPanel(): void {
   binding.read?.abort();
   binding.write?.abort();
   closeStream(binding);
-  cancelGesture(binding);
-  cancelTouchGesture(binding);
-  window.clearTimeout(binding.wheelQueue.timer);
-  binding.wheelQueue = {pendingX: 0, pendingY: 0, clientX: 0, clientY: 0, timer: 0};
-  window.clearTimeout(binding.pointerQueue.timer);
-  binding.pointerQueue = {x: 0, y: 0, timer: 0, dirty: false};
-  binding.pointerDrag = null;
   binding.pointerLocalAt = 0;
-  cancelMousePadGesture(binding);
   binding.mouseOpen = false;
   binding.mouseDrag = null;
   binding.mouseSuppressClick = false;

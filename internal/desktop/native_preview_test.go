@@ -81,3 +81,14 @@ func TestNativeCaptureContentionKeepsTypedError(t *testing.T) {
 		t.Fatalf("capture contention became a native failure: %v", err)
 	}
 }
+
+func TestNativePreviewComparisonCannotReplaceAFullObservation(t *testing.T) {
+	p := &nativeProvider{run: func(context.Context, []byte) ([]byte, error) {
+		return []byte(`{"ok":true,"unchanged":true,"pixel_hash":"same","observation":{"window":{"id":"fixture"},"surface":"trusted","mime":"image/jpeg"}}`), nil
+	}}
+	for _, o := range []FrameOptions{{}, {track: true, compare: true, previousHash: "other", previousSurface: "trusted"}, {track: true, compare: true, previousHash: "same", previousSurface: "other"}} {
+		if _, err := p.ObservePreview(context.Background(), Window{ID: "fixture"}, o); err == nil {
+			t.Fatal("unverified comparison accepted")
+		}
+	}
+}

@@ -25,18 +25,22 @@ var nativeBootstrap string
 var nativeSource string
 
 type nativeRequest struct {
-	Operation string           `json:"operation"`
-	WindowID  string           `json:"window_id,omitempty"`
-	DesktopID string           `json:"desktop_id,omitempty"`
-	Action    Action           `json:"action"`
-	Surface   string           `json:"surface,omitempty"`
-	Width     int              `json:"width,omitempty"`
-	Height    int              `json:"height,omitempty"`
-	Frame     *FrameOptions    `json:"frame,omitempty"`
-	Selection *TargetSelection `json:"selection,omitempty"`
+	Track        bool             `json:"track,omitempty"`
+	PreviousHash string           `json:"previous_hash,omitempty"`
+	Operation    string           `json:"operation"`
+	WindowID     string           `json:"window_id,omitempty"`
+	DesktopID    string           `json:"desktop_id,omitempty"`
+	Action       Action           `json:"action"`
+	Surface      string           `json:"surface,omitempty"`
+	Width        int              `json:"width,omitempty"`
+	Height       int              `json:"height,omitempty"`
+	Frame        *FrameOptions    `json:"frame,omitempty"`
+	Selection    *TargetSelection `json:"selection,omitempty"`
 }
 
 type nativeResponse struct {
+	PixelHash   string      `json:"pixel_hash"`
+	Unchanged   bool        `json:"unchanged"`
 	OK          bool        `json:"ok"`
 	Error       string      `json:"error"`
 	Windows     []Window    `json:"windows"`

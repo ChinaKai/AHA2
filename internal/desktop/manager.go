@@ -87,6 +87,7 @@ type sharedSession struct {
 	captureID      string
 	captureWaiters map[string]context.CancelFunc
 	actionEpoch    uint64
+	inputFinished  chan struct{}
 }
 
 // Manager holds explicitly granted, short-lived host access. Nothing is persisted:
@@ -629,6 +630,10 @@ func (m *Manager) finish(taskID, sessionID, opID string, revision uint64) (*shar
 			entry.cancel()
 		}
 		entry.operationID, entry.cancel = "", nil
+		if entry.inputFinished != nil {
+			close(entry.inputFinished)
+			entry.inputFinished = nil
+		}
 	}
 	if entry.Revision != revision {
 		return nil, failure("stale_session")
@@ -637,7 +642,7 @@ func (m *Manager) finish(taskID, sessionID, opID string, revision uint64) (*shar
 }
 
 func (m *Manager) Observe(ctx context.Context, taskID, sessionID, actor string) (Observation, error) {
-	return m.observe(ctx, taskID, sessionID, actor, nil, false)
+	return m.observe(ctx, taskID, sessionID, actor, nil, false, nil)
 }
 
 func (m *Manager) ObservePreview(ctx context.Context, taskID, sessionID, actor string, options FrameOptions) (Observation, error) {
@@ -645,18 +650,14 @@ func (m *Manager) ObservePreview(ctx context.Context, taskID, sessionID, actor s
 	if err != nil {
 		return Observation{}, err
 	}
-	return m.observe(ctx, taskID, sessionID, actor, &options, false)
+	return m.observe(ctx, taskID, sessionID, actor, &options, false, nil)
 }
 
 func (m *Manager) ObserveStream(ctx context.Context, taskID, sessionID, actor string, options FrameOptions) (Observation, error) {
-	options, err := NormalizeFrameOptions(options)
-	if err != nil {
-		return Observation{}, err
-	}
-	return m.observe(ctx, taskID, sessionID, actor, &options, true)
+	return m.ObserveStreamUpdate(ctx, taskID, sessionID, actor, options, nil)
 }
 
-func (m *Manager) observe(ctx context.Context, taskID, sessionID, actor string, options *FrameOptions, streaming bool) (Observation, error) {
+func (m *Manager) observe(ctx context.Context, taskID, sessionID, actor string, options *FrameOptions, streaming bool, changes *StreamChanges) (Observation, error) {
 	op, err := m.startCapture(ctx, taskID, sessionID, actor, streaming)
 	if err != nil {
 		return Observation{}, err
@@ -666,10 +667,17 @@ func (m *Manager) observe(ctx context.Context, taskID, sessionID, actor string, 
 	foreground, streamID := op.foreground, op.streamID
 	var observation Observation
 	var nativeErr error
+	var signature [32]byte
+	if changes != nil {
+		changes.prepare(op, options, m.now())
+	}
 	if preview, ok := m.provider.(PreviewProvider); ok && options != nil {
 		observation, nativeErr = preview.ObservePreview(opCtx, window, *options)
 	} else {
 		observation, nativeErr = m.provider.(ForegroundProvider).ObserveForeground(opCtx, window)
+	}
+	if changes != nil && nativeErr == nil && !observation.unchanged && len(observation.Image) <= 16*1024*1024 {
+		signature = previewSignature(observation)
 	}
 	if nativeErr == nil {
 		nativeErr = opCtx.Err()
@@ -713,6 +721,9 @@ func (m *Manager) observe(ctx context.Context, taskID, sessionID, actor string, 
 		observation.Width < 0 || observation.Height < 0 ||
 		observation.Width > 32768 || observation.Height > 32768 {
 		return Observation{}, failure("observation_too_large")
+	}
+	if changes != nil && changes.unchanged(observation, *options, signature, m.now()) {
+		return Observation{}, nil
 	}
 	observation.ID, observation.SessionID, observation.Revision = token(), sessionID, revision
 	observation.Window = window

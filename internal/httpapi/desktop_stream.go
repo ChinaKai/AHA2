@@ -29,6 +29,7 @@ type desktopStreamMessage struct {
 	MaxHeight  int    `json:"max_height,omitempty"`
 	Quality    int    `json:"quality,omitempty"`
 	IntervalMS int    `json:"interval_ms,omitempty"`
+	Changes    bool   `json:"changes,omitempty"`
 }
 
 func (message desktopStreamMessage) preferences() (desktop.FrameOptions, time.Duration, error) {
@@ -152,7 +153,7 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	if err := writeHardwareWSJSON(ctx, connection, map[string]any{"type": "ready", "protocol": 1, "status": status}); err != nil {
+	if err := writeHardwareWSJSON(ctx, connection, map[string]any{"type": "ready", "protocol": 1, "status": status, "changes": true}); err != nil {
 		return
 	}
 
@@ -209,6 +210,10 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 		<-watchDone
 		<-readDone
 	}()
+	var changes *desktop.StreamChanges
+	var skipped bool
+	var lastPreference, lastPublished time.Time
+	inputFinished := s.desktop.StreamInputFinished(taskID, sessionID, revision)
 	pending := make(map[string]time.Time, 2)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -216,6 +221,13 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-inputFinished:
+			inputFinished = s.desktop.StreamInputFinished(taskID, sessionID, revision)
+			// On interactive profiles align the next capture with input completion,
+			// even if it superseded a capture. Never bypass the two-frame credit cap.
+			if interval <= 100*time.Millisecond && len(pending) < 2 {
+				timer.Reset(max(time.Millisecond, 67*time.Millisecond-time.Since(lastPublished)))
+			}
 		case event := <-incoming:
 			if event.err != nil || event.messageType != websocket.MessageText {
 				return
@@ -227,11 +239,25 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 			if _, exists := pending[ack.FrameID]; !exists {
 				return
 			}
-			options, interval, err = ack.preferences()
+			next, period, err := ack.preferences()
 			if err != nil {
 				return
 			}
+			// Decodes can finish out of order. A late ACK restores credit
+			// but must not roll back a more recent preference.
+			if sent := pending[ack.FrameID]; !sent.Before(lastPreference) {
+				options, interval, lastPreference = next, period, sent
+				if !ack.Changes {
+					changes = nil
+				} else if changes == nil {
+					changes = &desktop.StreamChanges{}
+				}
+			}
+			full := len(pending) == 2
 			delete(pending, ack.FrameID)
+			if full {
+				timer.Reset(max(time.Millisecond, interval-time.Since(lastPreference)))
+			}
 		case <-timer.C:
 			for _, at := range pending {
 				if time.Since(at) > 10*time.Second {
@@ -243,7 +269,7 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			started := time.Now()
-			observation, err := s.desktop.ObserveStream(ctx, taskID, sessionID, actor, options)
+			observation, err := s.desktop.ObserveStreamUpdate(ctx, taskID, sessionID, actor, options, changes)
 			captureMS := time.Since(started).Milliseconds()
 			if err != nil {
 				code := desktop.ErrorCode(err)
@@ -254,7 +280,13 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 				_ = writeHardwareWSJSON(ctx, connection, map[string]string{"type": "error", "error": code})
 				return
 			}
-			frame, err := encodeDesktopFrame(observation, captureMS, interval.Milliseconds())
+			if observation.ID == "" {
+				skipped = true
+				timer.Reset(max(time.Millisecond, interval-time.Since(started)))
+				continue
+			}
+			frame, err := encodeDesktopFrameUpdate(observation, captureMS, interval.Milliseconds(), skipped)
+			skipped = false
 			if err != nil {
 				_ = writeHardwareWSJSON(ctx, connection, map[string]string{"type": "error", "error": "desktop_invalid_frame"})
 				return
@@ -266,6 +298,7 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 			if state == nil || state.ID != sessionID || state.Revision != revision {
 				return
 			}
+			lastPublished = started
 			pending[observation.ID] = time.Now()
 			if err := writeHardwareWS(ctx, connection, websocket.MessageBinary, frame); err != nil {
 				return
@@ -276,6 +309,10 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func encodeDesktopFrame(observation desktop.Observation, captureMS, intervalMS int64) ([]byte, error) {
+	return encodeDesktopFrameUpdate(observation, captureMS, intervalMS, false)
+}
+
+func encodeDesktopFrameUpdate(observation desktop.Observation, captureMS, intervalMS int64, idle bool) ([]byte, error) {
 	if len(observation.Image) > base64.StdEncoding.EncodedLen(8*1024*1024) {
 		return nil, errors.New("frame too large")
 	}
@@ -294,7 +331,7 @@ func encodeDesktopFrame(observation desktop.Observation, captureMS, intervalMS i
 		observation.PreviewWidth, observation.PreviewHeight = observation.Width, observation.Height
 	}
 	metadata, err := json.Marshal(map[string]any{"type": "frame", "observation": observation,
-		"capture_ms": captureMS, "interval_ms": intervalMS})
+		"capture_ms": captureMS, "interval_ms": intervalMS, "idle": idle})
 	if err != nil || len(metadata) > 64*1024 {
 		return nil, errors.New("frame metadata too large")
 	}

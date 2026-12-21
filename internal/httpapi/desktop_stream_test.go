@@ -433,3 +433,50 @@ func TestDesktopHTTPPreviewOptionsAndViewIsolation(t *testing.T) {
 	}
 	response.Body.Close()
 }
+
+func TestDesktopStreamIdleNegotiationAndDroppedRefresh(t *testing.T) {
+	h := newStreamHarness(t)
+	c := h.connect(t, h.server.URL)
+	sendStream(t, c, desktopStreamMessage{Type: "start", CSRFToken: h.csrf, ViewID: "quiet", IntervalMS: 50})
+	_, data := readStream(t, c)
+	var ready struct {
+		Changes bool `json:"changes"`
+	}
+	if json.Unmarshal(data, &ready) != nil || !ready.Changes {
+		t.Fatal("missing negotiated change detection")
+	}
+	ack := func(id string, changes bool) {
+		sendStream(t, c, desktopStreamMessage{Type: "ack", FrameID: id, Changes: changes, MaxWidth: 1600, MaxHeight: 900, Quality: 80, IntervalMS: 50})
+	}
+	first := streamFrame(t, c)
+	ack(first.ID, true)
+	second := streamFrame(t, c)
+	ack(second.ID, true)
+	// After the initial negotiated image, unchanged probes use no credit.
+	for range 3 {
+		kind, packet := readStream(t, c)
+		if kind != websocket.MessageBinary || len(packet) < 4 {
+			t.Fatal("missing idle frame")
+		}
+		var meta struct {
+			Idle        bool                `json:"idle"`
+			Observation desktop.Observation `json:"observation"`
+		}
+		if err := json.Unmarshal(packet[4:4+binary.BigEndian.Uint32(packet)], &meta); err != nil {
+			t.Fatal(err)
+		}
+		ack(meta.Observation.ID, !meta.Idle)
+		if !meta.Idle {
+			continue
+		}
+		if h.fixture.captures.Load() < 5 {
+			t.Fatal("did not suppress duplicate frames")
+		}
+		// A gesture dropped the refined frame. Ask for a new full receipt.
+		if frame := streamFrame(t, c); frame.ID == meta.Observation.ID {
+			t.Fatal("resent an old receipt")
+		}
+		return
+	}
+	t.Fatal("idle refresh not received")
+}
