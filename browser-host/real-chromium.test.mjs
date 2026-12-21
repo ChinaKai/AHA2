@@ -10,6 +10,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import {createServer} from "node:http";
 import {access, mkdtemp, readdir} from "node:fs/promises";
 import {tmpdir} from "node:os";
@@ -52,6 +53,12 @@ function localServer() {
         response.write(Buffer.alloc(64 * 1024, 0x62));
       }, 50);
       request.on("close", () => clearInterval(timer));
+      return;
+    }
+    if (path === "/receive" && request.method === "POST") {
+      const hash = createHash("sha256");
+      request.on("data", data => hash.update(data));
+      request.on("end", () => response.end(hash.digest("hex")));
       return;
     }
     if (path === "/blank") {
@@ -255,6 +262,187 @@ async function slowServer() {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   return server;
 }
+
+// Exercise the wire protocol and keep the page idle until the host has replied.
+// Repeating the file name with different bytes catches path reuse.
+async function sendStream(host, session, tabID, fence, ref, files, expectedStatus = 200) {
+  async function* frames() {
+    for (const {name, size, byte} of files) {
+      const filename = Buffer.from(name);
+      const start = Buffer.alloc(3);
+      start[0] = 1;
+      start.writeUInt16BE(filename.length, 1);
+      yield start;
+      yield filename;
+      const block = Buffer.alloc(Math.min(size, 1024 * 1024), byte);
+      for (let left = size; left > 0; left -= block.length) {
+        const data = block.subarray(0, left);
+        const header = Buffer.alloc(5);
+        header[0] = 2;
+        header.writeUInt32BE(data.length, 1);
+        yield header;
+        yield data;
+      }
+      yield Buffer.from([3]);
+    }
+    yield Buffer.from([4]);
+  }
+  const response = await fetch(`http://127.0.0.1:${host.host.server.address().port}/v1/profiles/${PROFILE}/tabs/${tabID}/uploads/stream`, {
+    method: "POST", duplex: "half", body: frames(),
+    headers: {
+      Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/x-aha2-upload-stream",
+      "X-AHA2-Session-Id": session.id, "X-AHA2-Fence": fence, "X-AHA2-Upload-Ref": ref,
+    },
+  });
+  const result = await response.json();
+  assert.equal(response.status, expectedStatus, JSON.stringify(result));
+  if (expectedStatus !== 200) return assert.equal(result.error.code, "browser_upload_failed");
+  assert.equal(result.upload.file_count, files.length);
+  assert.equal(result.upload.total_bytes, files.reduce((sum, file) => sum + file.size, 0));
+}
+
+for (const mode of ["input", "chooser", "200 MiB"]) {
+  test("real chromium: delayed path upload " + mode, {skip: !enabled, timeout: 90_000}, async () => {
+    const host = await startRealHost();
+    try {
+      const fence = "grant-stream@" + (Date.now() + 60_000);
+      const id = await openTab(host, host.origin + "/blank", fence);
+      const page = pageFor(host, id);
+      await page.setContent(`<button onclick="document.querySelector('input').click()">Choose</button>
+        <input type="file" multiple aria-label="Direct">`);
+      await page.evaluate(() => {
+        window.saved = [];
+        document.querySelector("input").onchange = event => {
+          const [first, second] = event.target.files;
+          window.saved.push({first, immediate: first.size, second});
+          event.target.value = "";
+        };
+      });
+      const snapshot = await host.call("GET", `/v1/profiles/${PROFILE}/tabs/${id}/snapshot`);
+      const label = mode === "chooser" ? "Choose" : "Direct";
+      const ref = snapshot.body.snapshot.elements.find(item => item.name === label).ref;
+      const large = mode === "200 MiB";
+      const batches = large ? [[{name: "large.bin", size: 200 * 1024 * 1024, byte: 121}]]
+        : [3, 4].map(byte => [{name: "中文.zip", size: 350766, byte}, {name: "test.zip", size: 350766, byte: byte + 10}]);
+      await Promise.all(batches.map(files => sendStream(host, host.host.state.get(PROFILE), id, fence, ref, files)));
+      await sleep(350);
+      const actual = await page.evaluate(async large => {
+        const results = [];
+        for (const {first, second, immediate} of window.saved) {
+          for (const file of second ? [first, second] : [first]) {
+            const result = {name: file.name, size: file.size, immediate: first === file ? immediate : null};
+            try {
+              if (large) {
+                result.digest = await (await fetch("/receive", {method: "POST", body: file})).text();
+              } else {
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                result.byte = bytes[0];
+                result.complete = bytes.length === file.size && bytes.every(value => value === bytes[0]);
+              }
+            } catch (error) {
+              result.error = error.name;
+            }
+            results.push(result);
+          }
+        }
+        return results;
+      }, large);
+      if (large) {
+        const [file] = batches[0];
+        const hash = createHash("sha256");
+        const block = Buffer.alloc(1024 * 1024, file.byte);
+        for (let i = 0; i < 200; i++) hash.update(block);
+        assert.deepEqual(actual, [{name: file.name, size: file.size, immediate: file.size, digest: hash.digest("hex")}]);
+      } else {
+        const expected = batches.flatMap(files => files.map((file, i) => ({
+          ...file, immediate: i ? null : file.size, complete: true,
+        })));
+        assert.deepEqual(actual.sort((a, b) => a.byte - b.byte), expected.sort((a, b) => a.byte - b.byte));
+      }
+      await page.close();
+      await waitFor(async () => !(await readdir(join(host.root, ".uploads", PROFILE))).length);
+    } finally {
+      await host.close();
+    }
+  });
+}
+
+test("real chromium: path upload survives a setter timeout after change", {
+  skip: !enabled, timeout: 30_000,
+}, async () => {
+  const host = await startRealHost();
+  try {
+    const fence = "grant-slow@" + (Date.now() + 60_000);
+    const id = await openTab(host, host.origin + "/blank", fence);
+    const page = pageFor(host, id);
+    await page.setContent('<input type="file" aria-label="Direct">');
+    // Hold the synchronous change handler until Playwright times out. The
+    // page already owns the File, but the HTTP caller must still see failure.
+    let pending;
+    await page.route("**/hold", route => { pending = route; });
+    await page.evaluate(() => {
+      document.querySelector("input").onchange = event => {
+        window.saved = event.target.files[0];
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", "/hold", false);
+        xhr.send();
+      };
+    });
+    const snap = await host.call("GET", `/v1/profiles/${PROFILE}/tabs/${id}/snapshot`);
+    const ref = snap.body.snapshot.elements.find(item => item.name === "Direct").ref;
+    await sendStream(host, host.host.state.get(PROFILE), id, fence, ref, [{name: "a.txt", size: 3, byte: 65}], 502);
+    await pending.fulfill({body: "ok"});
+    assert.equal(await page.evaluate(() => window.saved.text()), "AAA");
+    await page.close();
+    await waitFor(async () => !(await readdir(join(host.root, ".uploads", PROFILE))).length);
+  } finally {
+    await host.close();
+  }
+});
+
+test("real chromium: path uploads follow their page through release and expiry", {
+  skip: !enabled, timeout: 30_000,
+}, async () => {
+  const host = await startRealHost();
+  const prefix = `/v1/profiles/${PROFILE}`;
+  const directory = join(host.root, ".uploads", PROFILE);
+  try {
+    await openTab(host, host.origin + "/blank");
+    const session = host.host.state.get(PROFILE);
+    async function configure(name, action, expires_at = 0) {
+      const result = await host.call("POST", prefix + "/windows", {
+        session_id: session.id, grant_id: "browser_grant_" + name, task_id: name,
+        action, expected_fence: session.fence, expires_at,
+      });
+      assert.equal(result.status, 200);
+    }
+    async function select(name, byte) {
+      const grant = "browser_grant_" + name;
+      const scope = session.windows.get(session.id + "#" + grant);
+      const {page, id} = scope.tabs.values().next().value;
+      await page.goto(host.origin + "/blank");
+      await page.setContent('<input type="file" aria-label="Pick">');
+      const snap = await host.call("GET", prefix + "/tabs/" + id + "/snapshot?session_id=" + encodeURIComponent(scope.id));
+      const ref = snap.body.snapshot.elements.find(item => item.name === "Pick").ref;
+      await sendStream(host, scope, id, grant + "|" + (Date.now() + 60_000), ref,
+        [{name: "same.txt", size: 5, byte}]);
+      return page;
+    }
+    await configure("a", "open");
+    await configure("b", "open");
+    const [a, b] = await Promise.all([select("a", 65), select("b", 66)]);
+    assert.equal((await readdir(directory)).length, 2);
+    await configure("a", "release");
+    await waitFor(async () => (await readdir(directory)).length === 1);
+    assert.ok(a.isClosed());
+    assert.equal(await b.locator("input").evaluate(input => input.files[0].text()), "BBBBB");
+    await configure("b", "open", Date.now() + 250);
+    await waitFor(async () => b.isClosed() && !(await readdir(directory)).length);
+    assert.equal(host.host.state.get(PROFILE), session);
+  } finally {
+    await host.close();
+  }
+});
 
 test("real chromium: disabled upload target fails cleanly and host stays alive", {
   skip: !enabled, timeout: 40_000,

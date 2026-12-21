@@ -125,6 +125,16 @@ AHA 侧业务请求客户端超时 60s，覆盖 host 的 30s 页面导航期限�
 单独使用 5s 客户端（每次探测上下文 2s），不会把慢导航误判为宿主超时。导航
 失败会关闭刚创建的 page，不会留下 AHA 无法管理的孤立页面。
 
+## 路径上传与回收
+
+`browser_upload_file` 仍接收工作区或 scratch 路径。AHA 校验并流式转发文件内容，host 不接受调用方指定的宿主路径。每批 1 至 5 个文件，host 总上限 200 MiB，实际还受 AHA 附件限额约束。按内容上传的 `browser_upload` 仍使用内存。成功只说明文件已交给网页，站点是否保存要另行确认。
+
+Chromium 可能在选择文件很久以后才打开它。host 将每批字节写入 `<root>/.uploads/<profile>/aha2-upload-v1-<随机数>/`，同名文件分目录保存。页面清空输入框、再次选择、导航、移出窗口或结束独占授权时，原页面仍可能持有文件。宿主保留副本，直到该标签实际关闭或浏览器会话结束。分窗授权释放或过期时，随实际关闭的页面回收。需要跨标签传递文件时，应等目标网页读完再关闭原标签。
+
+传输中断、未打开选择器、校验或设置失败会清理本批。设置文件超时时，页面可能已经收到文件，宿主仍返回失败，副本随页面回收。每个 Profile 最多暂存 128 批、合计 1 GiB（含在途数据）。达到上限后拒绝超额请求（409，`browser_upload_failed`），不会挤掉旧文件。确认上传已结束后可关闭相关标签释放空间。
+
+删除失败的文件继续占用额度，会话结束时重试。异常退出后，下次取得同一 Profile 的锁并成功启动浏览器时，宿主只清理符合上述命名和目录结构的残留。回收失败时暂停该会话的路径上传。不会按文件年龄跨 Profile 扫描。
+
 ## HTTP 契约（host 侧）
 
 所有请求（含健康检查）都需要 `Authorization: Bearer <token>`。持久 fence
@@ -149,6 +159,7 @@ host 当前时间 + 5 分钟 + 30 秒偏差；裸 ID、NaN/Infinity、多分隔�
 | GET | `/v1/profiles/{id}/tabs/{tab}/snapshot?session_id=` | 返回 `{url,title,text,elements}`；elements 只含 role/name/bounds/ref/actions，不含输入值、HTML 或 cookie |
 | POST | `/v1/profiles/{id}/tabs/{tab}/actions` | 页面输入（`click`/`double_click`/`hover`/`type`/`key`/`scroll`），目标为快照 ref 或 viewport 坐标 |
 | POST | `/v1/profiles/{id}/tabs/{tab}/uploads` | 把请求体中的 base64 文件交给 file input 或文件选择框；不读宿主路径 |
+| POST | `/v1/profiles/{id}/tabs/{tab}/uploads/stream` | 接收 AHA 发送的二进制文件流，按页面管理暂存副本 |
 | GET | `/v1/profiles/{id}/tabs/{tab}/frame?session_id=` | 返回只读 JPEG 画面；200ms 内复用上一帧 |
 | DELETE | `/v1/profiles/{id}/tabs/{tab}?session_id=` | 关闭标签页 |
 | GET | `/v1/profiles/{id}/bookmarks?session_id=` | 读取 Profile 收藏夹，只返回 title/url/folder，不含路径 |

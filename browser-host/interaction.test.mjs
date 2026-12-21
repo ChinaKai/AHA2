@@ -1,16 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtemp} from "node:fs/promises";
+import {mkdir, mkdtemp, readFile, readdir, stat, symlink, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {dirname, join} from "node:path";
 import {createHostServer} from "./server.mjs";
 import {createDownloadStore} from "./downloads.mjs";
 import {MAX_ACTION_TEXT_BYTES, captureElements} from "./interact.mjs";
 
 const futureFence = id => `${id}@${Date.now() + 60_000}`;
 
-async function startHost({elements = [], cookieList = [], downloadBody = "download-body", downloadOptions = null} = {}) {
-  const root = await mkdtemp(join(tmpdir(), "aha2-browser-interaction-"));
+async function startHost({root: existingRoot, elements = [], cookieList = [], downloadBody = "download-body", downloadOptions = null} = {}) {
+  const root = existingRoot ?? await mkdtemp(join(tmpdir(), "aha2-browser-interaction-"));
   const calls = {actions: [], uploads: [], addedCookies: [], cookieURLs: null, chooserFiles: null, screenshotOptions: null};
   const listeners = {};
   let currentURL = "https://example.com/login";
@@ -1006,7 +1006,7 @@ test("downloads endpoint exposes in_progress metadata and streaming upload clean
     assert.equal(afterDone.body.in_progress_count, 0);
     assert.deepEqual(afterDone.body.in_progress, []);
 
-    // 2. Streaming upload >2 MiB stages to temp dir, passes path to setInputFiles, then deletes temp dir.
+    // 2. Streaming upload >2 MiB stages to temp dir, keeps the path readable until the page closes.
     await host.call("GET", `/v1/profiles/browser_profile_1/tabs/${tabID}/snapshot`);
     const bigPayload = Buffer.alloc(3 * 1024 * 1024 + 321, 0x5a);
     let capturedBytesDuringUpload = null;
@@ -1057,8 +1057,7 @@ test("downloads endpoint exposes in_progress metadata and streaming upload clean
     assert.ok(capturedPathDuringUpload.endsWith("large-archive.zip"));
     assert.equal(capturedBytesDuringUpload.length, bigPayload.length);
     assert.equal(Buffer.compare(capturedBytesDuringUpload, bigPayload), 0);
-    // Temp file and directory must be deleted immediately after request completes.
-    await assert.rejects(() => fsPromises.stat(capturedPathDuringUpload));
+    assert.deepEqual(await readFile(capturedPathDuringUpload), bigPayload);
 
     // 3. Aborted stream without commit byte fails with 408 and leaves no temp files.
     const abortedResp = await fetch(`${base}/v1/profiles/browser_profile_1/tabs/${tabID}/uploads/stream`, {
@@ -1075,9 +1074,138 @@ test("downloads endpoint exposes in_progress metadata and streaming upload clean
     const abortedJSON = await abortedResp.json();
     assert.equal(abortedResp.status, 408);
     assert.equal(abortedJSON.error.code, "browser_upload_transfer_interrupted");
-    const uploadRootEntries = await fsPromises.readdir(join(host.root, ".uploads", "browser_profile_1")).catch(() => []);
+    // Only the successful batch survives an interrupted second request.
+    const directory = join(host.root, ".uploads", "browser_profile_1");
+    assert.equal((await readdir(directory)).length, 1);
+    assert.deepEqual(await readFile(capturedPathDuringUpload), bigPayload);
+    await host.host.closeSession(session.profileID, "test");
+    await assert.rejects(() => fsPromises.stat(capturedPathDuringUpload), {code: "ENOENT"});
+    const uploadRootEntries = await fsPromises.readdir(directory);
     assert.deepEqual(uploadRootEntries, []);
   } finally {
     await host.close();
   }
+});
+
+const streamProfile = "/v1/profiles/browser_profile_1";
+const tinyBatch = Buffer.from([1, 0, 1, 97, 2, 0, 0, 0, 1, 98, 3, 4]); // file "a", contents "b"
+
+async function streamFixture(t, root) {
+  const host = await startHost({root});
+  t.after(() => host.close());
+  const fence = futureFence("stream");
+  const id = await openSession(host, fence);
+  const session = host.host.state.get("browser_profile_1");
+  const path = streamProfile + "/tabs/" + id;
+  await host.call("GET", path + "/snapshot");
+  const upload = (ref = "e1-4", body = tinyBatch, signal) =>
+    fetch(`http://127.0.0.1:${host.host.server.address().port}${path}/uploads/stream`, {
+      method: "POST", body, signal, duplex: "half",
+      headers: {
+        Authorization: "Bearer test-token", "X-AHA2-Session-Id": session.id,
+        "X-AHA2-Fence": fence, "X-AHA2-Upload-Ref": ref,
+      },
+    });
+  return {host, upload, fence, directory: join(host.root, ".uploads", session.profileID)};
+}
+
+async function waitForBatches(directory, count) {
+  for (let i = 0; i < 200; i++) {
+    const names = await readdir(directory).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (names?.length === count) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail("unexpected number of staged upload batches");
+}
+
+test("path upload rolls back chooser, setter, transport and fence failures", async t => {
+  const {PassThrough} = await import("node:stream");
+  const {host, upload, directory, fence} = await streamFixture(t);
+  host.fixtureElements[2].clickError = true;
+  assert.equal((await upload("e1-3")).status, 502);
+  const locator = host.page.locator;
+  host.page.locator = selector => {
+    const target = locator(selector);
+    target.setInputFiles = async () => { throw new Error(directory); };
+    return target;
+  };
+  const failed = await upload();
+  assert.equal(failed.status, 502);
+  assert.ok(!(await failed.text()).includes(host.root));
+  host.page.locator = locator;
+  assert.deepEqual(await readdir(directory), []);
+
+  const interrupted = new PassThrough();
+  const abort = new AbortController();
+  const aborted = assert.rejects(upload("e1-4", interrupted, abort.signal), {name: "AbortError"});
+  interrupted.write(tinyBatch.subarray(0, -2));
+  await waitForBatches(directory, 1);
+  abort.abort();
+  interrupted.end();
+  await aborted;
+  await waitForBatches(directory, 0);
+
+  const pending = new PassThrough();
+  const response = upload("e1-4", pending);
+  pending.write(tinyBatch.subarray(0, -2));
+  await waitForBatches(directory, 1);
+  assert.equal((await host.call("POST", streamProfile + "/fence", {
+    expected_fence: fence, fence: "another",
+  })).status, 200);
+  pending.end(tinyBatch.subarray(-2));
+  assert.equal((await response).status, 409);
+  await waitForBatches(directory, 0);
+  assert.deepEqual(host.calls.uploads, []);
+});
+
+test("path upload quota refuses new batches without evicting earlier selections", async t => {
+  const {host, upload, directory, fence} = await streamFixture(t);
+  for (let i = 0; i < 127; i++) assert.equal((await upload()).status, 200);
+  const results = await Promise.all([upload(), upload()]);
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+  assert.equal((await readdir(directory)).length, 128);
+  // Exclusive lease release does not close the actual page.
+  assert.equal((await host.call("POST", streamProfile + "/fence", {expected_fence: fence, fence: ""})).status, 200);
+  assert.equal(await readFile(host.calls.uploads[0].files[0], "utf8"), "b");
+  host.listeners.close();
+  await waitForBatches(directory, 0);
+});
+
+test("path upload recovery runs under the profile lock and leaves unrelated files intact", async t => {
+  const root = await mkdtemp(join(tmpdir(), "aha2-recovery-"));
+  const directory = join(root, ".uploads", "browser_profile_1");
+  const orphan = "aha2-upload-v1-" + "a".repeat(24);
+  const foreign = join(root, ".uploads", "other", orphan);
+  for (const dir of [join(directory, orphan), foreign]) {
+    await mkdir(join(dir, "0"), {recursive: true});
+    await writeFile(join(dir, "0", "partial"), "old");
+  }
+  await writeFile(join(directory, "keep"), "user");
+  const {host, upload} = await streamFixture(t, root);
+  assert.equal((await upload()).status, 200);
+  await assert.rejects(stat(join(directory, orphan)), {code: "ENOENT"});
+  assert.equal(await readFile(join(foreign, "0", "partial"), "utf8"), "old");
+  assert.equal(await readFile(join(directory, "keep"), "utf8"), "user");
+
+  const competing = await startHost({root});
+  t.after(() => competing.close());
+  const attempt = await competing.call("POST", streamProfile + "/session", {browser_kind: "edge"});
+  assert.equal(attempt.status, 409);
+  assert.equal(attempt.body.error.code, "browser_profile_locked");
+  assert.equal(await readFile(host.calls.uploads[0].files[0], "utf8"), "b");
+});
+
+test("path upload rejects linked staging directories without sweeping the link target", async t => {
+  const root = await mkdtemp(join(tmpdir(), "aha2-linked-"));
+  const target = join(root, "user");
+  const keep = join(target, "aha2-upload-v1-" + "b".repeat(24), "0", "keep");
+  await mkdir(dirname(keep), {recursive: true});
+  await writeFile(keep, "user");
+  await mkdir(join(root, ".uploads"));
+  await symlink(target, join(root, ".uploads", "browser_profile_1"), "junction");
+  const {upload} = await streamFixture(t, root);
+  assert.equal((await upload()).status, 502);
+  assert.equal(await readFile(keep, "utf8"), "user");
 });

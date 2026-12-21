@@ -147,6 +147,7 @@ Task Agent HTTP API（Bearer capability 绑定当前 Task/Turn；每个 grant �
 - `GET /api/v1/agent/browser/grants/{grant}/tabs/{tab}/frame`
 - `POST /api/v1/agent/browser/grants/{grant}/tabs/{tab}/actions`：click/type/key/scroll
 - `POST /api/v1/agent/browser/grants/{grant}/tabs/{tab}/files`：按内容上传文件
+- `POST /api/v1/agent/browser/grants/{grant}/tabs/{tab}/upload-file`：从工作区或 scratch 按路径上传文件
 - `GET /api/v1/agent/browser/grants/{grant}/downloads`
 - `GET /api/v1/agent/browser/grants/{grant}/downloads/{download}`
 - `GET|POST /api/v1/agent/browser/grants/{grant}/cookies`
@@ -165,9 +166,13 @@ lease 撤销、过期、转移或不属于本 Task 时所有操作失败关闭�
 ref，其次 viewport 坐标；text ≤4096 字节、keys ≤4、滚动每轴 ≤4000 像素。审计
 不记录 text/keys 内容，只记录动作类型、目标与结果。
 
-文件上传只接受请求体中的 base64/multipart 字节，拒绝宿主路径；单个 ≤10 MiB、
+按内容上传只接受请求体中的 base64/multipart 字节，拒绝宿主路径；单个 ≤10 MiB、
 最多 5 个、总计 ≤20 MiB，host 用内存 payload 交给 file input 或文件选择框，不落
-临时文件。下载写入 `<profile-root>/.downloads/<profile>/<session>/`，文件名只作
+临时文件。按路径上传时，AHA 校验并流式发送 1 至 5 个文件，host 每批最多接收
+200 MiB，仍受 AHA 附件限额约束。网页可在工具返回后读取暂存副本，详见
+[路径上传与回收](../browser-host/README.md#路径上传与回收)。工具成功仅说明已交给网页。
+
+下载写入 `<profile-root>/.downloads/<profile>/<session>/`，文件名只作
 元数据、磁盘文件使用不透明 ID；单文件 ≤10 MiB、最多 20 个、累计 ≤50 MiB、
 TTL 30 分钟。host 把 Chromium `downloadsPath` 指向受控会话目录，并在下载进行中
 轮询原始 artifact 大小：单文件或累计预算超限立即 cancel/清理，不等下载结束。

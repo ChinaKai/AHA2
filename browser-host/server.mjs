@@ -55,17 +55,115 @@ async function readJSON(request, limit = MAX_BODY) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+// Chromium may open a path for the first time long after setInputFiles returns.
+// A selection belongs to the actual Page, even if it moves between windows,
+// resets its input, navigates (bfcache), or outlives an exclusive lease.
+const MAX_STAGED_BYTES = 1024 * 1024 * 1024;
+const MAX_STAGED_BATCHES = 128;
+
+function createUploadStore(root, profileID) {
+  const base = join(root, ".uploads");
+  const directory = join(base, profileID);
+  const entries = new Set();
+  let bytes = 0;
+  let closed = false;
+
+  // Refuse links/junctions, including a replaced parent at cleanup time.
+  async function checkDirectory(create = false) {
+    for (const path of [base, directory]) {
+      if (create) await fs.mkdir(path, {recursive: true, mode: 0o700});
+      if (!(await fs.lstat(path)).isDirectory()) throw new Error("unsafe upload directory");
+    }
+  }
+
+  // Run only under the profile lock, after launching its persistent context.
+  // Never sweep the root by age. Other hosts/profiles can still be live.
+  async function recover() {
+    try {
+      await checkDirectory();
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      throw error;
+    }
+    for (const item of await fs.readdir(directory, {withFileTypes: true})) {
+      if (!item.isDirectory() || !/^aha2-upload-v1-[0-9a-f]{24}$/.test(item.name)) continue;
+      const path = join(directory, item.name);
+      const slots = await fs.readdir(path, {withFileTypes: true});
+      if (slots.every(slot => slot.isDirectory() && /^\d$/.test(slot.name) && Number(slot.name) < MAX_UPLOAD_FILES)) {
+        await fs.rm(path, {recursive: true, force: true, maxRetries: 3});
+      }
+    }
+  }
+  // Fail closed for further uploads if a prior generation cannot be cleared.
+  const ready = recover().then(() => true, () => false);
+
+  function discard(entry) {
+    if (entry.removing) return entry.removing;
+    entry.removing = (async () => {
+      if (entry.request && !entry.request.complete) entry.request.destroy();
+      await entry.reading.catch(() => {});
+      if (entry.created) {
+        await checkDirectory();
+        await fs.rm(entry.path, {recursive: true, force: true, maxRetries: 3});
+      }
+      if (entries.delete(entry)) bytes -= entry.bytes;
+    })().catch(() => {
+      // Keep charging for failed deletions. Retry at session close or recovery.
+      entry.removing = null;
+      console.warn("browser upload cleanup deferred");
+    });
+    return entry.removing;
+  }
+
+  function storageFull() {
+    return Object.assign(new Error("upload storage full"), {code: "browser_upload_storage_full"});
+  }
+
+  async function receive(request, page) {
+    if (!await ready || closed || page.isClosed?.()) throw new Error("upload storage unavailable");
+    const path = join(directory, "aha2-upload-v1-" + randomBytes(12).toString("hex"));
+    const entry = {page, request, path, bytes: 0};
+    if (entries.size >= MAX_STAGED_BATCHES) throw storageFull();
+    entries.add(entry);
+    entry.reading = (async () => {
+      await checkDirectory(true);
+      await fs.mkdir(path, {mode: 0o700});
+      entry.created = true;
+      // Charge before writing each chunk, including concurrent requests.
+      return readUploadStreamToTemp(request, path, count => {
+        if (bytes + count > MAX_STAGED_BYTES) throw storageFull();
+        bytes += count;
+        entry.bytes += count;
+      });
+    })().finally(() => { entry.request = null; });
+    try {
+      const staged = await entry.reading;
+      return {...staged, discard: () => discard(entry)};
+    } catch (error) {
+      await discard(entry);
+      throw error;
+    }
+  }
+
+  return {
+    receive,
+    releasePage(page) {
+      return Promise.all([...entries].filter(entry => entry.page === page).map(discard));
+    },
+    async close() {
+      closed = true;
+      await ready;
+      await Promise.all([...entries].map(discard));
+    },
+  };
+}
+
 // Binary framed upload stream protocol between AHA2 Go HTTPHost and browser-host:
 //   0x01 + uint16(nameLen) + nameBytes : begin file
 //   0x02 + uint32(chunkLen) + data     : file data chunk (<= 1 MiB)
 //   0x03                               : end file
 //   0x04                               : commit stream (must arrive before EOF)
-// Streams directly to isolated temp files under `<root>/.uploads/<profile>/<id>/`
-// so multi-tens-of-MiB uploads never sit in Node memory and are always cleaned.
-async function readUploadStreamToTemp(request, root, profileID) {
-  const uploadID = `upload-${randomBytes(12).toString("hex")}`;
-  const tempDir = join(root, ".uploads", profileID, uploadID);
-  await fs.mkdir(tempDir, {recursive: true, mode: 0o700});
+async function readUploadStreamToTemp(request, tempDir, reserve) {
   const iterator = request[Symbol.asyncIterator]();
   let pending = Buffer.alloc(0);
   let eof = false;
@@ -148,8 +246,9 @@ async function readUploadStreamToTemp(request, root, profileID) {
         if (totalBytes + chunkLen > MAX_STREAM_UPLOAD_TOTAL_BYTES) {
           throw failStream("browser_upload_too_large", "upload exceeds maximum stream size");
         }
+        reserve(chunkLen);
         const ok = await drainSome(chunkLen, async piece => {
-          await handle.write(piece);
+          await handle.writeFile(piece);
           currentBytes += piece.length;
           totalBytes += piece.length;
         });
@@ -172,12 +271,11 @@ async function readUploadStreamToTemp(request, root, profileID) {
       }
     }
     if (!committed) throw failStream("browser_upload_transfer_interrupted", "upload stream not committed");
-    return {tempDir, filePaths, totalBytes};
+    return {filePaths, totalBytes};
   } catch (error) {
     if (handle) {
       await handle.close().catch(() => {});
     }
-    await fs.rm(tempDir, {recursive: true, force: true}).catch(() => {});
     throw error;
   }
 }
@@ -335,6 +433,7 @@ function attachPage(session, page, id = "", options = {}) {
   if (options.activate) markTabActive(session, tab);
   try {
     page.on("close", () => {
+      void session.uploads.releasePage(page);
       const current = session.tabs.get(tab.id);
       if (current && current.page === page) {
         session.tabs.delete(tab.id);
@@ -876,6 +975,7 @@ export function createHostServer(options) {
         id, profileID: session.profileID, grant: grant_id, task: task_id,
         displayMode: session.displayMode, activeTabId: "", activationSeq: 0,
         tabs: new Map(), gate: createSessionGate(), inputSlot: session.inputSlot, fence: grant_id,
+        uploads: session.uploads,
         downloads: createDownloadStore(root, session.profileID, session.id + "-" + grant_id),
       };
       const firstAutoWindow = session.autoOpen && !session.context.pages().length;
@@ -931,6 +1031,7 @@ export function createHostServer(options) {
     } catch {
       // Cleanup is best-effort; the directory is outside every profile.
     }
+    await session.uploads.close();
     await state.locks.release(session.lock);
     console.log(`session closed profile=${profileID} reason=${reason}`);
     return true;
@@ -1056,6 +1157,7 @@ export function createHostServer(options) {
             activationSeq: 0,
             windows: new Map(),
             windowOps: createSerialSlot(),
+            uploads: createUploadStore(root, profileID),
             downloads: createDownloadStore(root, profileID, sessionID,
               {...(downloadOptions || {}), rawDir: rawDownloads}),
             lock,
@@ -1089,7 +1191,9 @@ export function createHostServer(options) {
               state.sessions.delete(profileID);
               session.state = "closed";
               for (const scope of session.windows.values()) void dropWindow(session, scope).catch(() => {});
-              void state.locks.release(lock);
+              const cleanup = session.uploads.close().then(() => state.locks.release(lock));
+              draining.set(profileID, cleanup);
+              void cleanup.finally(() => draining.delete(profileID));
               void session.downloads.close().catch(() => {});
               console.log(`browser window closed profile=${profileID}`);
             }
@@ -1557,9 +1661,12 @@ export function createHostServer(options) {
         if (initialFence) return fenceFailure(response, initialFence);
         let staged;
         try {
-          staged = await readUploadStreamToTemp(request, root, profileID);
+          staged = await parent.uploads.receive(request, tab.page);
         } catch (error) {
-          const code = error && error.code ? error.code : "browser_upload_failed";
+          if (error?.code === "browser_upload_storage_full") {
+            return json(response, 409, fail(409, "browser_upload_failed", "profile upload storage full").body);
+          }
+          const code = error?.code?.startsWith("browser_upload_") ? error.code : "browser_upload_failed";
           const status = code === "browser_upload_too_large" ? 413
             : code === "browser_upload_transfer_interrupted" ? 408
               : code === "browser_upload_invalid" ? 400 : 502;
@@ -1574,6 +1681,9 @@ export function createHostServer(options) {
               const fenceCode = fenceStatus(session, suppliedFence, hold);
               if (fenceCode) return fenceFailure(response, fenceCode);
               try {
+                if (state.get(profileID) !== parent || !isTabPageLive(tab) || response.destroyed) {
+                  return fenceFailure(response, "browser_fence_stale");
+                }
                 uploadResult = await performUploadFiles(tab.page, tab, target, staged.filePaths, staged.totalBytes);
                 tab.frame = null;
               } catch (error) {
@@ -1582,11 +1692,15 @@ export function createHostServer(options) {
             });
           });
         } finally {
-          await fs.rm(staged.tempDir, {recursive: true, force: true}).catch(() => {});
+          // Click/chooser failures are normalized before reaching here. A
+          // Playwright setter timeout can fire *inside* a change handler:
+          // report the failure but keep its possibly delivered File alive.
+          if (!uploadResult && uploadErr?.name !== "TimeoutError") await staged.discard();
         }
         if (response.headersSent) return;
         if (uploadErr) {
-          const code = uploadErr && uploadErr.code ? uploadErr.code : "browser_upload_failed";
+          const code = ["browser_element_not_found", "browser_element_stale", "browser_upload_invalid"].includes(uploadErr.code)
+            ? uploadErr.code : "browser_upload_failed";
           const status = code === "browser_element_not_found" ? 404
             : code === "browser_element_stale" ? 409
               : code === "browser_upload_invalid" ? 400 : 502;
