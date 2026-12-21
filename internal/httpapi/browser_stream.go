@@ -16,12 +16,13 @@ import (
 )
 
 type browserStreamMessage struct {
-	Type   string               `json:"type"`
-	CSRF   string               `json:"csrf"`
-	Seq    uint32               `json:"seq"`
-	Width  int                  `json:"width"`
-	Height int                  `json:"height"`
-	Action browserActionPayload `json:"action"`
+	DocumentEpoch uint64               `json:"documentEpoch"`
+	Type          string               `json:"type"`
+	CSRF          string               `json:"csrf"`
+	Seq           uint32               `json:"seq"`
+	Width         int                  `json:"width"`
+	Height        int                  `json:"height"`
+	Action        browserActionPayload `json:"action"`
 }
 
 // Direct connections use the transport seen by Go. TLS-terminating proxies
@@ -186,7 +187,7 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				inputCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-				err := view.Input(inputCtx, session.OwnerID, msg.Action.action(), msg.Width, msg.Height)
+				err := view.Input(inputCtx, session.OwnerID, msg.Action.action().WithDocument(msg.DocumentEpoch), msg.Width, msg.Height)
 				stop()
 				if err != nil {
 					return

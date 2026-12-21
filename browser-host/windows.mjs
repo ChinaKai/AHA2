@@ -25,6 +25,12 @@ async function identity(context, page, liveClient) {
   return liveClient ? read(liveClient) : withCDP(context, page, read);
 }
 
+// Used for grouping tabs of an exclusive profile, never as proof of
+// ownership of a shared window (which still checks both IDs on every use).
+export async function nativeWindowID(page) {
+  return (await identity(page.context(), page)).windowId;
+}
+
 async function newWindow(context, autoOpen) {
   const existing = context.pages();
   if (autoOpen && !existing.length) {

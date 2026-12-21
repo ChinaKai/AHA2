@@ -1238,6 +1238,7 @@ export interface BrowserBookmark {
 // maps a displayed click by the image/viewport ratio, so a device scale factor
 // and object-fit letterboxing cancel out.
 export interface BrowserFrame {
+  documentEpoch?: number;
   supportsSecondClick?: boolean;
   blob: Blob;
   viewportWidth: number;

@@ -121,6 +121,7 @@ type HostElement struct {
 // coordinates used only when the ActionEndpoint allows them. Text and Keys are
 // input payloads and must never be persisted or audited.
 type HostAction struct {
+	documentEpoch uint64
 	viewID        string
 	width, height int
 	Kind          string   `json:"kind"`
@@ -233,6 +234,7 @@ type HostBookmark struct {
 // report it); the Web panel uses the image/viewport ratio so a device scale
 // factor or letterboxing never has to be guessed.
 type HostFrame struct {
+	DocumentEpoch       uint64
 	SupportsSecondClick bool
 	ContentType         string
 	Data                []byte
@@ -659,21 +661,22 @@ func (h *HTTPHost) CloseTab(ctx context.Context, profileID, sessionID, tabID, fe
 }
 
 type hostActionWire struct {
-	ViewID    string   `json:"view_id,omitempty"`
-	Width     int      `json:"width,omitempty"`
-	Height    int      `json:"height,omitempty"`
-	SessionID string   `json:"session_id"`
-	Fence     string   `json:"fence"`
-	Kind      string   `json:"kind"`
-	Ref       string   `json:"ref,omitempty"`
-	X         *int     `json:"x,omitempty"`
-	Y         *int     `json:"y,omitempty"`
-	ToX       *int     `json:"to_x,omitempty"`
-	ToY       *int     `json:"to_y,omitempty"`
-	Text      string   `json:"text,omitempty"`
-	Keys      []string `json:"keys,omitempty"`
-	DeltaX    int      `json:"delta_x,omitempty"`
-	DeltaY    int      `json:"delta_y,omitempty"`
+	DocumentEpoch uint64   `json:"document_epoch,omitempty"`
+	ViewID        string   `json:"view_id,omitempty"`
+	Width         int      `json:"width,omitempty"`
+	Height        int      `json:"height,omitempty"`
+	SessionID     string   `json:"session_id"`
+	Fence         string   `json:"fence"`
+	Kind          string   `json:"kind"`
+	Ref           string   `json:"ref,omitempty"`
+	X             *int     `json:"x,omitempty"`
+	Y             *int     `json:"y,omitempty"`
+	ToX           *int     `json:"to_x,omitempty"`
+	ToY           *int     `json:"to_y,omitempty"`
+	Text          string   `json:"text,omitempty"`
+	Keys          []string `json:"keys,omitempty"`
+	DeltaX        int      `json:"delta_x,omitempty"`
+	DeltaY        int      `json:"delta_y,omitempty"`
 }
 
 func (h *HTTPHost) Action(ctx context.Context, profileID, sessionID, tabID string, action HostAction, fence string) (HostActionResult, error) {
@@ -681,7 +684,7 @@ func (h *HTTPHost) Action(ctx context.Context, profileID, sessionID, tabID strin
 		Action HostActionResult `json:"action"`
 	}
 	body := hostActionWire{
-		ViewID: action.viewID, Width: action.width, Height: action.height,
+		DocumentEpoch: action.documentEpoch, ViewID: action.viewID, Width: action.width, Height: action.height,
 		SessionID: sessionID, Fence: fence, Kind: action.Kind, Ref: action.Ref,
 		X: action.X, Y: action.Y, ToX: action.ToX, ToY: action.ToY,
 		Text: action.Text, Keys: action.Keys,
@@ -1042,7 +1045,8 @@ func (h *HTTPHost) Frame(ctx context.Context, profileID, sessionID, tabID string
 	// frame failure: the Web panel falls back to the image's own pixel size.
 	width, _ := positiveFrameDimension(response.Header.Get("X-AHA2-Viewport-Width"))
 	height, _ := positiveFrameDimension(response.Header.Get("X-AHA2-Viewport-Height"))
-	return HostFrame{ContentType: contentType, Data: payload, Width: width, Height: height,
+	epoch, _ := strconv.ParseUint(response.Header.Get("X-AHA2-Document"), 10, 53)
+	return HostFrame{DocumentEpoch: epoch, ContentType: contentType, Data: payload, Width: width, Height: height,
 		SupportsSecondClick: response.Header.Get("X-AHA2-Second-Click") == "1"}, nil
 }
 

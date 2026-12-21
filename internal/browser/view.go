@@ -117,6 +117,12 @@ func (v *View) Input(ctx context.Context, actor string, action HostAction, width
 	return err
 }
 
+// WithDocument binds fallback input to the document in the displayed frame.
+func (a HostAction) WithDocument(epoch uint64) HostAction {
+	a.documentEpoch = epoch
+	return a
+}
+
 // WithViewport pins an HTTP fallback action to the CSS dimensions the owner
 // saw. Both transports accept only complete mouse gestures.
 func (a HostAction) WithViewport(width, height int) HostAction {

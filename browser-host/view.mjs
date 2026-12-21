@@ -29,7 +29,7 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
   const {page} = tab;
   let client, timer, still, guard, closed = false, busy = false, blocked = false;
   let pending, last, lastNative, serial = 0, lastSent = 0;
-  const view = {id, input, close, owns: () => !closed && session.window.owns(page, client)};
+  const view = {id, input, close, active: () => !closed && tab.view === view, owns: () => !closed && session.window.owns(page, client)};
   tab.view = view;
   response.once("close", close);
   page.once("close", close);

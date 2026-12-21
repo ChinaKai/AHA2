@@ -607,6 +607,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // Until a valid socket frame is decoded, keep HTTP as the input path.
   let socketReady = false;
   let httpSecondClick = false;
+  let documentEpoch = 0;
+  let liveKey = "";
+  let followHostSwitch = false;
   let legacyClickTimer = 0;
   let socketTimer = 0;
   let retryAfter = 0;
@@ -649,7 +652,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // serially. HTTP sends one at a time.
   // Switching target or losing a connection discards unsent input.
   let controlGeneration = 0;
-  const controlQueue: {action: BrowserPageAction; width: number; height: number}[] = [];
+  const controlQueue: {action: BrowserPageAction; documentEpoch: number; width: number; height: number}[] = [];
   let controlInFlight: {generation: number} | null = null;
   let lastClick: {x: number; y: number; at: number} | null = null;
   let wheelFraction: {x: number; y: number; width: number; height: number; dx: number; dy: number} | null = null;
@@ -688,7 +691,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
   const controlCapable = (): boolean => Boolean(state.grant?.capabilities?.includes("interact"));
   const controlReady = (): boolean => state.controlMode && Boolean(state.grant) && Boolean(selectedTab())
-    && !paused && !disposed && document.visibilityState !== "hidden" && controlCapable()
+    && !paused && !disposed && !followHostSwitch && document.visibilityState !== "hidden" && controlCapable()
     && (!socketReady || socket?.readyState === WebSocket.OPEN) && !(state.host && !state.host.available);
   // Coordinate actions need both the frame and the CSS viewport it belongs to.
   // Without that pair a click cannot be mapped safely (DPR is unknowable), so
@@ -880,12 +883,12 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       controlHoverTimer = 0;
       controlHover = null;
     }
-    const item = {action, width: state.frameViewportWidth, height: state.frameViewportHeight};
+    const item = {action, documentEpoch, width: state.frameViewportWidth, height: state.frameViewportHeight};
     // When the delivery window fills, combine only unsent wheel deltas.
     // Never cross a key, pointer target, resize, direction change or limit.
     const tail = controlQueue.at(-1);
     if (action.kind === "scroll" && tail?.action.kind === "scroll"
-      && tail.width === item.width && tail.height === item.height
+      && tail.documentEpoch === item.documentEpoch && tail.width === item.width && tail.height === item.height
       && tail.action.x === action.x && tail.action.y === action.y) {
       const ax = tail.action.delta_x || 0, ay = tail.action.delta_y || 0;
       const bx = action.delta_x || 0, by = action.delta_y || 0;
@@ -976,7 +979,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const ticket = {generation: controlGeneration};
     controlInFlight = ticket;
     try {
-      await api.ownerBrowserAction(grant.id, tab.id, item.action, item.width, item.height);
+      await api.ownerBrowserAction(grant.id, tab.id, item.action, item.width, item.height, item.documentEpoch);
       if (ticket.generation === controlGeneration) {
         // The host invalidated its cached frame; fetch the result at the live
         // rate instead of waiting out an unchanged-page backoff.
@@ -2023,6 +2026,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
             controlPointers.clear();
           }
           if (!socketReady) {
+            // A press begun on HTTP cannot span an unknown socket document.
+            if (controlGesture) return fail();
+            documentEpoch = 0;
+            liveKey = key;
+            followHostSwitch = false;
             // Retire only the HTTP preview. An outstanding HTTP action
             // retains the input slot until its response settles.
             streamGeneration++;
@@ -2058,6 +2066,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     socket = null;
     socketReady = false;
     httpSecondClick = false;
+    documentEpoch = 0;
     inputSent = inputAck = 0;
     window.clearTimeout(socketTimer);
     previous?.close();
@@ -2181,6 +2190,16 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       state.frameError = "";
       // The viewport belongs to this exact image. A frame without headers is
       // not mappable: coordinate input stays paused until a valid pair arrives.
+      // Invalidate at the first changed frame, even if a later frame
+      // restores the original size before the owner releases the mouse.
+      if ((documentEpoch && documentEpoch !== frame.documentEpoch) ||
+          (controlGesture && (controlGesture.viewportWidth !== frame.viewportWidth ||
+            controlGesture.viewportHeight !== frame.viewportHeight))) {
+        resetControlInput();
+      }
+      liveKey = key;
+      followHostSwitch = false;
+      documentEpoch = frame.documentEpoch || 0;
       httpSecondClick = Boolean(frame.supportsSecondClick);
       state.frameViewportWidth = frame.viewportWidth;
       state.frameViewportHeight = frame.viewportHeight;
@@ -2215,6 +2234,16 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         return;
       }
       if (status === httpStatusConflict && code === browserTabNotActiveCode) {
+        // A host-side switch must not be undone by auto-activating the
+        // old viewer during fallback. Follow the host's selection instead.
+        if (liveKey === key) {
+          followHostSwitch = true;
+          stopStream();
+          paintFrameStatus();
+          schedule(2000);
+          void syncState();
+          return;
+        }
         // A background tab cannot be captured until brought to front. Try a
         // one-shot activation automatically before falling back to retry.
         paintFrameStatus();
@@ -2268,6 +2297,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const startStream = (): void => {
+    liveKey = "";
+    followHostSwitch = false;
     stopStream();
     terminalStreamKey = "";
     frameFailureCount = 0;
@@ -2369,8 +2400,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     // A tab click in the panel is optimistic until the host confirms it; do
     // not let a sync that started earlier pull the selection back.
-    const followActive = !state.tabsError && state.host?.session_modes?.[state.profileID] !== "headless"
-      && Date.now() - lastManualSelectAt > 2500;
+    const followActive = !state.tabsError && (followHostSwitch ||
+      (state.host?.session_modes?.[state.profileID] !== "headless" && Date.now() - lastManualSelectAt > 2500));
     const nextSelected = browserFollowTabID(state.tabs, state.selectedTabID, followActive);
     const selectionChanged = nextSelected !== state.selectedTabID;
     if (selectionChanged) {

@@ -614,6 +614,9 @@ func (s *Server) browserTabFrame(writer http.ResponseWriter, request *http.Reque
 		writeBrowserFailure(writer, err)
 		return
 	}
+	if frame.DocumentEpoch != 0 {
+		writer.Header().Set("X-AHA2-Document", strconv.FormatUint(frame.DocumentEpoch, 10))
+	}
 	if frame.SupportsSecondClick {
 		writer.Header().Set("X-AHA2-Second-Click", "1")
 	}
@@ -655,6 +658,14 @@ func (s *Server) ownerBrowserAction(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	action := payload.action()
+	if raw := request.Header.Get("X-AHA2-Document"); raw != "" {
+		epoch, err := strconv.ParseUint(raw, 10, 53)
+		if err != nil || epoch == 0 {
+			writeError(writer, http.StatusBadRequest, "browser_action_invalid")
+			return
+		}
+		action = action.WithDocument(epoch)
+	}
 	if request.Header.Get("X-AHA2-Viewport-Width") != "" || request.Header.Get("X-AHA2-Viewport-Height") != "" {
 		width, _ := strconv.Atoi(request.Header.Get("X-AHA2-Viewport-Width"))
 		height, _ := strconv.Atoi(request.Header.Get("X-AHA2-Viewport-Height"))

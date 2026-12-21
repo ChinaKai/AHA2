@@ -9,7 +9,7 @@ import {constants as fsConstants, promises as fs} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {createProfileLocks, profileDir, safeProfileID} from "./lock.mjs";
 import {openView, viewport} from "./view.mjs";
-import {createTaskWindow} from "./windows.mjs";
+import {createTaskWindow, nativeWindowID} from "./windows.mjs";
 import {navigatePage, openTabPage, START_PAGE_URL} from "./tabs.mjs";
 import {
   captureElements, performAction, performUpload, performUploadFiles, normalizeAction,
@@ -360,12 +360,53 @@ function newTabID() {
   return `host-tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// A task window is a single scope. An exclusive headed session can contain
+// several native windows, each with its own foreground tab.
+async function previewGroup(session, tab, refresh = false) {
+  if (session.window || session.displayMode === "headless") return 0;
+  // Grouping is a selection hint, not authorization. Refresh it on tab
+  // discovery and activation, not once per frame in another native window.
+  if (refresh || !tab.previewGroup) {
+    tab.previewGroup = settleWithin(() => nativeWindowID(tab.page), PAGE_METADATA_TIMEOUT_MS, null);
+  }
+  return tab.previewGroup;
+}
+
+async function previewSelected(session, tab) {
+  if (!session.activeTabId || session.activeTabId === tab.id) return true;
+  if (session.window || session.displayMode === "headless") {
+    return !isTabPageLive(session.tabs.get(session.activeTabId));
+  }
+  const group = await previewGroup(session, tab);
+  if (group === null) return false;
+  for (const other of session.tabs.values()) {
+    if (other.activationSeq <= tab.activationSeq || !isTabPageLive(other)) continue;
+    const otherGroup = await previewGroup(session, other);
+    if (otherGroup === null || otherGroup === group) return false;
+  }
+  return true;
+}
+
 function markTabActive(session, tab) {
   if (!session || !tab) return;
+  if (session.activeTabId !== tab.id) {
+    // A delayed HTTP input from an earlier visit cannot become valid again
+    // merely because the same document was selected a second time.
+    tab.documentEpoch++;
+    tab.frame = tab.framePending = null;
+  }
   session.activationSeq = (session.activationSeq || 0) + 1;
   tab.lastActivatedAt = Date.now();
   tab.activationSeq = session.activationSeq;
   session.activeTabId = tab.id;
+  for (const other of session.tabs.values()) {
+    if (other === tab || !other.view) continue;
+    const view = other.view;
+    if (session.window || session.displayMode === "headless") view.close();
+    else void Promise.all([previewGroup(session, tab, true), previewGroup(session, other, true)]).then(([a,b]) => {
+      if (a === null || b === null || a === b) view.close();
+    });
+  }
 }
 
 function refreshActiveTabAfterClose(session, closedTabID) {
@@ -419,7 +460,7 @@ function attachPage(session, page, id = "", options = {}) {
     }
   }
   const tab = {
-    id: id || newTabID(), page, url: "", title: "", frame: null, framePending: null,
+    id: id || newTabID(), page, url: "", title: "", frame: null, framePending: null, documentEpoch: 1,
     lastActivatedAt: 0, activationSeq: 0,
     // Structured-snapshot refs carry this generation; navigation and a newer
     // snapshot invalidate every earlier ref.
@@ -432,6 +473,14 @@ function attachPage(session, page, id = "", options = {}) {
   }
   session.tabs.set(tab.id, tab);
   if (options.activate) markTabActive(session, tab);
+  // A tab ID and URL survive a reload. Retire the old stream and cached
+  // screenshots at the top-level navigation boundary, including same URL.
+  page.on?.("framenavigated", frame => {
+    if (frame !== page.mainFrame()) return;
+    tab.documentEpoch++;
+    tab.frame = tab.framePending = null;
+    tab.view?.close();
+  });
   try {
     page.on("close", () => {
       void session.uploads.releasePage(page);
@@ -486,11 +535,12 @@ async function describePage(tab) {
   // budget: a wedged page costs one timeout instead of three serialized ones.
   const startedAt = Date.now();
   const titleProbe = settleWithin(() => page.title(), PAGE_METADATA_TIMEOUT_MS, "");
-  const active = (await settleWithin(
+  const visibility = await settleWithin(
     () => page.evaluate(() => document.visibilityState),
     PAGE_METADATA_TIMEOUT_MS,
     "",
-  )) === "visible";
+  );
+  const active = visibility === "visible";
   // visibilityState is per page and cannot tell two browser windows apart: a
   // Profile with several windows has one visible tab in each. document.hasFocus
   // is per top-level browsing context, so only the foreground window's current
@@ -507,7 +557,7 @@ async function describePage(tab) {
     );
   }
   const [title, focusedValue] = await Promise.all([titleProbe, focusProbe]);
-  return {id: tab.id, url, title, active, focused: focusedValue === true};
+  return {id: tab.id, url, title, active, focused: focusedValue === true, hidden: visibility === "hidden"};
 }
 
 async function listSessionPages(session) {
@@ -520,6 +570,7 @@ async function listSessionPages(session) {
     }
   }
   const tabs = [...session.tabs.values()];
+  const selection = session.activationSeq;
   const result = new Array(tabs.length);
   let next = 0;
   const worker = async () => {
@@ -528,13 +579,37 @@ async function listSessionPages(session) {
       if (index >= tabs.length) return;
       if (!session.window || await session.window.owns(tabs[index].page)) {
         const info = await describePage(tabs[index]);
-        if (info) result[index] = {tab: tabs[index], info};
+        if (info) result[index] = {tab: tabs[index], info, group: await previewGroup(session, tabs[index], true)};
       }
     }
   };
   const workers = Math.min(8, Math.max(1, tabs.length));
   await Promise.all(Array.from({length: workers}, worker));
   const entries = result.filter(Boolean);
+  // On an offscreen desktop more than one page in the SAME window can
+  // report visible. Even hasFocus() may select the old start page after an
+  // iframe loses focus. Prefer the host's explicit selection in that case.
+  if (session.displayMode === "headed") {
+    const groups = new Map();
+    for (const entry of entries) {
+      if (entry.group == null) continue;
+      if (!groups.has(entry.group)) groups.set(entry.group, []);
+      groups.get(entry.group).push(entry);
+    }
+    for (const group of groups.values()) {
+      const visible = group.filter(entry => entry.info.active);
+      const tracked = pickPreferredEntry(session, group);
+      if (!tracked.tab.activationSeq) continue;
+      if (visible.length === 1 && tracked.info.hidden && session.activationSeq === selection) {
+        // A native switch can happen outside AHA.
+        markTabActive(session, visible[0].tab);
+      } else if (visible.length > 1 && tracked.info.active) {
+        for (const entry of visible) {
+          if (entry !== tracked) entry.info.active = entry.info.focused = false;
+        }
+      }
+    }
+  }
   // In headless/background Chromium, every tab can simultaneously report
   // visible/focused. Narrow ambiguous multi-focused (and headless multi-active)
   // results to the tracked foreground tab so clients do not fall back to a
@@ -555,7 +630,7 @@ async function listSessionPages(session) {
       }
     }
   }
-  return entries.map(entry => entry.info);
+  return entries.map(({info: {hidden, ...info}}) => info);
 }
 
 const FENCE_WAIT_TIMEOUT_MS = 5000;
@@ -878,12 +953,13 @@ function tabPayload(tab) {
 // from the CSS viewport (device scale factor, browser window resizing). AHA and
 // the Web UI need the CSS viewport size that belongs to this exact image to map
 // a click on the displayed, letterboxed picture back to page coordinates.
-function sendFrame(response, buffer, cached, viewport) {
+function sendFrame(response, buffer, cached, viewport, epoch) {
   const headers = {
     "Content-Type": "image/jpeg",
     "Cache-Control": "no-store",
     "Content-Length": buffer.length,
     "X-AHA2-Second-Click": "1",
+    "X-AHA2-Document": String(epoch),
     "X-AHA2-Frame-Cached": cached ? "1" : "0",
   };
   if (viewport && Number.isInteger(viewport.width) && Number.isInteger(viewport.height) &&
@@ -1508,31 +1584,27 @@ export function createHostServer(options) {
         if (!id || !fence || fence !== session.fence || suppliedSession !== session.id || tab.view) {
           return fenceFailure(response, "browser_fence_stale");
         }
-        const valid = async client => (!session.window ||
+        const valid = async client => await previewSelected(session, tab) && (!session.window ||
           (await session.window.owns(tab.page, client) && validateURL(tab.page.url()))) &&
           state.get(profileID) === parent && !session.retired && !session.switching &&
           session.fence === fence && (!session.expiry || session.expiry > Date.now()) &&
-          session.tabs.get(tab.id) === tab && isTabPageLive(tab) &&
-          (session.displayMode !== "headless" || !session.activeTabId || session.activeTabId === tab.id);
+          session.tabs.get(tab.id) === tab && isTabPageLive(tab);
         return openView({tab, session, response, id, valid, maxBytes:MAX_FRAME_BYTES});
       }
       if (parts.length === 6 && parts[5] === "frame" && request.method === "GET") {
         // Read-only preview: one JPEG of the page viewport. Frames are throttled
         // to FRAME_MIN_INTERVAL_MS and reused while the tab is unchanged, so a
         // fast client cannot turn into an unbounded screenshot loop.
+        const epoch = tab.documentEpoch;
+        if (!await previewSelected(session, tab)) {
+          return json(response, 409, fail(409, "browser_tab_not_active", "页面在后台，请切换到该标签页后重试").body);
+        }
         const now = Date.now();
         if (tab.frame && now - tab.frame.at < FRAME_MIN_INTERVAL_MS) {
-          return sendFrame(response, tab.frame.buffer, true, tab.frame.viewport);
+          return sendFrame(response, tab.frame.buffer, true, tab.frame.viewport, tab.documentEpoch);
         }
         try {
           if (!tab.framePending) {
-            if (session.displayMode === "headless" && session.activeTabId && session.activeTabId !== tab.id) {
-              const activeTab = session.tabs.get(session.activeTabId);
-              if (isTabPageLive(activeTab)) {
-                return json(response, 409, fail(409, "browser_tab_not_active",
-                  "页面在后台，请切换到该标签页后重试").body);
-              }
-            }
             const visibility = await settleWithin(
               () => tab.page.evaluate(() => document.visibilityState), PAGE_METADATA_TIMEOUT_MS, "",
             );
@@ -1594,8 +1666,14 @@ export function createHostServer(options) {
             }).catch(() => {});
           }
           const {buffer, viewport} = await tab.framePending;
+          if (!await previewSelected(session, tab)) {
+            return json(response, 409, fail(409, "browser_tab_not_active", "页面已切换").body);
+          }
+          if (epoch !== tab.documentEpoch) {
+            return json(response, 502, fail(502, "browser_frame_failed", "页面已更新").body);
+          }
           tab.frame = {at: Date.now(), buffer, viewport};
-          return sendFrame(response, buffer, false, viewport);
+          return sendFrame(response, buffer, false, viewport, epoch);
         } catch (error) {
           console.error(`tab frame failed profile=${profileID} diagnostic=${diagnostics(error, root, "")}`);
           const timedOut = error && (error.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(String(error.message || "")));
@@ -1655,7 +1733,7 @@ export function createHostServer(options) {
               if (!body.view_id && (body.width || body.height)) {
                 const size = await viewport(tab.page);
                 if (size.width !== body.width || size.height !== body.height ||
-                    (session.displayMode === "headless" && session.activeTabId && session.activeTabId !== tab.id)) {
+                    !await previewSelected(session, tab)) {
                   return json(response, 400, fail(400, "browser_action_invalid", "viewport changed").body);
                 }
                 if ((session.window && !await stillOwned()) || fenceStatus(session, body.fence, hold)) {
@@ -1664,9 +1742,16 @@ export function createHostServer(options) {
               }
               const view = tab.view;
               if (body.view_id && (!view || view.id !== body.view_id)) return fenceFailure(response, "browser_fence_stale");
-              const perform = () => performAction(tab.page, tab, action);
+              const epoch = body.document_epoch || tab.documentEpoch;
+              const selection = session.activationSeq;
+              const checkInput = body.view_id || body.width ? () => {
+                if (epoch !== tab.documentEpoch || selection !== session.activationSeq || (body.view_id && !view.active())) {
+                  throw Object.assign(new Error("document changed"), {code:"browser_action_invalid"});
+                }
+              } : undefined;
+              const perform = () => performAction(tab.page, tab, action, checkInput);
               const result = body.view_id ? await view.input(action, body.width, body.height, perform) : await perform();
-              markTabActive(session, tab);
+              if (!body.view_id && !body.width) markTabActive(session, tab);
               tab.frame = null;
               return json(response, 200, {action: result});
             } catch (error) {

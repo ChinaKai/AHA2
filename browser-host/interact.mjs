@@ -367,9 +367,12 @@ async function checkViewport(page, x, y) {
   if (x > size.width || y > size.height) throw invalid("coordinates are outside the viewport");
 }
 
-export async function performAction(page, tab, action) {
+export async function performAction(page, tab, action, checkInput) {
   const target = action.ref ? await elementLocator(page, tab, action.ref) : null;
   if (!target && action.x !== null) await checkViewport(page, action.x, action.y);
+  // Navigation can commit while a viewport/locator or an initial hover
+  // is awaited. Check the displayed document at the dispatch boundary.
+  checkInput?.();
   switch (action.kind) {
     case "click":
       if (target) await target.click({timeout: 5000});
@@ -377,6 +380,7 @@ export async function performAction(page, tab, action) {
       break;
     case "second_click":
       await page.mouse.move(action.x, action.y);
+      checkInput?.();
       await page.mouse.down({clickCount: 2});
       await page.mouse.up({clickCount: 2});
       break;
@@ -409,11 +413,14 @@ export async function performAction(page, tab, action) {
       break;
     case "scroll":
       if (action.x !== null) await page.mouse.move(action.x, action.y);
+      checkInput?.();
       await page.mouse.wheel(action.deltaX, action.deltaY);
       break;
     case "drag":
       await checkViewport(page, action.toX, action.toY);
+      checkInput?.();
       await page.mouse.move(action.x, action.y);
+      checkInput?.();
       await page.mouse.down();
       try {
         await page.mouse.move(action.toX, action.toY, {steps: DRAG_STEPS});

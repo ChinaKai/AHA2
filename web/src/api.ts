@@ -1215,6 +1215,7 @@ class APIClient {
     };
     return {
       blob: await response.blob(),
+      documentEpoch: Number(response.headers.get("X-AHA2-Document")) || 0,
       supportsSecondClick: response.headers.get("X-AHA2-Second-Click") === "1",
       viewportWidth: dimension("X-AHA2-Viewport-Width"),
       viewportHeight: dimension("X-AHA2-Viewport-Height"),
@@ -1224,9 +1225,12 @@ class APIClient {
   // Owner Web input. This is the session-authenticated counterpart of the
   // Agent /actions route: same grant/lease/fence/input slot, owner actor and
   // audit source, plus right-click, typing-at-focus and drag.
-  ownerBrowserAction(grantID: string, tabID: string, action: BrowserPageAction, width = 0, height = 0): Promise<{ok: boolean; action?: Record<string, unknown>}> {
+  ownerBrowserAction(grantID: string, tabID: string, action: BrowserPageAction, width = 0, height = 0, documentEpoch = 0): Promise<{ok: boolean; action?: Record<string, unknown>}> {
     return this.request(`/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}/actions`, {
-      headers: width && height ? {"X-AHA2-Viewport-Width": String(width), "X-AHA2-Viewport-Height": String(height)} : {},
+      headers: {
+        ...(width && height ? {"X-AHA2-Viewport-Width": String(width), "X-AHA2-Viewport-Height": String(height)} : {}),
+        ...(documentEpoch ? {"X-AHA2-Document": String(documentEpoch)} : {}),
+      },
       method: "POST", body: JSON.stringify(action),
     });
   }
