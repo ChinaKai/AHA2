@@ -27,18 +27,65 @@ const viewers = new Map<string, Viewer>();
 const starts = new Map<string, Promise<unknown>>();
 let topWindow = 65;
 
+// A bare click can blur the canvas to body and leave a page selection
+// anchor. Remember just that mouse click, never a generic body focus.
+const taskChat = "#message-form textarea";
+let appGap: {viewer: Element; taskID: string; confirmed: boolean; cancel: () => void} | undefined;
+
+function noteAppGap(event: MouseEvent, from: Element | null) {
+  const hit = event.target;
+  if (!(hit instanceof Element) || !hit.matches(".hosted-screen, #conversation-list.messages")) return;
+  if (!from?.matches(".hosted-screen canvas, .hosted-input input")) return;
+  const viewer = from.closest(".task-app-stage .hosted-viewer");
+  const taskID = viewer?.closest<HTMLElement>("#desktop-tool")?.dataset.taskId;
+  if (!viewer || !taskID || !viewer.closest(".task-grid")?.contains(hit) || event.detail !== 1) return;
+
+  const controller = new AbortController();
+  const options = {capture:true, signal:controller.signal};
+  const cancel = () => {
+    controller.abort();
+    appGap = undefined;
+  };
+  const gap = {viewer, taskID, confirmed:false, cancel};
+  appGap = gap;
+  document.addEventListener("click", click => {
+    if (!click.isTrusted || click.target !== hit || !(click instanceof PointerEvent) || click.pointerType !== "mouse" ||
+        Math.hypot(click.clientX-event.clientX, click.clientY-event.clientY) > 4 ||
+        document.activeElement !== document.body || !document.getSelection()?.isCollapsed) {
+      cancel();
+      return;
+    }
+    gap.confirmed = true;
+  }, {...options, once:true});
+  document.addEventListener("focusin", cancel, options);
+  document.addEventListener("keydown", e => { if (e.key !== "Shift") cancel(); }, options);
+  document.addEventListener("dragstart", cancel, options);
+  document.addEventListener("pointercancel", cancel, options);
+  document.addEventListener("pointerdown", e => {
+    if (e.pointerType !== "mouse" || !e.shiftKey || !(e.target instanceof Element && e.target.matches(taskChat))) cancel();
+  }, options);
+  // Do not capture the canvas blur caused by the blank click itself.
+  window.addEventListener("blur", cancel, {signal:controller.signal});
+}
+
 // Chromium can extend a Shift-click selection from the previous editor,
 // refocus its draft, or leave the new editor focused without a usable caret.
 // Only start a fresh caret when crossing between an app and Task chat.
 function switchAppEditor(event: MouseEvent) {
-  if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || !event.shiftKey ||
+  const gap = appGap;
+  gap?.cancel();
+  if (!event.isTrusted || event.defaultPrevented || event.button !== 0 ||
       event.altKey || event.ctrlKey || event.metaKey) return;
   const from = document.activeElement;
+  if (!event.shiftKey) return noteAppGap(event, from);
   const to = event.target;
   if (!(to instanceof HTMLInputElement || to instanceof HTMLTextAreaElement) || to === from || to.disabled) return;
-  const chat = "#message-form textarea";
-  if (!(from?.closest(".hosted-viewer") && to.matches(chat)) &&
-      !(from?.matches(chat) && to.matches(".hosted-input input"))) return;
+  // The shell can replace the textarea while preserving the live panel.
+  const viaGap = gap?.confirmed && from === document.body && document.getSelection()?.isCollapsed &&
+    panels.get(gap.taskID)?.stage.contains(gap.viewer) && gap.viewer.getClientRects().length &&
+    gap.viewer.closest(".task-grid")?.contains(to);
+  if (!((viaGap || from?.closest(".hosted-viewer")) && to.matches(taskChat)) &&
+      !(from?.matches(taskChat) && to.matches(".hosted-input input"))) return;
 
   const caret = document.caretPositionFromPoint?.(event.clientX, event.clientY);
   const offset = caret?.offsetNode === to ? caret.offset : to.value.length;
@@ -71,7 +118,11 @@ export function appPanel(taskID: string, taskCode: string | undefined, stage: HT
   const closeInline = () => inline()?.close();
   return {
     closeInline, update,
-    pause() { inline()?.release(); update(); },
+    pause() {
+      if (appGap && stage.contains(appGap.viewer)) appGap.cancel();
+      inline()?.release();
+      update();
+    },
     dispose() {
       if (panels.get(taskID)?.stage === stage) panels.delete(taskID);
       closeInline();
@@ -594,6 +645,7 @@ export function openAppViewer({id, name, template}: App, origin?: string, reload
     if (!alive) return;
     alive = false;
     restorePet?.();
+    if (appGap?.viewer === root) appGap.cancel();
     viewers.delete(item.id);
     if (!viewers.size) document.removeEventListener("mousedown", switchAppEditor, true);
     release();

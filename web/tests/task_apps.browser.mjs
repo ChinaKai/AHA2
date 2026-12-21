@@ -73,6 +73,23 @@ async function checkInput(page, inputs, pointer, width) {
   assert.deepEqual(sent.filter(e=>e.type==="key").map(e=>e.down?e.code:-e.code),[36,-36,22,-22]);
 }
 
+// Controls outside an app handoff should retain the browser's own selection
+// behavior. Do not require a particular native browser bug to reproduce.
+async function nativeShiftClick(page,chat) {
+  const observed=await page.evaluateHandle(()=>{
+    const result=[];
+    // A resize may have replaced the composer before the mouse went down.
+    window.addEventListener("mousedown",e=>result.push(e.target===document.querySelector("#message-form textarea"),!e.defaultPrevented),{once:true});
+    return result;
+  });
+  const r=await chat.boundingBox();
+  await page.keyboard.down("ShiftLeft");
+  await page.mouse.click(r.x+r.width/2,r.y+r.height/2,{delay:70});
+  await page.keyboard.up("ShiftLeft");
+  assert.deepEqual(await observed.jsonValue(),[true,true]);
+  await observed.dispose();
+}
+
 // Shift-click can report a click and focusin on the right editor, then
 // select the previous draft or silently discard every subsequent key.
 async function checkEditorSwitch(page, chat, inputs) {
@@ -172,6 +189,57 @@ async function checkEditorSwitch(page, chat, inputs) {
     assert.deepEqual(inputs.slice(start).filter(e=>e.type==="text"),[{type:"text",text:"EditA1"}]);
     await cross(chat,"aftershift740",wait,true);
   }
+
+  // Only the letterbox and the actual history background count as blank
+  // clicks. Check the hit and the intervening body focus before typing.
+  const history = page.locator("#conversation-list.messages");
+  const screen = page.locator(".hosted-screen");
+  const width = page.viewportSize().width;
+  const blank = async (area, x, y) => {
+    await reach(canvas,false);
+    assert.ok(await canvas.evaluate(el=>document.activeElement===el));
+    await delay(60);
+    const start = inputs.length;
+    const hits = await area.evaluateHandle(el=>{
+      const events=[];
+      for (const type of ["pointerdown","pointerup","click"]) {
+        document.addEventListener(type,e=>events.push(e.target===el),{capture:true,once:true});
+      }
+      return events;
+    });
+    await page.mouse.click(x,y,{delay:60});
+    await delay(60);
+    assert.deepEqual(await hits.jsonValue(),[true,true,true]);
+    await hits.dispose();
+    assert.ok(await page.evaluate(()=>document.activeElement===document.body && getSelection().isCollapsed));
+    assert.deepEqual(inputs.slice(start).filter(e=>e.type!=="heartbeat"),[{type:"release"}]);
+  };
+  await reach(field,false);
+  await type("draft902");
+  for (const area of [screen,history]) {
+    await reach(chat,false);
+    await page.keyboard.press("Control+a");
+    await type("ch0");
+    if (area===screen) await blank(screen,...(width===1440?[1130,287]:[width-126,305]));
+    else await blank(history,520,335);
+    await cross(chat,area===screen?"appgap":"barecode",200);
+    assert.ok(await page.evaluate(()=>getSelection().isCollapsed));
+    assert.equal(await field.inputValue(),"draft902");
+  }
+
+  // An intentional drag into message text must remain native, even when
+  // it starts in the same empty area as the single click above.
+  await reach(canvas,false);
+  const message=await history.locator('[data-message-id="chat"] p').first().boundingBox();
+  await page.mouse.move(520,335);
+  await page.mouse.down();
+  await page.mouse.move(message.x+3,message.y+message.height/2,{steps:8});
+  await page.mouse.up();
+  assert.ok(await page.evaluate(()=>!getSelection().isCollapsed && getSelection().toString().length>0));
+  await nativeShiftClick(page,chat);
+  await reach(field,false);
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Backspace");
 }
 
 async function check(base, target, width, language, petOn) {
@@ -288,6 +356,10 @@ async function check(base, target, width, language, petOn) {
     const heights=await page.locator("[data-desktop-surface]").evaluateAll(els=>els.map(el=>el.offsetHeight));
     assert.equal(new Set(heights).size,1);
     if (width===1440) await capture("picker");
+    if (width>=1100) {
+      await page.mouse.click(520,335);
+      await nativeShiftClick(page,chat);
+    }
     const pet = page.locator("#assistant-pet");
     await pet.waitFor({state:petOn?"visible":"hidden"});
     const petState = () => pet.evaluate(el=>({
@@ -356,6 +428,10 @@ async function check(base, target, width, language, petOn) {
       }
       await click(".hosted-window [data-close]");
       await restored(expected);
+      if (width>=1100) {
+        await page.mouse.click(520,335);
+        await nativeShiftClick(page,chat);
+      }
       assert.deepEqual(errors,[]);
       console.log(target,width,language,petOn?"visible":"off","mouse and touch passed");
       return;
@@ -430,6 +506,8 @@ async function check(base, target, width, language, petOn) {
       await surface("apps");
       await page.waitForSelector('[data-task-app-action="share"]:enabled');
       assert.equal(await page.locator(".task-app-stage canvas").count(),0);
+      await page.mouse.click(520,335);
+      await nativeShiftClick(page,chat);
       await click("[data-restore-app]");
       assert.ok(await page.locator("[data-pop]").isDisabled());
       assert.match(await page.locator("[data-drag]").innerText(),/task-A/);
