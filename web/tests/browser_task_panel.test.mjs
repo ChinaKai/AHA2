@@ -935,7 +935,7 @@ test("shared browser stage viewport fullscreen toggles cleanly, ignores overlay 
   globalThis.Element = FakeNode;
   globalThis.requestAnimationFrame = () => 0;
   globalThis.window = {
-    setTimeout(fn) { const id = ++timerID; timers.set(id, fn); return id; },
+    setTimeout(fn, delay) { const id = ++timerID; timers.set(id, {fn,delay}); return id; },
     clearTimeout(id) { timers.delete(id); },
     addEventListener() {},
     removeEventListener() {},
@@ -1012,6 +1012,12 @@ test("shared browser stage viewport fullscreen toggles cleanly, ignores overlay 
     assert.equal(container.querySelector("#desktop-browser-stage").classList.contains("is-stage-fullscreen"), true);
 
     const sink = container.querySelector("#desktop-browser-input");
+    sink.fire("keydown", {key:"q"});
+    assert.deepEqual(actions, [], "no input before the first image");
+    const firstFrame = [...timers.values()].find(timer => timer.delay === 0);
+    assert.ok(firstFrame);
+    firstFrame.fn();
+    await flush();
     sink.fire("keydown", {key: "Escape"});
     await flush();
     assert.equal(handle.fullscreen(), true, "plain Escape must not exit browser viewport fullscreen");

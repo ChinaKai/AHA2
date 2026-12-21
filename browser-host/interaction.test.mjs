@@ -83,6 +83,7 @@ async function startHost({root: existingRoot, elements = [], cookieList = [], do
       wheel: async (deltaX, deltaY) => { calls.actions.push({kind: "wheel", deltaX, deltaY}); },
     },
     keyboard: {
+      insertText: async text => { calls.actions.push({kind: "insert", text}); },
       type: async text => { calls.actions.push({kind: "type", text}); },
       press: async keys => { calls.actions.push({kind: "press", keys}); },
     },
@@ -226,7 +227,7 @@ test("owner action kinds type at the current focus, right-click and drag", async
     assert.equal(result.status, 200);
     assert.equal(result.body.action.kind, "text");
     assert.equal(host.calls.actions.length, beforeText + 1);
-    assert.equal(host.calls.actions[beforeText].kind, "type");
+    assert.equal(host.calls.actions[beforeText].kind, "insert");
     assert.equal(host.calls.actions[beforeText].text, "你好, owner");
 
     result = await host.call("POST", url, {fence, kind: "context_click", x: 120, y: 80});

@@ -14,6 +14,7 @@ import (
 // View pins both generations and the exact task window. Only the server
 // chooses the host identifiers. Re-check the binding even for an idle view.
 type View struct {
+	bindDocument                                           bool
 	service                                                *Service
 	profile, session, grant, tab, hostSession, hostTab, id string
 }
@@ -39,7 +40,7 @@ func (v *View) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	current.id = v.id
+	current.id, current.bindDocument = v.id, v.bindDocument
 	if *current != *v {
 		return conflict("browser_session_changed", "浏览器会话已更换")
 	}
@@ -50,12 +51,13 @@ type viewHost interface {
 	openView(context.Context, *View) (io.ReadCloser, error)
 }
 
-func (v *View) Open(ctx context.Context) (io.ReadCloser, error) {
+func (v *View) Open(ctx context.Context, bindDocument bool) (io.ReadCloser, error) {
 	host, ok := v.service.host.(viewHost)
 	if !ok {
 		return nil, errors.New("browser stream unavailable")
 	}
 	v.id = domain.NewID("view")
+	v.bindDocument = bindDocument
 	return host.openView(ctx, v)
 }
 
@@ -77,36 +79,47 @@ func (h *HTTPHost) openView(ctx context.Context, v *View) (io.ReadCloser, error)
 	req.Header.Set("X-AHA2-Session-ID", v.hostSession)
 	req.Header.Set("X-AHA2-Grant", v.grant)
 	req.Header.Set("X-AHA2-View", v.id)
+	if v.bindDocument {
+		req.Header.Set("X-AHA2-View-Format", "epoch32")
+	}
 	resp, err := h.streamClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/octet-stream" {
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/octet-stream" ||
+		(v.bindDocument && resp.Header.Get("X-AHA2-View-Format") != "epoch32") {
 		resp.Body.Close()
 		return nil, errors.New("browser stream unavailable")
 	}
 	return resp.Body, nil
 }
 
-// Length | CSS width | CSS height | JPEG/PNG. The socket replaces length
+// Length | CSS width | CSS height | optional document epoch | JPEG/PNG. The socket replaces length
 // with a sequence number. Keep the image binary on both legs.
-func ReadViewFrame(r io.Reader) ([]byte, error) {
-	var header [8]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
+func (v *View) ReadFrame(r io.Reader) ([]byte, error) {
+	var header [12]byte
+	offset := 8
+	if v.bindDocument {
+		offset = 12
+	}
+	if _, err := io.ReadFull(r, header[:offset]); err != nil {
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(header[:])
 	if n < 2 || n > maxHostFrameBytes || binary.BigEndian.Uint16(header[4:]) == 0 || binary.BigEndian.Uint16(header[6:]) == 0 {
 		return nil, errors.New("invalid browser frame")
 	}
-	frame := make([]byte, 8+n)
-	copy(frame, header[:])
-	_, err := io.ReadFull(r, frame[8:])
+	if v.bindDocument && binary.BigEndian.Uint32(header[8:]) == 0 {
+		return nil, errors.New("missing document identity")
+	}
+	frame := make([]byte, offset+int(n))
+	copy(frame, header[:offset])
+	_, err := io.ReadFull(r, frame[offset:])
 	return frame, err
 }
 
 func (v *View) Input(ctx context.Context, actor string, action HostAction, width, height int) error {
-	if v.id == "" || action.Ref != "" || action.WaitMS != 0 || width < 1 || height < 1 || width > 65535 || height > 65535 {
+	if v.id == "" || (v.bindDocument && (action.documentEpoch == 0 || action.documentEpoch > 1<<32-1)) || action.Ref != "" || action.WaitMS != 0 || width < 1 || height < 1 || width > 65535 || height > 65535 {
 		return badRequest("browser_action_invalid", "画面或操作无效")
 	}
 	if err := v.Check(ctx); err != nil {

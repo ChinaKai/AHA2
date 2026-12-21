@@ -16,6 +16,7 @@ import (
 )
 
 type browserStreamMessage struct {
+	BindDocument  bool                 `json:"bindDocument"`
 	DocumentEpoch uint64               `json:"documentEpoch"`
 	Type          string               `json:"type"`
 	CSRF          string               `json:"csrf"`
@@ -147,7 +148,7 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	stream, err := view.Open(ctx)
+	stream, err := view.Open(ctx, start.BindDocument)
 	if err != nil {
 		return
 	}
@@ -158,7 +159,7 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 		defer wg.Done()
 		defer cancel()
 		for {
-			frame, err := browser.ReadViewFrame(stream)
+			frame, err := view.ReadFrame(stream)
 			if err != nil {
 				return
 			}
@@ -189,10 +190,15 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 				inputCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 				err := view.Input(inputCtx, session.OwnerID, msg.Action.action().WithDocument(msg.DocumentEpoch), msg.Width, msg.Height)
 				stop()
-				if err != nil {
+				reply := map[string]any{"type": "input", "seq": seq}
+				if browser.Code(err) == "browser_document_changed" {
+					// Release this receipt slot without replaying the old input or
+					// disconnecting a viewer already showing a newer child frame.
+					reply["staleEpoch"] = msg.DocumentEpoch
+				} else if err != nil {
 					return
 				}
-				ack, _ := json.Marshal(map[string]any{"type": "input", "seq": seq})
+				ack, _ := json.Marshal(reply)
 				if !write(websocket.MessageText, ack) {
 					return
 				}

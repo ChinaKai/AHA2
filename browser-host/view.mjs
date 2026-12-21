@@ -25,11 +25,12 @@ export async function viewport(page) {
   return size;
 }
 
-export async function openView({tab, session, response, id, valid, maxBytes}) {
+export async function openView({tab, session, response, id, valid, maxBytes, bindDocument = false}) {
   const {page} = tab;
+  let refreshing = false;
   let client, timer, still, guard, closed = false, busy = false, blocked = false;
   let pending, last, lastNative, serial = 0, lastSent = 0;
-  const view = {id, input, close, active: () => !closed && tab.view === view, owns: () => !closed && session.window.owns(page, client)};
+  const view = {id, input, close, refresh, bindDocument, active: () => !closed && tab.view === view, owns: () => !closed && session.window.owns(page, client)};
   tab.view = view;
   response.once("close", close);
   page.once("close", close);
@@ -64,6 +65,20 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
     return perform();
   }
 
+  // Child navigation changes the meaning of the whole composite image.
+  // Do not label a pending screencast callback as the new document. Take
+  // one fresh compositor snapshot before accepting live callbacks again.
+  function refresh() {
+    if (closed) return;
+    if (!bindDocument) return close();
+    if (!response.headersSent) return;
+    clearTimeout(still);
+    lastNative = last = null;
+    refreshing = true;
+    pending = {serial:++serial, epoch:tab.documentEpoch, refresh:true};
+    schedule();
+  }
+
   // Replace, never append. CDP throttles itself when acknowledgements stop.
   function schedule() {
     if (closed || blocked || busy || timer || !pending) return;
@@ -79,13 +94,27 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
     try {
       const size = await viewport(page);
       let data = frame.data;
-      if (!data) {
+      if (frame.refresh) {
+        data = (await bounded(client.send("Page.captureScreenshot", {
+          format:"jpeg", quality:85, fromSurface:true,
+        }))).data;
+        if (frame.epoch !== tab.documentEpoch) return;
+        refreshing = false;
+        settleSoon();
+      } else if (!data) {
         // Device pixels preserve small glyphs at high DPI. A change during
         // capture supersedes this still, even if it finishes much later.
         if (size.width * size.height * size.dpr ** 2 <= 9000000) {
           // A separate CDP session can retain the old emulated viewport or
           // omit its device scale. Use the page session for the final PNG.
-          data = await page.screenshot({type:"png", scale:"device", timeout:3000});
+          try {
+            data = await page.screenshot({type:"png", scale:"device", timeout:3000});
+          } catch (error) {
+            // A failed optional still must not tear down a healthy live
+            // view. The periodic ownership/visibility checks remain active.
+            if (error?.name !== "TimeoutError" || !last) throw error;
+            return;
+          }
         } else {
           data = (await bounded(client.send("Page.captureScreenshot", {format:"png", fromSurface:true}))).data;
         }
@@ -93,7 +122,7 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
         if (serial !== frame.serial || after.width !== size.width || after.height !== size.height) return;
       }
       await check();
-      if (frame.serial !== serial && !frame.data) return;
+      if (frame.epoch !== tab.documentEpoch || (frame.serial !== serial && !frame.data)) return;
       if (data.length > Math.ceil(maxBytes/3)*4) {
         if (frame.data) close();
         return;
@@ -102,10 +131,11 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
       if (!image.length || image.length > maxBytes) return;
       if (last?.width === size.width && last.height === size.height && last.image.equals(image)) return;
       last = {...size,image};
-      const header = Buffer.alloc(8);
+      const header = Buffer.alloc(bindDocument ? 12 : 8);
       header.writeUInt32BE(image.length);
       header.writeUInt16BE(size.width,4);
       header.writeUInt16BE(size.height,6);
+      if (bindDocument) header.writeUInt32BE(frame.epoch,8);
       lastSent = Date.now();
       blocked = !response.write(Buffer.concat([header,image]));
     } finally {
@@ -116,7 +146,8 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
   function settleSoon() {
     clearTimeout(still);
     still = setTimeout(() => {
-      pending = {serial};
+      if (refreshing) return;
+      pending = {serial, epoch:tab.documentEpoch};
       schedule();
     }, settle);
   }
@@ -125,7 +156,7 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
     await check();
     const size = await viewport(page);
     // Some renderers stop signaling on a resize until the next interaction.
-    if (!closed && dimensions && (dimensions.width !== size.width || dimensions.height !== size.height ||
+    if (!closed && !refreshing && dimensions && (dimensions.width !== size.width || dimensions.height !== size.height ||
         dimensions.dpr !== size.dpr)) {
       lastNative = null;
       serial++;
@@ -140,16 +171,17 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
     if (closed) return await client.detach();
     await verify();
     if (closed || response.destroyed) return close();
-    response.writeHead(200, {"Content-Type":"application/octet-stream","Cache-Control":"no-store"});
+    response.writeHead(200, {"Content-Type":"application/octet-stream","Cache-Control":"no-store",
+      "X-AHA2-View-Format":bindDocument ? "epoch32" : "image"});
     response.flushHeaders();
     response.on("drain", () => { blocked = false; schedule(); });
     client.on("Page.screencastFrame", ({data,sessionId}) => {
       if (closed) return;
       // captureScreenshot itself can trigger another compositor frame.
       // Do not invalidate the PNG or arm another capture on that echo.
-      if (data !== lastNative) {
+      if (!refreshing && data !== lastNative) {
         lastNative = data;
-        pending = {data,serial:++serial};
+        pending = {data,serial:++serial,epoch:tab.documentEpoch};
         schedule();
         settleSoon();
       }

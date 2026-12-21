@@ -607,11 +607,15 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // Until a valid socket frame is decoded, keep HTTP as the input path.
   let socketReady = false;
   let httpSecondClick = false;
+  // Observe replacement as soon as its header arrives, but do not let
+  // input use that identity until the corresponding bitmap is presented.
+  let observedEpoch = 0;
   let documentEpoch = 0;
   let liveKey = "";
   let followHostSwitch = false;
   let legacyClickTimer = 0;
   let socketTimer = 0;
+  let retryTimer = 0;
   let retryAfter = 0;
   let retryDelay = 1500;
   let inputSent = 0;
@@ -691,6 +695,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
   const controlCapable = (): boolean => Boolean(state.grant?.capabilities?.includes("interact"));
   const controlReady = (): boolean => state.controlMode && Boolean(state.grant) && Boolean(selectedTab())
+    && Boolean(frameURL) && state.frameLive && observedEpoch === documentEpoch
     && !paused && !disposed && !followHostSwitch && document.visibilityState !== "hidden" && controlCapable()
     && (!socketReady || socket?.readyState === WebSocket.OPEN) && !(state.host && !state.host.available);
   // Coordinate actions need both the frame and the CSS viewport it belongs to.
@@ -818,6 +823,15 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     controlCompositionDone = {text: "", at: 0};
   };
 
+  const observeDocument = (epoch: number): boolean => {
+    if (epoch < observedEpoch) return false;
+    if (epoch !== observedEpoch) {
+      observedEpoch = epoch;
+      resetControlInput();
+    }
+    return true;
+  };
+
   const exitControlMode = (reason = ""): void => {
     if (!state.controlMode) return;
     if (controlGesture || inputSent !== inputAck) socket?.close();
@@ -931,6 +945,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const handleControlFailure = (error: unknown): void => {
     const details = errorDetails(error);
     const status = (error as {status?: number}).status;
+    if (details.code === "browser_document_changed") {
+      resetControlInput();
+      state.frameLive = false;
+      controlNotice("画面已切换，旧操作已取消");
+      if (!socketReady && !frameAbort) schedule(0);
+      return;
+    }
     const terminal = status === 403 || status === 410
       || ["browser_grant_revoked", "browser_grant_expired", "browser_profile_in_use",
         "browser_session_changed", "browser_session_closed", "browser_tab_forbidden",
@@ -1433,7 +1454,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const acceptsInput = () => controlReady() && target === streamKey()
       && container.querySelector("#desktop-browser-input") === sink;
     sink.addEventListener("keydown", event => {
-      if (!acceptsInput()) return;
+      if (!acceptsInput()) {
+        event.preventDefault();
+        if (state.controlMode && (!state.frameLive || observedEpoch !== documentEpoch)) {
+          controlNotice("正在切换画面，输入未发送");
+        }
+        return;
+      }
       if (event.key === "Escape" && event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
@@ -1449,7 +1476,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       else enqueueControl({kind: "key", keys: command.keys});
     });
     sink.addEventListener("input", event => {
-      if (!acceptsInput()) return;
+      if (!acceptsInput()) { sink.value = ""; return; }
       if (controlComposing) return;
       const input = event as InputEvent;
       const data = String(input.data || "");
@@ -1480,8 +1507,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (commit && text) sendControlText(text);
     });
     sink.addEventListener("paste", event => {
-      if (!acceptsInput()) return;
       event.preventDefault();
+      if (!acceptsInput()) return;
       const text = event.clipboardData?.getData("text/plain") || "";
       sendControlText(text, true);
     });
@@ -1973,9 +2000,18 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         ws.close();
       } else {
         const interrupted = inputSent !== inputAck || controlQueue.length;
-        stopStream();
+        stopStream(true);
         if (interrupted) controlNotice("连接中断，未确认的操作不会重发，请核对页面");
       }
+      // A stalled HTTP screenshot must not prevent the next WS attempt.
+      window.clearTimeout(retryTimer);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = 0;
+        if (disposed || paused || !current() || document.visibilityState === "hidden"
+            || socket || key !== streamKey() || terminalStreamKey === key) return;
+        retryAfter = 0;
+        connectView(grantID, tabID);
+      }, retryDelay);
       retryAfter = Date.now() + retryDelay;
       retryDelay = Math.min(30000, retryDelay * 2);
       if (!frameAbort && !disposed && !paused && current() && document.visibilityState !== "hidden") schedule(0);
@@ -1984,7 +2020,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     ws.onclose = ws.onerror = fail;
     ws.onopen = () => {
       if (!active()) return fail();
-      ws.send(JSON.stringify({type: "start", csrf: api.csrfToken()}));
+      ws.send(JSON.stringify({type: "start", csrf: api.csrfToken(), bindDocument:true}));
     };
     let last = 0;
     ws.onmessage = async event => {
@@ -2000,21 +2036,28 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           }
           if (reply.type !== "input" || reply.seq !== inputAck + 1 || reply.seq > inputSent) return fail();
           inputAck = reply.seq;
+          if (reply.staleEpoch && reply.staleEpoch === observedEpoch) {
+            resetControlInput();
+            controlNotice("画面已切换，旧操作已取消");
+          }
           void pumpControl();
           return;
         }
         const data = new DataView(event.data);
         const seq = data.getUint32(0);
         const width = data.getUint16(4), height = data.getUint16(6);
-        if (seq <= last || !width || !height) return fail();
+        const nextEpoch = data.getUint32(8);
+        if (!nextEpoch || seq <= last || !width || !height) return fail();
         last = seq;
-        const type = data.getUint8(8) === 137 ? "image/png" : "image/jpeg";
-        const next = URL.createObjectURL(new Blob([new Uint8Array(event.data, 8)], {type}));
+        if (![137, 255].includes(data.getUint8(12)) || !observeDocument(nextEpoch)) return fail();
+        const type = data.getUint8(12) === 137 ? "image/png" : "image/jpeg";
+        const next = URL.createObjectURL(new Blob([new Uint8Array(event.data, 12)], {type}));
         try {
           const decoded = new Image();
           decoded.src = next;
           await decoded.decode();
           if (!active() || seq !== last) return;
+          if (nextEpoch !== observedEpoch) return fail();
           // A resize can race a compositor callback. Never expose a frame
           // whose aspect ratio disagrees with its advertised CSS viewport.
           if (Math.abs(decoded.naturalWidth * height - decoded.naturalHeight * width) > 2 * Math.max(width, height)) {
@@ -2026,9 +2069,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
             controlPointers.clear();
           }
           if (!socketReady) {
-            // A press begun on HTTP cannot span an unknown socket document.
-            if (controlGesture) return fail();
-            documentEpoch = 0;
+            httpSecondClick = true;
             liveKey = key;
             followHostSwitch = false;
             // Retire only the HTTP preview. An outstanding HTTP action
@@ -2051,7 +2092,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           paintFrameStatus();
           if (previous) URL.revokeObjectURL(previous);
           await new Promise(requestAnimationFrame);
-          if (active() && seq === last) ws.send(JSON.stringify({type: "ack", seq}));
+          if (active() && seq === last && frameURL === next) {
+            documentEpoch = nextEpoch;
+            ws.send(JSON.stringify({type: "ack", seq}));
+          }
         } finally {
           if (frameURL !== next) URL.revokeObjectURL(next);
         }
@@ -2060,22 +2104,27 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     return true;
   };
 
-  const stopStream = (): void => {
+  const stopStream = (handoff = false): void => {
     resetControlInput();
     const previous = socket;
     socket = null;
     socketReady = false;
-    httpSecondClick = false;
-    documentEpoch = 0;
+    window.clearTimeout(retryTimer);
+    retryTimer = 0;
     inputSent = inputAck = 0;
     window.clearTimeout(socketTimer);
     previous?.close();
-    state.frameViewportWidth = state.frameViewportHeight = 0;
     streamGeneration++;
     window.clearTimeout(frameTimer);
     frameTimer = 0;
     frameAbort?.abort();
     frameAbort = null;
+    // During transport handoff the displayed image can still identify the
+    // old document. Keep its exact binding until replacement or invalidation.
+    if (handoff && state.frameLive && documentEpoch && documentEpoch === observedEpoch && frameURL) return;
+    httpSecondClick = false;
+    observedEpoch = documentEpoch = 0;
+    state.frameViewportWidth = state.frameViewportHeight = 0;
     if (frameURL) URL.revokeObjectURL(frameURL);
     frameURL = "";
     const image = container.querySelector<HTMLImageElement>("#desktop-browser-frame");
@@ -2163,6 +2212,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // The owner may have switched tabs or closed the panel while this frame
       // was in flight; a stale tab screenshot must never reach the new view.
       if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
+      const nextEpoch = frame.documentEpoch || 0;
+      if (!observeDocument(nextEpoch)) return;
       const buffer = new Uint8Array(await frame.blob.arrayBuffer());
       if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
       const nextURL = URL.createObjectURL(new Blob([buffer], {type: frame.blob.type || "image/jpeg"}));
@@ -2177,7 +2228,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           URL.revokeObjectURL(nextURL);
           throw error;
         }
-        if (disposed || paused || generation !== streamGeneration || streamKey() !== key) {
+        if (disposed || paused || generation !== streamGeneration || streamKey() !== key || nextEpoch !== observedEpoch) {
           URL.revokeObjectURL(nextURL);
           return;
         }
@@ -2192,14 +2243,12 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // not mappable: coordinate input stays paused until a valid pair arrives.
       // Invalidate at the first changed frame, even if a later frame
       // restores the original size before the owner releases the mouse.
-      if ((documentEpoch && documentEpoch !== frame.documentEpoch) ||
-          (controlGesture && (controlGesture.viewportWidth !== frame.viewportWidth ||
-            controlGesture.viewportHeight !== frame.viewportHeight))) {
+      if (controlGesture && (controlGesture.viewportWidth !== frame.viewportWidth ||
+          controlGesture.viewportHeight !== frame.viewportHeight)) {
         resetControlInput();
       }
       liveKey = key;
       followHostSwitch = false;
-      documentEpoch = frame.documentEpoch || 0;
       httpSecondClick = Boolean(frame.supportsSecondClick);
       state.frameViewportWidth = frame.viewportWidth;
       state.frameViewportHeight = frame.viewportHeight;
@@ -2216,6 +2265,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
       if (previousURL) URL.revokeObjectURL(previousURL);
       paintFrameStatus();
+      if (nextEpoch !== documentEpoch) {
+        await new Promise(requestAnimationFrame);
+        if (generation === streamGeneration && frameURL === nextURL && nextEpoch === observedEpoch) documentEpoch = nextEpoch;
+      }
     } catch (error) {
       if (disposed || paused || (error instanceof DOMException && error.name === "AbortError")) return;
       // A stale tab's 403/404/409 must not hide or stop the new tab's stream.
@@ -2281,7 +2334,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // A 502/frame failure on an unactivated headless tab can also recover by
       // bringing the tab to front once; guard with autoActivatedStreamKey.
       if ((status === 502 || code === "browser_frame_failed" || (status !== undefined && status >= 500))
-        && autoActivatedStreamKey !== key && activatingTabKey !== key
+        && liveKey !== key && autoActivatedStreamKey !== key && activatingTabKey !== key
         && (!wasLive || frameFailureCount >= 2)) {
         activating = true;
         void activateAndRetryFrame(grant.id, tab.id, false);
@@ -2297,7 +2350,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const startStream = (): void => {
-    liveKey = "";
+    // Pausing or refreshing a viewer never grants permission to bring
+    // the previous tab back if the host has since selected another one.
+    if (liveKey !== streamKey()) liveKey = "";
     followHostSwitch = false;
     stopStream();
     terminalStreamKey = "";

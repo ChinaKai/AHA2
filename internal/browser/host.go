@@ -374,6 +374,8 @@ func hostErrorMessage(code string) string {
 		return "页面元素引用已过期，请重新获取页面快照后再操作"
 	case "browser_element_not_actionable":
 		return "该页面元素不支持此操作"
+	case "browser_document_changed":
+		return "画面已切换，旧操作已取消"
 	case "browser_action_invalid":
 		return "页面操作参数无效"
 	case "browser_action_failed":
@@ -404,6 +406,7 @@ func hostErrorMessage(code string) string {
 // hostCodes are the errors whose text comes from the host process. Their AHA
 // text is always the static message above, never the host's diagnostic string.
 var hostCodes = map[string]bool{
+	"browser_document_changed":   true,
 	"browser_window_unsupported": true,
 	"browser_host_unavailable":   true, "browser_host_timeout": true,
 	"browser_host_unauthorized": true, "browser_host_bad_response": true,

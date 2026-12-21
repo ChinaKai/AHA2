@@ -401,12 +401,17 @@ export async function performAction(page, tab, action, checkInput) {
     case "type":
       if (target) await target.click({timeout: 5000});
       else await page.mouse.click(action.x, action.y);
-      await page.keyboard.type(action.text);
+      checkInput?.();
+      if (checkInput && action.text.length > 1) await page.keyboard.insertText(action.text);
+      else await page.keyboard.type(action.text);
       break;
     case "text":
       // Type into the page's current focus. The Owner clicks the target first
       // (a click action), so continuous typing does not re-click or move focus.
-      await page.keyboard.type(action.text);
+      // One browser edit per owner text chunk. Typing a paste character by
+      // character lets a navigation redirect its suffix to another document.
+      if (action.text.length > 1) await page.keyboard.insertText(action.text);
+      else await page.keyboard.type(action.text);
       break;
     case "key":
       await page.keyboard.press(action.keys.join("+"));

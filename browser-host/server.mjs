@@ -394,6 +394,7 @@ function markTabActive(session, tab) {
     // merely because the same document was selected a second time.
     tab.documentEpoch++;
     tab.frame = tab.framePending = null;
+    tab.view?.refresh();
   }
   session.activationSeq = (session.activationSeq || 0) + 1;
   tab.lastActivatedAt = Date.now();
@@ -415,7 +416,8 @@ function refreshActiveTabAfterClose(session, closedTabID) {
   for (const candidate of session.tabs.values()) {
     if ((candidate.activationSeq || 0) > (best?.activationSeq || 0)) best = candidate;
   }
-  session.activeTabId = best ? best.id : "";
+  if (best) markTabActive(session, best);
+  else session.activeTabId = "";
 }
 
 function isTabPageLive(tab) {
@@ -473,14 +475,16 @@ function attachPage(session, page, id = "", options = {}) {
   }
   session.tabs.set(tab.id, tab);
   if (options.activate) markTabActive(session, tab);
-  // A tab ID and URL survive a reload. Retire the old stream and cached
-  // screenshots at the top-level navigation boundary, including same URL.
-  page.on?.("framenavigated", frame => {
-    if (frame !== page.mainFrame()) return;
+  // The bitmap covers the frame tree, not just the main document. Never
+  // let a replacement child inherit input from the previous document.
+  const invalidate = frame => {
     tab.documentEpoch++;
     tab.frame = tab.framePending = null;
-    tab.view?.close();
-  });
+    if (frame === page.mainFrame()) tab.view?.close();
+    else tab.view?.refresh();
+  };
+  page.on?.("framenavigated", invalidate);
+  page.on?.("framedetached", invalidate);
   try {
     page.on("close", () => {
       void session.uploads.releasePage(page);
@@ -1589,7 +1593,8 @@ export function createHostServer(options) {
           state.get(profileID) === parent && !session.retired && !session.switching &&
           session.fence === fence && (!session.expiry || session.expiry > Date.now()) &&
           session.tabs.get(tab.id) === tab && isTabPageLive(tab);
-        return openView({tab, session, response, id, valid, maxBytes:MAX_FRAME_BYTES});
+        return openView({tab, session, response, id, valid, maxBytes:MAX_FRAME_BYTES,
+          bindDocument: request.headers["x-aha2-view-format"] === "epoch32"});
       }
       if (parts.length === 6 && parts[5] === "frame" && request.method === "GET") {
         // Read-only preview: one JPEG of the page viewport. Frames are throttled
@@ -1742,11 +1747,14 @@ export function createHostServer(options) {
               }
               const view = tab.view;
               if (body.view_id && (!view || view.id !== body.view_id)) return fenceFailure(response, "browser_fence_stale");
-              const epoch = body.document_epoch || tab.documentEpoch;
+              const epoch = body.document_epoch ?? tab.documentEpoch;
+              if (epoch !== tab.documentEpoch || (body.view_id && view.bindDocument && !body.document_epoch)) {
+                return json(response, 409, fail(409, "browser_document_changed", "document changed").body);
+              }
               const selection = session.activationSeq;
               const checkInput = body.view_id || body.width ? () => {
                 if (epoch !== tab.documentEpoch || selection !== session.activationSeq || (body.view_id && !view.active())) {
-                  throw Object.assign(new Error("document changed"), {code:"browser_action_invalid"});
+                  throw Object.assign(new Error("document changed"), {code:"browser_document_changed"});
                 }
               } : undefined;
               const perform = () => performAction(tab.page, tab, action, checkInput);
@@ -1757,7 +1765,7 @@ export function createHostServer(options) {
             } catch (error) {
               const code = error && error.code ? error.code : "browser_action_failed";
               const status = code === "browser_element_not_found" ? 404
-                : code === "browser_element_stale" ? 409
+                : code === "browser_element_stale" || code === "browser_document_changed" ? 409
                   : code === "browser_action_invalid" ? 400 : 502;
               // Never echo Playwright's diagnostic: it can contain typed text
               // or page-derived selectors.
