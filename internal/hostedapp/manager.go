@@ -512,31 +512,47 @@ func (m *Manager) ensureRunning(ctx context.Context, r record, allowed func() bo
 	if !allowed() {
 		return nil, ErrUnknown
 	}
-	// The first explicit start can now be the call that wakes WSL.
-	// Retry only this read-only preflight, never Prepare or Start.
+	// Bound the entire cold preflight, including any short read retry.
+	// Never pass this deadline to Prepare, Start or the connected session.
+	probe := ctx
+	cold := m.Location() == "wsl" && r.Target.sleepingWSL(func() (map[string]bool, error) { return runningWSL(ctx) })
+	if cold {
+		var cancel context.CancelFunc
+		probe, cancel = context.WithTimeout(ctx, coldWSLTimeout)
+		defer cancel()
+	}
 	var driver Runtime
 	var err error
-	check := func(ctx context.Context) (bool, error) {
-		driver, err = m.resolve(ctx, r)
+	check := func(ctx context.Context, waking bool) (bool, error) {
+		if ctx.Err() != nil {
+			return false, ErrTimeout
+		}
+		if !allowed() {
+			return false, ErrUnknown
+		}
+		driver, err = m.resolveEngine(ctx, r, waking)
 		if err != nil {
 			return false, err
 		}
 		return driver.Running(ctx, r.Instance)
 	}
-	running, err := check(ctx)
-	if err == ErrTimeout && ctx.Err() == nil && m.Location() == "wsl" {
-		retry, cancel := context.WithTimeout(ctx, 10*time.Second)
-		running, err = check(retry)
+	running, err := check(probe, cold)
+	if err == ErrTimeout && probe.Err() == nil && m.Location() == "wsl" {
+		retry, cancel := context.WithTimeout(probe, 10*time.Second)
+		running, err = check(retry, false)
 		if retry.Err() != nil {
 			err = ErrTimeout
 		}
 		cancel()
 	}
-	if err != nil || running {
-		return driver, err
+	if probe.Err() == context.DeadlineExceeded {
+		return nil, ErrTimeout
 	}
 	if !allowed() {
 		return nil, ErrUnknown
+	}
+	if err != nil || running {
+		return driver, err
 	}
 	return driver, m.prepareChecked(ctx, driver, r, allowed)
 }

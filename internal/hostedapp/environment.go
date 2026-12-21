@@ -190,8 +190,68 @@ func digest(s string) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func (d Docker) identify(ctx context.Context) (Endpoint, string, error) {
-	info, err := d.short(ctx, "info", "--format", "{{.ID}} {{.OSType}} {{.Architecture}}")
+// Only explicit discovery/start may give a sleeping distribution time to
+// boot. An unavailable snapshot leaves the normal short probe in effect.
+func (e Endpoint) sleepingWSL(running func() (map[string]bool, error)) bool {
+	if e.Kind != "wsl" || !distroName(e.Distribution) {
+		return false
+	}
+	names, err := running()
+	return err == nil && !names[strings.ToLower(e.Distribution)]
+}
+
+const coldWSLTimeout = 35 * time.Second
+
+// The first docker info may itself be booting WSL. Give that child one
+// uninterrupted deadline. After it exits, only a missing/refusing local
+// Docker socket is evidence to wait for daemon startup. Never return stderr.
+func waitWSLInfo(ctx context.Context, probe func(context.Context) ([]byte, error)) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, coldWSLTimeout)
+	defer cancel()
+	delays := [...]time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second, 8 * time.Second}
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return "", ErrTimeout
+		}
+		out, err := probe(ctx)
+		if ctx.Err() != nil {
+			return "", ErrTimeout
+		}
+		if err == nil {
+			return strings.TrimSpace(string(out)), nil
+		}
+		exit, ok := err.(*exec.ExitError)
+		if !ok || attempt == len(delays) {
+			return "", ErrWSL
+		}
+		const dial = "dial unix /var/run/docker.sock: connect: "
+		detail := string(exit.Stderr)
+		if !strings.Contains(detail, dial+"no such file or directory") && !strings.Contains(detail, dial+"connection refused") {
+			return "", ErrWSL
+		}
+		select {
+		case <-ctx.Done():
+			return "", ErrTimeout
+		case <-time.After(delays[attempt]):
+		}
+	}
+}
+
+func (d Docker) identify(ctx context.Context, cold bool) (Endpoint, string, error) {
+	args := []string{"info", "--format", "{{.ID}} {{.OSType}} {{.Architecture}}"}
+	var info string
+	var err error
+	if cold && d.target.Kind == "wsl" {
+		info, err = waitWSLInfo(ctx, func(ctx context.Context) ([]byte, error) {
+			cmd, err := d.command(ctx, args...)
+			if err != nil {
+				return nil, err
+			}
+			return cmd.Output()
+		})
+	} else {
+		info, err = d.short(ctx, args...)
+	}
 	if err != nil {
 		return Endpoint{}, "", err
 	}
@@ -220,6 +280,7 @@ func (m *Manager) Environments(ctx context.Context) []Environment {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	all, err := candidates(ctx)
+	running := sync.OnceValues(func() (map[string]bool, error) { return runningWSL(ctx) })
 	results := make([]Environment, len(all))
 	var wg sync.WaitGroup
 	limit := make(chan struct{}, 3)
@@ -227,7 +288,7 @@ func (m *Manager) Environments(ctx context.Context) []Environment {
 		wg.Go(func() {
 			limit <- struct{}{}
 			defer func() { <-limit }()
-			e, platform, problem := (Docker{c}).identify(ctx)
+			e, platform, problem := (Docker{c}).identify(ctx, c.sleepingWSL(running))
 			r := Environment{Name: c.name(), Platform: platform, target: e}
 			if problem != nil {
 				r.Problem = problem.Error()
@@ -288,7 +349,7 @@ func (m *Manager) selectTarget(ctx context.Context, id, template string) (Endpoi
 	if !ok {
 		return Endpoint{}, ErrEnvironment
 	}
-	e, platform, err := (Docker{target}).identify(ctx)
+	e, platform, err := (Docker{target}).identify(ctx, false)
 	if err != nil {
 		return Endpoint{}, err
 	}
@@ -313,6 +374,10 @@ func (d Docker) checkVolume(ctx context.Context, i Instance) error {
 }
 
 func (m *Manager) resolve(ctx context.Context, r record) (Runtime, error) {
+	return m.resolveEngine(ctx, r, false)
+}
+
+func (m *Manager) resolveEngine(ctx context.Context, r record, cold bool) (Runtime, error) {
 	if _, ok := m.runtime.(Docker); !ok {
 		return m.runtime, nil
 	}
@@ -320,7 +385,7 @@ func (m *Manager) resolve(ctx context.Context, r record) (Runtime, error) {
 		return nil, ErrLegacy
 	}
 	d := Docker{r.Target}
-	e, platform, err := d.identify(ctx)
+	e, platform, err := d.identify(ctx, cold)
 	if err != nil {
 		return nil, err
 	}
