@@ -721,6 +721,7 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 		Secrets:                secretStore,
 		Hardware:               hardwareManager,
 		Browser:                browserService,
+		BrowserExternalOrigin:  strings.TrimSpace(os.Getenv("AHA2_BROWSER_EXTERNAL_ORIGIN")),
 		AgyAccounts:            agyAccounts,
 		ClaudeAccounts:         claudeAccounts,
 		CodexAccounts:          codexAccounts,

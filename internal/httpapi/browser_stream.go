@@ -24,11 +24,42 @@ type browserStreamMessage struct {
 	Action browserActionPayload `json:"action"`
 }
 
+// Direct connections use the transport seen by Go. TLS-terminating proxies
+// must preserve Host and have an explicit external HTTPS origin configured.
+// Neither Forwarded nor X-Forwarded-* is an authority for this endpoint.
+func (s *Server) browserStreamOrigin(r *http.Request) bool {
+	if len(r.Header.Values("Origin")) != 1 {
+		return false
+	}
+	raw := r.Header.Get("Origin")
+	origin, err := url.Parse(raw)
+	if err != nil || origin.Path != "" || strings.Contains(raw, ",") {
+		return false
+	}
+	// Reuse only the URL syntax and default-port canonicalization, never
+	// the terminal's proxy settings or its optional Origin policy.
+	actual, ok := normalizeWorkspaceTerminalOrigin(raw)
+	if !ok {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if s.browserExternalOrigin != "" {
+		configured, ok := normalizeWorkspaceTerminalOrigin(s.browserExternalOrigin)
+		if !ok || !strings.HasPrefix(configured, "https://") || actual != configured {
+			return false
+		}
+		scheme = "https"
+	}
+	expected, ok := normalizeWorkspaceTerminalOrigin(scheme + "://" + r.Host)
+	return ok && actual == expected
+}
+
 func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
-	origin, err := url.Parse(r.Header.Get("Origin"))
 	session, ok := sessionFromContext(r.Context())
-	if !ok || err != nil || (origin.Scheme != "https" && origin.Scheme != "http") || !strings.EqualFold(origin.Host, r.Host) ||
-		origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
+	if !ok || !s.browserStreamOrigin(r) {
 		writeError(w, 403, "origin_rejected")
 		return
 	}
@@ -41,7 +72,12 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 		writeBrowserFailure(w, err)
 		return
 	}
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+	// The WebSocket library compares literal authorities, including an
+	// optional default port. Give it the equivalent, already verified form.
+	upgrade := r.Clone(r.Context())
+	origin, _ := url.Parse(r.Header.Get("Origin"))
+	upgrade.Host = origin.Host
+	ws, err := websocket.Accept(w, upgrade, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		return
 	}

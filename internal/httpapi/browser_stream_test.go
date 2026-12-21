@@ -122,3 +122,47 @@ func TestBrowserStreamBackpressureAndRevocation(t *testing.T) {
 		t.Fatal("revoked idle socket stayed open")
 	}
 }
+
+func TestBrowserStreamOrigin(t *testing.T) {
+	const public = "https://proxy.example:9443"
+	for _, tc := range []struct {
+		name, target, origin, external string
+		allow                          bool
+	}{
+		{"http", "http://example.test", "http://example.test", "", true},
+		{"tls", "https://example.test", "https://example.test", "", true},
+		{"same host wrong scheme", "http://example.test", "https://example.test", "", false},
+		{"tls downgrade", "https://example.test", "http://example.test", "", false},
+		{"port", "https://example.test:8443", "https://example.test", "", false},
+		{"default port", "https://example.test:443", "https://EXAMPLE.test", "", true},
+		{"path", public, public + "/", "", false},
+		{"query", public, public + "?", "", false},
+		{"fragment", public, public + "#", "", false},
+		{"user", public, "https://a@proxy.example:9443", "", false},
+		{"proxy", "http://proxy.example:9443", public, public, true},
+		{"wrong public port", "http://proxy.example", "https://proxy.example", public, false},
+		{"wrong host", "http://other.example:9443", public, public, false},
+		{"proxy downgrade", "http://proxy.example:9443", "http://proxy.example:9443", public, false},
+		{"invalid proxy origin", "http://proxy.example:9443", public, public + "/path", false},
+		{"forged forwarded origin", "http://proxy.example:9443", public, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Server{browserExternalOrigin: tc.external}
+			req := httptest.NewRequest("GET", tc.target+"/", nil)
+			req.Header.Set("Origin", tc.origin)
+			req.Header.Set("X-Forwarded-Proto", "https")
+			req.Header.Set("X-Forwarded-Host", "proxy.example:9443")
+			req.Header.Set("Forwarded", "proto=https;host=proxy.example:9443")
+			for _, peer := range []string{"127.0.0.1:3456", "192.0.2.15:3456"} {
+				req.RemoteAddr = peer
+				if s.browserStreamOrigin(req) != tc.allow {
+					t.Fatalf("allowed != %v", tc.allow)
+				}
+			}
+			req.Header.Add("Origin", tc.origin)
+			if s.browserStreamOrigin(req) {
+				t.Fatal("multiple Origin headers accepted")
+			}
+		})
+	}
+}
