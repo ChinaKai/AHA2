@@ -60,3 +60,60 @@ for (const stage of ["throttled", "publishing"]) test("resize discards the " + s
     tab.view?.close();
   }
 });
+
+test("idle verification republishes unchanged pixels only when the paste target changes", async t => {
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:10000});
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve=>setImmediate(resolve));
+  };
+  const client=Object.assign(new EventEmitter(),{send:async()=>({}),detach:async()=>{}});
+  const pixels=Buffer.from([137,80,78,71]);
+  let focused=1, reads=0;
+  const page=Object.assign(new EventEmitter(),{
+    context:()=>({newCDPSession:async()=>client}),
+    viewportSize:()=>({width:800,height:600}),
+    evaluate:async()=>({width:800,height:600,dpr:1,visible:true}),
+    frames:()=>[page],
+    mainFrame:()=>page,
+    evaluateHandle:async()=>{
+      const id=focused;
+      const probe={field:{getBoundingClientRect:()=>({x:10,y:10,width:100,height:20})},
+        plain:true,valid:()=>focused===id,stop(){}};
+      return {asElement:()=>null,evaluate:async fn=>fn(probe),dispose:async()=>{}};
+    },
+    screenshot:async()=>{reads++;return pixels;},
+  });
+  const ids=[];
+  const response=Object.assign(new EventEmitter(),{
+    writeHead(){this.headersSent=true;},flushHeaders(){},end(){this.destroyed=true;},
+    write(data){ids.push(data.readUInt32BE(16));return true;},
+  });
+  const tab={page,documentEpoch:1};
+  await openView({tab,response,session:{inputSlot:{run:fn=>fn()}},valid:async()=>true,maxBytes:1024,
+    id:"focus",bindDocument:true,bindEditor:true,bindPaste:true});
+  try {
+    await tick(220);
+    await tick(0);
+    assert.deepEqual(ids,[1]);
+    await tick(780);
+    await tick(0);
+    assert.equal(reads,1);
+    focused=2;
+    await tick(1000);
+    await tick(0);
+    assert.deepEqual(ids,[1,2]);
+    await tick(220);
+    await tick(0);
+    const settled=reads;
+    for (let i=0;i<3;i++) {
+      await tick(1000);
+      await tick(0);
+    }
+    assert.equal(reads,settled);
+    assert.deepEqual(ids,[1,2]);
+    assert.ok(tab.view.active());
+  } finally {
+    tab.view?.close();
+  }
+});

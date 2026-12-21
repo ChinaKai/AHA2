@@ -1243,7 +1243,7 @@ test("a paste suffix cannot start a fresh edit or reuse another group", async ()
   await assert.rejects(performAction({}, {}, suffix, ()=>{}), changed);
   let writes = 0;
   const handle = {evaluate:async(fn, value)=>{if (value) writes++; return true;}, dispose:async()=>{}};
-  const editor = {handle,id:2};
+  const editor = {handle,id:2,visible:async()=>true};
   const tab = {editor,paste:{editor,pasteId:18,epoch:3,parts:2,next:2,bytes:4096}};
   await assert.rejects(performAction({}, tab, suffix, ()=>{}), changed);
   assert.equal(writes,0);

@@ -116,8 +116,9 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     window.client = (await import(apiURL)).api;
     client.setCSRF(csrf);
   },{csrf});
-  await page.evaluate(installWheelMeter);
   const checks = process.env.AHA2_VIEW_CHECKS || "";
+  await page.evaluate(installWheelMeter);
+  if (/^(number|same-pixels|queued-|delayed-paste|occlusion|shadow-)/.test(checks) && !checks.startsWith("queued-key")) await page.evaluate(installTargetMeter);
   if (checks.endsWith("-http") || checks === "http-overflow") {
     await page.evaluate(() => { window.savedSocket = WebSocket; window.WebSocket = undefined; });
   }
@@ -169,11 +170,18 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   await page.locator("#desktop-browser-control-toggle").click();
   const box=await page.locator("#desktop-browser-frame").boundingBox();
   const x=box.x+box.width/2, y=box.y+box.height/2;
+  if (["same-pixels","same-pixels-queued"].includes(checks.replace(/-http$/,""))) return checkSamePixels(page,remote,scope,checks.includes("queued"));
+  if (["number","number-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkNumber(page,remote);
+  if (["number-queued","number-queued-http"].includes(checks)) return checkQueuedPaste(page,remote,scope,checks);
   if (["late-frame","late-frame-http"].includes(checks)) return checkLateFrame(page,remote,tab);
   if (process.env.AHA2_VIEW_CHECKS === "still-timeout") return checkStillTimeout(page,remote,tab);
   if (["queued-key","queued-key-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkQueuedKey(page,remote,scope);
   if (["stale-key","stale-key-http","iframe","iframe-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkUnseen(page,remote,tab,x,y,process.env.AHA2_VIEW_CHECKS);
   if (["paste-targets","paste-targets-http"].includes(checks)) return checkPasteTargets(page,remote,scope,grant);
+  if (["occlusion-parts","occlusion-sandbox"].includes(checks.replace(/-http$/,"")))
+    return checkChildPaste(page,remote,checks);
+  if (["occlusion","occlusion-nested","occlusion-transparent","occlusion-queued","occlusion-middle"].includes(checks.replace(/-http$/,"")))
+    return checkOcclusion(page,remote,scope,checks);
   if (["queued-paste","delayed-paste","queued-short","queued-roundtrip","queued-clone","queued-bound","queued-child","queued-next"].includes(checks.replace(/-http$/,"")))
     return checkQueuedPaste(page,remote,scope,checks);
   if (["shadow-paste","shadow-nested"].includes(checks.replace(/-http$/,"")))
@@ -2041,7 +2049,8 @@ async function checkPasteFocus(page, remote) {
 async function checkQueuedPaste(page, remote, scope, mode) {
   const http = mode.endsWith("-http");
   const delayed = mode.startsWith("delayed");
-  const short = mode.startsWith("queued-short");
+  const numeric = mode.startsWith("number-queued");
+  const short = mode.startsWith("queued-short") || numeric;
   const next = mode.startsWith("queued-next");
   const bound=mode.startsWith("queued-bound") || mode.startsWith("queued-child");
   const child=mode.startsWith("queued-child");
@@ -2049,8 +2058,16 @@ async function checkQueuedPaste(page, remote, scope, mode) {
   page.on("response",response=>{
     if (response.url().endsWith("/frame") && response.ok()) advertised=Number(response.headers()["x-aha2-editor"]) || 0;
   });
-  await remote.evaluate(bound=>{
+  await remote.evaluate(({bound,numeric})=>{
     document.body.innerHTML='<div id="flag" style="background:blue"></div><form style="margin-top:115px"><textarea id="a"></textarea></form><form><textarea id="b"></textarea></form>';
+    if(numeric) {
+      for (const field of document.querySelectorAll("textarea")) {
+        const number=document.createElement("input");
+        number.type="number";
+        number.id=field.id;
+        field.replaceWith(number);
+      }
+    }
     window.edits=[0,0];
     if (bound) {
       const frame=document.createElement("iframe");
@@ -2061,8 +2078,11 @@ async function checkQueuedPaste(page, remote, scope, mode) {
     a.oninput=()=>edits[0]++;
     b.oninput=()=>edits[1]++;
     a.focus();
-  },bound);
-  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  },{bound,numeric});
+  // A color change alone can precede the acknowledgement of the paste
+  // binding. Keep the original deadline and require both before enqueue.
+  await page.waitForFunction(()=>stats.last==="scroll0" && editorMeter.target>0,null,{timeout:5000});
+  const shown=await page.evaluate(()=>editorMeter.target);
   if (bound) {
     await waitUntil(()=>http ? advertised>0 : lastWire?.editor>0,"frame with editor binding");
     console.log("focus check advertised editor",http ? advertised : lastWire.editor);
@@ -2116,12 +2136,13 @@ async function checkQueuedPaste(page, remote, scope, mode) {
     });
   };
   try {
-    await pasteText(page,short ? "short" : "x".repeat(4096)+"ABCDEF");
+    await pasteText(page,numeric ? "123" : short ? "short" : "x".repeat(4096)+"ABCDEF");
     if (delayed) await page.waitForFunction(()=>!!window.dispatchPaste,null,{timeout:3000});
     else await waitUntil(()=>waiting,"first paste part at host");
     const backlog=await page.evaluate(()=>panelHandle.inputBacklog());
     const before=await states();
     console.log("focus check queued",JSON.stringify({mode,before,backlog,wire:await page.evaluate(()=>pasteWire)}));
+    assert.equal(await page.evaluate(()=>pasteWire[0]?.target),shown);
     assert.deepEqual(before,{focus:"a",lengths:[0,0],edits:[0,0]});
     assert.deepEqual(backlog,{queued:short?0:1,http:http?1:0,unconfirmed:http?0:1});
     await remote.evaluate(mode=>{
@@ -2147,7 +2168,7 @@ async function checkQueuedPaste(page, remote, scope, mode) {
     if (next) {
       await page.evaluate(()=>releasePicture());
       await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
-      await pasteText(page,"中文恢复");
+      await pasteText(page,numeric ? "456" : "中文恢复");
       assert.deepEqual((await states()).lengths,[0,0]);
     }
     if (delayed) {
@@ -2168,7 +2189,7 @@ async function checkQueuedPaste(page, remote, scope, mode) {
   if (!next) {
     await page.evaluate(()=>releasePicture());
     await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
-    await pasteText(page,"中文恢复");
+    await pasteText(page,numeric ? "456" : "中文恢复");
   }
   await drained(page);
   const fresh=await states();
@@ -2179,7 +2200,7 @@ async function checkQueuedPaste(page, remote, scope, mode) {
   assert.equal(wire.length,2,"only the rejected first request and the fresh paste may be sent");
   assert.ok(wire[0].target && wire[1].target && wire[0].target!==wire[1].target);
   const destination=child ? remote.frames().find(f=>f.parentFrame()) : remote;
-  assert.equal(await destination.inputValue("#"+focus),"中文恢复");
+  assert.equal(await destination.inputValue("#"+focus),numeric ? "456" : "中文恢复");
   assert.deepEqual(fresh.edits,focus==="a"?[1,0]:[0,1]);
 }
 
@@ -2196,7 +2217,7 @@ async function checkShadowPaste(page, remote, nested) {
     window.innerField=root.querySelector("textarea");
     innerField.focus();
   },nested);
-  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  await page.waitForFunction(()=>stats.last==="scroll0" && editorMeter.target>0,null,{timeout:5000});
   for (const value of ["x".repeat(4096),"x".repeat(4097),"x".repeat(4094)+"中文\n"+"a".repeat(4120)]) {
     const focused=await remote.evaluate(()=>{
       innerField.value="";
@@ -2251,7 +2272,7 @@ async function checkShadowFocus(page, remote) {
     host:document.activeElement.id,inner:first.getRootNode().activeElement?.id,
     lengths:[first.value.length,second.value.length],edits:edits.slice(),
   }));
-  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  await page.waitForFunction(()=>stats.last==="scroll0" && editorMeter.target>0,null,{timeout:5000});
   assert.deepEqual(await read(),{host:"host",inner:"a",lengths:[0,0],edits:[0,0]});
   await pasteText(page,"x".repeat(4096)+"ABCDEF");
   await drained(page);
@@ -2295,4 +2316,352 @@ async function checkUnknownPaste(page, remote) {
   await drained(page);
   assert.equal(await remote.inputValue("#verified"),"收到");
   console.log("unverified paste rejected, next target exactly once");
+}
+
+// Sample the panel at the field, not the iframe's center. The side
+// overlay covers the frame center while leaving the edit point alone.
+async function checkOcclusion(page,remote,scope,mode) {
+  const middle=mode.startsWith("occlusion-middle");
+  const nested=mode.startsWith("occlusion-nested") || middle;
+  const passThrough=mode.startsWith("occlusion-transparent");
+  const queued=mode.startsWith("occlusion-queued");
+  const http=mode.endsWith("-http");
+  const trace=[];
+  page.on("response",r=>{
+    if (r.url().endsWith("/actions") && r.request().postDataJSON()?.kind.startsWith("paste"))
+      trace.push(["http",r.status()]);
+  });
+  await page.evaluate(()=>{
+    window.clipTrace=[];
+    if(!window.WebSocket)return;
+    const send=WebSocket.prototype.send;
+    WebSocket.prototype.send=function(raw) {
+      const msg=JSON.parse(raw);
+      if (msg.type==="input" && msg.action?.kind.startsWith("paste")) {
+        clipTrace.push(["sent",msg.seq]);
+        const watch=e=>{
+          if (typeof e.data!=="string") return;
+          const ack=JSON.parse(e.data);
+          if(ack.type!=="input" || ack.seq!==msg.seq)return;
+          clipTrace.push(["ack",msg.seq,!!ack.staleEpoch]);
+          this.removeEventListener("message",watch);
+        };
+        this.addEventListener("message",watch);
+      }
+      return send.call(this,raw);
+    };
+  });
+  await remote.evaluate(nested=>{
+    document.body.innerHTML='<iframe id="panelChild" style="position:fixed;left:80px;top:110px;width:640px;height:370px;border:4px solid black"></iframe><div id="cover" style="position:fixed;z-index:2;background:rgb(255,0,255);inset:0;display:none"></div>';
+    let doc=panelChild.contentDocument;
+    if (nested) {
+      doc.body.innerHTML='<iframe id="sub" style="position:fixed;left:22px;top:12px;width:420px;height:240px;border:2px solid;transform:scale(0.9);transform-origin:0 0"></iframe>';
+      doc=doc.querySelector("iframe").contentDocument;
+    }
+    window.innerDoc=doc;
+    doc.body.innerHTML='<textarea id="edit" style="position:fixed;left:40px;top:55px;width:180px;height:80px;box-sizing:border-box;background:blue;color:blue"></textarea>';
+    const field=doc.querySelector("textarea");
+    window.changes=[];
+    field.oninput=()=>changes.push(field.value.length);
+    field.focus();
+  },nested);
+  const inspect=()=>remote.evaluate(()=>{
+    const f=document.querySelector("iframe");
+    const doc=innerDoc;
+    const field=doc.querySelector("textarea");
+    const r=field.getBoundingClientRect(), box=f.getBoundingClientRect();
+    const x=r.x+r.width/2, y=r.y+r.height/2;
+    const sub=f.contentDocument.querySelector("iframe");
+    const px=box.left+f.clientLeft+(sub ? 22+0.9*(2+x) : x);
+    const py=box.top+f.clientTop+(sub ? 12+0.9*(2+y) : y);
+    const between=sub ? f.contentDocument.elementFromPoint(px-box.left-f.clientLeft,py-box.top-f.clientTop)?.id : null;
+    return {between,focused:document.activeElement===f && doc.activeElement===field && doc.hasFocus(),
+      inner:doc.elementFromPoint(x,y)?.id,outer:document.elementFromPoint(px,py)?.id,
+      middle:document.elementFromPoint(box.left+box.width/2,box.top+box.height/2)?.id,
+      lengths:changes.slice(),value:field.value,spot:[px/innerWidth,py/innerHeight]};
+  });
+  const picture=async color=>{
+    const state=await inspect();
+    const rgb=await page.waitForFunction(({spot,color})=>{
+      if (color!=="pink" && !editorMeter.target) return;
+      const img=document.querySelector("#desktop-browser-frame");
+      if (!img?.naturalWidth||!img.complete||img.hidden)return;
+      const canvas=document.createElement("canvas");canvas.width=canvas.height=1;
+      const c=canvas.getContext("2d");
+      c.drawImage(img,Math.floor(spot[0]*img.naturalWidth),Math.floor(spot[1]*img.naturalHeight),1,1,0,0,1,1);
+      const [r,g,b]=c.getImageData(0,0,1,1).data;
+      if (color==="blue"? b>180&&r<70 : color==="pink"?r>180&&b>180 : color==="green"?g>180&&b<70 : r>180&&b<70)
+        return [r,g,b];
+    },{spot:state.spot,color},{timeout:5000});
+    const {value,...info}=state;
+    console.log("occlusion picture",JSON.stringify({mode,color,rgb:await rgb.jsonValue(),...info}));
+    assert.equal(info.focused,true);
+    assert.equal(info.inner,"edit");
+    assert.equal(info.outer,color==="pink"&&!passThrough&&!middle?"cover":"panelChild");
+    if (nested) assert.equal(info.between,middle&&color==="pink"?"partial":"sub");
+    if (color==="red") assert.equal(info.middle,"cover");
+  };
+  const change=async phase=>remote.evaluate(({phase,passThrough,middle})=>{
+    const f=innerDoc.querySelector("#edit");
+    if (phase==="side") {
+      cover.style.display="block";cover.style.left="350px";f.style.background=f.style.color="red";
+    } else if (phase==="full") {
+      if (middle) {
+        const doc=panelChild.contentDocument;
+        const mask=doc.createElement("div");
+        mask.id="partial";
+        mask.style.cssText="position:fixed;inset:0;background:magenta;z-index:3";
+        doc.body.append(mask);
+      } else cover.style.left="0";
+      if (passThrough) cover.style.pointerEvents="none";
+    } else {
+      panelChild.contentDocument.querySelector("#partial")?.remove();
+      cover.style.display="none";f.style.background=f.style.color="lime";
+    }
+  },{phase,passThrough,middle});
+  const paste=async text=>{
+    await pasteText(page,text);
+    await drained(page);
+    return inspect();
+  };
+  await picture("blue");
+  assert.equal((await paste("ok")).value,"ok");
+  await change("side");
+  await picture("red");
+  assert.equal((await paste("go")).value,"okgo");
+  const old="hidden-1234567";
+  let blocked;
+  if (queued) {
+    // Keep the red picture in the panel. The host still has to check
+    // the parent hit at execution, even without a newer displayed frame.
+    await page.evaluate(()=>{
+      const read=Image.prototype.decode;
+      const gate=new Promise(resolve=>window.showCover=resolve);
+      Image.prototype.decode=async function(){await read.call(this);await gate;};
+    });
+    let release, arrived=false;
+    const slot=scope.inputSlot, run=slot.run;
+    const gate=new Promise(resolve=>release=resolve);
+    const held=run.call(slot,()=>gate);
+    slot.run=function(fn){arrived=true;return run.call(this,fn);};
+    try {
+      await pasteText(page,old);
+      await waitUntil(()=>arrived,"occluded paste at host");
+      await change("full");
+      assert.equal((await inspect()).outer,"cover");
+    } finally {
+      slot.run=run;
+      release();
+      await held;
+    }
+    await drained(page);
+    blocked=await inspect();
+    await page.evaluate(()=>showCover());
+    await picture("pink");
+  } else {
+    await change("full");
+    await picture("pink");
+    blocked=await paste(old);
+  }
+  const hint=await page.locator("#desktop-browser-control-hint").innerText();
+  const heldTrace=trace.slice();
+  const wire=await page.evaluate(()=>clipTrace);
+  console.log("occlusion blocked",JSON.stringify({http,trace,wire,lengths:blocked.lengths,bytes:Buffer.byteLength(blocked.value)-4,hint}));
+  await change("clear");
+  await picture("green");
+  const before=await inspect();
+  const fresh=await paste("新");
+  console.log("occlusion restored",JSON.stringify({before:before.lengths,after:fresh.lengths}));
+  assert.deepEqual(blocked.lengths,[2,4]);
+  if (http) assert.deepEqual(heldTrace,queued?[["http",200],["http",200],["http",409]]:[["http",200],["http",200]]);
+  else assert.deepEqual(wire.filter(row=>row[0]==="ack").map(row=>row[2]),queued?[false,false,true]:[false,false]);
+  assert.match(hint,/粘贴未发送|粘贴目标已变化|粘贴未完成/);
+  assert.equal(before.value,"okgo");
+  assert.equal(fresh.value,"okgo新");
+  if (http) assert.deepEqual(trace,[...heldTrace,["http",200]]);
+  else assert.deepEqual((await page.evaluate(()=>clipTrace)).slice(wire.length).map(row=>row[0]),["sent","ack"]);
+  assert.deepEqual(fresh.lengths,[2,4,5]);
+}
+
+// Match acknowledgements to frame numbers, including identical pictures.
+function installTargetMeter() {
+  const meter = window.editorMeter={target:0,frames:0,sent:0,ok:0,stale:0};
+  const get=client.browserTabFrame.bind(client);
+  client.browserTabFrame=async(...args)=>{
+    const frame=await get(...args);
+    const previous=window.stats?.src;
+    const target=frame.pasteTarget||0;
+    // A response alone is not proof that the HTTP image is on screen.
+    function painted() {
+      if (!window.stats?.src || stats.src===previous) return requestAnimationFrame(painted);
+      meter.target=target;
+      meter.frames++;
+    }
+    requestAnimationFrame(painted);
+    return frame;
+  };
+  const post=client.ownerBrowserAction.bind(client);
+  client.ownerBrowserAction=async(...args)=>{
+    if (!args[2].kind.startsWith("paste")) return post(...args);
+    meter.sent++;
+    try { const result=await post(...args); meter.ok++;return result; }
+    catch(error) {meter.stale++;throw error;}
+  };
+  const Socket=WebSocket;
+  window.WebSocket=class extends Socket {
+    constructor(...args) {
+      super(...args);
+      this.targets=new Map();
+      this.pastes=new Set();
+      this.addEventListener("message",event=>{
+        if(typeof event.data==="string"){
+          const msg=JSON.parse(event.data);
+          if(msg.type==="input"&&this.pastes.delete(msg.seq)) meter[msg.staleEpoch?"stale":"ok"]++;
+          return;
+        }
+        const data=new DataView(event.data);
+        this.targets.set(data.getUint32(0),data.getUint32(16));
+      });
+    }
+    send(raw) {
+      const msg=JSON.parse(raw);
+      if(msg.type==="ack"){meter.frames++;meter.target=this.targets.get(msg.seq)||0;this.targets.delete(msg.seq);}
+      if(msg.type==="input"&&msg.action.kind.startsWith("paste")){meter.sent++;this.pastes.add(msg.seq);}
+      return super.send(raw);
+    }
+  };
+}
+
+async function checkSamePixels(page,remote,scope,queued) {
+  await remote.evaluate(()=>{
+    document.body.innerHTML='<div id="flag" style="background:blue"></div><input id="a"><input id="b">';
+    document.body.style.paddingTop="110px";
+    for (const el of [a,b]) el.style.cssText="caret-color:transparent;outline:none;border:0;box-shadow:none;background:#eee";
+    window.counts=[0,0];
+    a.oninput=()=>counts[0]++;
+    b.oninput=()=>counts[1]++;
+    a.focus();
+  });
+  await page.waitForFunction(()=>stats.last==="scroll0" && editorMeter.target>0,null,{timeout:5000});
+  // Let the initial still finish before changing focus. No caret, borders,
+  // value or scroll change can tell the compositor to send another image.
+  await sleep(650);
+  const initial=await page.evaluate(()=>({...editorMeter}));
+  assert.ok(initial.target);
+  const before=await remote.screenshot({type:"png",timeout:3000});
+  const start=Date.now();
+  if (queued) {
+    const slot=scope.inputSlot,run=slot.run;
+    let release,arrived=false;
+    const gate=new Promise(resolve=>release=resolve);
+    const held=slot.run(()=>gate);
+    slot.run=function(fn){arrived=true;return run.call(this,fn);};
+    try {
+      await pasteText(page,"old");
+      await waitUntil(()=>arrived,"paste queued before identical focus change");
+      await remote.evaluate(()=>b.focus());
+    } finally {
+      slot.run=run;
+      release();
+      await held;
+    }
+    await drained(page);
+    assert.deepEqual(await remote.evaluate(()=>counts),[0,0]);
+  } else await remote.evaluate(()=>b.focus());
+  const after=await remote.screenshot({type:"png",timeout:3000});
+  assert.equal(before.equals(after),true,"focus fixtures must have identical pixels");
+  assert.equal(await remote.evaluate(()=>document.activeElement.id),"b");
+  let failure;
+  try {
+    await page.waitForFunction(old=>editorMeter.target>0 && editorMeter.target!==old,initial.target,{timeout:Math.max(1,5000-(Date.now()-start))});
+  } catch(error) { failure=error; }
+  const ms=Date.now()-start;
+  const next=await page.evaluate(()=>({...editorMeter}));
+  await pasteText(page,"next");
+  await drained(page);
+  const actual=await remote.evaluate(()=>({a:a.value.length,b:b.value,counts}));
+  console.log("same pixels",JSON.stringify({initial,next,ms,actual,final:await page.evaluate(()=>editorMeter)}));
+  if (failure) throw failure;
+  assert.deepEqual(actual,{a:0,b:"next",counts:[0,1]});
+  const final=await page.evaluate(()=>editorMeter);
+  assert.deepEqual([final.sent,final.ok,final.stale],queued?[2,1,1]:[1,1,0]);
+}
+
+async function checkNumber(page,remote) {
+  const setup=async(state,color)=>{
+    await remote.evaluate(({state,color})=>{
+      document.body.innerHTML='<div id="flag"></div><input id="num" type="number">';
+      document.body.style.paddingTop="115px";
+      flag.style.background=color;
+      window.changes=0;
+      num.oninput=()=>changes++;
+      num.readOnly=state==="readonly";
+      num.disabled=state==="disabled";
+      num.focus();
+    },{state,color});
+    await page.waitForFunction(c=>stats.last===c,color==="blue"?"scroll0":color==="lime"?"green":"red",{timeout:5000});
+  };
+  const results=[];
+  for (const [state,color] of [["editable","blue"],["readonly","lime"],["disabled","red"],["fresh","blue"]]) {
+    await setup(state,color);
+    await pasteText(page,"123");
+    await drained(page);
+    const actual=await remote.evaluate(()=>[num.value,changes,document.activeElement===num]);
+    const meter=await page.evaluate(()=>({...editorMeter}));
+    console.log("number check",JSON.stringify({state,actual,meter}));
+    results.push(actual);
+  }
+  assert.deepEqual(results,[["123",1,true],["",0,true],["",0,false],["123",1,true]]);
+  const final=await page.evaluate(()=>editorMeter);
+  assert.deepEqual([final.sent,final.ok,final.stale],[2,2,0]);
+}
+
+// A sandboxed srcdoc has an opaque origin. Parent DOM access from the
+// child cannot be assumed. Keep the parent mask independent of focus.
+async function checkChildPaste(page,remote,mode) {
+  const sandbox=mode.startsWith("occlusion-sandbox");
+  await remote.evaluate(sandbox=>{
+    document.body.innerHTML='<iframe id="child" style="position:fixed;inset:0;width:100%;height:100%;border:0"></iframe><div id="mask" style="position:fixed;inset:0;background:red;display:none"></div>';
+    if (sandbox) child.setAttribute("sandbox","allow-scripts");
+    child.srcdoc='<textarea id="field" style="position:fixed;inset:0;width:100%;height:100%"></textarea>';
+  },sandbox);
+  const child=remote.frames().find(f=>f.parentFrame());
+  await child.waitForSelector("#field");
+  await child.evaluate(sandbox=>{
+    window.edits=0;
+    field.oninput=()=>{
+      edits++;
+      if (!sandbox) parent.document.querySelector("#mask").style.display="block";
+    };
+    field.focus();
+    field.style.background=field.style.color="blue";
+  },sandbox);
+  await page.waitForFunction(()=>stats.last==="scroll0" && editorMeter.target>0,null,{timeout:5000});
+  if (sandbox) {
+    assert.ok(await remote.evaluate(()=>child.contentDocument===null));
+    assert.ok(await child.evaluate(()=>document.hasFocus() && document.activeElement===field));
+    await pasteText(page,"ok");
+    await drained(page);
+    assert.equal(await child.inputValue("#field"),"ok");
+    await remote.evaluate(()=>mask.style.display="block");
+  } else {
+    await pasteText(page,"x".repeat(4096)+"ABCDEF");
+    await drained(page);
+  }
+  await page.waitForFunction(()=>stats.last==="red",null,{timeout:5000});
+  assert.ok(await remote.evaluate(()=>document.elementFromPoint(60,60)===mask && document.activeElement===child));
+  assert.ok(await child.evaluate(()=>document.activeElement===field && document.hasFocus()));
+  if (sandbox) {
+    await pasteText(page,"hidden-1234567");
+    await drained(page);
+  }
+  const expected=sandbox?"ok":"x".repeat(4096);
+  assert.ok(await child.evaluate(value=>field.value===value && edits===1,expected));
+  await child.evaluate(()=>field.style.background=field.style.color="lime");
+  await remote.evaluate(()=>mask.style.display="none");
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await pasteText(page,"新");
+  await drained(page);
+  assert.ok(await child.evaluate(value=>field.value===value+"新" && edits===2,expected));
+  console.log("occlusion",mode,"kept",expected.length,"extra hidden bytes 0, fresh paste once");
 }
