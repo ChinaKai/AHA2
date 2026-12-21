@@ -844,13 +844,17 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const same = stableEditor() && controlQueue.every(item => item.action.editorId === editorId);
     const retained = same ? controlQueue.slice() : [];
     const composing = same && controlComposing;
+    const pasteInterrupted = (pasteSeq !== 0 && pasteGeneration === controlGeneration)
+      || (controlInFlight?.paste && controlInFlight.generation === controlGeneration)
+      || controlQueue.some(item => isPaste(item.action));
     const interrupted = controlComposing || lastKeyboardSeq > inputAck
       || (controlInFlight?.generation === controlGeneration && controlInFlight.keyboard)
       || controlQueue.some(item => isKeyboardInput(item.action));
     resetControlInput();
     controlQueue.push(...retained);
     controlComposing = composing;
-    if (interrupted && !same && state.controlMode) controlNotice("画面正在切换，部分输入可能未送达，请核对内容");
+    if (pasteInterrupted && state.controlMode) controlNotice("粘贴目标已变化，请核对刚才的粘贴结果", "notice");
+    else if (interrupted && !same && state.controlMode) controlNotice("画面正在切换，部分输入可能未送达，请核对内容");
     else if (state.controlMode) paintControlBar();
   };
   const observePasteTarget = (next: number): void => {
@@ -863,7 +867,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         (controlInFlight?.paste && controlInFlight.generation === controlGeneration)) {
       resetControlInput();
       if (pending) controlNotice("粘贴目标已变化，剩余操作已取消，请核对内容");
-      else controlNotice("输入框已变化，请核对刚才的粘贴结果", "notice");
+      else controlNotice("粘贴目标已变化，请核对刚才的粘贴结果", "notice");
     }
   };
   const observeDocument = (epoch: number, editor: number): boolean => {

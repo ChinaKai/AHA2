@@ -1719,7 +1719,7 @@ export function createHostServer(options) {
               const pasteTarget = await confirmEditor(tab, editor, epoch);
               // Focus moved while the pixels were being read. Discard this
               // capture instead of publishing a new field with the old ID.
-              if (editor && !pasteTarget) return null;
+              if (editor ? !pasteTarget : await captureEditor(tab)) return null;
               return {buffer, viewport, pasteTarget, editorId:editor?.continuous ? pasteTarget : 0};
             })();
             tab.framePending = capture;

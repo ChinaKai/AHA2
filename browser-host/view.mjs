@@ -63,6 +63,84 @@ export function forgetEditor(tab) {
   if (old) void old.handle.evaluate(probe => probe.stop()).catch(() => {}).finally(() => old.handle.dispose().catch(() => {}));
 }
 
+// Walk out from the actual edit point. The iframe's own center may be
+// covered even when the field is visible, or vice versa. frameElement()
+// runs each check in the owning document, including cross-origin frames.
+async function projectEditor(frame, point) {
+  if (frame.isDetached() || !frame.parentFrame()) return null;
+  for (let parent = frame.parentFrame(); parent; parent = frame.parentFrame()) {
+    const owner = await frame.frameElement();
+    try {
+      point = await owner.evaluate((el, child) => {
+        if (!el.isConnected || document.visibilityState !== "visible" ||
+            !el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) return null;
+        let active = document.activeElement;
+        while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+        if (active !== el) return null;
+        const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
+        // Only a positive axis-aligned mapping can be inferred from the
+        // bounding rectangle. Do not guess for skew, rotation or reflection.
+        for (let n = el; n; n = n.parentElement || n.getRootNode().host) {
+          const s = getComputedStyle(n);
+          if (s.rotate !== "none" || s.perspective !== "none" ||
+              (s.scale !== "none" && s.scale.split(" ").some(v => parseFloat(v) <= 0))) return null;
+          if (s.transform !== "none") {
+            const m = new DOMMatrixReadOnly(s.transform);
+            if (!m.is2D || m.b || m.c || m.a <= 0 || m.d <= 0) return null;
+          }
+        }
+        const sx = rect.width/el.offsetWidth, sy = rect.height/el.offsetHeight;
+        const x = rect.left + (el.clientLeft + parseFloat(style.paddingLeft) + child.x)*sx;
+        const y = rect.top + (el.clientTop + parseFloat(style.paddingTop) + child.y)*sy;
+        if (!(x>=0 && y>=0 && x<innerWidth && y<innerHeight)) return null;
+        let hit = document.elementFromPoint(x,y);
+        while (hit?.shadowRoot) {
+          const next = hit.shadowRoot.elementFromPoint(x,y);
+          if (!next || next === hit) break;
+          hit = next;
+        }
+        return hit === el ? {x,y,sx:sx*(child.sx || 1),sy:sy*(child.sy || 1)} : null;
+      },point);
+    } finally {
+      await owner.dispose();
+    }
+    if (!point) return null;
+    frame = parent;
+  }
+  return point;
+}
+
+// elementFromPoint skips overlays with pointer-events:none. If Chromium
+// hits a different node when those layers participate, the clipboard target
+// cannot be confirmed. Query the same active surface, without changing CSS.
+async function surfaceHit(client, point) {
+  const at = {x:Math.floor(point.x),y:Math.floor(point.y)};
+  const [normal, painted] = await Promise.all([
+    client.send("DOM.getNodeForLocation",at),
+    client.send("DOM.getNodeForLocation",{...at,ignorePointerEventsNone:true}),
+  ]);
+  return normal.backendNodeId > 0 && normal.backendNodeId === painted.backendNodeId &&
+    normal.frameId === painted.frameId;
+}
+
+async function checkEditorPosition(tab, editor, cell) {
+  if (editor.top) return true;
+  const point = cell || editor.center;
+  const projected = await projectEditor(editor.frame,point);
+  if (!projected) return false;
+  const {x,y,sx,sy} = projected;
+  const mapping = [sx,sy,x-point.x*sx,y-point.y*sy];
+  if (!editor.mapping) editor.mapping = mapping;
+  if (!mapping.every((v,i)=>Math.abs(v-editor.mapping[i]) < 0.001)) return false;
+  if (tab.view?.active()) return tab.view.surfaceHit(projected);
+  const client = await tab.page.context().newCDPSession(tab.page);
+  try {
+    return await bounded(surfaceHit(client,projected));
+  } finally {
+    await client.detach().catch(()=>{});
+  }
+}
+
 // Hold the actual leaf, not document.activeElement (which can be a
 // shadow host or iframe). Only an uninterrupted focus can be reused.
 async function focusedControl(page) {
@@ -79,7 +157,7 @@ async function focusedControl(page) {
       const plain = field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement &&
         ["text","search","email","tel","url"].includes(field.type));
       const editable = field?.isContentEditable && !field.shadowRoot && field.contains(getSelection()?.anchorNode);
-      if (!plain && !(field instanceof HTMLInputElement && field.type === "password") && !editable) return null;
+      if (!plain && !(field instanceof HTMLInputElement && ["password","number"].includes(field.type)) && !editable) return null;
       const rect = field.getBoundingClientRect();
       const root = field.getRootNode(), form = field.form;
       const type = field.type;
@@ -109,7 +187,7 @@ async function focusedControl(page) {
         stop:()=>field.removeEventListener("blur",invalidate)};
     });
     const child = handle.asElement();
-    if (!child) return {handle, top:depth === 0};
+    if (!child) return {handle, frame, top:depth === 0};
     try { frame = await child.contentFrame(); } finally { await child.dispose(); }
   }
   return null;
@@ -119,7 +197,7 @@ export async function captureEditor(tab) {
   const page = tab.page;
   if (typeof page.mainFrame !== "function") return null;
   const current = tab.editor;
-  if (current && await current.handle.evaluate(probe => probe.valid()).catch(() => false)) {
+  if (current && await current.handle.evaluate(probe => probe.valid()).catch(() => false) && await current.visible()) {
     if (tab.editor !== current) return null;
     current.continuous = current.topPlain && page.frames().length > 1;
     return current;
@@ -129,10 +207,16 @@ export async function captureEditor(tab) {
   const epoch = tab.documentEpoch;
   const leaf = await focusedControl(page).catch(()=>null);
   if (!leaf) return null;
-  const {handle, top} = leaf;
-  const kind = await handle.evaluate(probe => !probe ? 0 : probe.plain ? 2 : 1).catch(()=>0);
-  if (!kind || tab.editor || epoch !== tab.documentEpoch) {
-    if (kind) await handle.evaluate(probe=>probe.stop()).catch(()=>{});
+  const {handle, top, frame} = leaf;
+  const center = await handle.evaluate(probe => {
+    if (!probe) return null;
+    const box = probe.field.getBoundingClientRect();
+    return {x:box.x+box.width/2,y:box.y+box.height/2,plain:probe.plain};
+  }).catch(()=>null);
+  const editor = {handle,top,frame,center,first:0};
+  editor.visible = cell => checkEditorPosition(tab,editor,cell).catch(()=>false);
+  if (!center || !await editor.visible() || tab.editor || epoch !== tab.documentEpoch) {
+    if (center) await handle.evaluate(probe=>probe.stop()).catch(()=>{});
     await handle.dispose().catch(()=>{});
     return null;
   }
@@ -140,14 +224,16 @@ export async function captureEditor(tab) {
   tab.editorSerial = id;
   // Ordinary text keeps the existing, narrower parent-field exception.
   // Paste always needs an exact document match, even with a valid handle.
-  const topPlain = kind === 2 && top;
-  return tab.editor = {id, handle, first:0, topPlain, continuous:topPlain && page.frames().length > 1};
+  editor.id = id;
+  editor.topPlain = center.plain && top;
+  editor.continuous = editor.topPlain && page.frames().length > 1;
+  return tab.editor = editor;
 }
 
 export async function confirmEditor(tab, editor, epoch) {
   if (!editor || tab.editor !== editor || epoch !== tab.documentEpoch) return 0;
   const valid = await editor.handle.evaluate(probe => probe.valid()).catch(() => false);
-  if (!valid || tab.editor !== editor || epoch !== tab.documentEpoch) return 0;
+  if (!valid || !await editor.visible() || tab.editor !== editor || epoch !== tab.documentEpoch) return 0;
   if (!editor.first) editor.first = epoch;
   return editor.id;
 }
@@ -171,7 +257,10 @@ export async function openView({tab, session, response, id, valid, maxBytes, bin
   }
   let client, timer, still, guard, closed = false, busy = false, blocked = false;
   let pending, last, lastNative, serial = 0, resizeSerial = 0, lastSent = 0, lastInput = -Infinity;
-  const view = {id, input, close, refresh, bindDocument, bindEditor, bindPaste, active: () => !closed && tab.view === view, owns: () => !closed && session.window.owns(page, client)};
+  const view = {id, input, close, refresh, bindDocument, bindEditor, bindPaste,
+    active: () => !closed && tab.view === view,
+    surfaceHit: point => !closed && client && bounded(surfaceHit(client,point)),
+    owns: () => !closed && session.window.owns(page, client)};
   tab.view = view;
   response.once("close", close);
   page.once("close", close);
@@ -272,6 +361,13 @@ export async function openView({tab, session, response, id, valid, maxBytes, bin
         const after = await viewport(page);
         if (serial !== frame.serial || after.width !== size.width || after.height !== size.height || after.dpr !== size.dpr) return;
       }
+      // Focus can appear while a fresh bitmap is being taken. Do not
+      // bind that late target to unverified pixels. Take one new sample.
+      if (bindPaste && !editor && (frame.refresh || !frame.data || emulatedHiDPI) &&
+          frame.epoch === tab.documentEpoch && await captureEditor(tab)) {
+        refresh();
+        return;
+      }
       const pasteTarget = await confirmEditor(tab, editor, frame.epoch);
       const editorId = editor?.continuous ? pasteTarget : 0;
       await check();
@@ -323,6 +419,14 @@ export async function openView({tab, session, response, id, valid, maxBytes, bin
       settleSoon();
     }
     dimensions = size;
+    // Identical pixels can represent a different focused field. Check
+    // identity on the existing guard tick, capturing only on a transition.
+    if (bindPaste && !closed && last && !busy && !pending && !refreshing) {
+      const shown = last;
+      const editor = await captureEditor(tab);
+      if (!closed && last === shown && !busy && !pending && !refreshing &&
+          (editor?.id || 0) !== shown.pasteTarget) refresh();
+    }
     if (!closed) guard = setTimeout(() => void verify().catch(close),1000);
   }
   try {
