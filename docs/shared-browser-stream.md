@@ -4,15 +4,120 @@
 
 Owner 在任务中选择一个标签，面板用同源 WebSocket 连接 `/api/v1/browser-grants/{id}/tabs/{tab}/stream`。必须有 Owner 会话、明确的同源 Origin 和首条 start 消息中的 CSRF。只读预览需要 snapshot，输入另查 interact，控制模式仍由 Owner 手动打开。Go 固定授权、会话代次、宿主窗口和标签，发帧前、输入时及空闲时重新查权限。输入沿用操作租约、fence、输入串行队列与脱敏审计。Agent 的操作集合和快照接口不变。
 
-宿主只对当前页面建立 CDP 会话。活动画面采用 Chromium 原生 JPEG 85，限制在 2560×1600 以内，约每 75 ms 最多发一张。连续 220 ms 没有新的画面后补 PNG。通常由 Playwright 按设备像素截图，超过 900 万设备像素时走 CDP 截图。单帧最多 4 MiB，过大的 PNG 会跳过。截图本身可能触发一次相同的原生画面，宿主确认这次回调，但不会重置补帧定时器。静止时只做会话、窗口归属和可见性检查，不定时截图。动画、光标闪烁等仍会触发更新。
+宿主只对当前页面建立 CDP 会话。活动画面采用 Chromium 原生 JPEG 85，限制在 2560×1600 以内，约每 75 ms 最多发一张。连续 220 ms 没有新的画面后补 PNG。原生窗口用不带裁剪的 CDP 读取。模拟视口由 Playwright 按设备像素截图，超过 900 万设备像素时走 CDP 截图。单帧最多 4 MiB，过大的 PNG 会跳过。截图本身可能触发一次相同的原生画面，宿主确认这次回调，但不会重置补帧定时器。静止时只做会话、窗口归属和可见性检查，不定时截图。动画、光标闪烁等仍会触发更新。
 
-宿主到 Go 用已鉴权的回环 HTTP 长响应，头部为大端 uint32 图片长度、两个 uint16 CSS 视口宽高。面板在 start 中请求 `bindDocument`，Go 和宿主协商 `X-AHA2-View-Format: epoch32` 后再追加一个非零 uint32 文档代次，图片从偏移 12 开始。未请求此格式的旧客户端沿用 8 字节头。新客户端遇到不支持此格式的宿主回退 HTTP。Go 发给面板时把长度换成序号。Web 解码并更新图片，在动画帧回调确认序号，Go 收到确认前只留一张最新待发帧。5 秒没有图片确认或约 12 秒没有心跳回应时断开。连接和解码结果都绑定当前选择。页面隐藏、面板暂停、换页和释放会清理旧连接、图片 URL 及待发操作。同一标签已有直播连接、宿主较旧或升级握手失败时，面板回退到原 HTTP 接口并退避重连。
+宿主到 Go 用已鉴权的回环 HTTP 长响应，头部为大端 uint32 图片长度、两个 uint16 CSS 视口宽高。旧的 image 和 epoch32 格式分别使用 8 和 12 字节头。新面板在 start 中同时请求 `bindDocument` 和 `bindEditor`，Go 和宿主协商 `X-AHA2-View-Format: editor32` 后追加非零 uint32 文档代次和 uint32 输入框编号，图片从偏移 16 开始。新客户端遇到不支持此格式的宿主回退 HTTP。Go 发给面板时把长度换成序号。Web 解码并更新图片，在动画帧回调确认序号，Go 收到确认前只留一张最新待发帧。5 秒没有图片确认或约 12 秒没有心跳回应时断开。连接和解码结果都绑定当前选择。页面隐藏、面板暂停、换页和释放会清理旧连接、图片 URL 及待发操作。同一标签已有直播连接、宿主较旧或升级握手失败时，面板回退到原 HTTP 接口并退避重连。
 
 鼠标左键按下时面板记住起点、视口和本地指针，松开时立即通过当前通道发送一次点击或拖动。拖动由宿主在同一输入槽内按起止坐标分 8 步执行，最终松开鼠标。失焦、断连、切页或取消时，尚未松开的手势直接丢弃。远端不会留下半次拖动，代价是按住时没有远端按下反馈或实时拖动预览，也无法还原自由绘制轨迹及长按时长。已松手并发出的操作可能已经执行，重连不自动重发。
 
 新宿主通过 HTTP 画面头 `X-AHA2-Second-Click: 1` 声明支持第二击。WS 和支持该能力的 HTTP 在松开时立即发单击，第二击只补一次。旧宿主缺少该能力时，HTTP 鼠标单击等待 300 ms，触控等待 360 ms，以便在第二击到达时改发一次完整双击。键盘使用完整按键或组合键，输入法提交文本。
 
 Web 保留至多 4 个未确认 WS 输入，HTTP 串行写入，待发上限 64。过载时先清空未发送的操作、手势和定时器并提示。旧 HTTP 写仍占住唯一写入位置，直到请求结束。旧回执只能释放这个位置，不能更新新目标的状态。重连期间沿用 HTTP，首张有效 WS 帧解码后切换，后续输入等待在途 HTTP 操作完成。
+
+## 从 e0dadeaf 开始的输入归属与尺寸复验
+
+### 父页输入
+
+同一页包含 iframe 时，宿主在采集前检查顶层文档的焦点。如果目标是可见、可写的普通文字框或多行框，宿主保留这个节点在原文档里的引用。首次确认要重新采图。截图后和实际写入时再核对文档、节点、焦点、位置、大小、类型和中心点命中。焦点离开后，旧引用永久失效。页面账号、文本、选择区和控件内容都不进入画面头。
+
+配套 Web 通过 start 请求 bindDocument 和 bindEditor。Go 与宿主协商 editor32 后，在原来 12 字节头后增加一个大端 uint32 输入框编号，0 表示未绑定。HTTP 用 X-AHA2-Editor。面板在图片确认后才使用编号。控制权、授权、会话代次、标签、分窗及尺寸仍逐项核验。
+
+仅允许同一输入框的普通文字在无关子页变化时继续写入。宿主在原文档中同步核验并执行插入，失败即取消，不向新焦点重试。该路径触发文本编辑，不保证逐键 keydown 事件。密码框、自绘编辑器、子页、快捷键、粘贴、点击和拖动没有这项例外。组合画面变化仍会取消旧指针手势。
+
+| 分窗场景 | 断言 |
+| --- | --- |
+| parent、parent-http | 面板先显示父框和蓝色标记，再每 100 ms 刷新旁边的 iframe。每 50 ms 一键，分别记录停手和队列清空时的实收。必须完整、顺序一致，无重复，停更后 z 只执行一次 |
+| refocus、refocus-http | 保留旧图，将焦点移入子页。q 在两侧均为零，新图显示后 w 只进子页 |
+| replace、replace-http | 保留旧图，在同一位置用同名新节点替换父框。旧 q 为零，新 w 一次 |
+| parent-click、parent-click-http | 父框持续聚焦，按住子页并重载。换图前父子均无点击，换图后下一击父子累计 0/1 |
+| churn、churn-http | 原入口不等新图片，页面创建输入框约 100 ms 后开始打字。保留未送达提示和恢复检查，单列部分送达的次数，不能把退出 0 计为收齐 |
+
+### 原生窗口和模拟视口
+
+原生窗口使用不带 clip 的 CDP 截图，避免改变窗口的实际显示尺寸。模拟视口仍需通过 Playwright 读取设备像素，单独 CDP 会话可能只返回未模拟的外窗表面。模拟高 DPI 下，交互时保留原生快速帧。停止输入后以原生回调为变化信号，按设备像素重新采图，避免在 PNG 之后用低分辨率 JPEG 遮盖文字。
+
+Playwright 主动设置模拟尺寸和裁剪截图时，会临时使用同一组显示参数。夹具主动执行 setViewportSize 时也走宿主的 withEmulatedSurface，先等该页正在进行的裁剪截图结束。等待计入原 5 秒时限。宿主不会重设用户视口。绕过此互斥直接调用 Playwright 修改模拟视口仍可能回退。原生窗口测试直接修改隔离测试窗的外框尺寸，不经模拟视口互斥。
+
+- only 保留双击、拖动、键盘、中文、缩放触控和后续断线、切页、撤销断言。
+- resize-overlap 在 PNG 开始 15 ms 后请求变更模拟尺寸。resize-native 与 resize-native-overlap 只用于隔离的有头测试窗，后者同样要求交错。DPR 2 的目标是 970×610 CSS 像素、1940×1220 图片、450 ms 后仍有流、85% 缩放后触控中心 485±2、305±2。
+- browser-host/view.test.mjs 在 950 ms 发送帧，970 ms 又有新帧，1000 ms 尺寸核验清空待发项，1025 ms 触发旧定时器。旧版访问空帧后关流，修订版忽略失效定时器并继续发送新尺寸。这个对照不能证明历史上每次断流都源于同一原因。
+
+### 同一文档内的分段粘贴
+
+多段剪贴板输入使用 Owner 专属的 paste_chunk，同一笔携带相同编号、总段数和连续序号。每段仍不超过 4096 字节，整笔最多 16 KiB。UTF-8 字符不能拆开，因此最多可能有五段。首段绑定原文档和原控件，后续每段在该执行上下文里重新核对连续焦点和可写性。中途换焦、另一项操作、换页、撤销或超时会使后续写入失效。宿主仅保存一笔的目标引用、段号及字节数，最长 20 秒，不保存前缀。单独粘贴短码仍可自动跳格。请配套更新 Web、Go 和宿主。
+
+用 paste-focus 和 paste-focus-http 验证。A 收到 4096 个字符后页面把焦点移向 B 的六格。e0dadeaf 的 WS 和 HTTP 都把 ABCDEF 送进了 B，两个对照退出 1。修订后两种模式、两种通道均为 A 收到 4096，B 六格为空，随后新粘贴 ABCDEF 各进一格。另核对 8217 字节 Unicode、含空行和尾部换行的文本、显式 Enter、跨文档导航、切页和撤销。
+
+### Builder 实测与 Windows 对照
+
+以 e0dadeaf 为基线，代码修订为 1baab733 和 67928217。Linux Edge 158、Playwright 1.49，临时 Profile 和合成回环页。Owner 端无头。真实宿主无头 1280×800，Ozone 离屏有头默认 1272×769。以下比较不代表 Windows 或局域网实测。
+
+- 父框确认后，每 100 ms 刷新旁边 iframe，40 次输入。旧版无头 WS 和 HTTP 均收 0。修订版两种模式与两条通道共四组，停手和收尾均是 40，逐字一致。无头旧版换焦或替换节点后，WS 和 HTTP 都误收 q。修订版两种模式都未误投。四组按住子页的点击测试均为换图前 0/0，换图后 0/1。
+- 原 churn 不等输入框画面。基线无头 WS 和 HTTP 都为 0/40。试改后无头、有头 WS 实收 32、38。HTTP 曾出现整轮截图均未取得有效画面、0/40。增加一次丢弃旧截图后的即时取图，再测无头 38、38、36，有头 38、38、38。未确认的早到输入会提示并取消，停更后新 z 均只出现一次。不能据此承诺未显示的页面可以输入。
+- 模拟 DPR 2 的 only，基线此次无头四轮均通过。不要用这四轮抹去上一轮失败记录。修订后无头和离屏有头各四轮通过，达到 1940 后再等 450 ms，八轮图像均保持 1940×1220、流存在、触控中心 485、305。另跑无头模拟交错、有头模拟交错、有头原生改窗、有头原生交错，四次都读到改窗后的 1940×1220 PNG，缩放触控通过。
+- 同步骤在 PNG 开始 15 ms 后请求变更。旧版离屏有头原生和模拟两项均超时，修订版均通过。独立小样本分别改变截图和改窗间隔，原生窗口在 7、15、25 ms，模拟视口在 7、15、25、40 ms 复现旧尺寸。不裁剪的 CDP 读取在这两组各八个时点都未出现回退，但模拟视口仍可能只得到 962 像素，因此两条读取路径分开。两项独立时钟测试在基线均退出 1，修订后通过。
+- 试改时，直接用每次回调触发设备像素截图，模拟高 DPI 下点击 P50 增至 197 ms。只用原生帧又出现 450 ms 时画面回落至 970 像素。最终在交互期间保留快速原生帧，静止后按设备像素补图。原生 HTTP 迟到帧也有独立恢复读取，避免被旧截图堵住。
+
+以下每组 20 次点击、4 秒静止及 5 秒滚动。8 核范围内另有并发验证。300 ms 是故意保留的压力负例。
+
+| 模式及延迟 | 点击 P50/P95 ms | 活动 FPS | 静止 / 活动图片字节 | 停手 1 秒 / 最终 px | 末次滚动距停手 | 退出码 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 无头 0 ms | 49/51 | 11.4 | 0 / 8,807,027 | 4800 / 4800 | 27 ms | 0 |
+| 离屏有头 70 ms | 50/65 | 11.6 | 0 / 8,803,991 | 4800 / 4800 | 357 ms | 0 |
+| 无头 300 ms | 49/81 | 2.8 | 0 / 3,514,637 | 4128 / 4800 | 1345 ms | 1 |
+
+以上三组 PNG、socket 和 input 均通过。300 ms 组只有 1 秒滚动断言失败。
+
+1284 在 **旧候选 e0dadeaf** 上用 Windows Edge 160.0.4443.27 私有桌面跑 91 次，80 次通过，11 次失败，含两次 300 ms 滚动负例。两模式首次启动均在授权前超过 45 秒、502。restore-http 两边首次读取 A 代次失败，复跑 3→4，旧点击 0、新点击 1。cancel 无头复跑通过，有头首轮未捕获顶层指针，复跑在 iframe 等旧流释放超时。原 churn 四组 0/40。无头 0 ms 首轮尺寸不变，复跑通过。DPR 2 原断言 7/8 通过，无头首轮流丢失，有头后三轮虽通过但 450 ms 后已降到 962×605。13 次进入触控的结果都在容差内。修订版 cancel 在按下前还要看到对应按钮的画面颜色，保留指针捕获、旧流释放、零误点及下一次正常点击断言。
+
+补充同机对照（均为隔离副本或原树回环）：
+
+- 离屏有头 DPR 1、0 ms，基线点击 P50/P95 为 49/50 ms、12.0 FPS，修订版 49/58 ms、11.4 FPS。都静止 0 字节，1 秒与最终均 4800，退出 0。
+- 额外把完整模式 1 用在模拟 DPR 2，基线 66/116 ms、9.8 FPS、静止 4 秒 4,185,910 字节，修订版 49/64 ms、9.8 FPS、静止 0 字节。两边均退出 1。Playwright 同样注入 100 次 48，面板原始累计为 2400，宿主分发 2400，目标页 wheel 事件累计 1200、实际滚动 2400。保留 4800 断言，未修改滚轮倍率。两边 PNG、socket、input 通过。DPR 2 的 only 与交错测试不覆盖该滚动断言。
+
+### 当前复跑命令
+
+按下方「复测方法」准备隔离环境及绝对路径。Windows 用「Windows 复验入口」中的 PowerShell 循环，分开记录首轮与复跑。以下是 Builder 运行命令。Go 定向、race、vet、构建、Web 单测 29 项、两个页面脚本和宿主命令均退出 0。宿主 107 项通过，跳过 Windows 原生锁 1 项。显式开启真实链路后，两种模式各 41 项分窗、各 3 项独占通过。最终增量另跑定向单测及真实输入回归。前述压力负例和额外 DPR 2 完整模式退出 1。
+
+```sh
+npm --prefix web run build
+node --test --test-concurrency=8 web/tests/browser*.test.mjs
+node web/tests/browser_task_panel.browser.mjs
+AHA_BROWSER_EXECUTABLE="$AHA2_CHROMIUM_EXECUTABLE" node web/tests/browser_targets_split.browser.mjs
+node --test --test-concurrency=8 browser-host/*.test.mjs
+go vet -p 8 ./internal/browser/... ./internal/httpapi
+checks='BrowserStream|BrowserView|BrowserTabFrame|HTTPHostFrame|OwnerActions|TabFrame|BrowserWindow|BrowserShared|OwnerBrowser|PageAction'
+go test -p 8 -parallel 8 ./internal/browser ./internal/httpapi -run "$checks" -count=1
+go test -race -p 8 -parallel 8 ./internal/browser ./internal/httpapi -run "$checks" -count=1
+unset DISPLAY WAYLAND_DISPLAY AHA2_VIEW_LEGACY_HOST
+export AHA2_CHROMIUM_OZONE=1 AHA2_BROWSER_VIEW_TEST=1 AHA2_VIEW_WINDOW=1
+export AHA2_VIEW_DPR=0 AHA2_VIEW_WHEEL_DELAY_MS=0
+view_test() {
+  go test "$@" -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+}
+for h in 0 1; do
+  export AHA2_CHROMIUM_HEADED=$h
+  for mode in paste-focus paste-focus-http multiline multiline-http paste-long paste-long-http cells cells-http parent parent-http refocus refocus-http replace replace-http parent-click parent-click-http churn churn-http cancel restore-http iframe iframe-http queued-key queued-key-http stale-key stale-key-http document document-http still-timeout late-frame late-frame-http resume-first resume-paused resume-paused-http resume-switch host-switch handoff handoff-late paste paste-http resize-http; do
+    AHA2_VIEW_CHECKS=$mode view_test
+    echo "$h $mode exit=$?"
+  done
+  for mode in paste-targets paste-targets-http drag-targets; do
+    AHA2_VIEW_WINDOW=0 AHA2_VIEW_CHECKS=$mode view_test
+  done
+  for i in 1 2 3 4; do AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=only view_test; done
+  AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=resize-overlap view_test
+done
+for mode in resize-native resize-native-overlap; do
+  AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=$mode view_test
+done
+export AHA2_CHROMIUM_HEADED=0
+for mode in paste-focus parent-http; do AHA2_VIEW_CHECKS=$mode view_test -race; done
+for mode in http-overflow wheel regions; do AHA2_VIEW_CHECKS=$mode view_test; done
+for spec in 0-0 1-0 1-70 0-300; do
+  AHA2_CHROMIUM_HEADED=${spec%-*} AHA2_VIEW_WHEEL_DELAY_MS=${spec#*-} AHA2_VIEW_CHECKS=1 view_test
+done
+AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=1 view_test
+```
 
 ## 从 e7753197 开始的首帧前收起复验
 
@@ -63,7 +168,7 @@ Web、Go、宿主要配套使用。旧宿主没有文档代次时，Web 在写�
 
 三组均通过 socket、PNG 和 input。300 ms 负例仅原 1 秒门槛失败。主矩阵 29 项 × 2 种模式全部通过。最后增加了无代次拒绝和 63 槽断言，另跑无头 10 项、两种模式的 4 次独占粘贴切页撤销、旧宿主拒绝及双击，均退出 0。开发过程中，WS 夹具曾把拦截器装在面板处理回执之后，另一次在 HTTP 过渡画面时就等待第二个 WS 回执。这两次退出 1，后改为连接创建时按序号拦截，并等新连接确认首帧。
 
-**DPR 2 未通过稳定性验收。** 无头 only 四次退出码为 1、0、1、1。首次远端先读到 970×610，5 秒后回到 1280×800。后两次达到 1940 像素后 450 ms 时流已断开。另在副本添加只读时序观测，四次通过。刻意让 setViewportSize 落在 PNG 开始后 15 和 30 ms，两次都复现远端尺寸回退。独立合成页对照中，Playwright 截图开始 7、15、25、40 ms 后调尺寸，均先到 970 再回旧宽。再次设置相同的 970 也没恢复。另建 CDP 会话直接截图未复现回退，但实得 962 像素，达不到 1940。保留原图像和断言，未改写用户窗口尺寸。该对照未确定 450 ms 断流原因。
+**e0dadeaf 的 DPR 2 未通过稳定性验收。** 无头 only 四次退出码为 1、0、1、1。首次远端先读到 970×610，5 秒后回到 1280×800。后两次达到 1940 像素后 450 ms 时流已断开。另在副本添加只读时序观测，四次通过。刻意让 setViewportSize 落在 PNG 开始后 15 和 30 ms，两次都复现远端尺寸回退。独立合成页对照中，Playwright 截图开始 7、15、25、40 ms 后调尺寸，均先到 970 再回旧宽。再次设置相同的 970 也没恢复。另建 CDP 会话直接截图未复现回退，但实得 962 像素，达不到 1940。保留原图像和断言，未改写用户窗口尺寸。该对照未确定 450 ms 断流原因。
 
 1284 对 **旧版 e7753197** 的 Windows 私有桌面测试共 56 次，50 次退出 0、6 次退出 1。22 项定向两种模式均取得通过，首次失败见上文。无头 70 和 300 ms 首次在 5 秒时远端、面板和末帧都仍为 1280×800。70 ms 复跑通过，300 ms 复跑达到 970×610，450 ms 时视图已丢失，触控映射正确，后续失焦检查未执行。所有滚动最终均到 4800，三次 300 ms 未过 1 秒门槛。此结果不能代替新候选的 Windows 实测。
 
@@ -184,7 +289,9 @@ AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=only view_test
 
 顶层导航会使旧画面、待用截图和 WS 连接失效，即使标签、地址、尺寸都不变。HTTP 使用 `X-AHA2-Document` 携带宿主分配的页面代次，后续输入随同原代次发送，宿主在操作执行前检查。面板在首次看到不同代次或不同视口时取消未完成的手势。WS 重新接通时保留 HTTP 写入顺序，不把按住的旧手势换到另一个文档提交。旧宿主没有页面代次，不能提供同样的 HTTP 保护，复测请使用配套的 Web、Go 和宿主。顶层导航通知可能包含站内历史记录变更，此时也会保守停流并重新连接。
 
-### Windows 复验入口（含 e7753197 之后的新增场景）
+### Windows 复验入口（含 e0dadeaf 后的修订）
+
+原生窗口专项只在独立私有测试桌面运行。下面的原生窗口循环假定测试显示器为 DPR 1，实际为 DPR 2 时在该循环开始前把 AHA2_VIEW_DPR 设为 2。原生模式按测试窗边框换算目标外框尺寸，不会更改系统缩放。
 
 先按下文「复测方法」准备专用环境、临时目录和浏览器路径，重新构建候选，分别在私有测试桌面上设 `AHA2_CHROMIUM_HEADED` 为 0 和 1。不要设置 Linux 专用的 Ozone 选项。每轮保留首次启动结果、宿主实际模式、视口、DPR、测试名和退出码。交叉编译的测试程序可用下文「既有场景与代理配置」中带引号的 `-test.run` 方式运行。
 
@@ -200,7 +307,9 @@ $cases = @(
     "stale-key", "stale-key-http", "iframe", "iframe-http", "queued-key", "queued-key-http",
     "paste", "paste-http", "paste-long", "paste-long-http", "restore-http",
     "multiline", "multiline-http", "cells", "cells-http", "paste-targets", "paste-targets-http",
-    "churn", "churn-http", "late-frame-http",
+    "paste-focus", "paste-focus-http",
+    "parent", "parent-http", "refocus", "refocus-http", "replace", "replace-http",
+    "parent-click", "parent-click-http", "churn", "churn-http", "late-frame-http",
     "resume-first", "resume-paused", "resume-paused-http", "resume-switch",
     "late-frame", "still-timeout", "handoff", "handoff-late"
 )
@@ -218,7 +327,17 @@ foreach ($delay in @("0", "70", "300")) {
     Write-Output "delay=$delay exit=$LASTEXITCODE"
 }
 $env:AHA2_VIEW_WHEEL_DELAY_MS = "0"
+if ($env:AHA2_CHROMIUM_HEADED -eq "1") {
+    foreach ($case in @("resize-native", "resize-native-overlap")) {
+        $env:AHA2_VIEW_CHECKS = $case
+        go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+        Write-Output "native=$case exit=$LASTEXITCODE"
+    }
+}
 $env:AHA2_VIEW_DPR = "2"
+$env:AHA2_VIEW_CHECKS = "resize-overlap"
+go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+Write-Output "DPR2 overlap exit=$LASTEXITCODE"
 $env:AHA2_VIEW_CHECKS = "only"
 foreach ($round in 1..4) {
     go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
