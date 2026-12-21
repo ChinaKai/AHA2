@@ -2666,6 +2666,70 @@ test("overlapping preview must follow the exact completed write and remain curre
   }
 });
 
+test("oldest wheel keeps its 400 ms deadline across layout, merging and request preparation", async () => {
+  const now = Date.now, clock = globalThis.performance;
+  for (const reason of ["399", "400", "layout", "send", "blur", "immediate", "wall-back"]) {
+    let ms = 0, wall = 0, reads = 0;
+    const held = deferred();
+    const status = foregroundStatus(foregroundSession());
+    const h = harness("wheel-age-" + reason, ({url}) => {
+      if (url.endsWith("/windows")) return {windows: []};
+      if (url.includes("/observation?")) {
+        reads++;
+        return {observation: foregroundObservation({id: "frame-" + reads})};
+      }
+      if (url.endsWith("/actions") && reads === 1) return held.promise;
+      return {status};
+    });
+    const started = now();
+    Date.now = () => started + wall;
+    globalThis.performance = {now: () => ms};
+    try {
+      h.bind();
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      image.focus();
+      const wheel = () => image.fire("wheel", {deltaX: 0, deltaY: 80, clientX: 25, clientY: 50});
+      const writes = () => h.calls.filter(c => c.url.endsWith("/actions"));
+      const original = api.request;
+      api.request = async (path, options) => {
+        if (path.endsWith("/actions") && (writes().length || reason === "immediate")) {
+          if (reason === "send" || reason === "immediate") ms = 460;
+          if (reason === "blur") image.fire("blur");
+          options.checkDesktopInput?.();
+        }
+        return original(path, options);
+      };
+      if (reason === "immediate") {
+        wheel();
+        await flush();
+        assert.equal(writes().length, 0);
+        continue;
+      }
+      wheel();
+      const bounds = image.getBoundingClientRect.bind(image);
+      if (reason === "layout") image.getBoundingClientRect = () => {
+        ms = wall = 160;
+        return bounds();
+      };
+      wheel();
+      image.getBoundingClientRect = bounds;
+      ms = wall = 200;
+      wheel();
+      ms = reason === "399" ? 399 : reason === "send" || reason === "blur" ? 350 : 400;
+      wall = reason === "wall-back" ? 100 : ms;
+      held.resolve({status});
+      await flush();
+      const sent = writes().map(c => c.payload.delta_y);
+      assert.deepEqual(sent, reason === "399" ? [80, 160] : [80], reason);
+      h.tick();
+      await flush();
+      assert.equal(writes().length, sent.length, "no automatic replay");
+      assert.ok(reads >= 2, "preview continues after discard");
+    } finally { Date.now = now; globalThis.performance = clock; h.close(); }
+  }
+});
+
 test("long HTTP capture aligns a batch, never renews its oldest wheel and rejects late receipts", async () => {
   const now = Date.now, clock = globalThis.performance;
   for (const outcome of ["shown", "fast-ack", "no-merge", "reverse", "late", "expired", "blur", "stop", "surface", "key", "busy",

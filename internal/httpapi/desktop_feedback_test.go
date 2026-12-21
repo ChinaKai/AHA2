@@ -165,7 +165,7 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		runDesktopFeedback(t, p, desktop.Window{ID: "fixture"}, .5, .5)
 		return
 	}
-	if !slices.Contains([]string{"synthetic", "http-fallback", "http-boundary", "http-delivery", "http-upgrade", "http-expiry", "http-batch"}, mode) {
+	if !slices.Contains([]string{"synthetic", "http-fallback", "http-boundary", "http-delivery", "http-upgrade", "http-expiry", "http-batch", "http-deadline"}, mode) {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
 	if mode != "synthetic" {
@@ -190,6 +190,9 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		}
 		if mode == "http-batch" {
 			scenarios = []testCase{{"batch-poll", 370}}
+		}
+		if mode == "http-deadline" {
+			scenarios = []testCase{{"merge-control", 0}, {"before-queue", 0}, {"after-check", 0}, {"before-send", 0}}
 		}
 		if mode == "http-upgrade" {
 			scenarios = []testCase{
@@ -224,9 +227,9 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 					want = []string{"key:LEFT", "scroll"}
 				case "key-blur":
 					want = []string{"key:LEFT"}
-				case "expired":
+				case "expired", "before-queue", "after-check", "before-send":
 					want = []string{"scroll"}
-				case "wheel-during", "wheel-after", "on-time", "batch-poll":
+				case "wheel-during", "wheel-after", "on-time", "batch-poll", "merge-control":
 					want = []string{"scroll", "scroll"}
 				}
 				if want != nil {
@@ -277,8 +280,11 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 			writeJSON(w, http.StatusOK, map[string]any{"actions": len(sim.actions), "delta": sim.executedDelta})
 		})
 	}
-	var upgradeCase, expiryCase string
+	var upgradeCase, expiryCase, deadlineCase string
 	if fallback {
+		if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-deadline" {
+			deadlineCase = sim.scenario
+		}
 		if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-expiry" || sim.scenario == "batch-poll" {
 			expiryCase = sim.scenario
 		}
@@ -338,7 +344,7 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	}
 	// Only the ephemeral browser context gets the test login, via stdin.
 	data, _ := json.Marshal(map[string]any{
-		"upgradeCase": upgradeCase, "expiryCase": expiryCase,
+		"upgradeCase": upgradeCase, "expiryCase": expiryCase, "deadlineCase": deadlineCase,
 		"retryFocus": fallback && sim.scenario == "retry-focus", "recoveryKey": fallback && sim.scenario == "recovery-key",
 		"origin": server.URL, "id": task.ID, "csrf": csrf, "cookies": cookies, "x": x, "y": y,
 	})

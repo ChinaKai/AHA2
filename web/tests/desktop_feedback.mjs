@@ -5,9 +5,9 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import {json} from "node:stream/consumers";
 
-const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus, upgradeCase, expiryCase} = await json(process.stdin);
+const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus, upgradeCase, expiryCase, deadlineCase} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-const fallback = ["http-fallback", "http-boundary", "http-delivery", "http-upgrade", "http-expiry", "http-batch"].includes(process.env.AHA_DESKTOP_FEEDBACK);
+const fallback = ["http-fallback", "http-boundary", "http-delivery", "http-upgrade", "http-expiry", "http-batch", "http-deadline"].includes(process.env.AHA_DESKTOP_FEEDBACK);
 const slowWS = process.env.AHA_DESKTOP_FEEDBACK === "ws-slow";
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
@@ -71,6 +71,21 @@ async function touchUpgrade(page, surface, scenario, refuse) {
   return 4;
 }
 
+function wheelWaits(end, settled) {
+  // All events have the same direction. Compare the existing cumulative
+  // measure with independent event-to-write associations when instrumented.
+  const waits = end.wheelEnds.map((delta, i) =>
+    settled.starts[settled.sentEnds.findIndex(sent => sent >= delta)] - end.inputs[i]);
+  if (settled.groups) {
+    const paired = end.inputs.map((at, i) =>
+      settled.starts[settled.groups.findIndex(ids => ids.includes(i + 1))] - at);
+    console.log(JSON.stringify({received: end.inputs, timeline: settled.wheelTrace,
+      groups: settled.groups, fetchEntry: settled.fetchEntry, fetchMS: settled.starts, paired, waits}));
+    assert.deepEqual(paired, waits);
+  }
+  return waits;
+}
+
 const pageErrors = [];
 async function measure() {
   const page = await browser.newPage({viewport: {width: 1440, height: 900}, deviceScaleFactor: 1.5});
@@ -88,12 +103,28 @@ async function measure() {
     if (!/^\/[a-z0-9_]+\.(css|js)$/.test(url.pathname)) return route.abort();
     // Only the opt-in synthetic diagnostic decorates the test copy of the module.
     // Never export the binding, frame IDs, image contents or credentials.
-    if (trace && url.pathname === "/desktop_panel.js") {
+    if ((trace || deadlineCase) && url.pathname === "/desktop_panel.js") {
       let js = await readFile(resolve(build, "desktop_panel.js"), "utf8");
       const instrument = (anchor, extra) => {
         assert.equal(js.split(anchor).length, 2, "expected one trace site for " + anchor);
         js = js.replace(anchor, () => anchor + "\n" + extra);
       };
+      // Associate event ordinals by payload identity across queue merges.
+      // No IDs, input bodies or credentials leave this synthetic page.
+      instrument('const paced = binding.feedbackTimer !== undefined && (kind === "scroll" || kind === "move");',
+        'if (kind === "scroll") window.noteWheel("input", payload);');
+      instrument("const next = binding.inputs.shift();",
+        'if (next?.kind === "scroll") window.noteWheel("check", next.payload, next);');
+      instrument("let confirmed = false;", 'if (kind === "scroll") window.noteWheel("dispatch", payload);');
+      // Both the new-item and merge paths notify the scheduler after updating the queue.
+      const notify = "binding.releaseOnInput?.();";
+      assert.equal(js.split(notify).length, 3);
+      js = js.replaceAll(notify, `if (kind === "scroll") window.noteWheel("queue", payload, binding.inputs.at(-1));
+        ${notify}`);
+      if (deadlineCase === "before-queue") instrument("const point = imagePoint(binding, event);",
+        'window.stallWheel("before-queue");');
+      if (deadlineCase === "after-check") instrument("binding.latestActionID = actionID;",
+        'window.stallWheel("after-check");');
       // Use only variables in scope at each site. Correlate reads by ordinal,
       // and report receipt comparisons as booleans without exposing IDs.
       instrument("const recovering = continuous && binding.captureBudgetMS > initialCaptureBudgetMS;", `
@@ -125,7 +156,7 @@ async function measure() {
   await page.goto(origin);
   const source = await readFile(resolve(build, "desktop_panel.js"), "utf8");
   const apiPath = source.match(/from "(\.\/api\.js[^"]*)"/)[1];
-  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback, recoveryKey, trace, slowWS}) => {
+  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback, recoveryKey, trace, slowWS, deadlineCase}) => {
     const {api} = await import(apiPath);
     api.setCSRF(csrf);
     const desktop = await import("/desktop_panel.js");
@@ -162,6 +193,34 @@ async function measure() {
         stats.pageDelta += event.deltaY;
       }, true);
     }
+    if (trace || deadlineCase) {
+      const groups = new WeakMap();
+      stats.groups = [];
+      stats.wheelTrace = [];
+      window.noteWheel = (stage, payload, item) => {
+        if (stage === "input") groups.set(payload, [stats.inputs.length]);
+        const ids = groups.get(item?.payload || payload);
+        if (stage === "queue" && payload !== item.payload) ids.push(stats.inputs.length);
+        if (stage === "dispatch") window.sendingWheels = ids;
+        const at = performance.now();
+        const until = item && (item.monotonicUntil ?? at + item.until - Date.now());
+        stats.wheelTrace.push({stage, ids: ids.slice(), at, until});
+      };
+    }
+    if (deadlineCase) {
+      window.stallWheel = stage => {
+        if (stats.inputs.length < 2 || stats.stall || deadlineCase !== stage) return;
+        const start = performance.now();
+        const end = stage === "before-queue" ? start + 160 : stats.inputs[1] + 460;
+        while (performance.now() < end) {}
+        stats.stall = {stage, start, end: performance.now()};
+      };
+      const {setAPIWriteHook} = await import(apiPath);
+      setAPIWriteHook((method, path, send) => {
+        if (path.endsWith("/actions")) window.stallWheel("before-send");
+        return send();
+      });
+    }
     window.fetch = async (...args) => {
       if (fallback && String(args[0]).includes("/observation?")) {
         const index = stats.reads.push("pending") - 1;
@@ -175,6 +234,10 @@ async function measure() {
         return response;
       }
       if (!String(args[0]).endsWith("/actions")) return fetch(...args);
+      if (stats.groups) {
+        (stats.fetchEntry ??= []).push(performance.now());
+        if ("checkDesktopInput" in args[1]) stats.failed = "unexpected fetch option";
+      }
       if (fallback || slowWS) {
         const payload = JSON.parse(args[1].body);
         stats.receipts.push(payload.observation_id);
@@ -183,6 +246,7 @@ async function measure() {
         stats.maxInFlight = Math.max(stats.maxInFlight, ++stats.inFlight);
       }
       if (trace) console.log("preview-test dispatch",Date.now(),stats.starts.length+1);
+      if (stats.groups) stats.groups.push(window.sendingWheels || []);
       stats.starts.push(performance.now());
       const response = await fetch(...args);
       if (!response.ok) stats.failed = response.status;
@@ -286,7 +350,7 @@ async function measure() {
     }
     requestAnimationFrame(paint);
     desktop.bindDesktopPanel(detail, () => {});
-  }, {id, csrf, apiPath, x, y, fallback, recoveryKey, trace, slowWS});
+  }, {id, csrf, apiPath, x, y, fallback, recoveryKey, trace, slowWS, deadlineCase});
   await page.waitForFunction(() => stats.color);
   const snapshot = () => page.evaluate(() => ({...stats, now: performance.now()}));
   if (fallback) {
@@ -297,6 +361,38 @@ async function measure() {
     await page.mouse.move(box.x + box.width*x, box.y + box.height*y);
     await page.evaluate(() => window.lag = 110);
     const executed = () => page.evaluate(async () => (await fetch("/api/fixture/executed")).json());
+    if (deadlineCase) {
+      const control = deadlineCase === "merge-control";
+      const beforeQueue = deadlineCase === "before-queue";
+      await page.evaluate(() => {
+        window.lag = 0;
+        window.holdReply = new Promise(resolve => window.releaseReply = resolve);
+      });
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction(() => stats.heldStatus === 200);
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction(() => stats.inputs.length === 2);
+      if (!beforeQueue) await page.mouse.wheel(0, 120);
+      await page.waitForFunction(pre => stats.inputs.length === (pre ? 2 : 3) &&
+        performance.now() - stats.inputs[1] >= (pre ? 460 : 315), beforeQueue, {polling: 2, timeout: 3000});
+      await page.evaluate(() => window.releaseReply());
+      await page.waitForTimeout(1200);
+      const end = await snapshot(), applied = await executed();
+      const expected = control ? 2 : 1;
+      const waits = wheelWaits(end, end);
+      console.log(JSON.stringify({deadlineCase, stall: end.stall, waits, applied, shown: end.sequence}));
+      assert.equal(end.inputs.length, beforeQueue ? 2 : 3);
+      assert.equal(end.inputDelta, beforeQueue ? 160 : 240);
+      if (!control) assert.equal(end.stall?.stage, deadlineCase);
+      assert.equal(end.maxInFlight, 1);
+      assert.equal(end.inFlight, 0);
+      assert.deepEqual(end.groups, control ? [[1],[2,3]] : [[1]]);
+      assert.deepEqual(applied, {actions: expected, delta: control ? 240 : 80});
+      assert.equal(end.sequence, expected);
+      assert.ok(!end.failed && !end.invalidFrame);
+      assert.ok(waits.slice(0, control ? 3 : 1).every(ms => ms >= 0 && ms < 400));
+      return;
+    }
     if (expiryCase) {
       const late = expiryCase === "expired";
       const batchPoll = expiryCase === "batch-poll";
@@ -527,10 +623,7 @@ async function measure() {
     // Only account for reads begun during the burst. A response can
     // finish later, but a late paint never counts as live feedback.
     const reads = settled.reads.slice(start.reads.length, end.reads.length);
-    // All wheel events have the same direction. Match cumulative distance
-    // so merged events are timed against the POST that actually carries them.
-    const waits = end.wheelEnds.map((delta, i) =>
-      settled.starts[settled.sentEnds.findIndex(sent => sent >= delta)] - end.inputs[i]);
+    const waits = wheelWaits(end, settled);
     const sorted = [...waits].sort((a,b) => a-b);
     const waitMS = [.5, .95, 1].map(q => Math.round(sorted[Math.ceil(q * sorted.length) - 1]));
     // Every input is positive. After 600 ms even the final event is past
