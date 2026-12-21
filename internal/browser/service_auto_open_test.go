@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/browser"
+	"github.com/ChinaKai/AHA2/internal/browser/browsertest"
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
@@ -139,5 +140,54 @@ func TestServiceAutoOpenPropagatesStoreError(t *testing.T) {
 	}
 	if browser.Code(err) == "browser_auto_open_disabled" {
 		t.Fatalf("store error was misclassified as browser_auto_open_disabled: %v", err)
+	}
+}
+
+type launchRecorder struct {
+	*browsertest.FakeHost
+	taskLaunches []string
+}
+
+func (h *launchRecorder) OpenForTask(ctx context.Context, profileID, kind string) (browser.HostSession, error) {
+	h.taskLaunches = append(h.taskLaunches, profileID)
+	return h.Open(ctx, profileID, kind)
+}
+
+func TestAutoOpenOnlyMarksFreshTaskLaunch(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	host := &launchRecorder{FakeHost: f.host}
+	svc := browser.NewService(f.store, host, "local")
+	for _, mode := range []string{"owner", "shared", "exclusive", "auto"} {
+		profile, err := svc.CreateProfile(ctx, "owner", mode, "edge")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = svc.UpdateTaskAutoOpen(ctx, "owner", f.task.ID, true, profile.ID); err != nil {
+			t.Fatal(err)
+		}
+		switch mode {
+		case "owner":
+			_, _, err = svc.StartSession(ctx, "owner", profile.ID)
+		case "shared", "exclusive":
+			_, err = svc.CreateGrantWithWindow(ctx, "owner", f.task.ID, profile.ID, nil, 0, mode == "shared")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		grant, reused, err := svc.AutoOpenGrant(ctx, "agent:main", f.task.ID)
+		if err != nil || reused != (mode == "shared" || mode == "exclusive") || grant.SharedWindow != (mode != "exclusive") {
+			t.Fatalf("mode=%s reused=%v shared=%v err=%v", mode, reused, grant.SharedWindow, err)
+		}
+		var want []string
+		if mode == "auto" {
+			want = []string{profile.ID}
+		}
+		if !slices.Equal(host.taskLaunches, want) {
+			t.Fatalf("mode=%s task launches=%v, want %v", mode, host.taskLaunches, want)
+		}
+		if _, err := svc.RevokeGrant(ctx, "agent:main", grant.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

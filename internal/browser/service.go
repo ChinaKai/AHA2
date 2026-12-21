@@ -336,7 +336,7 @@ func (s *Service) DeleteProfile(ctx context.Context, actor, id string) error {
 }
 
 func (s *Service) StartSession(ctx context.Context, actor, profileID string) (SessionView, bool, error) {
-	session, reused, err := s.ensureSession(ctx, actor, strings.TrimSpace(profileID))
+	session, reused, err := s.ensureSession(ctx, actor, strings.TrimSpace(profileID), false)
 	if err != nil {
 		return SessionView{}, false, err
 	}
@@ -344,7 +344,7 @@ func (s *Service) StartSession(ctx context.Context, actor, profileID string) (Se
 	return view, reused, err
 }
 
-func (s *Service) ensureSession(ctx context.Context, actor, profileID string) (domain.BrowserSession, bool, error) {
+func (s *Service) ensureSession(ctx context.Context, actor, profileID string, autoOpen bool) (domain.BrowserSession, bool, error) {
 	if s.host == nil {
 		return domain.BrowserSession{}, false, newError(http.StatusServiceUnavailable,
 			"browser_host_unavailable", "浏览器宿主未启动，请查看 AHA2 日志")
@@ -416,7 +416,11 @@ func (s *Service) ensureSession(ctx context.Context, actor, profileID string) (d
 		return domain.BrowserSession{}, false, err
 	}
 
-	hostSession, err := s.host.Open(ctx, profile.ID, profile.BrowserKind)
+	open := s.host.Open
+	if launcher, ok := s.host.(taskSessionHost); autoOpen && ok {
+		open = launcher.OpenForTask
+	}
+	hostSession, err := open(ctx, profile.ID, profile.BrowserKind)
 	if err != nil {
 		if Code(err) == "browser_profile_locked" {
 			// The host may already own a session from an earlier AHA run.
@@ -714,6 +718,10 @@ func (s *Service) CreateGrant(ctx context.Context, actor, taskID, profileID stri
 }
 
 func (s *Service) CreateGrantWithWindow(ctx context.Context, actor, taskID, profileID string, capabilities []string, ttl time.Duration, shared bool) (GrantView, error) {
+	return s.createGrant(ctx, actor, taskID, profileID, capabilities, ttl, shared, false)
+}
+
+func (s *Service) createGrant(ctx context.Context, actor, taskID, profileID string, capabilities []string, ttl time.Duration, shared, autoOpen bool) (GrantView, error) {
 	taskID = strings.TrimSpace(taskID)
 	profileID = strings.TrimSpace(profileID)
 	if taskID == "" {
@@ -747,7 +755,7 @@ func (s *Service) CreateGrantWithWindow(ctx context.Context, actor, taskID, prof
 		return GrantView{}, conflict("browser_profile_host_mismatch",
 			"该 Profile 绑定在浏览器宿主 %s 上，当前 AHA 只连接 %s", profile.HostID, s.hostID)
 	}
-	session, reused, err := s.ensureSession(ctx, actor, profile.ID)
+	session, reused, err := s.ensureSession(ctx, actor, profile.ID, autoOpen)
 	if err != nil {
 		return GrantView{}, err
 	}
@@ -966,7 +974,7 @@ func (s *Service) TransferProfileControl(ctx context.Context, actor, profileID, 
 		return GrantView{}, conflict("browser_profile_host_mismatch",
 			"该 Profile 绑定在浏览器宿主 %s 上，当前 AHA 只连接 %s", profile.HostID, s.hostID)
 	}
-	session, reused, err := s.ensureSession(ctx, actor, profile.ID)
+	session, reused, err := s.ensureSession(ctx, actor, profile.ID, false)
 	if err != nil {
 		return GrantView{}, err
 	}
@@ -1838,7 +1846,7 @@ func (s *Service) AutoOpenGrant(ctx context.Context, actor, taskID string) (Gran
 
 	caps := append([]string(nil), domain.BrowserCapabilities...)
 	_, supportsWindows := s.host.(windowHost)
-	grant, err := s.CreateGrantWithWindow(ctx, actor, taskID, profileID, caps, 0, supportsWindows)
+	grant, err := s.createGrant(ctx, actor, taskID, profileID, caps, 0, supportsWindows, true)
 	if err != nil && supportsWindows && Code(err) == "browser_window_unsupported" {
 		grant, err = s.CreateGrantWithWindow(ctx, actor, taskID, profileID, caps, 0, false)
 	}

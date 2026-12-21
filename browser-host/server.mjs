@@ -813,6 +813,23 @@ export function createHostServer(options) {
     return timingSafeEqual(supplied, expected);
   };
 
+  // --no-startup-window keeps Chromium alive even with zero pages. Drain
+  // only the same auto-launched session, under its window queue. A native
+  // page (including about:blank) or a moved tab keeps the Profile alive.
+  const draining = new Map();
+  const closeIfEmpty = async session => {
+    if (!session.autoOpen || state.get(session.profileID) !== session ||
+        (session.fence && session.fence !== "shared") ||
+        session.windows.size || session.context.pages().length) return;
+    const closing = closeSession(session.profileID, "task_windows_closed");
+    draining.set(session.profileID, closing);
+    try {
+      await closing;
+    } finally {
+      draining.delete(session.profileID);
+    }
+  };
+
   // A scoped session ID is understood only by this host instance. All tab,
   // frame and download routes, including reads, must resolve the same scope.
   const dropWindow = async (session, scope) => {
@@ -823,10 +840,13 @@ export function createHostServer(options) {
     scope.closing = withSessionGate(scope, "write", fenceWaitTimeoutMs, async () => {
       await scope.window?.close();
       await scope.downloads.close();
-      session.windows.delete(scope.id);
+      if (session.windows.get(scope.id) === scope) {
+        session.windows.delete(scope.id);
+        if (session.fence === "shared") await closeIfEmpty(session);
+      }
     }).catch(error => {
       scope.closing = null;
-      scope.timer = setTimeout(() => void dropWindow(session, scope).catch(() => {}), 1000);
+      scope.timer = setTimeout(() => void session.windowOps.run(() => dropWindow(session, scope)).catch(() => {}), 1000);
       scope.timer.unref();
       throw error;
     });
@@ -858,16 +878,24 @@ export function createHostServer(options) {
         tabs: new Map(), gate: createSessionGate(), inputSlot: session.inputSlot, fence: grant_id,
         downloads: createDownloadStore(root, session.profileID, session.id + "-" + grant_id),
       };
+      const firstAutoWindow = session.autoOpen && !session.context.pages().length;
       const empty = () => void session.windowOps.run(() => dropWindow(session, scope)).catch(() => {});
       try {
-        scope.window = await createTaskWindow(session.context, page => attachPage(scope, page, "", {activate: true}), empty);
+        scope.window = await createTaskWindow(session.context, page => attachPage(scope, page, "", {activate: true}), empty, session.autoOpen);
         if (session.state !== "ready") throw new Error("session closed");
         scope.context = scope.window;
         session.windows.set(id, scope);
+        clearTimeout(session.startTimer);
+        session.startTimer = null;
       } catch {
         session.fence = previous;
         await scope.window?.close();
         await scope.downloads.close();
+        // A target appeared during a failed windowless start. It may now
+        // belong to the Owner. Never trigger the exclusive fallback on it.
+        if (firstAutoWindow && session.context.pages().length) {
+          return json(response, 409, fail(409, "browser_session_changed", "unverified window at startup").body);
+        }
         return json(response, 409, fail(409, "browser_window_unsupported", "cannot verify a separate window").body);
       }
     }
@@ -875,7 +903,9 @@ export function createHostServer(options) {
     scope.expiry = expires_at;
     if (expires_at) {
       scope.timer = setTimeout(() => {
-        if (scope.expiry === expires_at) void dropWindow(session, scope).catch(() => {});
+        void session.windowOps.run(() => {
+          if (scope.expiry === expires_at) return dropWindow(session, scope);
+        }).catch(() => {});
       }, Math.max(0, expires_at - Date.now()));
       scope.timer.unref();
     }
@@ -886,6 +916,7 @@ export function createHostServer(options) {
     const session = state.get(profileID);
     if (!session) return false;
     session.state = "closed";
+    clearTimeout(session.startTimer);
     state.sessions.delete(profileID);
     await Promise.allSettled([...session.windows.values()].map(scope => dropWindow(session, scope)));
     try {
@@ -965,6 +996,13 @@ export function createHostServer(options) {
 
     // /v1/profiles/{id}/session
     if (parts[3] === "session" && parts.length === 4) {
+      // Closing the last tab queues a window release. Don't return its old
+      // session ID or race the directory lock on an immediate reopen.
+      const current = state.get(profileID);
+      if (request.method !== "DELETE") {
+        if (current?.autoOpen) await current.windowOps.run(() => {});
+        if (draining.has(profileID)) await draining.get(profileID);
+      }
       if (request.method === "GET") {
         const session = state.get(profileID);
         if (!session) return json(response, 404, fail(404, "browser_session_not_found", "no active session").body);
@@ -999,14 +1037,16 @@ export function createHostServer(options) {
         const rawDownloads = join(root, ".downloads", profileID, sessionID, "raw");
         try {
           await fs.mkdir(rawDownloads, {recursive: true, mode: 0o700});
+          const autoOpen = body.auto_open === true;
           const {context, displayMode} = await launchBrowser(chromium, directory, {
+            autoOpen,
             executablePath: binary, downloadsPath: rawDownloads,
             // Edge's download flyout creates a transient target that can
             // crash Playwright 1.49 when its parent window closes.
             args: browserKind === "edge" ? ["--disable-features=msEdgeSidebar,msDownloadsHub"] : [],
           }, await canDisplay());
           const session = {
-            browserKind, displayMode,
+            browserKind, displayMode, autoOpen,
             id: sessionID,
             profileID,
             state: "ready",
@@ -1023,7 +1063,7 @@ export function createHostServer(options) {
             gate: createSessionGate(),
             inputSlot: createSerialSlot(),
           };
-          // A persistent context starts with an initial page and the Owner can
+          // A normal persistent context starts with a page and the Owner can
           // open more at any time. Register them now and on every new page so a
           // later Task binding can address the page the Owner is looking at.
           try {
@@ -1032,12 +1072,20 @@ export function createHostServer(options) {
             // Older test doubles may not implement pages(); tab open still works.
           }
           try {
-            context.on("page", page => attachPage(session, page, "", {activate: true}));
+            context.on("page", page => {
+              attachPage(session, page, "", {activate: true});
+              if (autoOpen) page.on("close", () => {
+                if (!session.windows.size && !session.startTimer) {
+                  void session.windowOps.run(() => closeIfEmpty(session)).catch(() => {});
+                }
+              });
+            });
           } catch {
             // Listener support is optional for injected fakes.
           }
           context.on("close", () => {
             if (state.get(profileID) === session) {
+              clearTimeout(session.startTimer);
               state.sessions.delete(profileID);
               session.state = "closed";
               for (const scope of session.windows.values()) void dropWindow(session, scope).catch(() => {});
@@ -1047,6 +1095,16 @@ export function createHostServer(options) {
             }
           });
           state.sessions.set(profileID, session);
+          if (autoOpen) {
+            // Also cover a client interrupted between /session and /windows.
+            session.startTimer = setTimeout(() => {
+              session.startTimer = null;
+              void session.windowOps.run(() => {
+                if (!session.fence) return closeIfEmpty(session);
+              }).catch(() => {});
+            }, options.autoOpenTimeoutMs ?? 60_000);
+            session.startTimer.unref();
+          }
           console.log(`session opened profile=${profileID}`);
           return json(response, 200, sessionPayload(session));
         } catch (error) {
@@ -1103,6 +1161,8 @@ export function createHostServer(options) {
       session.fence = nextFence;
       try {
         const release = await session.gate.acquire("write", fenceWaitTimeoutMs);
+        session.autoOpen = false; // Owner login or exclusive control took over.
+        clearTimeout(session.startTimer);
         release();
         return json(response, 200, {ok: true});
       } catch (error) {
@@ -1284,13 +1344,18 @@ export function createHostServer(options) {
       // A page may have moved while this request waited behind the gate.
       const stillOwned = async () => await session.window.owns(tab.page) && !session.retired && validateURL(tab.page.url());
       if (parts.length === 5 && request.method === "DELETE") {
-        return runMutation(response, session, url.searchParams.get("fence") || "", beforeMutation, failLeaseHold, async () => {
+        const closed = await runMutation(response, session, url.searchParams.get("fence") || "", beforeMutation, failLeaseHold, async () => {
           if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
           await tab.page.close().catch(() => {});
           session.tabs.delete(tab.id);
           refreshActiveTabAfterClose(session, tab.id);
-          return json(response, 200, {ok: true});
+          return true;
         });
+        if (!closed) return;
+        // onEmpty takes the scope's write gate. Wait only after releasing
+        // the read gate above, so a successful last close includes cleanup.
+        if (parent.autoOpen && session.window && !session.tabs.size) await parent.windowOps.run(() => {});
+        return json(response, 200, {ok: true});
       }
       if (parts.length === 6 && parts[5] === "navigate" && request.method === "POST") {
         const target = validateURL(body.url);
@@ -1566,6 +1631,7 @@ export function createHostServer(options) {
     for (const profileID of [...state.sessions.keys()]) {
       await closeSession(profileID, "host_shutdown");
     }
+    await Promise.allSettled(draining.values());
   };
 
   return {server, state, shutdown, closeSession};

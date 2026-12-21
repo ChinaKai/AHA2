@@ -3,7 +3,8 @@
 // The default `npm test` run skips these because a Chromium binary and the
 // Playwright package are not repository dependencies. Set:
 //   AHA2_PLAYWRIGHT_MODULE=/abs/path/to/playwright/index.mjs
-//   AHA2_CHROMIUM_EXECUTABLE=/abs/path/to/chrome-headless-shell
+//   AHA2_CHROMIUM_EXECUTABLE=/abs/path/to/full/chromium
+//   AHA2_CHROMIUM_HEADED=1 (optional, requires an isolated display)
 // to execute them. They use a local test server only; no account or real
 // profile is touched.
 
@@ -19,6 +20,7 @@ import {START_PAGE_URL} from "./tabs.mjs";
 const playwrightModule = process.env.AHA2_PLAYWRIGHT_MODULE || "";
 const chromiumExecutable = process.env.AHA2_CHROMIUM_EXECUTABLE || "";
 const kind = /msedge(?:\.exe)?$/i.test(chromiumExecutable) ? "edge" : "chromium";
+const headed = process.env.AHA2_CHROMIUM_HEADED === "1";
 const enabled = Boolean(playwrightModule && chromiumExecutable);
 const chromium = enabled ? (await import(playwrightModule)).chromium : null;
 const PROFILE = "browser_profile_real";
@@ -140,7 +142,7 @@ async function startRealHost({downloadOptions = null} = {}) {
         "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=127.0.0.1"],
     })},
     browserExecutable: name => name === kind ? chromiumExecutable : "",
-    displayAvailable: () => false,
+    displayAvailable: () => headed,
     downloadOptions,
   });
   await new Promise(resolve => host.server.listen(0, "127.0.0.1", resolve));
@@ -194,7 +196,8 @@ test("real chromium: start page, native tab and popups are discoverable", {
     await start.reload();
     assert.equal(start.url(), START_PAGE_URL);
     const {context, id} = host.host.state.get(PROFILE);
-    const native = context.pages().find(page => page.url() === "about:blank") || await context.newPage();
+    const native = context.pages().find(page => page.url() === "about:blank");
+    assert.ok(native, "an Owner launch still provides its native page");
     await native.goto(host.origin + "/page-discovery");
     for (const selector of ["#link", "#popup"]) {
       const [popup] = await Promise.all([context.waitForEvent("page"), native.click(selector)]);
@@ -479,6 +482,135 @@ test("real chromium: downloads stay available until release clear", {
   }
 });
 
+const profilePath = "/v1/profiles/" + PROFILE;
+
+async function openAutoWindow(host, name) {
+  const opened = await host.call("POST", profilePath + "/session", {browser_kind: kind, auto_open: true});
+  assert.equal(opened.status, 200);
+  const session = host.host.state.get(PROFILE);
+  assert.equal(session.displayMode, headed ? "headed" : "headless");
+  assert.equal(session.context.pages().length, 0, "no native placeholder at launch");
+  const request = {session_id: session.id, grant_id: "browser_grant_" + name, task_id: name};
+  const result = await host.call("POST", profilePath + "/windows", {
+    ...request, action: "open", expected_fence: "", expires_at: 0,
+  });
+  assert.equal(result.status, 200);
+  const session_id = session.id + "#" + request.grant_id;
+  const scope = session.windows.get(session_id);
+  const fence = request.grant_id + "|" + (Date.now() + 60000);
+  const release = () => host.call("POST", profilePath + "/windows", {...request, action: "release"});
+  const closeTab = id => host.call("DELETE", profilePath + "/tabs/" + id +
+    "?session_id=" + encodeURIComponent(session_id) + "&fence=" + encodeURIComponent(fence));
+  const openTab = url => host.call("POST", profilePath + "/tabs", {url, session_id, fence});
+  return {session, scope, release, closeTab, openTab};
+}
+
+async function actualWindows(context) {
+  const ids = new Set();
+  for (const page of context.pages()) {
+    const client = await context.newCDPSession(page);
+    try {
+      ids.add((await client.send("Browser.getWindowForTarget")).windowId);
+    } finally {
+      await client.detach();
+    }
+  }
+  return ids;
+}
+
+async function assertDrained(host, session) {
+  assert.equal(host.host.state.get(PROFILE), null);
+  assert.equal(session.context.pages().length, 0);
+  const names = await readdir(join(host.root, PROFILE));
+  assert.equal(names.includes(".aha2-host.lock"), false);
+  assert.equal(names.includes("SingletonLock"), false);
+}
+
+test("real chromium: auto-open leaves no native window after last close, release or interruption", {
+  skip: !enabled, timeout: 60_000,
+}, async () => {
+  const host = await startRealHost();
+  try {
+    let previous;
+    for (const mode of ["last", "release", "interrupt", "again"]) {
+      const task = await openAutoWindow(host, mode);
+      const {session, scope} = task;
+      const {context} = session;
+      const [start] = scope.tabs.values();
+      assert.equal(context.pages().length, 1);
+      assert.equal(context.pages()[0], start.page);
+      if (previous) {
+        assert.notEqual(previous.session.id, session.id);
+        assert.notEqual((await previous.release()).status, 200);
+        assert.equal(start.page.isClosed(), false);
+      }
+      const opened = await task.openTab(host.origin + "/blank");
+      assert.equal(opened.status, 201);
+      assert.equal(context.pages().length, 2);
+      assert.deepEqual(await actualWindows(context), new Set([scope.window.windowId]));
+      const closed = context.waitForEvent("close");
+      if (mode === "last") {
+        assert.equal((await task.closeTab(opened.body.tab.id)).status, 200);
+        assert.deepEqual(context.pages(), [start.page]);
+        assert.equal((await task.closeTab(start.id)).status, 200);
+      } else if (mode === "release") {
+        const sibling = {session_id: session.id, grant_id: "browser_grant_b", task_id: "b"};
+        const configure = action => host.call("POST", profilePath + "/windows", {
+          ...sibling, action, expected_fence: "shared", expires_at: 0,
+        });
+        assert.equal((await configure("open")).status, 200);
+        assert.equal((await actualWindows(context)).size, 2);
+        const other = session.windows.get(session.id + "#" + sibling.grant_id);
+        const [tab] = other.tabs.values();
+        assert.equal((await task.release()).status, 200);
+        assert.deepEqual(context.pages(), [tab.page]);
+        assert.equal(await tab.page.locator("h1").textContent(), "AHA 内置浏览器");
+        assert.equal((await configure("release")).status, 200);
+      } else if (mode === "interrupt") {
+        await context.close();
+        await waitFor(async () => !(await readdir(join(host.root, PROFILE))).includes(".aha2-host.lock"));
+      } else {
+        assert.equal((await task.release()).status, 200);
+      }
+      await closed;
+      await assertDrained(host, session);
+      previous = task;
+    }
+  } finally {
+    await host.close();
+  }
+});
+
+test("real chromium: auto-open preserves native blanks and a page navigated back to blank", {
+  skip: !enabled, timeout: 40_000,
+}, async () => {
+  const host = await startRealHost();
+  try {
+    const {session, release} = await openAutoWindow(host, "native");
+    const {context} = session;
+    const native = await context.newPage();
+    const used = await context.newPage();
+    await used.goto(host.origin + "/two");
+    await used.goto("about:blank");
+    assert.equal((await release()).status, 200);
+    assert.equal((await release()).status, 200);
+    assert.equal(host.host.state.get(PROFILE), session);
+    assert.deepEqual(new Set(context.pages()), new Set([native, used]));
+    await used.goto(host.origin + "/two");
+    await used.fill("#alpha", "owner");
+    assert.equal(await used.inputValue("#alpha"), "owner");
+    assert.equal(native.url(), "about:blank");
+    await used.close();
+    const closed = context.waitForEvent("close");
+    await native.close();
+    await closed;
+    await waitFor(async () => !(await readdir(join(host.root, PROFILE))).includes(".aha2-host.lock"));
+    await assertDrained(host, session);
+  } finally {
+    await host.close();
+  }
+});
+
 test("real chromium: shared windows isolate two grants and the owner across focus and release", {
   skip: !enabled, timeout: 45_000,
 }, async () => {
@@ -488,6 +620,11 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     const ownerID = await openTab(host, host.origin + "/two");
     const owner = pageFor(host, ownerID);
     const session = host.host.state.get(PROFILE);
+    assert.equal(session.displayMode, headed ? "headed" : "headless");
+    const original = session.context.pages().find(page => page.url() === "about:blank");
+    assert.ok(original);
+    const reused = await host.call("POST", prefix + "/session", {browser_kind: kind, auto_open: true});
+    assert.equal(reused.body.session.id, session.id);
     const configure = (name, action, expires_at = 0) => host.call("POST", prefix + "/windows", {
       session_id: session.id, grant_id: "browser_grant_" + name, task_id: name, action,
       expected_fence: session.fence, expires_at,
@@ -589,6 +726,7 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     for (let i = 0; i < 100 && session.windows.size; i++) await owner.waitForTimeout(30);
     assert.equal(session.windows.size, 0);
     assert.equal(owner.isClosed(), false);
+    assert.deepEqual(new Set(session.context.pages()), new Set([original, native, owner]));
   } finally {
     await host.close();
   }

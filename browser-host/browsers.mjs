@@ -91,7 +91,7 @@ export async function displayAvailable() {
   return false;
 }
 
-export async function launchBrowser(chromium, directory, options, headed, platform = process.platform) {
+export async function launchBrowser(chromium, directory, {autoOpen, ...options}, headed, platform = process.platform) {
   // Both attempts share a deadline inside the Go host client's 60 s timeout.
   // Otherwise a late browser can outlive a request the Owner already saw fail.
   const deadline = performance.now() + 45_000;
@@ -114,6 +114,23 @@ export async function launchBrowser(chromium, directory, options, headed, platfo
       launchOptions.args.push("--headless=new");
     } else if (platform === "linux" && !process.env.DISPLAY && hasWaylandDisplay()) {
       launchOptions.args.push("--ozone-platform=wayland");
+    }
+    if (autoOpen) {
+      // Playwright 1.49 appends about:blank *and waits for a page* on a
+      // persistent launch. Filtering that argument alone hangs startup.
+      // Use its pipe transport and the same Profile, without a startup tab.
+      // Keep automation, popup, credential-store and sandbox behavior explicit.
+      launchOptions.ignoreDefaultArgs = true;
+      launchOptions.args.push(
+        "--no-startup-window", "--no-first-run", "--no-default-browser-check",
+        "--enable-automation", "--disable-extensions", "--disable-default-apps",
+        "--disable-background-networking", "--disable-component-update",
+        "--disable-popup-blocking", "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
+        "--disable-dev-shm-usage", "--password-store=basic", "--use-mock-keychain",
+        "--user-data-dir=" + directory, "--remote-debugging-pipe",
+      );
+      if (headless) launchOptions.args.push("--hide-scrollbars", "--mute-audio");
     }
     return chromium.launchPersistentContext(directory, launchOptions);
   }

@@ -7,7 +7,7 @@ import {createHostServer} from "./server.mjs";
 
 const futureFence = id => `${id}@${Date.now() + 60_000}`;
 
-async function startHost({launchFailure = false, tabGoto = null, pageClose = null, screenshotFailure = false, screenshotBehavior = null, displayAvailable = true, initialURL = "https://example.com/final", initialURLs = null, pageStates = null, beforeMutation = null, fenceWaitTimeoutMs, beforeBookmarkOpen = null, failLeaseHold = false} = {}) {
+async function startHost({launchFailure = false, tabGoto = null, pageClose = null, screenshotFailure = false, screenshotBehavior = null, displayAvailable = true, initialURL = "https://example.com/final", initialURLs = null, pageStates = null, beforeMutation = null, fenceWaitTimeoutMs, autoOpenTimeoutMs, beforeBookmarkOpen = null, failLeaseHold = false} = {}) {
   const root = await mkdtemp(join(tmpdir(), "aha2-browser-host-"));
   let screenshots = 0;
   let shutdownCalls = 0;
@@ -79,6 +79,7 @@ async function startHost({launchFailure = false, tabGoto = null, pageClose = nul
     browserExecutable: kind => kind === "edge" ? "C:\\Program Files\\msedge.exe" : "",
     onShutdown: () => { shutdownCalls++; },
     beforeMutation,
+    autoOpenTimeoutMs,
     beforeBookmarkOpen,
     failLeaseHold,
     ...(fenceWaitTimeoutMs ? {fenceWaitTimeoutMs} : {}),
@@ -1074,6 +1075,59 @@ test("unavailable window isolation never falls back to granting existing pages",
     assert.equal(result.status, 409);
     assert.equal(result.body.error.code, "browser_window_unsupported");
     assert.equal(host.page().closed, 0);
+    const current = await host.call("GET", prefix + "/session");
+    assert.deepEqual(current.body.session.window_grants, []);
+    assert.equal(current.body.session.fence, "");
+  } finally {
+    await host.close();
+  }
+});
+
+test("interrupted auto-open drains only an unclaimed empty session", async () => {
+  const host = await startHost({initialURLs: [], autoOpenTimeoutMs: 50});
+  const profile = "browser_profile_1";
+  const prefix = "/v1/profiles/" + profile;
+  const launch = () => host.call("POST", prefix + "/session", {browser_kind: "edge", auto_open: true});
+  try {
+    const first = await launch();
+    assert.equal(first.status, 200);
+    for (let i = 0; i < 100 && host.host.state.get(profile); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(host.host.state.get(profile), null);
+    const next = await launch();
+    assert.equal(next.status, 200);
+    const session = host.host.state.get(profile);
+    assert.notEqual(first.body.session.id, session.id);
+    const native = await session.context.newPage();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(host.host.state.get(profile), session);
+    assert.equal(native.closed, 0);
+  } finally {
+    await host.close();
+  }
+});
+
+test("an unverified page during auto-open cannot trigger the exclusive fallback", async () => {
+  const host = await startHost({initialURLs: []});
+  const prefix = "/v1/profiles/browser_profile_1";
+  try {
+    const opened = await host.call("POST", prefix + "/session", {browser_kind: "edge", auto_open: true});
+    const {context} = host.host.state.get("browser_profile_1");
+    const create = context.newPage;
+    context.newPage = async () => {
+      const page = await create();
+      await page.goto("https://example.com/manual");
+      return page; // The fake cannot verify a CDP target/window.
+    };
+    const result = await host.call("POST", prefix + "/windows", {
+      session_id: opened.body.session.id, action: "open", expected_fence: "",
+      grant_id: "browser_grant_test", task_id: "task_1", expires_at: 0,
+    });
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, "browser_session_changed");
+    assert.equal(host.page().closed, 0);
+    assert.equal(host.page().url(), "https://example.com/manual");
     const current = await host.call("GET", prefix + "/session");
     assert.deepEqual(current.body.session.window_grants, []);
     assert.equal(current.body.session.fence, "");

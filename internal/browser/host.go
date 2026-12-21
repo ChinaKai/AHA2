@@ -545,12 +545,29 @@ func (h *HTTPHost) Health(ctx context.Context) (Health, error) {
 	return result, err
 }
 
+// Only a fresh browser_open launch can start without an Owner window.
+// Older hosts retain their normal launch and grant semantics.
+type taskSessionHost interface {
+	OpenForTask(context.Context, string, string) (HostSession, error)
+}
+
 func (h *HTTPHost) Open(ctx context.Context, profileID, browserKind string) (HostSession, error) {
+	return h.open(ctx, profileID, browserKind, false)
+}
+
+func (h *HTTPHost) OpenForTask(ctx context.Context, profileID, browserKind string) (HostSession, error) {
+	return h.open(ctx, profileID, browserKind, true)
+}
+
+func (h *HTTPHost) open(ctx context.Context, profileID, browserKind string, autoOpen bool) (HostSession, error) {
 	var result struct {
 		Session HostSession `json:"session"`
 	}
-	err := h.call(ctx, http.MethodPost, profilePath(profileID)+"/session",
-		map[string]string{"browser_kind": browserKind}, &result)
+	body := map[string]any{"browser_kind": browserKind}
+	if autoOpen {
+		body["auto_open"] = true
+	}
+	err := h.call(ctx, http.MethodPost, profilePath(profileID)+"/session", body, &result)
 	return result.Session, err
 }
 
