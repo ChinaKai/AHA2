@@ -8,7 +8,7 @@ Owner 在任务中选择一个标签，面板用同源 WebSocket 连接 `/api/v1
 
 宿主到 Go 用已鉴权的回环 HTTP 长响应，头部为大端 uint32 图片长度、两个 uint16 CSS 视口宽高，随后是图片。Go 发给面板时把长度换成序号。Web 解码并更新图片，在动画帧回调确认序号，Go 收到确认前只留一张最新待发帧。5 秒没有图片确认或约 12 秒没有心跳回应时断开。连接和解码结果都绑定当前选择。页面隐藏、面板暂停、换页和释放会清理旧连接、图片 URL 及待发操作。同一标签已有直播连接、宿主较旧或升级握手失败时，面板回退到原 HTTP 接口并退避重连。
 
-鼠标左键按下就发，后续移动和释放按序执行。第二次按下使用点击次数 2。HTTP 和触控路径在抬起时立即发单击，第二击只补一次。拖动时只合并相邻的待发移动。键盘使用完整按键或组合键，输入法提交文本。Web 保留至多 4 个未确认输入，待发上限 64，溢出会取消连接并提示。失焦或断开时清空未发送输入，宿主负责结束已按下的鼠标。遇到提示应先核对页面，已到达宿主的操作可能已执行，重连不会自动重发。
+鼠标左键按下就发，后续移动和释放按序执行。第二次按下使用点击次数 2。新宿主通过 HTTP 画面头 `X-AHA2-Second-Click: 1` 声明支持第二击。该路径和 WS 触控在抬起时立即发单击，第二击只补一次。旧宿主缺少该能力时，HTTP 鼠标单击等待 300 ms，触控等待 360 ms，以便在第二击到达时改发一次完整双击。重连期间沿用 HTTP，首张有效 WS 帧解码后切换，后续输入等待在途 HTTP 操作完成。拖动时只合并相邻的待发移动。键盘使用完整按键或组合键，输入法提交文本。Web 保留至多 4 个未确认输入，待发上限 64，溢出会取消连接并提示。失焦或断开时清空未发送输入，宿主负责结束已按下的鼠标。遇到提示应先核对页面，已到达宿主的操作可能已执行，重连不会自动重发。
 
 ## 复测方法
 
@@ -48,7 +48,84 @@ node --test --test-concurrency=8 browser-host/real-chromium.test.mjs
 
 每条命令检查退出码。日志必须显示 `headed` 和实际宽高、DPR。若降级为无头模式，夹具会失败。对照无头时另开终端从头执行，将 `AHA2_CHROMIUM_HEADED` 改为 `0`。每轮核实测试进程退出后，仅清理这次创建的临时目录。检测中文输入法候选窗、真实局域网延迟时还需隔离的 Windows 主机和独立的 Owner 端，以上夹具始终只测本机回环。
 
-## Builder 实测记录
+## 1282 复审与 1284 Windows 复测
+
+本轮从 `63c8f8f1` 修订。直连 WebSocket 按实际 TLS、Host 和端口核对 Origin。代理在前端终止 TLS 时，请保留对外 Host 和非默认端口，启动 AHA 前设置 `AHA2_BROWSER_EXTERNAL_ORIGIN=https://proxy.example:9443`，替换为唯一实际对外来源。设置后仅该 HTTPS 来源能开流。后端 HTTP 监听应限制为可信代理可访问。转发头和终端的外部来源设置不参与浏览器鉴权。未配置的 TLS 终止代理会回退到 HTTP 接口。
+
+先执行上文的 PowerShell 环境准备和 Web 构建。在独立 Windows 测试桌面，分别用 `AHA2_CHROMIUM_HEADED=0` 和 `1` 跑下面这组。Owner 面板本身始终无头。实际模式、尺寸、DPR 以宿主输出为准，每次保留各模式的退出码和结果。若使用预编译的 Windows 测试程序，从仓库的 `internal/httpapi` 目录执行 `& $exe '-test.v' '-test.run' '^TestBrowserViewReal$' '-test.count=1' '-test.parallel=8'`。
+
+```powershell
+$env:AHA2_BROWSER_VIEW_TEST = "1"
+$env:AHA2_CAPTURE_PROBE = "0"
+$env:AHA2_PLAYWRIGHT_MODULE = $pw
+$env:AHA2_VIEW_LEGACY_HOST = $null
+$env:AHA2_VIEW_DPR = "0"
+$env:AHA2_VIEW_WHEEL_DELAY_MS = "0"
+$env:AHA2_VIEW_WINDOW = "1"
+foreach ($check in @("1", "cancel", "handoff", "wheel")) {
+    $env:AHA2_VIEW_CHECKS = $check
+    go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+    Write-Output "check=$check exit=$LASTEXITCODE"
+}
+$env:AHA2_VIEW_CHECKS = "only"
+$env:AHA2_VIEW_DPR = "2"
+go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+```
+
+- `1` 测 20 次点击与滚动，单列 scroll、socket、PNG、input 结果。停手后 1 秒只取一次 scrollY，同时用于日志和 4800 px 断言。之后最多观察到停手后 15 秒，要求距离达标、队列清空且最后一次 scroll 已过去至少 500 ms。即使最终到达，错过 1 秒目标仍然失败。静止 PNG 只数连续滚动之前收到的帧。滚动断言失败也会执行输入检查。独占对照只需把 `AHA2_VIEW_WINDOW` 改为 `0`。
+- `cancel` 对 iframe 和顶层捕获指针的按钮分别按下并让面板失焦，在本地抬起前检查释放和零点击，再验证正常点击一次。
+- `handoff` 延迟 WS 首条握手消息，让 HTTP 的 b 在首帧后才返回，核对 a、b、中文合成提交、c 顺序。再吞掉 z 的回执并断线，确认重连后 z 仅一次，d 可继续输入。
+- `wheel` 暂扣四个真实输入回执，正向、反向、再正向滚动，随后切换标签再放出旧回执，检查旧滚动和按键不串页。`only` 只做原有输入、缩放与恢复检查，不能代替滚动和静止 PNG 检查。
+- 复测旧宿主时，在独立临时目录用 `git archive --format=tar -o "$work/old.tar" b131e8cd979c2200abf9f04fe536778762b201b8 browser-host` 和 `tar -xf "$work/old.tar" -C $work` 提取旧代码。设置 `$env:AHA2_VIEW_LEGACY_HOST = Join-Path $work "browser-host/server.mjs"`，独占、默认 DPR 运行同一 Go 测试。夹具断言只发一个 double_click，页面收到两个 click 和一个 dblclick。复测后清空该变量。
+
+### 滚动数据怎么看
+
+`raw` 为面板收到的滚轮输入，`sent` 为实际交给 WS 或 HTTP 的增量，`ack` 为回执对应的增量，`host` 为宿主完成的 mouse.wheel，`received` 为目标页面收到的 wheel，`y` 为实际 scrollY。每段分别记录正向与反向像素，净位移等于 positive 减 negative。`queued` 是接收但尚未发出的绝对像素数，`outstanding` 是已发出但未确认的绝对像素数，Max 后缀为峰值。`merged` 统计本序列中超过单次 48 px 的分发次数。各段采样跨进程，读数可能相差一次分发，最终按像素总量核对。时间分别相对于 5 秒循环结束和 Owner 最后一次滚轮事件，负值表示循环结束前已经停止滚动。
+
+分窗曾为每次归属检查新建 CDP 连接。修订后沿用当前页的推流连接，每次仍重查目标 ID 和原生窗口 ID。面板只合并同一位置、视口不变、分量不反向且不超过单次上限的相邻待发增量，保留按键和释放顺序。测试输入仍为 100 × 48 px，每 50 ms 一次。
+
+### 修订版回环数据
+
+生产代码 `11ac4fcc`，Builder Linux、Edge 158、Playwright 1.49.0，实际 headless，DPR 1，1280×800，同机回环。下表每组 20 次点击，流量只计图片。三组的 scroll、socket、PNG、input 均通过，滚动前分别收到 20 张无损帧。
+
+| 模式 | P50/P95 ms | FPS | 静止 4 秒 B | 活动 5 秒 B | +1 秒 / 最终 px | 末次滚动相对循环结束 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 分窗 | 49/50 | 12.2 | 0 | 8,950,689 | 4800 / 4800 | +45 ms |
+| 独占 | 49/49 | 11.6 | 0 | 9,235,801 | 4800 / 4800 | +28 ms |
+| 分窗，每次宿主滚轮额外延迟 70 ms | 49/50 | 11.4 | 0 | 9,079,341 | 4800 / 4800 | +380 ms |
+
+模拟延迟用 `AHA2_VIEW_WHEEL_DELAY_MS=70`，其余同分窗 `1`。优化前的同机探针在 +1 秒时已发 3120 px，待发 1680 px，在途 192 px，页面到 2928 px，+4574 ms 才到 4800 px。优化后 100 次滚轮合并成 64 次分发，+1 秒时各段均为 4800 px，待发和在途均为零。独立慢回执测试的 50 次输入合成 7 次分发，各段正向 1824 px、反向 576 px，实际滚动 1248 px。以上模拟时间不能外推为 Windows 实测。
+
+额外延迟 300 ms 的负例在 +1 秒只到 4272 px，另有 528 px 在途。+1379 ms 到 4800 px，因超过 1 秒目标而退出 1。socket、PNG、input 均另报通过。这个负例验证夹具仍会报错，也说明合并滚动不能消除所有延迟。
+
+### 修订版验证命令
+
+以下命令退出 0。Web 相关单测 29 项通过，宿主 102 项通过，Linux 跳过 Windows 专属进程锁测试。宿主与真实面板用 Edge 158，Web 入口切换夹具用完整 Edge，面板夹具用缓存的 Chromium headless shell。Go 常规测试跳过需要显式启用的真实浏览器测试，已另行启用执行。以下假定已配置 Playwright 路径、浏览器路径和本轮临时目录，且已清空旧宿主和模拟延迟开关。
+
+```sh
+npm --prefix web run build
+node --test --test-concurrency=8 web/tests/browser*.test.mjs
+node web/tests/browser_targets_split.browser.mjs
+node web/tests/browser_task_panel.browser.mjs
+node --test --test-concurrency=8 browser-host/*.test.mjs
+go vet -p 8 ./internal/browser/... ./internal/httpapi ./cmd/aha
+go test -p 8 -parallel 8 ./internal/browser ./internal/httpapi ./cmd/aha -run 'Browser|^TestHTTPHost|^TestHostManager|Action|Interact|TabFrame|Window'
+go test -race -p 8 -parallel 8 ./internal/browser ./internal/httpapi ./cmd/aha -run 'Browser|^TestHTTPHost|^TestHostManager|Action|Interact|TabFrame|Window'
+export AHA2_BROWSER_VIEW_TEST=1 AHA2_VIEW_WINDOW=1 AHA2_VIEW_DPR=0
+for check in 1 handoff cancel wheel; do
+  AHA2_VIEW_CHECKS=$check go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -v -count=1
+done
+AHA2_VIEW_CHECKS=wheel go test -race -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -v -count=1
+AHA2_VIEW_CHECKS=only AHA2_VIEW_DPR=2 go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -v -count=1
+AHA2_VIEW_CHECKS=1 AHA2_VIEW_WINDOW=0 go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -v -count=1
+AHA2_VIEW_CHECKS=1 AHA2_VIEW_WHEEL_DELAY_MS=70 go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -v -count=1
+git archive b131e8cd979c2200abf9f04fe536778762b201b8 browser-host | tar -xf - -C "$TMPDIR"
+AHA2_VIEW_LEGACY_HOST="$TMPDIR/browser-host/server.mjs" AHA2_VIEW_WINDOW=0 go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -v -count=1
+```
+
+取消按下时，宿主在每个文档内临时拦截释放导致的 click 和 dblclick，完成释放后清除拦截。实测覆盖可响应的顶层页和同源 iframe。渲染进程失去响应、页面在取消过程中跳转、网站自身在 pointerdown 就执行操作，均不能保证撤销已发生的页面副作用。Windows Edge 160 的有界面、无头及真实网络表现仍需另测。
+
+## 首轮 Builder 实测记录
 
 2026-12-21，Ubuntu 26.04.1，Edge 158.0.4370.45，Playwright 1.49.0，Node 24.21.0，Go 1.27.4。进程限定 CPU 0–7。两端都是无头 Edge，宿主 `session.displayMode` 断言为 `headless`，远端视口 1280×800 CSS 像素，Owner 视口 1280×900，双方 DPR 1，独占授权，127.0.0.1 回环。基线和候选都经过实际面板、Owner 会话、Go HTTP API 和宿主。对照候选生产代码为 `1590d1f0`。
 
@@ -68,7 +145,7 @@ node --test --test-concurrency=8 browser-host/real-chromium.test.mjs
 
 另一次分窗测试使用 DPR 2、970×610 CSS 视口，确认 PNG 宽 1940 像素。面板 CSS 缩放 85% 后，模拟触控中心落在远端 (485, 305)。真实宿主测试核对三个窗口 ID、跨窗请求拒绝、撤销后其余窗口、延迟读上传、下载以及最后一窗回收。Windows 有界面、物理触屏、系统输入法和局域网仍需复验。
 
-## 本次验证命令
+## 首轮验证命令
 
 以下命令均退出 0。真实浏览器测试按上文配置环境，Web 面板夹具另用缓存中的 Playwright 和 Chromium headless shell，切换入口回归使用完整 Edge。宿主套件 102 项通过，Windows 专属进程锁测试在 Linux 跳过。常规 Go 测试默认跳过真实浏览器夹具，已另行显式启用。最后调整截图尺寸后，重跑了宿主分窗用例和端到端、Web 回归。
 
