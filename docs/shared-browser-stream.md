@@ -14,6 +14,96 @@ Owner 在任务中选择一个标签，面板用同源 WebSocket 连接 `/api/v1
 
 Web 保留至多 4 个未确认 WS 输入，HTTP 串行写入，待发上限 64。过载时先清空未发送的操作、手势和定时器并提示。旧 HTTP 写仍占住唯一写入位置，直到请求结束。旧回执只能释放这个位置，不能更新新目标的状态。重连期间沿用 HTTP，首张有效 WS 帧解码后切换，后续输入等待在途 HTTP 操作完成。
 
+## 从 0bf64c64 开始的同窗切页和跨文档输入复验
+
+宿主在同一原生窗口切换活动页时关闭旧流，旧连接和旧页 HTTP 输入均不能继续控制。任务分窗仍逐次核对页面和原生窗口 ID。独占 Profile 的多个原生窗口分开处理。同窗多个标签都报告 visible 时按宿主记录的选择判断。只有唯一可见页且原页明确隐藏时，才据此跟随窗口内的手动切换。面板发现已显示的标签转入后台，会清掉旧画面和待发输入并同步标签，不再自动把旧页切回前台。
+
+顶层导航会使旧画面、待用截图和 WS 连接失效，即使标签、地址、尺寸都不变。HTTP 使用 `X-AHA2-Document` 携带宿主分配的页面代次，后续输入随同原代次发送，宿主在操作执行前检查。面板在首次看到不同代次或不同视口时取消未完成的手势。WS 重新接通时保留 HTTP 写入顺序，不把按住的旧手势换到另一个文档提交。旧宿主没有页面代次，不能提供同样的 HTTP 保护，复测请使用配套的 Web、Go 和宿主。顶层导航通知可能包含站内历史记录变更，此时也会保守停流并重新连接。
+
+### Windows 复验入口
+
+先按下文「复测方法」准备专用环境、临时目录和浏览器路径，重新构建候选，分别在私有测试桌面上设 `AHA2_CHROMIUM_HEADED` 为 0 和 1。不要设置 Linux 专用的 Ozone 选项。每轮保留首次启动结果、宿主实际模式、视口、DPR、测试名和退出码。交叉编译的测试程序可用下文「既有场景与代理配置」中带引号的 `-test.run` 方式运行。
+
+```powershell
+$env:AHA2_PLAYWRIGHT_MODULE = $pw
+$env:AHA2_VIEW_LEGACY_HOST = $null
+$env:AHA2_CAPTURE_PROBE = "0"
+$env:AHA2_BROWSER_VIEW_TEST = "1"
+$env:AHA2_VIEW_DPR = "0"
+$env:AHA2_VIEW_WHEEL_DELAY_MS = "0"
+foreach ($check in @("host-switch", "document", "document-http", "resize-http", "cancel", "drag-targets")) {
+    $env:AHA2_VIEW_WINDOW = if ($check -eq "drag-targets") { "0" } else { "1" }
+    $env:AHA2_VIEW_CHECKS = $check
+    go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+    Write-Output "check=$check exit=$LASTEXITCODE"
+}
+$env:AHA2_VIEW_WINDOW = "1"
+$env:AHA2_VIEW_CHECKS = "1"
+foreach ($delay in @("0", "70", "300")) {
+    $env:AHA2_VIEW_WHEEL_DELAY_MS = $delay
+    go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+    Write-Output "delay=$delay exit=$LASTEXITCODE"
+}
+$env:AHA2_VIEW_WHEEL_DELAY_MS = "0"
+$env:AHA2_PLAYWRIGHT_MODULE = ([uri]$pw).AbsoluteUri
+node --test --test-concurrency=8 --test-name-pattern="reject partial mouse gestures|shared windows isolate" browser-host/real-chromium.test.mjs
+```
+
+- `host-switch` 在面板按住时从宿主侧打开新标签，要求旧流退出、面板自动跟随且没有发请求重新激活旧页。松手两页均无点击。再实际点击新页、从面板切回并点击旧页，各执行一次。宿主两项测试另核同窗切页后 5 秒内旧流清除、旧流和旧页输入拒绝、新页及另一授权窗口仍能实际操作。
+- `document` 和 `document-http` 分别测 WS 和纯 HTTP。相同 URL 原地重载，分别测试点击、拖放和暂扣新画面的松手。三次旧手势均不得触发新文档事件，之后真实点击各产生一次按下和一次点击。
+- `resize-http` 纯 HTTP 按住，先等面板显示 970×610，再恢复原尺寸，松手后下层按钮计数必须为零，下一击为一。与完整模式 `1` 中的 WS 尺寸更新时限分开记录。
+- `cancel` 核对 iframe 和顶层两轮均回到原业务页。`drag-targets` 核对面板主动切页及撤销。不要用其中一项代替宿主直接切页测试。
+
+### 旧版对照及限制
+
+在原树保持不动期间，从 main `b131e8cd`、上一候选 `81bcd8d9`、本轮基线 `0bf64c64` 分别导出临时副本，使用相同合成回环页和同址重载探针。三版均可把松手变成新文档点击。main 和本轮基线还触发了原生 drop，上一候选这次未触发 drop。main 只有 HTTP 预览，不能用于比较 WS 回收。本轮基线还复现了 HTTP 尺寸先变后恢复时的误点。
+
+Linux 上首次离屏探针没有指定窗口尺寸，未正常取得首帧或元素引用。固定 Ozone 窗口 1280×900 后，实际 headed 视口 1272×769。两个旧候选在同窗三个标签均 visible 时都未通过 5 秒停流断言，无头通过。本轮基线的面板主动切换通过。另一次有头分窗 cancel 中，移除 iframe 后开始页报告 focused，宿主却仍选中业务页，下一条连接错误地连到了开始页。
+
+1284 在 `0bf64c64` 上报告 Windows 首次有头冷启动 45 秒超时、授权 502，尚未进入页面。另有有头 300 ms 和无头 70 ms 对照中，远端已变为 970×610，面板 5 秒内没有更新。两个异常均保留原时限，原因未定。Linux 离屏结果不能替代 Windows 复测，HTTP 手势失效检查通过也不能证明 WS 尺寸异常已经消失。
+
+### Builder 修订版实测
+
+生产代码 `75dbcdb4` 和回归入口 `e7dd282c`。Linux Edge 158.0.4370.45、Playwright 1.49.0、临时 Profile、127.0.0.1。Owner 端无头。宿主实测 headless 1280×800 和 Ozone 离屏 headed 1272×769，DPR 1。上面六项定向检查在两种模式下共 12 次均通过，宿主同窗切页与跨窗隔离两种模式均通过。旧手势没有在新文档产生 pointerdown、click、dragstart 或 drop。新的一击均只产生一次按下和点击。
+
+| 模式及额外滚轮延迟 | 点击 P50/P95 ms，20 次 | FPS | 静止 4 秒 / 活动 5 秒图片 B | +1 秒 / 最终 px | 末次滚动相对停手 | 退出码 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 无头，0 ms | 48/50 | 12.0 | 0 / 9,235,651 | 4800 / 4800 | +31 ms | 0 |
+| 无头，70 ms | 49/50 | 11.6 | 0 / 9,080,486 | 4800 / 4800 | +395 ms | 0 |
+| 离屏有头，300 ms | 48/50 | 3.0 | 0 / 3,650,473 | 4272 / 4800 | +1358 ms | 1 |
+
+三组 socket、PNG 和 input 均通过，包括 970×610 的尺寸更新。300 ms 组只有原来的 1 秒滚动门槛失败。以下命令在配置好上述环境的仓库根目录执行，除该反例外均退出 0。Web 相关单测 29 项通过。宿主 103 项通过，跳过 Windows 专属进程锁 1 项。真实面板夹具单独启用。
+
+```sh
+npm --prefix web run build
+node --test --test-concurrency=8 web/tests/browser*.test.mjs
+AHA_BROWSER_EXECUTABLE="$AHA2_CHROMIUM_EXECUTABLE" node web/tests/browser_targets_split.browser.mjs
+node web/tests/browser_task_panel.browser.mjs
+node --test --test-concurrency=8 browser-host/*.test.mjs
+go vet -p 8 ./internal/browser/... ./internal/httpapi
+checks='BrowserStream|BrowserView|BrowserTabFrame|HTTPHostFrame|OwnerActions|TabFrame|BrowserWindow|BrowserShared|OwnerBrowser|PageAction'
+go test -p 8 -parallel 8 ./internal/browser ./internal/httpapi -run "$checks"
+go test -race -p 8 -parallel 8 ./internal/browser ./internal/httpapi -run "$checks"
+unset DISPLAY WAYLAND_DISPLAY
+export AHA2_CHROMIUM_OZONE=1 AHA2_BROWSER_VIEW_TEST=1
+for h in 0 1; do
+  export AHA2_CHROMIUM_HEADED=$h
+  node --test --test-concurrency=8 --test-name-pattern='reject partial|shared windows isolate' browser-host/real-chromium.test.mjs
+  for mode in document document-http resize-http host-switch cancel drag-targets; do
+    window=1
+    if [ "$mode" = drag-targets ]; then window=0; fi
+    AHA2_VIEW_WINDOW=$window AHA2_VIEW_CHECKS=$mode go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+  done
+done
+export AHA2_VIEW_WINDOW=1
+for mode in document-http host-switch; do
+  AHA2_VIEW_CHECKS=$mode go test -race -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+done
+for spec in 0-0 0-70 1-300; do
+  AHA2_CHROMIUM_HEADED=${spec%-*} AHA2_VIEW_WHEEL_DELAY_MS=${spec#*-} AHA2_VIEW_CHECKS=1 go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+done
+```
+
 ## 复测方法
 
 在两个独立检出目录运行同一组输入。基线可用 `693d7873`，其生产代码与 `b131e8cd979c2200abf9f04fe536778762b201b8` 相同，只增加测试入口。候选使用本分支。测试只在回环监听，临时数据库、合成 Owner、独立 Profile 和合成文字页由夹具创建。使用完整 Edge、Playwright 1.49.0、Go 和支持项目 Web 构建的 Node，提前准备好 Web 依赖。请在专用测试虚机或独立测试桌面运行，勿使用真实账号、Profile 或用户交互桌面。
@@ -52,7 +142,7 @@ node --test --test-concurrency=8 browser-host/real-chromium.test.mjs
 
 每条命令检查退出码。日志必须显示 `headed` 和实际宽高、DPR。若降级为无头模式，夹具会失败。对照无头时另开终端从头执行，将 `AHA2_CHROMIUM_HEADED` 改为 `0`。每轮核实测试进程退出后，仅清理这次创建的临时目录。检测中文输入法候选窗、真实局域网延迟时还需隔离的 Windows 主机和独立的 Owner 端，以上夹具始终只测本机回环。
 
-## 1282 复审与 1284 Windows 复测
+## 既有场景与代理配置
 
 直连 WebSocket 按实际 TLS、Host 和端口核对 Origin。代理在前端终止 TLS 时，请保留对外 Host 和非默认端口，启动 AHA 前设置 `AHA2_BROWSER_EXTERNAL_ORIGIN=https://proxy.example:9443`，替换为唯一实际对外来源。设置后仅该 HTTPS 来源能开流。后端 HTTP 监听应限制为可信代理可访问。转发头和终端的外部来源设置不参与浏览器鉴权。未配置的 TLS 终止代理会回退到 HTTP 接口。
 
