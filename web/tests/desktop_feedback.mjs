@@ -17,6 +17,8 @@ async function measure() {
   const page = await browser.newPage({viewport: {width: 1440, height: 900}, deviceScaleFactor: 1.5});
   await page.context().addCookies(Object.entries(cookies).map(([name, value]) => ({name, value, url: origin})));
   const trace = fallback && process.env.AHA_DESKTOP_TRACE === "1";
+  const pageErrors = [];
+  if (trace) page.on("pageerror", error => pageErrors.push(error.name));
   if (trace) page.on("console", msg => {
     if (msg.text().startsWith("preview-test ")) console.log(msg.text());
   });
@@ -29,10 +31,26 @@ async function measure() {
     // Only the opt-in synthetic diagnostic decorates the test copy of the module.
     // Never export the binding, frame IDs, image contents or credentials.
     if (trace && url.pathname === "/desktop_panel.js") {
-      const js = await readFile(resolve(build, "desktop_panel.js"), "utf8");
-      return route.fulfill({contentType: "text/javascript", body: js.replace(
-        "window.setTimeout(release, budget)", "(console.log('preview-test budget', Date.now(), budget, remaining),window.setTimeout(release, budget))"
-      ) + `
+      let js = await readFile(resolve(build, "desktop_panel.js"), "utf8");
+      const instrument = (anchor, extra) => {
+        assert.equal(js.split(anchor).length, 2, "expected one trace site for " + anchor);
+        js = js.replace(anchor, () => anchor + "\n" + extra);
+      };
+      // Use only variables in scope at each site. Correlate reads by ordinal,
+      // and report receipt comparisons as booleans without exposing IDs.
+      instrument("const timer = window.setTimeout(release, budget);", `
+        console.log("preview-test budget", Date.now(), budget, binding.inputs.length ?
+          binding.inputs[0].until - Date.now() : pendingInputLifetimeMS, !!early);`);
+      instrument("previewStarted = performance.now();", `
+        const readNo = window.stats.reads.length + 1;
+        console.log("preview-test read", Date.now(), readNo, window.stats.starts.length, !!afterAction);`);
+      instrument("signal.throwIfAborted();", `
+        console.log("preview-test body", Date.now(), readNo, window.stats.starts.length, valid(),
+          !afterAction || afterAction === result.observation.after_action_id,
+          !afterAction || afterAction === binding.latestActionID);`);
+      instrument("acceptObservation(binding, observation);", `
+        console.log("preview-test accepted", Date.now(), readNo);`);
+      return route.fulfill({contentType: "text/javascript", body: js + `
       window.readDesktopProbe = event => {
         const b = active;
         if (!b) return {};
@@ -89,6 +107,7 @@ async function measure() {
         if (recoveryKey && stats.replies.length === 2) stats.recoveryRead = index;
         const response = await fetch(...args);
         stats.reads[index] = response.status;
+        if (trace) console.log("preview-test headers", Date.now(), index+1, response.status);
         if (response.status === 409) {
           if ((await response.clone().json()).error !== "desktop_frame_superseded") stats.failed = response.status;
         } else if (!response.ok) stats.failed = response.status;
@@ -119,6 +138,7 @@ async function measure() {
     };
     const image = document.querySelector("#desktop-image");
     if (trace) {
+      image.addEventListener("load", () => console.log("preview-test load", Date.now()));
       for (const type of ["focus","blur"]) image.addEventListener(type, () => console.log("preview-test",type,Date.now()));
       document.addEventListener("wheel", event => {
         const b = image.getBoundingClientRect();
@@ -188,6 +208,7 @@ async function measure() {
       }
       if (fallback || slowWS) {
         const sequence = readSequence(image.naturalWidth, image.naturalHeight);
+        if (trace) console.log("preview-test paint", Date.now(), sequence, stats.inputs.length);
         if (sequence < 0 || sequence < stats.sequence || sequence > stats.starts.length ||
             color !== (sequence % 2 ? 1 : -1)) stats.invalidFrame = true;
         if (sequence > stats.sequence && stats.inputs.length) {
@@ -384,6 +405,7 @@ async function measure() {
       last: visible.at(-1), parityChanges: end.parityChanges.filter(n => n < 32).length,
       maxInFlight: settled.maxInFlight, settledReads: settled.reads.length-end.reads.length,
       settledDelta: settled.wheelTotal}));
+    assert.deepEqual(pageErrors, [], "unexpected exception in diagnostic page");
     assert.ok(focused, "shared image lost focus before the burst");
     assert.equal(end.pageEvents, 32, "expected 32 browser wheel events before the cutoff");
     assert.equal(end.inputs.length, 32);
