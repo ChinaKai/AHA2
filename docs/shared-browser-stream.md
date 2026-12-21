@@ -6,13 +6,93 @@ Owner 在任务中选择一个标签，面板用同源 WebSocket 连接 `/api/v1
 
 宿主只对当前页面建立 CDP 会话。活动画面采用 Chromium 原生 JPEG 85，限制在 2560×1600 以内，约每 75 ms 最多发一张。连续 220 ms 没有新的画面后补 PNG。原生窗口用不带裁剪的 CDP 读取。模拟视口由 Playwright 按设备像素截图，超过 900 万设备像素时走 CDP 截图。单帧最多 4 MiB，过大的 PNG 会跳过。截图本身可能触发一次相同的原生画面，宿主确认这次回调，但不会重置补帧定时器。静止时只做会话、窗口归属和可见性检查，不定时截图。动画、光标闪烁等仍会触发更新。
 
-宿主到 Go 用已鉴权的回环 HTTP 长响应，头部为大端 uint32 图片长度、两个 uint16 CSS 视口宽高。旧的 image 和 epoch32 格式分别使用 8 和 12 字节头。新面板在 start 中同时请求 `bindDocument` 和 `bindEditor`，Go 和宿主协商 `X-AHA2-View-Format: editor32` 后追加非零 uint32 文档代次和 uint32 输入框编号，图片从偏移 16 开始。新客户端遇到不支持此格式的宿主回退 HTTP。Go 发给面板时把长度换成序号。Web 解码并更新图片，在动画帧回调确认序号，Go 收到确认前只留一张最新待发帧。5 秒没有图片确认或约 12 秒没有心跳回应时断开。连接和解码结果都绑定当前选择。页面隐藏、面板暂停、换页和释放会清理旧连接、图片 URL 及待发操作。同一标签已有直播连接、宿主较旧或升级握手失败时，面板回退到原 HTTP 接口并退避重连。
+宿主到 Go 用已鉴权的回环 HTTP 长响应，头部为大端 uint32 图片长度、两个 uint16 CSS 视口宽高。旧的 image、epoch32 和 editor32 格式分别使用 8、12 和 16 字节头。新面板在 start 中请求 `bindDocument`、`bindEditor` 和 `bindPaste`。协商 `X-AHA2-View-Format: paste32` 后依次追加文档代次、父框文字输入编号及粘贴目标编号，均为大端 uint32，图片从偏移 20 开始。HTTP 预览另用 `X-AHA2-Paste-Target` 返回粘贴目标编号。0 表示无法确认粘贴目标。新客户端遇到不支持此格式的宿主回退 HTTP。Go 发给面板时把长度换成序号。Web 解码并更新图片，在动画帧回调确认序号，Go 收到确认前只留一张最新待发帧。5 秒没有图片确认或约 12 秒没有心跳回应时断开。连接和解码结果都绑定当前选择。页面隐藏、面板暂停、换页和释放会清理旧连接、图片 URL 及待发操作。同一标签已有直播连接、宿主较旧或升级握手失败时，面板回退到原 HTTP 接口并退避重连。
 
 鼠标左键按下时面板记住起点、视口和本地指针，松开时立即通过当前通道发送一次点击或拖动。拖动由宿主在同一输入槽内按起止坐标分 8 步执行，最终松开鼠标。失焦、断连、切页或取消时，尚未松开的手势直接丢弃。远端不会留下半次拖动，代价是按住时没有远端按下反馈或实时拖动预览，也无法还原自由绘制轨迹及长按时长。已松手并发出的操作可能已经执行，重连不自动重发。
 
 新宿主通过 HTTP 画面头 `X-AHA2-Second-Click: 1` 声明支持第二击。WS 和支持该能力的 HTTP 在松开时立即发单击，第二击只补一次。旧宿主缺少该能力时，HTTP 鼠标单击等待 300 ms，触控等待 360 ms，以便在第二击到达时改发一次完整双击。键盘使用完整按键或组合键，输入法提交文本。
 
 Web 保留至多 4 个未确认 WS 输入，HTTP 串行写入，待发上限 64。过载时先清空未发送的操作、手势和定时器并提示。旧 HTTP 写仍占住唯一写入位置，直到请求结束。旧回执只能释放这个位置，不能更新新目标的状态。重连期间沿用 HTTP，首张有效 WS 帧解码后切换，后续输入等待在途 HTTP 操作完成。
+
+## 从 0c823297 开始的粘贴目标复验
+
+粘贴只能发往面板已显示并确认的输入目标。宿主在截图前取得当前聚焦控件的引用，逐层进入开放的 Shadow DOM 和可验证的 iframe。截图后再检查一次。面板只在图像确实提交后使用目标编号，粘贴入队时把编号固定到每一段。宿主等到实际写入位置，再核对同一节点、表单、所属根、连续焦点、文档代次、标签和视口。中途失焦再切回来也会使原引用失效。不能确定目标时提示取消，不尝试重发。旧回执只能释放写入位置，不能取消新目标上的下一次粘贴。
+
+普通文本输入在无关子页刷新时的例外不适用于粘贴。单段、分段、六格自动跳转均从同一个已确认目标开始。只有在第一格通过校验且页面自行依次聚焦预先确认的同组控件后，短码才能继续写。封闭影子根、自绘输入框、不可见或无法识别的控件不保证能粘贴。旧版 Web、Go 或宿主不提供完整绑定时不能安全混用粘贴功能。请配套更新。剪贴板仅处理纯文本，不写日志和审计。
+
+### 旧版与修订版实收
+
+Builder Linux Edge 158、Playwright 1.49、临时 Profile、隔离回环。Owner 无头，宿主实际无头 1280×800 或 Ozone 离屏有头 1272×769。模式名追加 -http 强制纯 HTTP。下列失败对照都在 0c823297 临时副本运行。原树直到 1282 正式复审结束才开始修订。
+
+| 场景 | 0c823297 | 本轮修订 |
+| --- | --- | --- |
+| queued-paste、queued-bound | 显示 A，扣住首段所在的宿主输入槽，再让 B 聚焦。B 误收 4102 字节。即使画面已有普通文字输入框编号，粘贴也没有带它 | 只发首段，写入前拒绝，A/B 均为 0。显示 B 后新中文粘贴一次 |
+| delayed-paste | 首段还没到宿主就切焦，B 同样收到 4102 字节 | A/B 均为 0，后续新请求一次 |
+| queued-short、queued-child | 单段 5 字节也会误投。切进 iframe 时子页收到全部 4102 字节 | 旧字符均为 0，新目标正常 |
+| queued-roundtrip、queued-clone | 切走再回来，或原位换同名控件，旧输入仍写入 4102 字节 | 旧字符均为 0。新目标绑定后可粘贴 |
+| shadow-focus | 外层宿主可编辑，两个内部表单切焦。外层 activeElement 不变，实际 A/B 为 4096/6 | A/B 为 4096/0，新粘贴只写 B 一次 |
+| shadow-paste、shadow-nested | 单层开放影子根中，4096 字节成功，4097 字节为 0。失败后短粘贴可恢复 | 单层及嵌套开放根分别验证 4096、4097、8221 字节，内容完全一致，内部换焦不泄露后缀 |
+
+另测 queued-next 和 paste-unknown。前者在旧请求还没回执时显示 B 并发起新粘贴，B 只能收到新内容。后者在封闭影子根内拒绝粘贴并检查提示，切到可验证控件后只收到新内容。原有 paste-focus 仍验证首段已写完再换焦。正常粘贴测试先确认真实输入框已经显示，避免夹具刚换完 DOM 就发送操作。所有内容、队列、超时和撤销断言保留。
+
+### 测试记录
+
+源码修订 52df9cd2。基线两模式各跑六个新增场景及其 HTTP 变体，12 项均按防误投或内容断言退出 1。另跑两模式的 shadow-focus 和无头的 queued-bound、queued-child，两通道均复现。两种模式的旧有对照各 10 项通过。开发中首次 HTTP 六格正常跳转通过，但重建控件后等导航 30 秒超时。补充了截图前后目标变化时丢弃该帧的处理。另一次试改在旧粘贴被拒后把 B 的新操作也清掉，现按代次隔离回执。两项均保留回归入口。
+
+确认父框画面后，两模式两通道均在停手和收尾时收到 40/40。原 churn 不等首帧，无头 WS/HTTP 实收 38/36，离屏有头为 40/38，拒绝的按键未重放。模拟 DPR 2 的两模式 only、resize-overlap 及离屏有头 resize-native-overlap 均通过。沿用现有滚轮换算，未全局乘以 DPR。额外的模拟 DPR 2 完整滚动基线 2400→2400 单列，当前这轮未把它重算为 4800。
+
+| DPR 1 回环，20 次点击 | P50/P95 ms | FPS | 静止 4 秒 / 活动 5 秒 B | 停手 1 秒 / 最终 px | 退出码 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 无头 0 ms | 48/99 | 11.6 | 0 / 8,810,102 | 4800 / 4800 | 0 |
+| 离屏有头 70 ms | 49/69 | 10.8 | 0 / 8,388,578 | 4800 / 4800 | 0 |
+| 无头 300 ms | 49/82 | 3.0 | 0 / 3,910,381 | 4368 / 4800 | 1 |
+
+三组 socket、PNG 和 input 都通过，300 ms 负例仅 1 秒滚动门槛失败。与其他隔离验证共用 8 核，不代表 Windows 或局域网实测。
+
+1284 的 Windows 证据对应旧版 0c823297。两模式首次冷启在 45 秒超时、授权 502，未进页。无头 still-timeout 首次未观察到 PNG 超时注入，尚未执行后续断言，不能判为断流。串行复跑观察到注入后原连接恢复活动帧和 PNG。无头 document 首次在 click 检查后等待红色基准画面 30 秒超时，同时有截图 5 秒超时，未进入拖放及未显示旧图的松手检查，串行复跑通过。有头 restore-http 首次读取返回页画面失败，复跑旧代次 3→4、旧点击 0，随后等蓝色标记超时，新点击未验证。确认父框后四组最终都收齐，停手时有头 WS/HTTP 为 39/27，无头为 39/8。未确认首帧的四组均为 0/40。该版首段写完后移焦至普通 B 或六格均已保护，不能据此判定首段排队期间安全。有头模拟 DPR 2 的 only 四轮保持 1940×1220，原生 DPR 1 改窗及交错通过。模拟 DPR 2 的额外完整组仍为面板原始累计 2400，实际位移 2400，4800 断言退出 1。
+
+### 本轮复跑命令和覆盖
+
+按下方「复测方法」配置 Edge、Playwright、独立临时目录与回环环境。Windows 复验请使用「Windows 复验入口」循环，保留首次冷启动和复跑。请分别核实宿主名义焦点、最深编辑控件、已显示标记、第一段排队时的目标编号、实际写入前的焦点、两个控件内容及下一次合法操作。只记录合成页面的计数。
+
+Builder 的主矩阵在两种模式各跑 58 项分窗检查，合计 116 次，均退出 0。另有两组各三项独占检查通过。加入旧回执对照后另跑 queued-next 和 queued-next-http，两种模式均过。收尾再测两通道的入队换焦、嵌套影子根、后续操作及六格。Go 定向、race、vet、Web 构建与 29 项单测、两个浏览器面板脚本均退出 0。宿主 107 项通过，跳过 Windows 原生进程锁 1 项。验收命令如下，除已说明的 300 ms 压力负例外均退出 0。
+
+```sh
+npm --prefix web run build
+node --test --test-concurrency=8 web/tests/browser*.test.mjs
+node --test --test-concurrency=8 browser-host/*.test.mjs
+node web/tests/browser_task_panel.browser.mjs
+AHA_BROWSER_EXECUTABLE="$AHA2_CHROMIUM_EXECUTABLE" node web/tests/browser_targets_split.browser.mjs
+go vet -p 8 ./internal/browser/... ./internal/httpapi
+checks='BrowserStream|BrowserView|BrowserTabFrame|HTTPHostFrame|OwnerActions|TabFrame|BrowserWindow|BrowserShared|OwnerBrowser|PageAction'
+go test -p 8 -parallel 8 ./internal/browser ./internal/httpapi -run "$checks" -count=1
+go test -race -p 8 -parallel 8 ./internal/browser ./internal/httpapi -run "$checks" -count=1
+unset DISPLAY WAYLAND_DISPLAY AHA2_VIEW_LEGACY_HOST
+export AHA2_CHROMIUM_OZONE=1 AHA2_BROWSER_VIEW_TEST=1 AHA2_VIEW_WINDOW=1
+export AHA2_VIEW_DPR=0 AHA2_VIEW_WHEEL_DELAY_MS=0
+view_test() {
+  go test "$@" -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+}
+for h in 0 1; do
+  export AHA2_CHROMIUM_HEADED=$h
+  for mode in queued-bound queued-bound-http queued-child queued-child-http queued-paste queued-paste-http delayed-paste delayed-paste-http queued-short queued-short-http queued-roundtrip queued-roundtrip-http queued-clone queued-clone-http shadow-paste shadow-paste-http shadow-focus shadow-focus-http shadow-focus shadow-focus-http shadow-nested shadow-nested-http paste-unknown paste-unknown-http queued-bound queued-bound-http queued-child queued-child-http cells cells-http paste-focus paste-focus-http multiline multiline-http paste paste-http paste-long paste-long-http parent parent-http refocus refocus-http replace replace-http parent-click parent-click-http churn churn-http queued-key queued-key-http iframe iframe-http stale-key stale-key-http handoff handoff-late resume-first cancel restore-http still-timeout late-frame late-frame-http document document-http queued-next queued-next-http; do
+    AHA2_VIEW_CHECKS=$mode view_test
+    echo "$h $mode exit=$?"
+  done
+  for mode in paste-targets paste-targets-http drag-targets; do
+    AHA2_VIEW_WINDOW=0 AHA2_VIEW_CHECKS=$mode view_test
+  done
+  for mode in only resize-overlap; do
+    AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=$mode view_test
+  done
+done
+AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=resize-native-overlap view_test
+export AHA2_CHROMIUM_HEADED=0
+for mode in queued-bound shadow-focus-http; do AHA2_VIEW_CHECKS=$mode view_test -race; done
+for spec in 0-0 1-70 0-300; do
+  AHA2_CHROMIUM_HEADED=${spec%-*} AHA2_VIEW_WHEEL_DELAY_MS=${spec#*-} AHA2_VIEW_CHECKS=1 view_test
+done
+```
 
 ## 从 e0dadeaf 开始的输入归属与尺寸复验
 
@@ -289,7 +369,7 @@ AHA2_VIEW_DPR=2 AHA2_VIEW_CHECKS=only view_test
 
 顶层导航会使旧画面、待用截图和 WS 连接失效，即使标签、地址、尺寸都不变。HTTP 使用 `X-AHA2-Document` 携带宿主分配的页面代次，后续输入随同原代次发送，宿主在操作执行前检查。面板在首次看到不同代次或不同视口时取消未完成的手势。WS 重新接通时保留 HTTP 写入顺序，不把按住的旧手势换到另一个文档提交。旧宿主没有页面代次，不能提供同样的 HTTP 保护，复测请使用配套的 Web、Go 和宿主。顶层导航通知可能包含站内历史记录变更，此时也会保守停流并重新连接。
 
-### Windows 复验入口（含 e0dadeaf 后的修订）
+### Windows 复验入口（含 0c823297 后的修订）
 
 原生窗口专项只在独立私有测试桌面运行。下面的原生窗口循环假定测试显示器为 DPR 1，实际为 DPR 2 时在该循环开始前把 AHA2_VIEW_DPR 设为 2。原生模式按测试窗边框换算目标外框尺寸，不会更改系统缩放。
 
@@ -308,6 +388,12 @@ $cases = @(
     "paste", "paste-http", "paste-long", "paste-long-http", "restore-http",
     "multiline", "multiline-http", "cells", "cells-http", "paste-targets", "paste-targets-http",
     "paste-focus", "paste-focus-http",
+    "queued-paste", "queued-paste-http", "delayed-paste", "delayed-paste-http",
+    "queued-short", "queued-short-http", "queued-next", "queued-next-http",
+    "queued-roundtrip", "queued-roundtrip-http", "queued-clone", "queued-clone-http",
+    "queued-bound", "queued-bound-http", "queued-child", "queued-child-http",
+    "shadow-paste", "shadow-paste-http", "shadow-nested", "shadow-nested-http",
+    "shadow-focus", "shadow-focus-http", "paste-unknown", "paste-unknown-http",
     "parent", "parent-http", "refocus", "refocus-http", "replace", "replace-http",
     "parent-click", "parent-click-http", "churn", "churn-http", "late-frame-http",
     "resume-first", "resume-paused", "resume-paused-http", "resume-switch",
