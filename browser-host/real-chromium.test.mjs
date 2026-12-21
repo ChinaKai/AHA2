@@ -940,3 +940,59 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     await host.close();
   }
 });
+
+test("real chromium: release captured presses on disconnect, tab switch and revocation", {
+  skip: !enabled, timeout: 45_000,
+}, async () => {
+  const host = await startRealHost();
+  const prefix = `/v1/profiles/${PROFILE}`;
+  try {
+    const id = await openTab(host, host.origin + "/blank");
+    const session = host.host.state.get(PROFILE);
+    assert.equal(session.displayMode, headed ? "headed" : "headless");
+    const tab = session.tabs.get(id);
+    const page = tab.page;
+    const grant = "browser_grant_cancel";
+    const fence = grant + "|" + (Date.now() + 60000);
+    assert.equal((await host.call("POST", prefix + "/fence", {expected_fence:"", fence:grant})).status, 200);
+    const path = prefix + "/tabs/" + id;
+    for (const reason of ["disconnect", "switch", "revoke"]) {
+      await page.evaluate(() => {
+        document.body.innerHTML = '<button style="position:fixed;inset:0">Test</button>';
+        const b = document.querySelector("button");
+        window.events = [];
+        b.onpointerdown = e => { b.setPointerCapture(e.pointerId); events.push("down"); };
+        b.onpointerup = () => events.push("up");
+        b.onclick = () => events.push("click");
+        b.onauxclick = () => events.push("auxclick");
+      });
+      const stream = await host.stream({id:session.id, grant}, id, reason);
+      assert.equal(stream.status, 200);
+      const reader = stream.body.getReader();
+      assert.equal((await reader.read()).done, false);
+      const size = await page.evaluate(() => ({width: innerWidth, height: innerHeight}));
+      const action = {view_id:reason, fence, ...size, x:70, y:70, kind:"down"};
+      assert.equal((await host.call("POST", path + "/actions", action)).status, 200);
+      assert.ok(await page.evaluate(() => document.querySelector("button").hasPointerCapture(1)));
+      if (reason === "disconnect") {
+        await reader.cancel();
+      } else if (reason === "switch") {
+        assert.equal((await host.call("POST", prefix + "/tabs", {url:host.origin + "/blank?other", fence})).status, 201);
+      } else {
+        assert.equal((await host.call("POST", prefix + "/fence", {expected_fence:grant, fence:""})).status, 200);
+      }
+      await waitFor(() => !tab.view, 5000, "cancelled view detached");
+      if (reason === "switch") {
+        assert.equal((await host.call("POST", path + "/activate", {fence})).status, 200);
+      }
+      assert.deepEqual(await page.evaluate(() => {
+        const button = document.querySelector("button");
+        return [events, button.hasPointerCapture(1), button.matches(":active")];
+      }), [["down","up"],false,false], reason);
+      await page.mouse.click(70,70);
+      assert.deepEqual(await page.evaluate(() => events), ["down","up","down","up","click"], reason);
+    }
+  } finally {
+    await host.close();
+  }
+});

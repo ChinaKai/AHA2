@@ -26,50 +26,61 @@ export async function viewport(page) {
   return size;
 }
 
-// A release still produces a trusted click in Chromium when clickCount is
-// zero. Pointer capture routes it to the pressed document, potentially an
-// out-of-process iframe. Install the guard in each document before releasing
-// and remove it before admitting the next operation in the input slot.
-async function cancelPress(page, client) {
-  const guards = await Promise.all(page.frames().map(async frame => {
-    const guard = frame.evaluateHandle(() => {
-      const controller = new AbortController();
-      const suppress = event => {
-        if (event.isTrusted && event.button === 0) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
+// Chromium infers click from mousePressed even if a later mouseReleased
+// carries clickCount: 0. Report an unpressed pointer instead. A no-button
+// move clears native capture and :active without creating click/auxclick.
+// Visit the last position first so an iframe sees the reset even if it
+// never received a move between down and disconnect.
+async function cancelPress(page, client, point) {
+  // Keep only handles to the element actually capturing Chromium's mouse
+  // pointer (id 1). No click listeners, page patches or future event filters.
+  const captures = await Promise.all(page.frames().map(async frame => {
+    const lookup = frame.evaluateHandle(() => {
+      const find = root => {
+        for (const element of root.querySelectorAll("*")) {
+          if (element.hasPointerCapture(1)) return element;
+          if (element.shadowRoot) {
+            const nested = find(element.shadowRoot);
+            if (nested) return nested;
+          }
         }
+        return null;
       };
-      const options = {capture: true, signal: controller.signal};
-      window.addEventListener("click", suppress, options);
-      window.addEventListener("dblclick", suppress, options);
-      // Failsafe for navigation or a detached CDP client during cleanup.
-      const timer = setTimeout(() => controller.abort(), 1000);
-      return () => {
-        clearTimeout(timer);
-        controller.abort();
-      };
+      return find(document);
     });
-    return bounded(guard, 300).catch(() => null);
+    try {
+      return await bounded(lookup, 300);
+    } catch {
+      void lookup.then(handle => handle.dispose()).catch(() => {});
+      return null;
+    }
   }));
   try {
-    await bounded(client.send("Input.dispatchMouseEvent", {
-      type: "mouseReleased", button: "left", x: -1, y: -1, buttons: 0, clickCount: 0,
-    }), 500);
+    for (const {x, y} of [point, {x:-1, y:-1}]) {
+      await bounded(client.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved", button: "none", buttons: 0, x, y,
+      }), 500);
+    }
+    // Native loss of capture does not notify controls which clear their
+    // own drag state on pointerup/mouseup. Notify just the former captor.
+    await Promise.allSettled(captures.filter(handle => handle?.asElement()).map(handle =>
+      bounded(handle.evaluate(element => {
+        if (!element.isConnected) return;
+        const init = {button:0, buttons:0, clientX:-1, clientY:-1, bubbles:true, composed:true};
+        element.dispatchEvent(new PointerEvent("pointerup", {
+          ...init, pointerId:1, pointerType:"mouse", isPrimary:true,
+        }));
+        element.dispatchEvent(new MouseEvent("mouseup", init));
+      }), 300)));
   } finally {
-    await Promise.allSettled(guards.filter(Boolean).map(async guard => {
-      try {
-        await bounded(guard.evaluate(disarm => disarm()), 300);
-      } finally {
-        await guard.dispose();
-      }
-    }));
+    await Promise.allSettled(captures.filter(Boolean).map(handle => handle.dispose()));
   }
 }
 
 export async function openView({tab, session, response, id, valid, maxBytes}) {
   const {page} = tab;
   let client, timer, still, guard, closed = false, busy = false, blocked = false;
+  let lastPoint;
   let pending, last, lastNative, serial = 0, lastSent = 0, pressed = 0;
   const view = {id, input, close, owns: () => !closed && session.window.owns(page, client)};
   tab.view = view;
@@ -89,7 +100,7 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
     if (client) void client.send("Page.stopScreencast").catch(() => {});
     void session.inputSlot.run(async () => {
       if (pressed && !page.isClosed() && (!session.window || await session.window.owns(page))) {
-        await cancelPress(page, client);
+        await cancelPress(page, client, lastPoint);
       }
     }).catch(()=>{}).finally(async () => {
       if (client) await bounded(client.detach()).catch(() => {});
@@ -113,6 +124,7 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
     if ((down && pressed) || (!down && !pressed)) throw invalid();
     if (down) pressed = kind === "down2" ? 2 : 1;
     const {x,y} = action;
+    lastPoint = {x,y};
     await bounded(client.send("Input.dispatchMouseEvent", {
       type:down ? "mousePressed" : kind === "up" ? "mouseReleased" : "mouseMoved",
       button:"left", x, y, buttons:kind === "up" ? 0 : 1, clickCount:kind === "move" ? 0 : pressed,
