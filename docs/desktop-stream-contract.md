@@ -751,3 +751,56 @@ $env:AHA_DESKTOP_FEEDBACK = 'http-batch'
 ```
 
 本轮在 `/srv/build/users/kaikai/tmp-for-build/task-1281.OeNGYn` 使用独立副本。沿用前文的 Web 构建、86 项单测、3 套 Chromium、Go 定向与 race、vet、Windows amd64 HTTP 测试程序交叉编译及 vet，均退出 0。新模拟时钟回归在基线退出 1，修订版通过。普通 Go 组默认跳过的合成回环单独执行。两版 http-delivery 各 6/6、http-fallback 各 7/7，普通滚动停手前各更新 19 次。候选 http-expiry 6/6，迟到第二笔零发送，首笔在停手后 1046/1041/1041 ms 自动显示。候选 http-upgrade 21/21、http-boundary 4/4。标准 WS 单击、滚动各 20 次，P50/P95 分别为 61.3/63.0 → 62.0/63.3 ms、58.0/74.6 → 57.4/58.1 ms。另测普通 HTTP 点击各 40 次，78.3/81.5 → 78.6/84.2 ms。候选慢 WS 为 2.14/3.59 FPS。尚未在 Windows 运行本次修订，也未做真实采集、物理输入或局域网验收。
+
+### 滚轮从接收到发起 POST 的 400 ms 时限（bd134b6d → 9f71bf9d）
+
+**保留 Windows 首败。** 1284 在 Windows Edge 160 私有桌面的合成 capture-250 原样首轮，实收平均间隔 157 ms，等待 P50/P95/最大 109/351/459 ms。页面和图像各收到 32 次，20 笔写执行 2560 px，峰值 1。停手前可见序号 5、10、14、18。即使位移和反馈完整，459 ms 仍违反了原时限断言。另开追踪的最长等待为 338 ms，关闭追踪复跑为 316 ms，后者间隔 113 ms。首败没有逐事件记录，无法确定时间耗在入队前、出队后还是测试包装函数内。以下用例分别验证这几处时间差。
+
+#### 逐笔核对
+
+在 http-boundary 等连续滚动组单独设置 `AHA_DESKTOP_TRACE=1`，或者使用新增的合成 `http-deadline` 组。测试页面用对象身份跟踪合并前后的事件编号，不向实际动作体增加字段。新增时间线全部使用页面 `performance.now()` 毫秒，不能直接与原有服务端 Unix 毫秒相减。
+
+- `received` 是图像捕获监听器实际收到事件的时刻。`timeline` 中 input、queue、check、dispatch 分别记录构造动作、入队或合并、出队检查前、开始准备请求。合并后的 ids 第一项是最旧事件。候选的 until 是单调时钟截止值，仍受原有墙钟和画面有效期限制。旧版只存墙钟，按采样时两种时钟的差值换算，存在约 1 ms 取整误差。
+- `groups` 记录实际进入 fetch 的每笔写对应的事件序号。`fetchEntry` 在测试包装器入口记录，`fetchMS` 是原断言使用的、即将调用浏览器原生 fetch 的时刻。paired 按事件编号配对，waits 沿用累积位移配对。相同方向的滚轮逐项比较两者。刻意丢弃的事件没有 POST，输出为 null，另断言模拟端笔数与净量，不能记作零延迟。
+- 两版在 Linux Chromium 159 各追踪三轮 capture-250，各 96 个事件全部配对一致。实收间隔 100–101 ms，最长等待旧版 302/297/301 ms，候选 302/301/300 ms。包装器入口到原生 fetch 的最大时间差为 2.3/2.0 ms。临时副本把每次 wheel 后的间隔从 75 改成 130 ms，实收间隔 151–153 ms，两版各两轮、各 64 个事件也逐项一致，最长分别为 293/301 ms。仅改变输入间隔没有复现 459 ms。
+
+#### 独立长任务对照
+
+真实 Chromium 页面暂扣第一笔已成功的回执，每次注入的滚轮净量为 80 px。无停顿、出队后停顿和发送钩子停顿三组都将第二、三次事件合并，按最老的第二次计时。入队前停顿组只有两个事件。各组都从图像实际收到第二次事件起计时。模拟端检查执行顺序、位移、写入峰值及最终画面。旧版三轮 3/12，退出 1。候选三轮 12/12，退出 0。
+
+| 场景 | 基线出队检查时的最老事件年龄 | 基线实际发起 POST | 候选 |
+| --- | ---: | ---: | --- |
+| 正常合并 | 349.8–352.9 ms | 351.3–354.3 ms | 352.2–355.2 ms 发出合并写，总计 240 px |
+| 入队前阻塞 160 ms | 496.3–498.0 ms | 497.5–499.8 ms | 过期第二笔零发，仅执行首笔 80 px |
+| 通过出队检查后阻塞 | 350.3–353.1 ms | 460 ms | 整笔过期合并写零发，仅执行首笔 |
+| 请求写入钩子内阻塞 | 350.0–353.1 ms | 460 ms | 整笔过期合并写零发，仅执行首笔 |
+
+旧版入队前阻塞时，直到约 160 ms 才开始算 400 ms，截止点落在约 560 ms。另两组在约 350 ms 通过检查，主线程停顿后仍然发出了请求。修订从图像滚轮处理入口计时，合并不续期。出队、准备动作请求和最终发起写前均保留原截止值。公用 `api.ts` 只在 POST 到 `/desktop/actions` 时，在写入钩子和请求头准备后执行桌面校验。校验函数不交给 fetch。失焦等取消事件使尚未发出的输入失效。发出后不以超时推断执行结果，也不重发。模拟时钟覆盖 399 ms 放行、400 ms 拒绝、墙钟回拨、直接发送及失焦。浏览器最后一次同步检查与网络发送之间没有原子性保证，不能把这些样本解释为网络传输或远端执行的绝对上限。
+
+#### 复验
+
+用候选的测试程序、脚本和各自整套 Web 构建。基线将 `AHA_DESKTOP_BUILD` 指向 bd134b6d 的 web/build，候选取消变量。只使用隔离合成回环。
+
+```sh
+AHA_DESKTOP_FEEDBACK=http-deadline go test -p 8 -parallel 8 -v -count=3 ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_FEEDBACK=http-deadline go test -race -p 8 -parallel 8 -v -count=1 ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_TRACE=1 AHA_DESKTOP_FEEDBACK=http-boundary go test -p 8 -parallel 8 -v -count=3 ./internal/httpapi -run '^TestDesktopFeedbackLoopback$/^capture-250$'
+node --test --test-concurrency=8 web/tests/*.test.mjs
+```
+
+Windows 在 internal/httpapi 下先原样测量，再单独开启追踪。保存失败轮，不用追踪轮覆盖。
+
+```powershell
+$env:AHA_DESKTOP_FEEDBACK = 'http-deadline'
+.\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$' -test.count=3 -test.parallel=8
+$env:AHA_DESKTOP_FEEDBACK = 'http-boundary'
+.\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$/^capture-250$' -test.count=3 -test.parallel=8
+$env:AHA_DESKTOP_TRACE = '1'
+try {
+  .\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$/^capture-250$' -test.count=3 -test.parallel=8
+} finally {
+  Remove-Item Env:AHA_DESKTOP_TRACE
+}
+```
+
+独立副本目录 `/srv/build/users/kaikai/tmp-for-build/task-1281.zFt5DV`。候选上述 Linux 命令均退出 0。新增模拟时钟单测在旧版退出 1。全量 Web 单测 913/913，浏览器 3/3。沿用前文 Go 定向、race、vet、Windows amd64 测试交叉编译和 vet，均通过。普通 Go 和 race 默认跳过的合成回环单独运行。候选 http-expiry 6/6，迟到三轮第二笔均零发，首笔在 1040/1041/1041 ms 自动显示。http-batch 3/3、http-delivery 6/6、边界 4/4、回退 7/7、升级 21/21。普通 HTTP 点击各 40 次 P50/P95 为 78.7/96.7 → 78.2/97.4 ms，普通滚动两版均更新 20 次，后半程 10 次。标准 WS 点击和滚轮各 20 次，分别为 62.0/79.0 → 62.3/63.2 和 57.8/75.4 → 57.5/58.6 ms。候选慢 WS 为 2.18/3.38 FPS。未执行候选 Windows 程序、真实读屏或系统输入。
