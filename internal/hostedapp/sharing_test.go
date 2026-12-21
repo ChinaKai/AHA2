@@ -204,3 +204,30 @@ func TestSharedAppIdleDisconnectAndLateClose(t *testing.T) {
 		t.Fatal("new session lost", err)
 	}
 }
+
+func TestPassiveAppChecksKeepColdMarker(t *testing.T) {
+	m, d, a, _ := sharedEditors(t)
+	r, _, _ := m.lookup("owner", a.ID)
+	r.Unstarted = true
+	if err := m.save(r); err != nil {
+		t.Fatal(err)
+	}
+	// Any attempt to probe the engine here would fail.
+	d.fail = ErrDocker
+	if status, err := m.TaskCall(t.Context(), "owner", "A", "1", "app_status", a, liveTurn); err != nil || status.Running {
+		t.Fatal("cold status", err)
+	}
+	if _, err := m.OpenLogin(t.Context(), "owner", a.ID, "login"); err != ErrStopped {
+		t.Fatal("passive connect", err)
+	}
+	if r, _, err := m.lookup("owner", a.ID); err != nil || !r.Unstarted || d.starts.Load() != 0 {
+		t.Fatal("passive request consumed cold marker")
+	}
+	d.fail = nil
+	if _, err := m.TaskCall(t.Context(), "owner", "A", "1", "app_open", a, liveTurn); err != nil {
+		t.Fatal(err)
+	}
+	if r, _, err := m.lookup("owner", a.ID); err != nil || r.Unstarted || !r.Prepared || d.starts.Load() != 1 {
+		t.Fatal("explicit open failed to prepare the instance")
+	}
+}

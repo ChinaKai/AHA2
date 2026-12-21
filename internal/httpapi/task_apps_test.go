@@ -169,6 +169,15 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 		}
 	}
 	busy("app_open", otherArgs)
+	// A valid grant in a different project permits knowing the app is busy,
+	// but not the identity of a Task outside task_get scope.
+	outside := createHardwareAPITask(t, h.database)
+	outsideTurn := createCoreTurn(t, h.database, outside, "main", "batch-"+outside.ID)
+	outsideToken := h.issue(outside.ID, "main", outsideTurn.ID)
+	outsideGrant := setShare(outside.ID, "share", "")
+	if r := coreMCPCallTool(t, mcp, outsideToken, "app_open", map[string]string{"id": a.ID, "grant": outsideGrant}); !r.IsError || !strings.Contains(r.Text, "app_busy") || strings.Contains(r.Text, task.ID) || len(r.Content) > 1 {
+		t.Fatal("unexpected cross-project busy response")
+	}
 	busy("app_action", map[string]any{"id": a.ID, "grant": otherGrant, "session": "stale", "sequence": 1, "gesture": map[string]any{"type": "text", "text": "forbidden"}})
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()

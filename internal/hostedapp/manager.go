@@ -412,7 +412,7 @@ func (m *Manager) lockInstance(owner, id string, changing bool) (record, *slot, 
 	if r.Phase != "" {
 		err = ErrUnknown
 	}
-	if err == nil && r.Unstarted {
+	if err == nil && changing && r.Unstarted {
 		r.Unstarted = false
 		err = m.save(r)
 	}
@@ -550,12 +550,33 @@ func (m *Manager) Open(ctx context.Context, owner, id string) (*View, error) {
 	return m.OpenLogin(ctx, owner, id, "")
 }
 
+// A status check or reconnect must not wake a sleeping distribution.
+// Only an explicit start/open is allowed to resolve Docker there.
+func passiveCheck(ctx context.Context, r record) error {
+	if r.Unstarted && !r.Prepared {
+		return ErrStopped
+	}
+	if r.Target.Kind == "wsl" {
+		names, err := runningWSL(ctx)
+		if err != nil {
+			return err
+		}
+		if !names[strings.ToLower(r.Target.Distribution)] {
+			return ErrStopped
+		}
+	}
+	return nil
+}
+
 func (m *Manager) OpenLogin(ctx context.Context, owner, id, login string) (*View, error) {
 	r, s, err := m.lockOwnerOpen(ctx, owner, id, false)
 	if err != nil {
 		return nil, err
 	}
 	defer s.unlockInstance()
+	if err := passiveCheck(ctx, r); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	unavailable := m.closed || len(s.views) >= 16
 	m.mu.Unlock()

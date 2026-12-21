@@ -266,8 +266,14 @@ func (m *Manager) TaskCall(ctx context.Context, owner, task, turn, op string, q 
 		view = nil
 	}
 	if op == "app_status" {
-		if r.Unstarted && !r.Prepared {
-			return result, nil
+		if err := passiveCheck(ctx, r); err != nil {
+			if err == ErrStopped {
+				if view != nil {
+					view.Close()
+				}
+				return result, nil
+			}
+			return result, err
 		}
 		driver, err := m.resolve(ctx, r)
 		if err != nil {
@@ -407,7 +413,11 @@ func (m *Manager) openTask(life context.Context, cancel context.CancelFunc, owne
 		return nil, err
 	}
 	view := &View{Pipe: monitorTaskPipe(pipe, cancel), Context: life, cancel: cancel, manager: m, slot: s, owner: owner, task: task, turn: turn, session: nonce(), next: 1}
-	if !valid() || !m.admit(view) {
+	if !valid() {
+		view.Close()
+		return nil, ErrUnknown
+	}
+	if !m.admit(view) {
 		view.Close()
 		return nil, ErrBusy
 	}
