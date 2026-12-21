@@ -314,7 +314,7 @@ test("browser task panel auto-activates once on 409/502 frame errors, recovers o
   };
 
   const container = new FakeNode("desktop-browser-control");
-  const handle = panel.mountBrowserTaskPanel({
+  let handle = panel.mountBrowserTaskPanel({
     container,
     taskID: "t1",
     notify: () => {},
@@ -362,6 +362,37 @@ test("browser task panel auto-activates once on 409/502 frame errors, recovers o
     await flush();
     assert.equal(activateCalls.length, activatesBeforeRetry + 1);
     assert.equal(container.querySelector("#desktop-browser-frame").hidden, false);
+
+    // A suspended target is an old selection even if it never painted.
+    // Neither a 409 during fallback nor a 502 may bring it to the front.
+    for (const hidden of [false, true]) {
+      for (const status of [409, 502]) {
+        handle.dispose();
+        failStatus = status;
+        failCode = status === 409 ? "browser_tab_not_active" : "browser_frame_failed";
+        frameCalls = [];
+        activateCalls = [];
+        handle = panel.mountBrowserTaskPanel({
+          container: new FakeNode("desktop-browser-control"), taskID: "t1", notify() {}, onChange() {},
+        });
+        await flush();
+        assert.equal(frameCalls.length, 0);
+        if (hidden) {
+          doc.visibilityState = "hidden";
+          doc.fire("visibilitychange");
+          doc.visibilityState = "visible";
+          doc.fire("visibilitychange");
+        } else {
+          handle.pause();
+          handle.resume();
+        }
+        await flush();
+        tickTimers();
+        await flush();
+        assert.equal(frameCalls[0]?.tabID, "tab-1");
+        assert.deepEqual(activateCalls, [], `automatic activation on resume, status=${status}, hidden=${hidden}`);
+      }
+    }
   } finally {
     handle.dispose();
     api.taskBrowser = origTaskBrowser;

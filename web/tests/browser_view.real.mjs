@@ -95,9 +95,21 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     client.setCSRF(csrf);
   },{csrf});
   await page.evaluate(installWheelMeter);
-  if (["document-http","http-overflow","resize-http","stale-key-http","iframe-http","paste-http","paste-long-http","restore-http","queued-key-http"].includes(process.env.AHA2_VIEW_CHECKS)) {
+  if (["document-http","http-overflow","resize-http","stale-key-http","iframe-http","paste-http","paste-long-http","restore-http","queued-key-http","resume-paused-http"].includes(process.env.AHA2_VIEW_CHECKS)) {
     await page.evaluate(() => { window.savedSocket = WebSocket; window.WebSocket = undefined; });
   }
+  const cold = ["resume-first", "resume-paused", "resume-paused-http"].includes(process.env.AHA2_VIEW_CHECKS);
+  if (cold) await page.evaluate(() => {
+    // Stop A before the panel can publish its very first image.
+    const decode = Image.prototype.decode;
+    const gate = new Promise(resolve => window.releaseFirst = resolve);
+    Image.prototype.decode = async function() {
+      await decode.call(this);
+      window.firstPending = true;
+      await gate;
+    };
+    window.restoreDecode = () => { Image.prototype.decode = decode; releaseFirst(); };
+  });
   await page.evaluate(async task => {
     const {mountBrowserTaskPanel} = await import("/browser_task_panel.js");
     window.notices = [];
@@ -126,6 +138,10 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     }
     sample();
   },task);
+  if (cold) {
+    await page.waitForFunction(()=>window.firstPending,null,{timeout:5000});
+    return checkResume(page,remote,scope,grant,tab,true);
+  }
   await page.waitForFunction(()=>stats.last==="red");
   await page.locator("#desktop-browser-control-toggle").click();
   const box=await page.locator("#desktop-browser-frame").boundingBox();
@@ -1194,10 +1210,10 @@ async function checkHostSwitch(page, remote, scope, grant, tab, x, y) {
   const nextID = await page.evaluate(async ({grant,url}) => (await client.openTaskBrowserTab(grant,url)).tab.id, {grant,url});
   const next = [...scope.tabs.values()].find(t => t.page.url() === url);
   assert.ok(next);
-  await next.page.evaluate(() => { window.nextClicks = 0; document.onclick = () => nextClicks++; });
+  await next.page.evaluate(() => { window.nextClicks = 0; document.onclick = () => nextClicks++; flag.style.background = "lime"; });
   await waitUntil(() => !tab.view && next.view, "host switch followed without a panel click");
   await page.waitForFunction(id => document.querySelector('[data-browser-tab="'+id+'"]')?.getAttribute("aria-pressed") === "true"
-    && document.querySelector("#desktop-browser-frame")?.naturalWidth > 0, nextID, {timeout:5000});
+    && document.querySelector("#desktop-browser-frame")?.naturalWidth > 0 && stats.last === "green", nextID, {timeout:5000});
   await page.mouse.up();
   await drained(page);
   assert.equal(await remote.evaluate(() => oldClicks),0);
@@ -1210,7 +1226,9 @@ async function checkHostSwitch(page, remote, scope, grant, tab, x, y) {
 
   await page.locator('[data-browser-tab="'+original+'"]').click();
   await waitUntil(() => !next.view && tab.view, "explicit owner selection restored");
-  await page.waitForFunction(() => document.querySelector("#desktop-browser-frame")?.naturalWidth > 0);
+  // Image dimensions can appear before the first animation frame. Require
+  // the original page's marker to have actually replaced the green one.
+  await page.waitForFunction(() => document.querySelector("#desktop-browser-frame")?.naturalWidth > 0 && stats.last === "red");
   await page.mouse.click(x,y);
   await remote.waitForFunction(() => oldClicks === 1,null,{timeout:3000});
   assert.equal(await next.page.evaluate(() => nextClicks),1);
@@ -1354,48 +1372,72 @@ async function checkPaste(page, remote) {
   console.log("fresh paste and IME counts",sample.length,2);
 }
 
-async function checkResume(page, remote, scope, grant, tab) {
+async function checkResume(page, remote, scope, grant, tab, cold = false) {
   const original = await page.locator("[data-browser-tab][aria-pressed=true]").getAttribute("data-browser-tab");
-  const activated = [];
-  page.on("request", r => {
-    if (r.url().endsWith("/activate")) activated.push(r.url().split("/").at(-2));
+  const activated = [], frameErrors = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/activate")) activated.push(request.url().split("/").at(-2));
+  });
+  page.on("response", response => {
+    if (response.url().endsWith("/frame") && !response.ok()) frameErrors.push(response.status());
   });
   await remote.evaluate(() => {window.oldHits=0; document.onclick=()=>oldHits++;});
-  await page.evaluate(() => panelHandle.pause());
-  await waitUntil(() => !tab.view, "pause");
-  await page.evaluate(() => {
-    const original = Image.prototype.decode;
-    Image.prototype.decode = async function() {
-      Image.prototype.decode = original;
-      await original.call(this);
-      await new Promise(resolve => window.finishResume = resolve);
-    };
-    panelHandle.resume();
+  const painted = await page.evaluate(() => {
+    const count = stats.frames;
+    panelHandle.pause();
+    return count;
   });
-  await page.waitForFunction(() => !!window.finishResume);
+  console.log("before resume", {cold,painted});
+  assert.equal(painted === 0,cold);
+  if (cold) await page.evaluate(()=>restoreDecode());
+  await waitUntil(() => !tab.view, "pause");
+  const switchedWhilePaused = process.env.AHA2_VIEW_CHECKS.startsWith("resume-paused");
+  const http = process.env.AHA2_VIEW_CHECKS.endsWith("-http");
+  if (!switchedWhilePaused) {
+    await page.evaluate(() => {
+      const original = Image.prototype.decode;
+      Image.prototype.decode = async function() {
+        Image.prototype.decode = original;
+        await original.call(this);
+        await new Promise(resolve => window.finishResume = resolve);
+      };
+      panelHandle.resume();
+    });
+    await page.waitForFunction(() => !!window.finishResume);
+  }
   const url = remote.url()+"?switched-during-resume";
   const next = await page.evaluate(async ({grant,url}) => (await client.openTaskBrowserTab(grant,url)).tab.id, {grant,url});
   const other = [...scope.tabs.values()].find(t => t.page.url() === url);
-  await waitUntil(() => activated.includes(original) || Boolean(other.view), "selection after stale decode");
-  await page.evaluate(() => finishResume());
-  console.log("resume old activate count",activated.filter(id => id === original).length,
-    "host on new tab",scope.activeTabId === other.id);
+  await other.page.evaluate(() => {window.newHits=0; document.onclick=()=>newHits++; flag.style.background="lime";});
+  assert.equal(scope.activeTabId,other.id);
+  if (switchedWhilePaused) await page.evaluate(()=>panelHandle.resume());
+  await waitUntil(async () => activated.includes(original) ||
+    (http ? await page.evaluate(()=>stats.last==="green") : Boolean(other.view)), "selection after host switch");
+  if (!switchedWhilePaused) await page.evaluate(() => finishResume());
+  console.log("resume selection", JSON.stringify({cold,frameErrors,autoActivateA:activated.filter(id=>id===original).length,
+    active:scope.activeTabId===other.id?"B":"A"}));
   assert.ok(!activated.includes(original));
   assert.equal(scope.activeTabId,other.id);
   await page.waitForFunction(id => document.querySelector('[data-browser-tab="'+id+'"]')?.getAttribute("aria-pressed")==="true"
-    && document.querySelector("#desktop-browser-frame")?.naturalWidth > 0,next,{timeout:5000});
-  await other.page.evaluate(() => {window.newHits=0; document.onclick=()=>newHits++; flag.style.background="lime";});
-  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+    && document.querySelector("#desktop-browser-frame")?.naturalWidth > 0 && stats.last==="green",next,{timeout:5000});
   if (await page.locator("#desktop-browser-control-toggle").getAttribute("aria-pressed") !== "true")
     await page.locator("#desktop-browser-control-toggle").click();
   await page.locator("#desktop-browser-frame").click({force:true});
   await drained(page);
   const hits = [await remote.evaluate(()=>oldHits),await other.page.evaluate(()=>newHits)];
   console.log("resume A/B clicks",hits);
+  assert.ok(!activated.includes(original));
+  assert.equal(scope.activeTabId,other.id);
   assert.deepEqual(hits,[0,1]);
   await page.locator('[data-browser-tab="'+original+'"]').click();
-  await waitUntil(()=>scope.activeTabId === tab.id && tab.view,"explicit selection");
+  await waitUntil(()=>scope.activeTabId === tab.id && (http || tab.view),"explicit selection");
   assert.equal(activated.filter(id=>id===original).length,1);
+  await page.waitForFunction(()=>stats.last==="red",null,{timeout:5000});
+  await page.locator("#desktop-browser-frame").click({force:true});
+  await drained(page);
+  const explicit = [await remote.evaluate(()=>oldHits),await other.page.evaluate(()=>newHits)];
+  console.log("explicit A, cumulative A/B clicks",explicit);
+  assert.deepEqual(explicit,[1,1]);
 }
 
 async function checkRestore(page, remote, grant, x, y) {

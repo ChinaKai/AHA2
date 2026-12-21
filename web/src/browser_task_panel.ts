@@ -611,7 +611,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // input use that identity until the corresponding bitmap is presented.
   let observedEpoch = 0;
   let documentEpoch = 0;
-  let liveKey = "";
+  // A grant/tab that has been displayed or suspended must follow the host.
+  // Only a first open can recover a background target by auto-activation.
+  let passiveKey = "";
   let followHostSwitch = false;
   let legacyClickTimer = 0;
   let socketTimer = 0;
@@ -2070,7 +2072,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           }
           if (!socketReady) {
             httpSecondClick = true;
-            liveKey = key;
+            passiveKey = key;
             followHostSwitch = false;
             // Retire only the HTTP preview. An outstanding HTTP action
             // retains the input slot until its response settles.
@@ -2105,6 +2107,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const stopStream = (handoff = false): void => {
+    // Pause may win the race with the first decode. It still ends the
+    // initial open, including if HTTP fallback is the first reply on resume.
+    if (paused || document.visibilityState === "hidden") passiveKey = streamKey();
     resetControlInput();
     const previous = socket;
     socket = null;
@@ -2247,7 +2252,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           controlGesture.viewportHeight !== frame.viewportHeight)) {
         resetControlInput();
       }
-      liveKey = key;
+      passiveKey = key;
       followHostSwitch = false;
       httpSecondClick = Boolean(frame.supportsSecondClick);
       state.frameViewportWidth = frame.viewportWidth;
@@ -2289,7 +2294,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (status === httpStatusConflict && code === browserTabNotActiveCode) {
         // A host-side switch must not be undone by auto-activating the
         // old viewer during fallback. Follow the host's selection instead.
-        if (liveKey === key) {
+        if (passiveKey === key) {
           followHostSwitch = true;
           stopStream();
           paintFrameStatus();
@@ -2334,7 +2339,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // A 502/frame failure on an unactivated headless tab can also recover by
       // bringing the tab to front once; guard with autoActivatedStreamKey.
       if ((status === 502 || code === "browser_frame_failed" || (status !== undefined && status >= 500))
-        && liveKey !== key && autoActivatedStreamKey !== key && activatingTabKey !== key
+        && passiveKey !== key && autoActivatedStreamKey !== key && activatingTabKey !== key
         && (!wasLive || frameFailureCount >= 2)) {
         activating = true;
         void activateAndRetryFrame(grant.id, tab.id, false);
@@ -2352,7 +2357,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const startStream = (): void => {
     // Pausing or refreshing a viewer never grants permission to bring
     // the previous tab back if the host has since selected another one.
-    if (liveKey !== streamKey()) liveKey = "";
+    if (passiveKey !== streamKey()) passiveKey = "";
     followHostSwitch = false;
     stopStream();
     terminalStreamKey = "";
