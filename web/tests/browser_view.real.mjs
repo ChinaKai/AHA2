@@ -25,6 +25,11 @@ const host = createHostServer({
 });
 const target = createServer((req, res) => {
   res.writeHead(200, {"Content-Type":"text/html;charset=utf-8"});
+  if (req.url === "/?paste-destination") {
+    res.end(`<!doctype html><title>B</title><body style="background:lime"><input id="b" autofocus>
+      <script>b.focus();window.lastEdit=Date.now();b.oninput=()=>window.lastEdit=Date.now()</script></body>`);
+    return;
+  }
   res.end(`<!doctype html><title>View test</title>
     <style>body{font:15px/24px sans-serif}#flag{position:fixed;inset:0 0 auto;height:96px;background:red}</style>
     <div id="flag"></div><main></main>
@@ -40,7 +45,7 @@ async function listen(server) {
   return "http://127.0.0.1:" + server.address().port;
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
-let owner;
+let owner, lastWire;
 try {
   console.log(JSON.stringify({host:await listen(host.server), target:await listen(target), secret}));
   let input = "";
@@ -71,7 +76,9 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     socket.on("framereceived", ({payload}) => {
       if (typeof payload === "string") return;
       bytes += payload.length;
-      if (payload[8] === 137) stills++;
+      lastWire = {png:payload[12] === 137, socket:sockets, seq:payload.readUInt32BE(0), width:payload.readUInt16BE(4),
+        height:payload.readUInt16BE(6), epoch:payload.readUInt32BE(8), at:Date.now()};
+      if (lastWire.png) stills++;
     });
   });
   page.on("response", async r=>{
@@ -88,7 +95,7 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     client.setCSRF(csrf);
   },{csrf});
   await page.evaluate(installWheelMeter);
-  if (["document-http","http-overflow","resize-http"].includes(process.env.AHA2_VIEW_CHECKS)) {
+  if (["document-http","http-overflow","resize-http","stale-key-http","iframe-http","paste-http","paste-long-http","restore-http","queued-key-http"].includes(process.env.AHA2_VIEW_CHECKS)) {
     await page.evaluate(() => { window.savedSocket = WebSocket; window.WebSocket = undefined; });
   }
   await page.evaluate(async task => {
@@ -123,6 +130,13 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   await page.locator("#desktop-browser-control-toggle").click();
   const box=await page.locator("#desktop-browser-frame").boundingBox();
   const x=box.x+box.width/2, y=box.y+box.height/2;
+  if (process.env.AHA2_VIEW_CHECKS === "late-frame") return checkLateFrame(page,remote,tab);
+  if (process.env.AHA2_VIEW_CHECKS === "still-timeout") return checkStillTimeout(page,remote,tab);
+  if (["queued-key","queued-key-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkQueuedKey(page,remote,scope);
+  if (["stale-key","stale-key-http","iframe","iframe-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkUnseen(page,remote,tab,x,y,process.env.AHA2_VIEW_CHECKS);
+  if (["paste","paste-http","paste-long","paste-long-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkPaste(page,remote);
+  if (process.env.AHA2_VIEW_CHECKS === "restore-http") return checkRestore(page,remote,grant,x,y);
+  if (process.env.AHA2_VIEW_CHECKS === "resume-switch") return checkResume(page,remote,scope,grant,tab);
   if (["document","document-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkDocument(page,remote,x,y);
   if (process.env.AHA2_VIEW_CHECKS === "resize-http") return checkResizeGesture(page,remote,x,y);
   if (process.env.AHA2_VIEW_CHECKS === "host-switch") return checkHostSwitch(page,remote,scope,grant,tab,x,y);
@@ -285,15 +299,25 @@ async function checkInputs(page, remote, tab, grant, x, y) {
   await remote.evaluate(()=>ime.blur());
   await sleep(600);
   assert.ok(tab.view, "stream lost before resize");
+  const dimensions = async stage => {
+    const viewport = await remote.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio]);
+    const image = await page.evaluate(()=>{
+      const img = document.querySelector("#desktop-browser-frame");
+      return [img?.naturalWidth,img?.naturalHeight,img?.hidden,stats.last];
+    });
+    console.log(stage,JSON.stringify({viewport,image,view:!!tab.view,lastWire,now:Date.now()}));
+  };
   await remote.setViewportSize({width:970,height:610});
   console.log("resize", await remote.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio]));
   await page.waitForFunction(expected => document.querySelector("#desktop-browser-frame")?.naturalWidth === expected,
     highDPI ? 1940 : 970, {timeout:5000}).catch(async err => {
-      console.log("resize mismatch",Boolean(tab.view),await page.evaluate(()=>{const img=document.querySelector("#desktop-browser-frame");return [img?.naturalWidth,img?.naturalHeight,stats.last]}));
+      await dimensions("resize mismatch");
       throw err;
     });
   await sleep(450);
-  assert.ok(tab.view, "stream lost on resize");
+  const attached = Boolean(tab.view);
+  await dimensions("resize +450ms");
+  assert.ok(attached, "stream lost on resize");
   await page.evaluate(()=>document.querySelector("#desktop-tool").style.zoom="0.85");
   const rect=await page.locator("#desktop-browser-frame").boundingBox();
   x=rect.x+rect.width/2;
@@ -305,6 +329,7 @@ async function checkInputs(page, remote, tab, grant, x, y) {
   await touch.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
   await remote.waitForFunction(()=>events.some(e=>e[0]==="click"),null,{timeout:3000});
   const [, ,px,py]=await remote.evaluate(()=>events.find(e=>e[0]==="click"));
+  console.log("touch",JSON.stringify({rect,x,y,px,py,lastWire}));
   assert.ok(Math.abs(px-485)<=2 && Math.abs(py-305)<=2, "wrong touch: "+[px,py]);
   await touch.send("Emulation.setTouchEmulationEnabled",{enabled:false});
   await touch.detach();
@@ -1102,6 +1127,7 @@ async function checkDocument(page, remote, x, y) {
         if (name === "drop") e.preventDefault();
       }, true);
     });
+    console.log("navigation before release",JSON.stringify({mode,lastWire,now:Date.now()}));
     if (mode !== "unpainted") await page.waitForFunction(() => stats.last === "scroll0",null,{timeout:5000});
     else assert.equal(await page.evaluate(() => stats.last), "red");
     if (drag) await page.mouse.move(x+90,y,{steps:6});
@@ -1190,4 +1216,338 @@ async function checkHostSwitch(page, remote, scope, grant, tab, x, y) {
   assert.equal(await next.page.evaluate(() => nextClicks),1);
   assert.equal(scope.activeTabId, tab.id);
   console.log("panel switch, new selection clickable exactly once");
+}
+
+// Hold replacement decoding while a synthetic key or an iframe press is
+// pending. Observe owner pixels, wire dispatch and actual target events.
+async function checkUnseen(page, remote, tab, x, y, mode) {
+  const child = mode.startsWith("iframe");
+  const http = mode.endsWith("-http");
+  await page.evaluate(() => {
+    window.attempts = [];
+    const post = client.ownerBrowserAction.bind(client);
+    client.ownerBrowserAction = async (...args) => {
+      const entry = ["http",args[2].kind,args[5]];
+      attempts.push(entry);
+      try {
+        const result = await post(...args);
+        entry.push(200);
+        return result;
+      } catch (error) {
+        entry.push(error.status);
+        throw error;
+      }
+    };
+    if (!window.WebSocket) return;
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.type === "input") attempts.push(["ws",msg.action.kind,msg.documentEpoch]);
+      return send.call(this,raw);
+    };
+  });
+  let target = remote;
+  if (child) {
+    await remote.evaluate(() => {
+      document.onclick = null;
+      document.body.innerHTML = '<iframe style="position:fixed;inset:0;width:100vw;height:100vh;border:0"></iframe>';
+      document.querySelector("iframe").src = "/?child";
+    });
+    await remote.waitForFunction(() => document.querySelector("iframe").contentDocument?.querySelector("#flag"));
+    target = remote.frames().find(f => f.parentFrame());
+  }
+  const setup = color => target.evaluate(color => {
+    document.onclick = null;
+    document.body.innerHTML = '<button style="position:fixed;inset:0">Target</button><input id="entry" style="position:fixed;bottom:0">';
+    document.querySelector("button").style.background = color;
+    window.hits = [];
+    document.querySelector("button").onclick = () => hits.push("click");
+    entry.oninput = e => hits.push(e.data);
+    entry.focus({preventScroll:true});
+  },color);
+  await setup("blue");
+  await page.waitForFunction(() => stats.last === "scroll0", null, {timeout:5000});
+  if (child) {
+    await page.mouse.move(x,y);
+    await page.mouse.down();
+    assert.ok(await page.evaluate(() => document.querySelector("#desktop-browser-stage").hasPointerCapture(1)));
+  }
+  await page.evaluate(() => {
+    const original = Image.prototype.decode;
+    const gate = new Promise(resolve => window.unblock = resolve);
+    Image.prototype.decode = async function() {
+      await original.call(this);
+      window.decodePending = true;
+      await gate;
+    };
+  });
+  if (child) await target.evaluate(() => location.reload()).then(() => target.waitForSelector("#flag"));
+  else await remote.reload();
+  await setup("lime");
+  await page.waitForFunction(() => window.decodePending, null, {timeout:5000});
+  const before = await page.evaluate(() => {
+    const img = document.querySelector("#desktop-browser-frame");
+    return [stats.last,img && !img.hidden && img.naturalWidth > 0,panelHandle.inputBacklog()];
+  });
+  if (child) await page.mouse.up();
+  else await page.keyboard.press("q");
+  await drained(page);
+  const unseen = await target.evaluate(() => hits.slice());
+  const trace = await page.evaluate(() => [attempts,panelHandle.inputBacklog()]);
+  console.log("blocked decode",JSON.stringify({mode,before,trace,unseen}));
+  await page.evaluate(() => unblock());
+  await page.waitForFunction(() => stats.last === "green",null,{timeout:5000});
+  if (child) await page.mouse.click(x,y);
+  else await page.keyboard.press("w");
+  await drained(page);
+  const after = await target.evaluate(() => hits.slice());
+  console.log("after paint",JSON.stringify({mode,after,attempts:await page.evaluate(() => attempts)}));
+  assert.equal(before[0],"scroll0");
+  assert.equal(before[1],true);
+  assert.deepEqual(trace[0],[]);
+  assert.deepEqual(unseen,[]);
+  assert.deepEqual(after,[child?"click":"w"]);
+  if (http) assert.ok(!tab.view);
+}
+
+async function checkPaste(page, remote) {
+  const send = async text => page.evaluate(text => {
+    const data = new DataTransfer();
+    data.setData("text/plain",text);
+    const sink = document.querySelector("#desktop-browser-input");
+    sink.focus();
+    sink.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));
+  },text);
+  await remote.evaluate(() => {
+    document.body.innerHTML = '<input id="a">';
+    a.focus();
+    sessionStorage.setItem("a-count","0");
+    a.oninput = () => {
+      sessionStorage.setItem("a-count",String(a.value.length));
+      location.href = "/?paste-destination";
+    };
+  });
+  const navigated = remote.waitForURL("**/?paste-destination");
+  const length = process.env.AHA2_VIEW_CHECKS.startsWith("paste-long") ? 8192 : 160;
+  await send("x".repeat(length));
+  await navigated;
+  await remote.waitForFunction(() => document.activeElement === document.querySelector("#b"));
+  await page.waitForFunction(() => stats.last === "green", null, {timeout:5000});
+  await drained(page);
+  // Give an old per-character sender time to finish, including after close.
+  await remote.waitForFunction(() => Date.now() - window.lastEdit >= 400);
+  const counts = await remote.evaluate(() => [Number(sessionStorage.getItem("a-count")), b.value.length]);
+  console.log("paste A/B character counts", JSON.stringify(counts));
+  assert.equal(counts[0],Math.min(4096,length));
+  assert.equal(counts[1],0);
+  const sample = "正常粘贴".repeat(40);
+  await send(sample);
+  await remote.waitForFunction(n => b.value.length >= n,sample.length,{timeout:3000});
+  await page.evaluate(() => {
+    const sink = document.querySelector("#desktop-browser-input");
+    sink.dispatchEvent(new CompositionEvent("compositionstart"));
+    sink.dispatchEvent(new CompositionEvent("compositionend",{data:"中文"}));
+    sink.dispatchEvent(new InputEvent("input",{data:"中文"}));
+  });
+  await drained(page);
+  assert.equal(await remote.inputValue("#b"), sample+"中文");
+  console.log("fresh paste and IME counts",sample.length,2);
+}
+
+async function checkResume(page, remote, scope, grant, tab) {
+  const original = await page.locator("[data-browser-tab][aria-pressed=true]").getAttribute("data-browser-tab");
+  const activated = [];
+  page.on("request", r => {
+    if (r.url().endsWith("/activate")) activated.push(r.url().split("/").at(-2));
+  });
+  await remote.evaluate(() => {window.oldHits=0; document.onclick=()=>oldHits++;});
+  await page.evaluate(() => panelHandle.pause());
+  await waitUntil(() => !tab.view, "pause");
+  await page.evaluate(() => {
+    const original = Image.prototype.decode;
+    Image.prototype.decode = async function() {
+      Image.prototype.decode = original;
+      await original.call(this);
+      await new Promise(resolve => window.finishResume = resolve);
+    };
+    panelHandle.resume();
+  });
+  await page.waitForFunction(() => !!window.finishResume);
+  const url = remote.url()+"?switched-during-resume";
+  const next = await page.evaluate(async ({grant,url}) => (await client.openTaskBrowserTab(grant,url)).tab.id, {grant,url});
+  const other = [...scope.tabs.values()].find(t => t.page.url() === url);
+  await waitUntil(() => activated.includes(original) || Boolean(other.view), "selection after stale decode");
+  await page.evaluate(() => finishResume());
+  console.log("resume old activate count",activated.filter(id => id === original).length,
+    "host on new tab",scope.activeTabId === other.id);
+  assert.ok(!activated.includes(original));
+  assert.equal(scope.activeTabId,other.id);
+  await page.waitForFunction(id => document.querySelector('[data-browser-tab="'+id+'"]')?.getAttribute("aria-pressed")==="true"
+    && document.querySelector("#desktop-browser-frame")?.naturalWidth > 0,next,{timeout:5000});
+  await other.page.evaluate(() => {window.newHits=0; document.onclick=()=>newHits++; flag.style.background="lime";});
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  if (await page.locator("#desktop-browser-control-toggle").getAttribute("aria-pressed") !== "true")
+    await page.locator("#desktop-browser-control-toggle").click();
+  await page.locator("#desktop-browser-frame").click({force:true});
+  await drained(page);
+  const hits = [await remote.evaluate(()=>oldHits),await other.page.evaluate(()=>newHits)];
+  console.log("resume A/B clicks",hits);
+  assert.deepEqual(hits,[0,1]);
+  await page.locator('[data-browser-tab="'+original+'"]').click();
+  await waitUntil(()=>scope.activeTabId === tab.id && tab.view,"explicit selection");
+  assert.equal(activated.filter(id=>id===original).length,1);
+}
+
+async function checkRestore(page, remote, grant, x, y) {
+  await remote.evaluate(() => { window.clicked = 0; document.onclick = () => clicked++; });
+  const a = await page.locator("[data-browser-tab][aria-pressed=true]").getAttribute("data-browser-tab");
+  await page.evaluate(() => {
+    const api = client.ownerBrowserAction.bind(client);
+    client.ownerBrowserAction = async (...args) => {
+      if (args[2].kind === "click" && !window.pendingClick) {
+        window.pendingClick = args[5];
+        await new Promise(resolve => window.sendOld = resolve);
+      }
+      return api(...args);
+    };
+  });
+  await page.mouse.click(x,y);
+  await page.waitForFunction(() => !!window.sendOld);
+  await page.evaluate(async ({grant,url}) => {
+    const b = (await client.openTaskBrowserTab(grant,url)).tab.id;
+    await client.closeTaskBrowserTab(grant,b);
+  },{grant,url:remote.url()+"?temp"});
+  await page.evaluate(() => sendOld());
+  await drained(page);
+  const afterClose = await remote.evaluate(() => clicked);
+  const epochs = await page.evaluate(async ({grant,a}) => {
+    const frame = await client.browserTabFrame(grant,a);
+    return [pendingClick,frame.documentEpoch];
+  },{grant,a});
+  console.log("restored A",JSON.stringify({epochs,afterClose}));
+  assert.equal(afterClose,0);
+  assert.ok(epochs[1] > epochs[0]);
+  // The old red bitmap is still present until the next HTTP frame is painted.
+  await remote.evaluate(() => flag.style.background = "blue");
+  await page.waitForFunction(() => stats.last === "scroll0",null,{timeout:5000});
+  await page.mouse.click(x,y);
+  await remote.waitForFunction(() => clicked === 1,null,{timeout:3000});
+  await drained(page);
+  assert.equal(await remote.evaluate(() => clicked),1);
+  console.log("restored A fresh clicks",1);
+}
+
+// Let the fallback JPEG finish only after a new document has been painted
+// over a fresh socket. Waiting for the HTTP loop to retry would deadlock.
+async function checkLateFrame(page, remote, tab) {
+  const old = tab.view;
+  assert.ok(old);
+  const capture = remote.screenshot.bind(remote);
+  let release, held = false, returned = false;
+  const gate = new Promise(resolve => release = resolve);
+  remote.screenshot = async options => {
+    const data = await capture(options);
+    if (options.type === "jpeg" && !held) {
+      held = true;
+      await gate;
+      returned = true;
+    }
+    return data;
+  };
+  try {
+    old.close();
+    await waitUntil(() => held, "HTTP screenshot in flight");
+    await remote.reload();
+    await remote.evaluate(() => {
+      flag.style.background = "lime";
+      window.keys = [];
+      document.onkeydown = e => keys.push(e.key);
+    });
+    await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+    assert.ok(tab.view && tab.view !== old);
+    assert.equal(returned,false);
+  } finally {
+    release();
+  }
+  await waitUntil(() => returned,"late JPEG returned");
+  await page.keyboard.press("w");
+  await drained(page);
+  assert.equal(await page.evaluate(()=>stats.last),"green");
+  assert.deepEqual(await remote.evaluate(()=>keys),["w"]);
+  console.log("new socket painted before late HTTP frame, next key once");
+}
+
+// Hold the actual host writer. A key accepted on the old image must fail
+// the document check even if the socket stays open over child navigation.
+async function checkQueuedKey(page, remote, scope) {
+  await remote.evaluate(()=>{
+    document.body.innerHTML='<iframe style="position:fixed;inset:0;width:100vw;height:100vh;border:0" src="/?child"></iframe>';
+  });
+  await remote.waitForFunction(()=>document.querySelector("iframe").contentDocument?.querySelector("#flag"));
+  const child = remote.frames().find(f=>f.parentFrame());
+  const setup = color => child.evaluate(color=>{
+    document.body.innerHTML='<input id="entry" style="position:fixed;bottom:0">';
+    document.body.style.background=color;
+    window.keys=[];
+    entry.oninput=e=>keys.push(e.data);
+    entry.focus();
+  },color);
+  await setup("blue");
+  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  let release;
+  const gate = new Promise(resolve=>release=resolve);
+  const slot = scope.inputSlot;
+  const blocked = slot.run(()=>gate);
+  const run = slot.run;
+  let waiting = false;
+  slot.run = function(fn) {
+    waiting = true;
+    return run.call(this,fn);
+  };
+  try {
+    await page.keyboard.press("q");
+    await page.waitForFunction(http=>{
+      const backlog=panelHandle.inputBacklog();
+      return http ? backlog.http===1 : backlog.unconfirmed===1;
+    },process.env.AHA2_VIEW_CHECKS==="queued-key-http",{timeout:3000});
+    await waitUntil(()=>waiting,"host input arrived behind gate");
+    await child.evaluate(()=>location.reload());
+    await child.waitForSelector("#flag");
+    await setup("lime");
+    await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  } finally {
+    slot.run = run;
+    release();
+    await blocked;
+  }
+  await drained(page);
+  assert.deepEqual(await child.evaluate(()=>keys),[]);
+  await page.keyboard.press("w");
+  await drained(page);
+  const keys=await child.evaluate(()=>keys);
+  console.log("queued q then new w, target received",keys);
+  assert.deepEqual(keys,["w"]);
+}
+
+// Inject one optional PNG timeout. The live session must keep publishing
+// native updates, then deliver the next lossless still on the same stream.
+async function checkStillTimeout(page, remote, tab) {
+  const view = tab.view;
+  assert.ok(view);
+  const capture = remote.screenshot.bind(remote);
+  let failed = false;
+  remote.screenshot = async options => {
+    if (options.type === "png" && !failed) {
+      failed = true;
+      throw Object.assign(new Error("synthetic still timeout"),{name:"TimeoutError"});
+    }
+    return capture(options);
+  };
+  await remote.evaluate(()=>flag.style.background="blue");
+  await waitUntil(()=>failed,"one failed still");
+  await remote.evaluate(()=>flag.style.background="lime");
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await waitUntil(()=>lastWire.png,"next PNG");
+  assert.ok(tab.view === view && view.active());
+  console.log("optional PNG failed, live frame and next PNG on original stream");
 }
