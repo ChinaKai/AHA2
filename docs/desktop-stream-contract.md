@@ -408,3 +408,91 @@ go vet -p 8 ./internal/desktop ./internal/httpapi
 ```
 
 Web 单测 78 项、浏览器回归 3 套，HTTP 七个场景各三轮。WS 合成回环单击和滚轮各 20 次，P50/P95 分别为 62.3/63.4 ms、57.5/58.4 ms，正常 9.99 FPS，回执延迟 110 ms 时 8.75 FPS。Windows 复验可用对应版本的临时 Profile 和本地浏览器，设置 `$env:AHA_DESKTOP_FEEDBACK='http-fallback'` 后运行上面的 HTTP 测试。该模式只用合成提供方。没有连接真实桌面，未测实际局域网或系统输入。
+
+### Windows 反例复查与持续反馈（基线 e3193185）
+
+1283 已审完 `e319318565300b9078ac203a88f3b97a90ce811b`。本次在该提交的独立副本中先做对照。修订代码为 `b15660b346764e1a16bebf4918a75853793f5376`，包含 `f57063d4` 的 HTTP 改动。下列复验均为合成回环。
+
+**Windows 首败单列。** 1284 在 Edge 160 上首次单跑采集加 100 ms，页面收到 32 次、合计 2560，图像收到 28 次、合计 2240。没有发出或执行任何写，取帧为 9 次成功、0 次冲突。2240 是实收与已发的差额，不能据此断言输入曾经入队并过期。随后四次该场景通过。七场景三轮通过 16/21。加 195 ms 的成功帧/409 为 2/5、0/8、0/8，加 220 ms 为 0/9、0/10、0/10。五次冻结中，输入和执行均为 2560。
+
+**焦点。** 图像上的事件计数发生在业务处理之前。诊断场景 `retry-focus` 只聚焦一次，等待下一次 WS 重试被拒后滚动。旧版在 Linux 稳定复现相同类型的故障。一次诊断中，聚焦后 829 ms 图像因升级失败被隐藏而失焦。三次未命中图像的事件分散在两次重试附近。图像隐藏时边界为零。重新显示后，落点 (720,466) 位于图像 (44,86,1353,761) 内，权限、坐标与指针资格均通过，但焦点未回到图像，默认滚动没有被阻止。页面收到 32 次、图像 29 次，写入 0。Windows 首败缺少当时的逐事件记录，仍不能断言两者同因。
+
+修订后，尚未建立视频流的连接失败时保留仍符合控制条件的 HTTP 图像和原始有效期，不主动抢回焦点。握手返回明确拒绝、授权过期、目标变化、已建立视频流断开时仍清理相应凭据。用户主动失焦仍不能发送滚轮。
+
+**长采集。** 旧版从 HTTP 回执到达才开始争取采集时间。合成加 320 ms 时，某次完整采集耗时 343 ms，客户端开始时队首剩余 370 ms，等待预算为 300 ms。以服务端进入合成函数为零点，第 299 ms 已执行下一次滚轮，采集跨动作而被废弃。修订后，在已确认跨动作冲突、等待已到 300 ms 上限、画面至少 300 ms 未更新时，滚轮或移动可在发出写请求约 16 ms 后提前取一次 HTTP 预览。仍只有一读一写。另一次诊断以服务端第 4 次动作生效为零点，第 17 ms 开始采集，第 110 ms 客户端记录队首剩余 338 ms、预算 288 ms，第 361 ms 采集完成，第 378 ms 执行下一次动作。利用了回执在途时间，没有延长 400 ms 输入有效期。
+
+提前返回的图像须同时符合原有权限、会话、修订、窗口与几何校验。仅 Owner 分视图 HTTP 预览有 `after_action_id`，空串表示支持但无对应动作。Manager 只填写同一视图、同一输入代次中已成功完成的动作 ID。客户端要求该值和引发提前读取的动作、当前最新动作完全匹配。旧服务端缺少此字段时沿用普通读取。这个字段不授权输入。仍以实际写回执决定是否发下一项，不确定的写不重试。
+
+**Linux 对照。** Chromium 159.0.8154.6、1440×900、DPR 1.5、临时 Profile，32 次滚轮、回执加 110 ms。每列按旧版一次和修订版三轮的顺序排列。成功/409 按操作期间启动的 GET 统计。可见更新仅计第 32 次滚轮前从图像解出的前进序号，末次为其对应的输入序数。最长等待从面板收到滚轮算到承载该位移的写发出，单位 ms。
+
+| 场景 | 取帧成功/409 | 可见更新数 | 末次反馈 | 最长输入等待 |
+| --- | --- | --- | --- | --- |
+| normal | 20/0，19/0，19/0，19/0 | 19，19，19，19 | 31，31，31，31 | 169，175，171，168 |
+| slow-capture | 10/1，12/1，12/1，12/1 | 10，11，11，11 | 31，30，31，30 | 246，253，255，250 |
+| slow-response | 11/0，11/0，11/0，11/0 | 10，10，10，10 | 30，30，30，30 | 204，202，203，203 |
+| capture-175 | 6/1，6/2，6/1，5/1 | 5，5，6，5 | 29，28，29，30 | 293，250，289，292 |
+| capture-195 | 4/1，4/1，5/1，4/1 | 4，3，4，4 | 30，23，27，31 | 255，251，284，253 |
+| capture-220 | 4/1，5/1，5/1，5/1 | 4，5，5，5 | 29，31，31，31 | 275，235，288，291 |
+| retry-focus | 12/0，13/0，13/0，13/1 | 0，12，12，12 | 无，31，31，31 | 无，223，226，240 |
+| capture-250 | 4/2，5/1，5/1，5/1 | 4，4，4，4 | 30，26，26，26 | 304，302，302，302 |
+| capture-270 | 3/3，4/2，4/2，4/2 | 2，4，4，4 | 23，31，30，30 | 317，304，302，303 |
+| capture-320 | 0/8，4/1，4/2，3/3 | 0，4，3，3 | 无，30，27，31 | 352，341，306，307 |
+
+每个修订版滚动样本页面和图像各收到 32 次、净增量各 2560，最终发送和模拟提供方执行的净位移均为 2560，未发差额和收尾在途均为 0，写并发峰值为 1。恢复 GET 在途时单独按左方向键，仍须由提供方断言 `scroll → scroll → key:LEFT`，三次 200、写峰值 1、画面序号 3。旧版加 270 ms 的独立对照仅见两次更新，另一次开启诊断后为 0 成功、9 次 409。不能把某一次的结果当成固定阈值。
+
+另一次单独开启时序诊断时，合成提供方的完整耗时如下。包含人工延迟、绘图和编码，不含 HTTP 回程。相同几何下也会随自动档调整而变化。400 ms 档只在两边各自的临时副本增加该压力点，保留所有原断言。
+
+| 采集内附加延迟 | 旧版采集耗时 ms | 修订版采集耗时 ms | 修订版最长输入等待 ms | 修订版可见序号 |
+| --- | --- | --- | ---: | --- |
+| 250 ms | 254–272 | 254–274 | 302 | 4、8、12、15 |
+| 270 ms | 292–305 | 274–293 | 304 | 4、8、13、17 |
+| 320 ms | 341–345 | 324–344 | 329 | 4、8、12、16 |
+| 400 ms | 423–427 | 423–427 | 353 | 无 |
+
+400 ms 档新旧均为 0 成功、6 次 409，退出 1。修订版仍完整执行 2560，但采集跨过下一次输入，不能报告为偶尔丢帧。此处保留输入时限和旧帧保护。
+
+**WS 实际绘制。** 1284 在 Windows Edge 160 上测得旧版正常回执首轮 0.50 FPS，原样补跑为 3.52 FPS，额外 110 ms 回执两轮为 3.94 和 3.54 FPS。增补观测的四段分别接收 21、21、18、23 帧，各段接收、解码、加载、绘制、ACK 相等。实际文字变化与新图数一致，红蓝同色会漏计，但收帧间隔仍曾达到 1213 ms。首轮极值未重现，不能断言其原因，也不能推断慢回执会提升帧率。
+
+Linux 额外诊断中，WS 合成采集加 100 ms 后，旧版两个滚动段分别有 34 次采集完整落在测量窗口内，耗时 110–114 ms，每次都跨了动作。两段 0 FPS，旧脚本仍退出 0。新版在连续两次滚轮或移动回执仍对应同一张已显示至少 200 ms 的图像时，给 WS 一次最多 300 ms 的机会。收到新帧立即释放，仍受队首剩余有效期约束。键盘不排队，失焦、断开或停止会清空待发项。
+
+标准 `synthetic` 保留原有 JPEG 画面，并检查实际像素在最后一次输入前及后半段仍更新。新设 `ws-slow` 在合成采集加 100 ms，使用序号和反码识别同色变化，核对写并发、事件数、最长等待和服务端位移。两种模式的图像内容有差异，不直接横比带宽。
+
+| Linux WS 合成场景 | 常规回执 FPS | 回执加 110 ms FPS | 停手前更新次数 |
+| --- | ---: | ---: | --- |
+| 旧版标准 | 9.83 | 8.72 | 49 / 43 |
+| 修订版标准 | 9.89 | 8.70 | 49 / 43 |
+| 旧版慢采集 | 0 | 0 | 两段均无更新，带序号的新断言首段即失败 |
+| 修订版慢采集 | 2.17 | 3.39 | 11 / 17，末次均在第 47 次事件后 |
+
+修订版慢 WS 两段各收 50 个事件、执行位移各 4000，写峰值 1，最长等待分别 158、190 ms。点击与滚轮各 20 次，P50/P95 为 244.3/260.2、223.6/223.9 ms。标准 WS 为 61.9/69.5、57.6/66.4 ms。慢档恢复了反馈，仍达不到 10 FPS 和 150 ms 目标。Windows 新版数据及真实系统输入、局域网性能均待实测。
+
+**复验。** Linux 在 `/srv/build/users/kaikai/tmp-for-build/task-1281.pcixws` 的独立副本构建 Web，TMPDIR 和 GOTMPDIR 同指此目录，GOMAXPROCS=8。基线按相同命令运行一次。要在旧产品上复现新增场景，给其独立副本仅同步候选的 `desktop_feedback_test.go` 和 `desktop_feedback.mjs`，仍用旧版 Web 和 Manager。失败样本和额外压力探测单列，以下最终候选命令均退出 0。
+
+```sh
+npm --prefix web run build
+node --test --test-concurrency=8 web/tests/*desktop*.test.mjs
+node --test --test-concurrency=8 web/tests/desktop*.browser.mjs
+go test -count=1 -p 8 -parallel 8 ./internal/desktop
+go test -count=1 -p 8 -parallel 8 ./internal/httpapi -run Desktop
+go test -count=1 -race -p 8 -parallel 8 ./internal/desktop
+go test -count=1 -race -p 8 -parallel 8 ./internal/httpapi -run Desktop
+go vet -p 8 ./internal/desktop ./internal/httpapi
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -p 8 ./internal/desktop ./internal/httpapi
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -p 8 -parallel 8 -c -o "$TMPDIR/desktop.test.exe" ./internal/desktop
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -p 8 -parallel 8 -c -o "$TMPDIR/httpapi.test.exe" ./internal/httpapi
+AHA_DESKTOP_FEEDBACK=http-fallback go test -p 8 -parallel 8 -count=3 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_FEEDBACK=http-boundary go test -p 8 -parallel 8 -count=3 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_FEEDBACK=synthetic go test -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_FEEDBACK=ws-slow go test -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+```
+
+1284 在隔离 Windows 复验时，请同时更新 Web、测试脚本和 Go 测试程序，在 `internal/httpapi` 下依次切换上述四个模式。先不加诊断运行。定位首败时，仅对合成回环临时开启以下记录。追踪会给测试页面装入只读探针，输出相对事件顺序、时刻、坐标和边界、图像命中和焦点、输入资格、默认行为、连接状态、等待预算与剩余时间，以及模拟端动作序号和采集起止。不要打印浏览器请求头、正文、图像或凭据。诊断运行可能影响时序，应与原样运行分报。
+
+```powershell
+$env:AHA_DESKTOP_TRACE = '1'
+$env:AHA_DESKTOP_FEEDBACK = 'http-fallback'
+.\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$/^slow-capture$' -test.count=1 -test.parallel=8
+$env:AHA_DESKTOP_FEEDBACK = 'http-boundary'
+.\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$/^(retry-focus|capture-320)$' -test.count=1 -test.parallel=8
+Remove-Item Env:AHA_DESKTOP_TRACE
+```
