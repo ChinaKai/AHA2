@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/channel/normalize"
@@ -476,6 +477,86 @@ func TestNormalizedInboundPostMentionKeys(t *testing.T) {
 		got, resources := normalizedInboundMedia(message, "ou_bot")
 		if got != "保留文字 @Bot，问 @Alex[图片附件]" || len(resources) != 1 {
 			t.Fatalf("content=%q resources=%d", got, len(resources))
+		}
+	}
+}
+
+func TestWebhookUploadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		id, code string
+		reject   bool
+	}{
+		{"", "feishu_webhook_upload_complete", false},
+		{"attachment", "feishu_webhook_upload_complete", false},
+		{"attachment", "feishu_webhook_image_unavailable", true},
+	} {
+		t.Run(tc.id+"-"+tc.code, func(t *testing.T) {
+			var uploads, records, callbacks int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/attachment") {
+					if r.Header.Get("X-AHA-Lease-ID") != "lease" || r.URL.Query().Get("attachment_id") != tc.id {
+						t.Error("wrong media lease")
+					}
+					w.Write([]byte("\x89PNG\r\n\x1a\nfixture"))
+					return
+				}
+				var v map[string]any
+				if json.NewDecoder(r.Body).Decode(&v) != nil || v["lease_id"] != "lease" {
+					t.Error("missing lease")
+				}
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/media"):
+					if v["resource_key"] != "" {
+						if v["resource_key"] != "img_test" || v["attachment_id"] != tc.id || v["resource_type"] != "image" {
+							t.Error("wrong persisted media")
+						}
+						records++
+					}
+				case strings.HasSuffix(r.URL.Path, "/nack"):
+					if v["error_code"] != tc.code || v["permanent"] != true || v["outcome_certainty"] != "confirmed_failure" {
+						t.Error("unexpected upload callback")
+					}
+					callbacks++
+				default:
+					t.Error("unexpected runtime request")
+				}
+				w.Write([]byte(`{"ok":true}`))
+			}))
+			defer server.Close()
+			client := lark.NewClient("hook-test", "test-secret", lark.WithHttpClient(mockHTTPClient{do: func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, "/auth/") {
+					return mediaTestResponse(200, `{"code":0,"tenant_access_token":"sdk-test","expire":3600}`), nil
+				}
+				if !strings.HasSuffix(r.URL.Path, "/images") {
+					t.Error("native send attempted")
+				}
+				uploads++
+				if tc.reject {
+					return mediaTestResponse(403, `{"code":230008}`), nil
+				}
+				return mediaTestResponse(200, `{"code":0,"data":{"image_key":"img_test"}}`), nil
+			}}))
+			c := &runtimeClient{http: server.Client(), baseURL: server.URL}
+			c.deliver(context.Background(), client, delivery{ID: "item", LeaseID: "lease", SemanticPayload: map[string]any{"kind": "feishu_webhook_upload", "upload_ids": []string{tc.id}}})
+			if uploads != 1 || callbacks != 1 || (!tc.reject && records != 1) || (tc.reject && records != 0) {
+				t.Fatalf("uploads=%d records=%d callbacks=%d", uploads, records, callbacks)
+			}
+		})
+	}
+}
+
+func TestWebhookUploadQuotaCertainty(t *testing.T) {
+	for _, stage := range []string{"upload_image", "upload_file"} {
+		for _, status := range []int{429, 503, 408} {
+			failure := classifyDeliveryError(mediaProviderError(stage, status, 99991403))
+			certainty, stop := deliveryRetryDecision(delivery{Attempts: 1}, failure, time.Now())
+			if status == 429 {
+				if failure.code != "feishu_monthly_quota_exceeded" || certainty != "confirmed_failure" || !stop {
+					t.Fatal("quota refusal lost")
+				}
+			} else if failure.code == "feishu_monthly_quota_exceeded" || certainty != "unknown" || stop {
+				t.Fatal("ambiguous upload changed transport")
+			}
 		}
 	}
 }

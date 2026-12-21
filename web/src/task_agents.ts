@@ -917,6 +917,11 @@ function renderChannelRouteCard(item: ConversationItem, repeatedReply: boolean):
 // may claim the recipient saw it.
 function channelDeliveryStateLabel(state: string): string {
   switch (state) {
+    case "mention_unavailable": return "指定的 @ 对象不可用，未发送";
+    case "delivery_unknown": return "结果未知，请先核对群消息";
+    case "attachment_unknown": return "飞书已接受正文，附件结果未知";
+    case "attachment_failed": return "飞书已接受正文，部分或全部附件未发出";
+    case "attachment_pending": return "飞书已接受正文，附件发送中";
     case "pending": return "已排队";
     case "leased": return "发送中";
     case "provider_accepted":
@@ -941,6 +946,11 @@ function repliedDeliveryLabel(state: string, deliveryStatus: string): string {
     case "provider_accepted":
     case "delivered": return `已回复（${deliveryStatus}）`;
     case "replayed": return "回复已重新排队";
+    case "mention_unavailable":
+    case "delivery_unknown":
+    case "attachment_unknown":
+    case "attachment_failed":
+    case "attachment_pending": return deliveryStatus;
     case "failed":
     case "dead_letter":
     case "suppressed":

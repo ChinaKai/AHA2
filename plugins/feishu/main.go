@@ -1250,6 +1250,10 @@ func (c *runtimeClient) deliveryLoop(ctx context.Context, client *lark.Client) {
 }
 
 func (c *runtimeClient) deliver(ctx context.Context, client *lark.Client, item delivery) {
+	if stringValue(item.SemanticPayload, "kind") == "feishu_webhook_upload" {
+		c.uploadForWebhook(ctx, client, item)
+		return
+	}
 	var sent deliverySendResult
 	var err error
 	if stringValue(item.SemanticPayload, "kind") == "attachment" {

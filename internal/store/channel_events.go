@@ -192,6 +192,14 @@ func projectChannelTx(ctx context.Context, tx *sql.Tx, source domain.ChannelSour
 	return nil
 }
 
+func channelDeliveryImage(mediaType string) bool {
+	switch mediaType {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	}
+	return false
+}
+
 func channelDeliveryParts(payload map[string]any) []map[string]any {
 	text := map[string]any{}
 	for key, value := range payload {
@@ -213,10 +221,9 @@ func channelDeliveryParts(payload map[string]any) []map[string]any {
 				continue
 			}
 			part := map[string]any{"kind": "attachment", "task_id": item.TaskID, "attachment_id": item.ID, "name": item.Name, "media_type": item.MediaType, "size": item.Size}
-			switch item.MediaType {
-			case "image/png", "image/jpeg", "image/gif", "image/webp":
+			if channelDeliveryImage(item.MediaType) {
 				images = append(images, part)
-			default:
+			} else {
 				files = append(files, part)
 			}
 		}

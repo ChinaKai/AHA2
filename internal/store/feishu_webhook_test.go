@@ -58,7 +58,7 @@ func TestFeishuWebhookQuotaAndCrashRestart(t *testing.T) {
 	if _, err := f.database.OwnerFeishuLimited(f.ctx, "other", h.InstanceID, f.now); err == nil {
 		t.Fatal("foreign instance exposed")
 	}
-	if _, err = f.database.ReserveFeishuWebhook(f.ctx, p.Hook, p.ID, p.LeaseID, f.now); err != nil {
+	if _, err = f.database.ReserveFeishuHookPost(f.ctx, p, f.now); err != nil {
 		t.Fatal(err)
 	}
 	if err = f.database.NackChannelDelivery(f.ctx, h.InstanceID, d.ID, d.LeaseID, "late", "confirmed_failure", 0, false, "", f.now); !errors.Is(err, ErrChannelRevision) {
@@ -162,7 +162,7 @@ func TestFeishuWebhookRechecksAtSend(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = f.database.ReserveFeishuWebhook(f.ctx, p.Hook, p.ID, p.LeaseID, f.now); !errors.Is(err, ErrChannelRevision) {
+			if _, err = f.database.ReserveFeishuHookPost(f.ctx, p, f.now); !errors.Is(err, ErrChannelRevision) {
 				t.Fatalf("obsolete plan accepted: %v", err)
 			}
 		})
@@ -188,7 +188,17 @@ func TestFeishuWebhookExclusionsAndRate(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := hookClaim(t, f, original.ID)
-		if p, err := f.database.PrepareFeishuHook(f.ctx, h.InstanceID, d.ID, d.LeaseID, false, "", f.now); p != nil || err != nil {
+		p, err := f.database.PrepareFeishuHook(f.ctx, h.InstanceID, d.ID, d.LeaseID, false, "", f.now)
+		if kind == "attachment" || kind == "mixed" {
+			if err != nil || p == nil || p.Failure != "feishu_webhook_media_invalid" {
+				t.Fatalf("invalid %s must fail before sending: %v", kind, err)
+			}
+			if err = f.database.FinishFeishuHook(f.ctx, p, p.Failure, false, f.now); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if p != nil || err != nil {
 			t.Fatalf("converted %s", kind)
 		}
 		if err := f.database.NackChannelDelivery(f.ctx, h.InstanceID, d.ID, d.LeaseID, "rejected", "confirmed_failure", 0, true, "", f.now); err != nil {
@@ -196,7 +206,7 @@ func TestFeishuWebhookExclusionsAndRate(t *testing.T) {
 		}
 	}
 	for _, want := range []time.Duration{0, 610 * time.Millisecond} {
-		if got, err := f.database.ReserveFeishuWebhook(f.ctx, h, "", "", f.now); err != nil || got != want {
+		if got, err := f.database.ReserveFeishuHookPost(f.ctx, &FeishuHookDelivery{Hook: h}, f.now); err != nil || got != want {
 			t.Fatalf("delay %s err=%v", got, err)
 		}
 	}

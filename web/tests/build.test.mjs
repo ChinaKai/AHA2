@@ -2600,6 +2600,11 @@ test("channel route cards map provider acceptance without claiming read receipts
 
   assert.match(status({delivery_state: "pending"}), /回复已排队/);
   assert.match(status({delivery_state: "leased"}), /回复发送中/);
+  assert.match(status({delivery_state: "mention_unavailable"}), /@ 对象不可用，未发送/);
+  assert.match(status({delivery_state: "attachment_failed"}), /正文，部分或全部附件未发出/);
+  assert.match(status({delivery_state: "attachment_pending"}), /附件发送中/);
+  assert.match(status({delivery_state: "attachment_unknown"}), /附件结果未知/);
+  assert.doesNotMatch(status({delivery_state: "delivery_unknown"}), /已回复|重放/);
   const accepted = status({delivery_state: "provider_accepted"});
   assert.match(accepted, /已回复（飞书已接受）/);
   assert.doesNotMatch(accepted, /已读|已接收/);

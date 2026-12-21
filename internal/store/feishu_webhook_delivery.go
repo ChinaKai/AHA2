@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,15 +14,28 @@ import (
 )
 
 // A webhook never receives a plugin-supplied destination, payload or secret.
-// Reconstruct the authorized text from this lease and the original source.
+// Reconstruct the authorized message from this lease and the original source.
 type FeishuHookDelivery struct {
-	Hook                       FeishuWebhook
-	ID, LeaseID, Text, Failure string
-	Question                   *domain.ChannelInboundEnvelope
-	MentionIDs                 []string
+	Hook                             FeishuWebhook
+	ID, LeaseID, Text, Failure       string
+	Question                         *domain.ChannelInboundEnvelope
+	MentionIDs, ImageKeys, UploadIDs []string
+	Attachment                       bool
+	task, conversation, sender       string
+	links                            []string
 }
 
 func (s *Store) PrepareFeishuHook(ctx context.Context, instance, id, lease string, monthly bool, requestID string, now time.Time) (*FeishuHookDelivery, error) {
+	return s.prepareFeishuHook(ctx, instance, id, lease, monthly, requestID, false, now)
+}
+
+// Resume only a lease that the core explicitly assigned for upload. The
+// plugin supplies neither a destination nor a message in the completion.
+func (s *Store) ResumeFeishuHook(ctx context.Context, instance, id, lease string, now time.Time) (*FeishuHookDelivery, error) {
+	return s.prepareFeishuHook(ctx, instance, id, lease, false, "", true, now)
+}
+
+func (s *Store) prepareFeishuHook(ctx context.Context, instance, id, lease string, monthly bool, requestID string, uploaded bool, now time.Time) (*FeishuHookDelivery, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -47,7 +62,7 @@ func (s *Store) PrepareFeishuHook(ctx context.Context, instance, id, lease strin
 	if err != nil {
 		return nil, err
 	}
-	if transport != "" {
+	if (uploaded && transport != "feishu_webhook_upload") || (!uploaded && transport != "") {
 		return nil, ErrChannelRevision
 	}
 	scope, month := quotaScope(i), feishuMonth(now)
@@ -77,13 +92,16 @@ func (s *Store) PrepareFeishuHook(ctx context.Context, instance, id, lease strin
 	}
 	message, original := decodeJSON(payload, map[string]any{}), decodeJSON(source, map[string]any{})
 	text, _ := message["text"].(string)
-	// Even a text part of a mixed delivery must not turn an attachment into an apparent success.
-	if (message["kind"] != kind && !(kind == "agent_reply" && message["kind"] == nil && route == "")) ||
-		original["attachments"] != nil || message["image_attachments"] != nil || message["attachments"] != nil ||
-		strings.TrimSpace(text) == "" || original["text"] != text || task == "" || message["task_id"] != task {
+	attachment := message["kind"] == "attachment"
+	if task == "" || message["task_id"] != task || original["task_id"] != task ||
+		(original["kind"] != kind && !(kind == "agent_reply" && original["kind"] == nil && route == "")) ||
+		(!attachment && (message["kind"] != original["kind"] || strings.TrimSpace(text) == "" || original["text"] != text)) {
 		return nil, tx.Commit()
 	}
-	plan := &FeishuHookDelivery{Hook: h, ID: id, LeaseID: lease, Text: text}
+	plan := &FeishuHookDelivery{Hook: h, ID: id, LeaseID: lease, Text: text, task: task, conversation: conversation, Attachment: attachment}
+	if !plan.media(ctx, tx, original, message) {
+		plan.Failure = "feishu_webhook_media_invalid"
+	}
 	if !h.Verified || h.AppID != i.AppID || !h.Configured {
 		plan.Failure = "feishu_webhook_unverified"
 	}
@@ -132,10 +150,38 @@ func (s *Store) PrepareFeishuHook(ctx context.Context, instance, id, lease strin
 			plan.Question = q
 		}
 	}
-	if kind == "agent_outreach" {
-		plan.MentionIDs, err = hookContacts(ctx, tx, conversation, instance, original)
+	if plan.Failure == "" {
+		if err = plan.resolveMentions(ctx, tx, kind, original["mention_identity_link_ids"]); errors.Is(err, sql.ErrNoRows) {
+			plan.Failure = "feishu_webhook_mention_unavailable"
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	if plan.Failure == "" && attachment {
+		// Never release an orphaned attachment after the body failed,
+		// timed out or was skipped. An accepted body is never resent.
+		var accepted bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_delivery_outbox b JOIN channel_delivery_outbox a
+ ON b.source_event_sequence=a.source_event_sequence AND b.subscription_id=a.subscription_id AND b.conversation_id=a.conversation_id
+ WHERE a.id=? AND b.stream_sequence<a.stream_sequence AND COALESCE(json_extract(b.semantic_payload_json,'$.kind'),'')<>'attachment'
+ AND b.state='delivered' AND b.outcome_certainty='provider_accepted')`, id).Scan(&accepted)
 		if err != nil {
 			return nil, err
+		}
+		if !accepted {
+			plan.Failure = "feishu_webhook_body_unconfirmed"
+		}
+	}
+	transport = "feishu_webhook"
+	if plan.Failure == "" && len(plan.UploadIDs) > 0 {
+		if monthly || uploaded {
+			plan.Failure = "feishu_webhook_image_unavailable"
+		} else if err = validHookLease(ctx, tx, h, id, lease, "", now); errors.Is(err, ErrChannelRevision) {
+			plan.Failure = "feishu_webhook_binding_changed"
+		} else if err != nil {
+			return nil, err
+		} else {
+			transport = "feishu_webhook_upload"
 		}
 	}
 	appError := ""
@@ -144,8 +190,8 @@ func (s *Store) PrepareFeishuHook(ctx context.Context, instance, id, lease strin
 	}
 	// Commit a send fence BEFORE starting HTTP. Neither lease expiry nor another
 	// NACK can cause the non-idempotent POST to be issued a second time.
-	_, err = tx.ExecContext(ctx, `UPDATE channel_delivery_attempts SET transport='feishu_webhook',app_error=?,provider_request_id=?,feishu_thread_id=''
- WHERE delivery_id=? AND lease_id=?`, appError, requestID, id, lease)
+	_, err = tx.ExecContext(ctx, `UPDATE channel_delivery_attempts SET transport=?,app_error=?,provider_request_id=?,feishu_thread_id=''
+ WHERE delivery_id=? AND lease_id=?`, transport, appError, requestID, id, lease)
 	if err != nil {
 		return nil, err
 	}
@@ -186,41 +232,123 @@ func hookQuestion(ctx context.Context, tx *sql.Tx, instance, chat, conversation,
 	return &q, nil
 }
 
-// Only approved, current human members can receive outreach notifications.
-func hookContacts(ctx context.Context, tx *sql.Tx, conversation, instance string, payload map[string]any) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT i.external_user_id FROM json_each(?) j
- JOIN channel_identity_links i ON i.id=j.value AND i.instance_id=? AND i.status='active' AND i.role IN ('participant','owner')
- JOIN channel_conversation_members m ON m.identity_link_id=i.id AND m.conversation_id=? AND m.is_bot=0
- JOIN channel_conversations c ON c.id=m.conversation_id
- WHERE m.provider_active=1 OR (c.members_synced_at='' AND m.observed_at<>'')`, encodeJSON(payload["mention_identity_link_ids"]), instance, conversation)
-	if err != nil {
-		return nil, err
+var feishuOpenID = regexp.MustCompile(`^ou_[a-zA-Z0-9_-]{1,125}$`)
+
+func ValidFeishuOpenID(id string) bool { return feishuOpenID.MatchString(id) }
+
+func (p *FeishuHookDelivery) resolveMentions(ctx context.Context, tx *sql.Tx, kind string, requested any) error {
+	raw, _ := json.Marshal(requested)
+	if json.Unmarshal(raw, &p.links) != nil {
+		return sql.ErrNoRows
 	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			return nil, err
+	if kind == "agent_reply" {
+		// Host replies have no explicit list. The verified receipt is the
+		// sole exception to the Task contact requirement, even for bots.
+		p.sender = p.Question.ExternalSenderID
+		var actor string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM channel_identity_links WHERE instance_id=? AND external_user_id=? AND status='active'`, p.Hook.InstanceID, p.sender).Scan(&actor); err != nil {
+			return err
 		}
-		ids = append(ids, id)
+		p.links = append([]string{actor}, p.links...)
 	}
-	return ids, rows.Err()
+	var err error
+	p.MentionIDs, err = p.contacts(ctx, tx)
+	return err
 }
 
-func validHookLease(ctx context.Context, tx *sql.Tx, h FeishuWebhook, id, lease string, now time.Time) error {
+// A missing or revoked target fails the entire message before HTTP.
+// Never silently turn a targeted message into a group announcement.
+func (p *FeishuHookDelivery) contacts(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	var ids []string
+	for _, link := range p.links {
+		id, _, err := channelMentionMember(ctx, tx, p.conversation, p.Hook.InstanceID, strings.TrimSpace(link), p.task, p.sender)
+		if err != nil {
+			return nil, err
+		}
+		if !ValidFeishuOpenID(id) {
+			return nil, sql.ErrNoRows
+		}
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+var hookImageKey = regexp.MustCompile(`^img_[a-zA-Z0-9_-]{1,250}$`)
+
+// Use only keys recorded for this exact delivery, in source order. Reply
+// images have their own lease. Outreach images share the text lease.
+func (p *FeishuHookDelivery) media(ctx context.Context, tx *sql.Tx, source, msg map[string]any) bool {
+	var atts []domain.Attachment
+	if source["provider_image_keys"] != nil || source["provider_resource_key"] != nil || source["image_attachments"] != nil {
+		return false
+	}
+	if raw, _ := json.Marshal(source["attachments"]); json.Unmarshal(raw, &atts) != nil || msg["attachments"] != nil {
+		return false
+	}
+	inline := channelDeliveryParts(source)[0]["image_attachments"]
+	if !p.Attachment && encodeJSON(inline) != encodeJSON(msg["image_attachments"]) {
+		return false
+	}
+	keys, _ := msg["provider_image_keys"].(map[string]any)
+	for _, a := range atts {
+		if a.ID == "" || a.TaskID != p.task {
+			return false
+		}
+		if p.Attachment && msg["attachment_id"] != a.ID {
+			continue
+		}
+		image := channelDeliveryImage(a.MediaType)
+		if !p.Attachment && (source["kind"] != "agent_outreach" || !image) {
+			continue
+		}
+		stored, err := taskAttachment(ctx, tx, p.task, a.ID)
+		if err != nil || stored.MessageID == "" || stored.MessageID != a.MessageID || stored.MediaType != a.MediaType || stored.SHA256 != a.SHA256 || stored.Size != a.Size {
+			return false
+		}
+		if !image {
+			p.Failure = "feishu_webhook_file_unsupported"
+			return true
+		}
+		if a.Size <= 0 || a.Size > 10_000_000 {
+			p.Failure = "feishu_webhook_image_too_large"
+			return true
+		}
+		id, key := a.ID, stringValue(keys[a.ID])
+		if p.Attachment {
+			if source["kind"] == "agent_outreach" {
+				return false
+			}
+			id, key = "", stringValue(msg["provider_resource_key"])
+			if key != "" && msg["provider_resource_type"] != "image" {
+				return false
+			}
+		}
+		if key == "" {
+			p.UploadIDs = append(p.UploadIDs, id)
+		} else if hookImageKey.MatchString(key) {
+			p.ImageKeys = append(p.ImageKeys, key)
+		} else {
+			return false
+		}
+	}
+	return !p.Attachment || len(p.UploadIDs)+len(p.ImageKeys) == 1
+}
+
+func validHookLease(ctx context.Context, tx *sql.Tx, h FeishuWebhook, id, lease, transport string, now time.Time) error {
 	var ok bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_delivery_outbox d
  JOIN channel_conversations c ON c.id=d.conversation_id AND c.status='active' AND c.instance_id=d.instance_id
  JOIN channel_endpoints e ON e.id=c.endpoint_id AND e.kind='group_digital_human' AND e.enabled=1
  JOIN channel_source_events src ON src.sequence=d.source_event_sequence
  JOIN channel_subscriptions s ON s.id=d.subscription_id AND s.instance_id=d.instance_id AND s.conversation_id=c.id AND s.source_task_id=src.task_id
- JOIN channel_delivery_attempts a ON a.delivery_id=d.id AND a.lease_id=d.lease_id AND a.transport='feishu_webhook'
+ JOIN channel_delivery_attempts a ON a.delivery_id=d.id AND a.lease_id=d.lease_id AND a.transport=?
  WHERE d.instance_id=? AND c.external_chat_id=? AND d.id=? AND d.lease_id=? AND d.state='leased' AND d.lease_until>? AND a.hook_revision=?
  AND s.state<>'revoked' AND s.id NOT IN (`+staleRouteSubscriptions+`)
  AND ((s.kind='task_route' AND EXISTS(SELECT 1 FROM channel_task_routes r WHERE r.id=s.route_id AND r.conversation_id=c.id AND r.instance_id=d.instance_id AND r.target_task_id=src.task_id))
  OR (s.kind='conversation_host' AND s.state='active' AND c.host_task_id=src.task_id AND NOT EXISTS(SELECT 1 FROM channel_task_routes WHERE conversation_id=c.id AND state='active'))))`,
-		h.InstanceID, h.ChatID, id, lease, timeString(now), h.Revision).Scan(&ok)
+		transport, h.InstanceID, h.ChatID, id, lease, timeString(now), h.Revision).Scan(&ok)
 	if err != nil {
 		return err
 	}
@@ -236,6 +364,13 @@ func (s *Store) FinishFeishuHook(ctx context.Context, p *FeishuHookDelivery, cod
 		return err
 	}
 	defer tx.Rollback()
+	if err = finishFeishuHookTx(ctx, tx, p, "feishu_webhook", code, unknown, at); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func finishFeishuHookTx(ctx context.Context, tx *sql.Tx, p *FeishuHookDelivery, transport, code string, unknown bool, at time.Time) error {
 	state, outcome, certainty, delivered := "dead_letter", "dead_letter", "confirmed_failure", ""
 	if unknown {
 		certainty = "unknown"
@@ -252,7 +387,7 @@ func (s *Store) FinishFeishuHook(ctx context.Context, p *FeishuHookDelivery, cod
 		return ErrChannelRevision
 	}
 	result, err = tx.ExecContext(ctx, `UPDATE channel_delivery_attempts SET outcome=?,certainty=?,error_code=?,finished_at=?
- WHERE delivery_id=? AND lease_id=? AND transport='feishu_webhook' AND hook_revision=?`, outcome, certainty, code, timeString(at), p.ID, p.LeaseID, p.Hook.Revision)
+ WHERE delivery_id=? AND lease_id=? AND transport=? AND hook_revision=?`, outcome, certainty, code, timeString(at), p.ID, p.LeaseID, transport, p.Hook.Revision)
 	if err != nil {
 		return err
 	}
@@ -263,33 +398,49 @@ func (s *Store) FinishFeishuHook(ctx context.Context, p *FeishuHookDelivery, cod
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
-// A crash after reserving a POST leaves no reliable way to tell if Feishu
-// accepted it. Release the stream but never enqueue that delivery again.
+// Only the core can issue the POST. An expired upload job therefore
+// failed before sending. After reserving HTTP we must assume it may
+// have been accepted. Neither lease is safe to reassign as a native send.
 func expireHookLeases(ctx context.Context, tx *sql.Tx, instance string, at time.Time) error {
-	result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='dead_letter',outcome_certainty='unknown',
- last_error_code='feishu_webhook_unknown',updated_at=? WHERE instance_id=? AND state='leased' AND lease_until<=?
- AND EXISTS(SELECT 1 FROM channel_delivery_attempts a WHERE a.delivery_id=channel_delivery_outbox.id AND a.lease_id=channel_delivery_outbox.lease_id AND a.transport='feishu_webhook')`,
-		timeString(at), instance, timeString(at))
-	if err != nil {
-		return err
-	}
-	if n, _ := result.RowsAffected(); n == 0 {
-		return nil
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET last_failure='feishu_webhook_unknown',last_result='unknown',last_at=?
- WHERE instance_id=? AND chat_id IN (SELECT c.external_chat_id FROM channel_delivery_outbox d JOIN channel_conversations c ON c.id=d.conversation_id
+	rows, err := tx.QueryContext(ctx, `SELECT d.id,d.lease_id,c.external_chat_id,a.hook_revision,a.transport
+ FROM channel_delivery_outbox d
+ JOIN channel_conversations c ON c.id=d.conversation_id
  JOIN channel_delivery_attempts a ON a.delivery_id=d.id AND a.lease_id=d.lease_id
- WHERE d.instance_id=? AND d.state='dead_letter' AND d.lease_id<>'' AND a.hook_revision=channel_feishu_webhooks.revision)`, timeString(at), instance, instance); err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE channel_delivery_attempts SET outcome='dead_letter',certainty='unknown',error_code='feishu_webhook_unknown',finished_at=?
- WHERE transport='feishu_webhook' AND finished_at='' AND lease_id IN (SELECT lease_id FROM channel_delivery_outbox WHERE instance_id=? AND state='dead_letter' AND lease_id<>'')`, timeString(at), instance)
+ WHERE d.instance_id=? AND d.state='leased' AND d.lease_until<=?
+ AND a.transport IN ('feishu_webhook','feishu_webhook_upload')`, instance, timeString(at))
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET lease_id='',lease_until='' WHERE instance_id=? AND state='dead_letter' AND lease_id<>''`, instance)
-	return err
+	defer rows.Close()
+	type expired struct {
+		plan      FeishuHookDelivery
+		transport string
+	}
+	var pending []expired
+	for rows.Next() {
+		var row expired
+		p := &row.plan
+		p.Hook.InstanceID = instance
+		if err = rows.Scan(&p.ID, &p.LeaseID, &p.Hook.ChatID, &p.Hook.Revision, &row.transport); err != nil {
+			return err
+		}
+		pending = append(pending, row)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, row := range pending {
+		unknown := row.transport == "feishu_webhook"
+		code := "feishu_webhook_image_unavailable"
+		if unknown {
+			code = "feishu_webhook_unknown"
+		}
+		if err = finishFeishuHookTx(ctx, tx, &row.plan, row.transport, code, unknown, at); err != nil {
+			return err
+		}
+	}
+	return nil
 }

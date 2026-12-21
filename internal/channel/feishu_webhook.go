@@ -30,18 +30,40 @@ func (feishuDeliveryProvider) TryClaimFallback(ctx context.Context, s *Service, 
 	if !item.CheckFeishuWebhook {
 		return false, nil
 	}
-	return s.deliverFeishuHook(ctx, instance.ID, item.ID, item.LeaseID, false, "")
+	p, err := s.store.PrepareFeishuHook(ctx, instance.ID, item.ID, item.LeaseID, false, "", s.now().UTC())
+	if err != nil || p == nil {
+		return false, err
+	}
+	if p.Failure == "" && len(p.UploadIDs) > 0 {
+		// The runtime gets an upload-only job with no recipient, text or
+		// webhook address. Even a previous plugin cannot send it as a message.
+		clear(item.Target)
+		clear(item.SemanticPayload)
+		item.SemanticPayload["kind"] = "feishu_webhook_upload"
+		item.SemanticPayload["upload_ids"] = p.UploadIDs
+		return false, nil
+	}
+	return true, s.deliverFeishuHook(ctx, p)
 }
 
 func (feishuDeliveryProvider) HandleDeliveryNack(ctx context.Context, s *Service, instance domain.ChannelInstance, id, leaseID, errorCode, certainty, providerRequestID string) (DeliveryFallbackResult, error) {
-	if !isFeishuQuotaExhausted(errorCode, certainty) {
+	var p *store.FeishuHookDelivery
+	var err error
+	switch {
+	case isFeishuQuotaExhausted(errorCode, certainty):
+		p, err = s.store.PrepareFeishuHook(ctx, instance.ID, id, leaseID, true, providerRequestID, s.now().UTC())
+	case (errorCode == "feishu_webhook_upload_complete" || errorCode == "feishu_webhook_image_unavailable") && certainty == "confirmed_failure":
+		p, err = s.store.ResumeFeishuHook(ctx, instance.ID, id, leaseID, s.now().UTC())
+		if p != nil && p.Failure == "" && errorCode == "feishu_webhook_image_unavailable" {
+			p.Failure = errorCode
+		}
+	default:
 		return DeliveryFallbackResult{}, nil
 	}
-	handled, err := s.deliverFeishuHook(ctx, instance.ID, id, leaseID, true, providerRequestID)
-	if err != nil || handled {
-		return DeliveryFallbackResult{Handled: handled}, err
+	if err != nil || p == nil {
+		return DeliveryFallbackResult{ForcePermanent: true}, err
 	}
-	return DeliveryFallbackResult{ForcePermanent: true}, nil
+	return DeliveryFallbackResult{Handled: true}, s.deliverFeishuHook(ctx, p)
 }
 
 func isFeishuQuotaExhausted(errorCode, certainty string) bool {
@@ -50,7 +72,6 @@ func isFeishuQuotaExhausted(errorCode, certainty string) bool {
 
 var (
 	feishuWebhookAddress = regexp.MustCompile(`^https://open\.feishu\.cn/open-apis/bot/v2/hook/[a-zA-Z0-9_-]{8,128}$`)
-	feishuOpenID         = regexp.MustCompile(`^ou_[a-zA-Z0-9_-]{1,125}$`)
 	ErrWebhookSettings   = errors.New("invalid webhook settings")
 	ErrWebhookCode       = errors.New("invalid or expired group confirmation")
 )
@@ -130,7 +151,7 @@ func (s *Service) UpdateFeishuWebhook(ctx context.Context, owner, instance, chat
 			return store.FeishuWebhook{}, err
 		}
 		code := rand.Text()[:10]
-		result, unknown := s.postFeishuHook(ctx, h, "", "", map[string]any{"msg_type": "text", "content": map[string]string{"text": "【AHA 备用测试】请在预期群内核对，确认码 " + code + "（10 分钟内有效）。若群不对，请勿确认。"}})
+		result, unknown := s.postFeishuHook(ctx, &store.FeishuHookDelivery{Hook: h}, map[string]any{"msg_type": "text", "content": map[string]string{"text": "【AHA 备用测试】请在预期群内核对，确认码 " + code + "（10 分钟内有效）。若群不对，请勿确认。"}})
 		h.LastAt = s.now().UTC().Format(time.RFC3339)
 		if result != "" {
 			h.LastResult, h.LastFailure = "test_failed", result
@@ -166,18 +187,14 @@ func (s *Service) UpdateFeishuWebhook(ctx context.Context, owner, instance, chat
 	return s.OwnerFeishuWebhook(ctx, owner, instance, chat)
 }
 
-func (s *Service) deliverFeishuHook(ctx context.Context, instance, id, lease string, monthly bool, request string) (bool, error) {
-	p, err := s.store.PrepareFeishuHook(ctx, instance, id, lease, monthly, request, s.now().UTC())
-	if err != nil || p == nil {
-		return false, err
-	}
+func (s *Service) deliverFeishuHook(ctx context.Context, p *store.FeishuHookDelivery) error {
 	code, unknown := p.Failure, p.Failure == "feishu_webhook_prior_unknown"
 	if code == "" {
-		code, unknown = s.postFeishuHook(ctx, p.Hook, id, lease, renderHook(p))
+		code, unknown = s.postFeishuHook(ctx, p, renderHook(p))
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return true, s.store.FinishFeishuHook(finish, p, code, unknown, s.now().UTC())
+	return s.store.FinishFeishuHook(finish, p, code, unknown, s.now().UTC())
 }
 
 // Keep untrusted text out of the structured at tags, including quotes, markup
@@ -186,26 +203,23 @@ func renderHook(p *store.FeishuHookDelivery) map[string]any {
 	type node = map[string]string
 	text := func(value string) node { return node{"tag": "text", "text": value} }
 	first := []node{text("【AHA 备用回复】")}
-	seen := map[string]bool{}
-	addMention := func(id string) bool {
-		if !feishuOpenID.MatchString(id) || seen[id] {
-			return false
+	if p.Attachment {
+		if p.Question == nil || p.Question.ThreadID == "" {
+			return map[string]any{"msg_type": "image", "content": node{"image_key": p.ImageKeys[0]}}
 		}
-		first = append(first, node{"tag": "at", "user_id": id})
-		seen[id] = true
-		return true
+		// An attachment is a separate lease. Keep its topic anchor,
+		// without repeating the answer or notifying the group again.
+		first = []node{text("【AHA 备用图片】原话题 " + p.Question.ThreadID + " · 原消息 " + p.Question.ExternalMessageID)}
+		return hookPost([][]node{first, {{"tag": "img", "image_key": p.ImageKeys[0]}}})
+	}
+	seen := map[string]bool{}
+	for _, id := range p.MentionIDs {
+		if store.ValidFeishuOpenID(id) && !seen[id] {
+			first = append(first, node{"tag": "at", "user_id": id})
+			seen[id] = true
+		}
 	}
 	q := p.Question
-	if q != nil {
-		if q.SenderIsBot || q.SenderType != "user" || !addMention(q.ExternalSenderID) {
-			if name := hookSummary(q.SenderDisplayName, 40); name != "" {
-				first = append(first, text("提问人 "+name+"（未提醒）"))
-			}
-		}
-	}
-	for _, id := range p.MentionIDs {
-		addMention(id)
-	}
 	lines := [][]node{first}
 	if q != nil {
 		ref := ""
@@ -228,9 +242,16 @@ func renderHook(p *store.FeishuHookDelivery) map[string]any {
 		lines = append(lines, []node{text("问题：" + summary)})
 	}
 	lines = append(lines, []node{text("答复：" + p.Text)})
+	for _, key := range p.ImageKeys {
+		lines = append(lines, []node{{"tag": "img", "image_key": key}})
+	}
 	if q != nil && q.ThreadID != "" {
 		lines = append(lines, []node{text("继续请在原话题 @原机器人。")})
 	}
+	return hookPost(lines)
+}
+
+func hookPost(lines [][]map[string]string) map[string]any {
 	return map[string]any{"msg_type": "post", "content": map[string]any{"post": map[string]any{"zh_cn": map[string]any{"content": lines}}}}
 }
 
@@ -259,7 +280,8 @@ func hookBody(body map[string]any, key string, at time.Time) []byte {
 
 // Never return a provider body, URL, transport error or redirect location.
 // A custom bot has no idempotency key. Every network outcome is terminal.
-func (s *Service) postFeishuHook(ctx context.Context, h store.FeishuWebhook, id, lease string, body map[string]any) (string, bool) {
+func (s *Service) postFeishuHook(ctx context.Context, p *store.FeishuHookDelivery, body map[string]any) (string, bool) {
+	h := p.Hook
 	vault, available := s.secrets.(hookVault)
 	if !available {
 		return "feishu_webhook_secret_missing", false
@@ -276,7 +298,7 @@ func (s *Service) postFeishuHook(ctx context.Context, h store.FeishuWebhook, id,
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for {
-		delay, err := s.store.ReserveFeishuWebhook(ctx, h, id, lease, s.now().UTC())
+		delay, err := s.store.ReserveFeishuHookPost(ctx, p, s.now().UTC())
 		if err != nil {
 			return "feishu_webhook_binding_changed", false
 		}

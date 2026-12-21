@@ -112,7 +112,7 @@ func (s *Store) SaveChannelMediaUpload(ctx context.Context, instanceID, id, leas
 	default:
 		return ErrChannelRevision
 	}
-	result, err := s.db.ExecContext(ctx, "UPDATE channel_delivery_outbox SET semantic_payload_json=json_patch(semantic_payload_json,?),updated_at=?,lease_until=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?", encodeJSON(payload), timeString(at), timeString(at.Add(90*time.Second)), id, instanceID, leaseID)
+	result, err := s.db.ExecContext(ctx, "UPDATE channel_delivery_outbox SET semantic_payload_json=json_patch(semantic_payload_json,?),updated_at=?,lease_until=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?"+appDeliveryLease, encodeJSON(payload), timeString(at), timeString(at.Add(90*time.Second)), id, instanceID, leaseID)
 	if err != nil {
 		return err
 	}

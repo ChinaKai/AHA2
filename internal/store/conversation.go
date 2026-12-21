@@ -823,6 +823,24 @@ type channelDeliveryState struct {
 	Certainty string
 }
 
+// Cards point to the body. Separate attachments immediately follow it
+// in the same stream. Include their latest generations without changing
+// the accepted body into a replayable failure.
+const channelDisplayStateSQL = `CASE
+ WHEN d.state='dead_letter' AND d.outcome_certainty='unknown' AND d.last_error_code GLOB 'feishu_webhook_*' THEN 'delivery_unknown'
+ WHEN d.state='dead_letter' AND d.last_error_code='feishu_webhook_mention_unavailable' THEN 'mention_unavailable'
+ WHEN d.state='delivered' AND json_array_length(src.semantic_payload_json,'$.attachments')>0 THEN
+ COALESCE((SELECT CASE
+   WHEN count(*) FILTER (WHERE a.outcome_certainty='unknown')>0 THEN 'attachment_unknown'
+   WHEN count(*) FILTER (WHERE a.state IN ('dead_letter','skipped'))>0 THEN 'attachment_failed'
+   ELSE 'attachment_pending' END
+ FROM channel_delivery_outbox a
+ WHERE a.conversation_id=d.conversation_id AND a.subscription_id=d.subscription_id
+ AND a.stream_sequence BETWEEN d.stream_sequence+1 AND d.stream_sequence+json_array_length(src.semantic_payload_json,'$.attachments')
+ AND a.source_event_sequence=d.source_event_sequence AND a.state NOT IN ('replayed','delivered')
+ HAVING count(*)>0),d.state)
+ ELSE d.state END`
+
 // channelDeliveryDisplayStates loads the outbox rows for the delivery ids a
 // page actually referenced. The previous LEFT JOIN ran json_extract over every
 // page row; this reads only the rows that carry a delivery id.
@@ -834,8 +852,9 @@ func (s *Store) channelDeliveryDisplayStates(ctx context.Context, deliveryIDs []
 		args = append(args, id)
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id,state,outcome_certainty FROM channel_delivery_outbox
-		WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		SELECT d.id,`+channelDisplayStateSQL+`,d.outcome_certainty FROM channel_delivery_outbox d
+		LEFT JOIN channel_source_events src ON src.sequence=d.source_event_sequence
+		WHERE d.id IN (`+strings.Join(placeholders, ",")+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -860,7 +879,8 @@ func (s *Store) channelDeliveryDisplayState(ctx context.Context, deliveryID stri
 	currentID := strings.TrimSpace(deliveryID)
 	for depth := 0; currentID != "" && depth < 32; depth++ {
 		var state, certainty string
-		err := s.db.QueryRowContext(ctx, `SELECT state,outcome_certainty FROM channel_delivery_outbox WHERE id=?`, currentID).Scan(&state, &certainty)
+		err := s.db.QueryRowContext(ctx, `SELECT `+channelDisplayStateSQL+`,d.outcome_certainty FROM channel_delivery_outbox d
+ LEFT JOIN channel_source_events src ON src.sequence=d.source_event_sequence WHERE d.id=?`, currentID).Scan(&state, &certainty)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", nil
 		}

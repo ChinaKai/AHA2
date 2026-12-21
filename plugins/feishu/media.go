@@ -61,6 +61,11 @@ func mediaStageError(stage string, err error) error {
 }
 
 func mediaProviderError(stage string, status, code int) error {
+	// An upload can be the first request rejected for monthly quota.
+	// Preserve the same HTTP certainty rules as a message rejection.
+	if code == 99991403 && (stage == "upload_image" || stage == "upload_file") {
+		return providerDeliveryFailure(stage, status, code)
+	}
 	if code > 0 && code <= 999999999 {
 		return mediaFailure{code: fmt.Sprintf("media_%s_provider_%d", stage, code)}
 	}
@@ -702,4 +707,26 @@ func (c *runtimeClient) sendOutreachImageDelivery(ctx context.Context, client *l
 	}
 	sent, err := sendRenderedDelivery(operationCtx, client, item, "post", content)
 	return sent, mediaStageError("send", err)
+}
+
+// No native message is sent. Only the core can consume this lease and
+// submit the authorized message after all image keys have been recorded.
+func (c *runtimeClient) uploadForWebhook(ctx context.Context, client *lark.Client, item delivery) {
+	op, cancel := context.WithTimeout(ctx, 80*time.Second)
+	defer cancel()
+	var ids []string
+	raw, _ := json.Marshal(item.SemanticPayload["upload_ids"])
+	code := "feishu_webhook_image_unavailable"
+	if json.Unmarshal(raw, &ids) == nil && len(ids) > 0 {
+		code = "feishu_webhook_upload_complete"
+		for _, id := range ids {
+			if _, err := c.uploadDeliveryImage(op, client, item, id); err != nil {
+				code = "feishu_webhook_image_unavailable"
+				break
+			}
+		}
+	}
+	_ = c.request(ctx, http.MethodPost, "/api/channel-runtime/v1/deliveries/"+item.ID+"/nack", map[string]any{
+		"schema_version": 1, "lease_id": item.LeaseID, "error_code": code, "outcome_certainty": "confirmed_failure", "permanent": true,
+	}, &map[string]any{})
 }

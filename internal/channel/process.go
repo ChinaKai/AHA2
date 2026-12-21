@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 const (
@@ -196,7 +197,7 @@ func (s *Service) ensurePluginProcess(instanceID, rawCapability string) error {
 		bootstrap.ProviderTenantID = instance.ProviderTenantID
 		if id, lookupErr := s.store.FeishuBotOpenID(runCtx, instance); lookupErr != nil {
 			s.logger.Warn("Feishu saved bot identity lookup failed", "instance_id", instance.ID)
-		} else if feishuOpenID.MatchString(id) {
+		} else if store.ValidFeishuOpenID(id) {
 			bootstrap.BotOpenID = id
 		}
 	}

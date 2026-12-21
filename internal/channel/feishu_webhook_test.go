@@ -125,7 +125,7 @@ func TestFeishuWebhookDestinationAndResult(t *testing.T) {
 		}
 	}
 	before := calls
-	if result, _ := s.postFeishuHook(ctx, h, "", "", renderHook(&store.FeishuHookDelivery{Text: strings.Repeat("文", 7000)})); result != "feishu_webhook_too_large" || calls != before {
+	if result, _ := s.postFeishuHook(ctx, &store.FeishuHookDelivery{Hook: h}, renderHook(&store.FeishuHookDelivery{Text: strings.Repeat("文", 7000)})); result != "feishu_webhook_too_large" || calls != before {
 		t.Fatal("oversize submitted or truncated")
 	}
 	now = now.Add(time.Second)

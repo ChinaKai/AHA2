@@ -362,7 +362,9 @@ func (s *Store) AckChannelDelivery(ctx context.Context, instanceID, id, leaseID,
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='delivered',provider_message_id=?,outcome_certainty='provider_accepted',lease_id='',lease_until='',updated_at=?,delivered_at=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?`+appDeliveryLease,
+	result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='delivered',provider_message_id=?,outcome_certainty='provider_accepted',lease_id='',lease_until='',updated_at=?,delivered_at=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?`+appDeliveryLease+` AND NOT EXISTS(
+ SELECT 1 FROM channel_delivery_attempts a WHERE a.delivery_id=channel_delivery_outbox.id
+ AND a.lease_id=channel_delivery_outbox.lease_id AND a.transport='feishu_webhook_upload')`,
 		providerMessageID, timeString(at), timeString(at), id, instanceID, leaseID)
 	if err != nil {
 		return err
@@ -759,21 +761,8 @@ func channelDeliveryTarget(ctx context.Context, db interface {
 				if identityID == "" || seen[identityID] {
 					continue
 				}
-				var externalUserID, displayName string
-				if err := db.QueryRowContext(ctx, `
-					SELECT identity.external_user_id,identity.display_name
-					FROM channel_identity_links identity
-					JOIN channel_conversation_members member
-					  ON member.identity_link_id=identity.id AND member.conversation_id=?
-					JOIN channel_conversations conversation ON conversation.id=member.conversation_id
-					WHERE identity.id=? AND identity.instance_id=? AND identity.status='active'
-					  AND identity.role IN ('participant','owner')
-					  AND (
-						member.provider_active=1
-						OR (member.is_bot=1 AND member.observed_at<>'')
-						OR (conversation.members_synced_at='' AND member.observed_at<>'')
-					  )`,
-					conversationID, identityID, instanceID).Scan(&externalUserID, &displayName); err != nil || externalUserID == "" {
+				externalUserID, displayName, err := channelMentionMember(ctx, db, conversationID, instanceID, identityID, "", "")
+				if err != nil || externalUserID == "" {
 					continue
 				}
 				seen[identityID] = true
@@ -796,6 +785,24 @@ func channelDeliveryTarget(ctx context.Context, db interface {
 		}
 	}
 	return target, nil
+}
+
+// Both transports resolve the same current group identities. A fallback
+// rechecks Task approval at send time, except for the actual reply sender.
+func channelMentionMember(ctx context.Context, db rowQueryer, conversation, instance, identity, task, sender string) (string, string, error) {
+	var id, name string
+	err := db.QueryRowContext(ctx, `SELECT i.external_user_id,i.display_name
+ FROM channel_identity_links i
+ JOIN channel_conversation_members m ON m.identity_link_id=i.id AND m.conversation_id=?
+ JOIN channel_conversations c ON c.id=m.conversation_id AND c.instance_id=i.instance_id
+ JOIN channel_instances app ON app.id=i.instance_id
+ WHERE i.id=? AND i.instance_id=? AND i.status='active' AND i.role IN ('participant','owner')
+ AND i.external_user_id<>COALESCE(json_extract(app.config_json,'$.runtime_bot_open_id'),'')
+ AND (m.provider_active=1 OR (m.is_bot=1 AND m.observed_at<>'') OR (c.members_synced_at='' AND m.observed_at<>''))
+ AND (?='' OR i.external_user_id=? OR EXISTS(
+ SELECT 1 FROM channel_task_contacts t WHERE t.task_id=? AND t.conversation_id=c.id AND t.identity_link_id=i.id))`,
+		conversation, identity, instance, task, sender, task).Scan(&id, &name)
+	return id, name, err
 }
 
 func validateChannelOutreachThreadAnchor(ctx context.Context, tx *sql.Tx, route domain.ChannelTaskRoute, receiptID string) error {

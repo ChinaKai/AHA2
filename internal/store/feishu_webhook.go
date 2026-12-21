@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -181,7 +182,8 @@ func (s *Store) SaveFeishuWebhook(ctx context.Context, owner string, h *FeishuWe
 
 // Rate reservations survive restarts and include owner tests and deliveries.
 // One request per 610ms stays below both 5/s and 100/min even across instances.
-func (s *Store) ReserveFeishuWebhook(ctx context.Context, h FeishuWebhook, id, lease string, at time.Time) (time.Duration, error) {
+func (s *Store) ReserveFeishuHookPost(ctx context.Context, p *FeishuHookDelivery, at time.Time) (time.Duration, error) {
+	h, id, lease := p.Hook, p.ID, p.LeaseID
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -201,8 +203,12 @@ func (s *Store) ReserveFeishuWebhook(ctx context.Context, h FeishuWebhook, id, l
 		return 0, ErrChannelRevision
 	}
 	if id != "" {
-		if err = validHookLease(ctx, tx, h, id, lease, at); err != nil {
+		if err = validHookLease(ctx, tx, h, id, lease, "feishu_webhook", at); err != nil {
 			return 0, err
+		}
+		ids, err := p.contacts(ctx, tx)
+		if err != nil || !slices.Equal(ids, p.MentionIDs) {
+			return 0, ErrChannelRevision
 		}
 	}
 	var next int64

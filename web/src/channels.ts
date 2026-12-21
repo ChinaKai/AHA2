@@ -432,11 +432,18 @@ const hookLabels: Record<string, string> = {
   verified: "已核对测试消息",
   test_failed: "测试未成功",
   test_unknown: "测试结果未知，请先核对群消息",
-  provider_accepted: "飞书已接受备用消息",
+  provider_accepted: "飞书已接受备用消息，无法确认是否收到提醒",
   confirmed_failure: "备用消息未发送成功",
   unknown: "结果未知，请先核对群消息，避免重复发送",
   feishu_monthly_quota_exceeded: "月限拒绝，未能切换备用发送。额度恢复后核对消息，按需手动重放。",
   feishu_webhook_unverified: "目标群未确认，消息已进死信。确认落点后按需手动重放。",
+  feishu_webhook_mention_unavailable: "指定的 @ 对象不可用，消息未发送。请核对本群成员和任务联系人授权。",
+  feishu_webhook_file_unsupported: "备用机器人不支持普通文件。请单独核对正文和图片，勿重复发送。",
+  feishu_webhook_media_invalid: "无法核对附件或图片资源，本条未发送",
+  feishu_webhook_image_unavailable: "图片上传失败或缺少可用图片资源，本条未发送",
+  feishu_webhook_image_too_large: "图片大小不符合要求，需大于 0 且不超过 10 MB",
+  feishu_webhook_body_unconfirmed: "正文未确认发送成功，已停止发送该附件",
+  feishu_webhook_upload_complete: "上传后通道配置或额度状态变化，已停止发送",
   feishu_webhook_too_large: "请求超过 20 KB，请缩短答复后另发",
   feishu_webhook_rate_limited: "发送太频繁，请稍后再试",
   feishu_webhook_receipt_invalid: "原回执与本群绑定不符",
@@ -463,18 +470,18 @@ export function groupWebhookFields(h: GroupWebhook): string {
     ${h.last_failure ? `<small class="hook-error">上次失败 · ${escapeHTML(hookLabels[h.last_failure] || h.last_failure)}</small>` : ""}
     ${h.limited ? `<button type="button" data-hook-action="resume">提前恢复自动模式下的原机器人</button>` : ""}
   </section>
-  <label>群文本发送方式<select data-hook-mode>
+  <label>群消息发送方式<select data-hook-mode>
     <option value="app" ${h.mode === "app" ? "selected" : ""}>仅原机器人（关闭并删除备用凭据）</option>
     <option value="auto" ${h.mode === "auto" ? "selected" : ""}>自动 · 仅明确达到月限时切换</option>
-    <option value="webhook" ${h.mode === "webhook" ? "selected" : ""}>仅 Webhook · 合格群文本直接发送</option>
+    <option value="webhook" ${h.mode === "webhook" ? "selected" : ""}>仅 Webhook · 合格群消息直接发送</option>
   </select></label>
   <section data-hook-options ${h.mode === "app" ? "hidden" : ""}>
-    <small data-hook-only-warning class="hook-error" ${h.mode === "webhook" ? "" : "hidden"}>仅 Webhook 模式下，未确认目标群时，群文本会直接进死信，不会改用原机器人。确认后需手动重放。</small>
+    <small data-hook-only-warning class="hook-error" ${h.mode === "webhook" ? "" : "hidden"}>仅 Webhook 模式下，未确认目标群时，群消息会直接进死信，不会改用原机器人。确认后需手动重放。</small>
     <label class="channel-check"><input type="checkbox" data-hook-topics ${h.topics ? "checked" : ""}>允许把话题答复发到群里</label>
     <small>备用回复是同群独立消息，不在原话题内。全群可见提问人、问题摘要和答复。关闭此项时，自动模式仍尝试原机器人，仅 Webhook 模式下话题答复会失败。</small>
     <label>飞书 Webhook 地址<input data-hook-url type="password" autocomplete="new-password" spellcheck="false" placeholder="${h.configured ? "已保存，留空保留" : "粘贴本群自定义机器人的地址"}"></label>
     <label>签名密钥（可选）<input data-hook-key type="password" autocomplete="new-password" spellcheck="false" placeholder="${h.signed ? "已设置，替换地址时请重填" : "启用签名校验时填写"}"></label>
-    <small>更换地址或签名请一起重填，保存后需重新确认。仅保存不会试发。私聊、卡片和附件仍走原机器人。</small>
+    <small>更换地址或签名请一起重填，保存后需重新确认。仅保存不会试发。私聊和交互卡片仍走原机器人。备用支持群文字和图片，图片需由原应用上传。普通文件无法走备用，失败详情见「投递异常」。</small>
   </section>
   <div class="hook-actions"><button type="button" class="primary" data-hook-action="save">保存设置</button>
     ${h.configured ? `<button type="button" data-hook-action="test" ${disabled}>发送测试消息…</button>` : ""}
@@ -549,7 +556,7 @@ function openGroupWebhook(instanceID: string, chatID: string, name: string): voi
       status.textContent = "设置有改动，请先保存或刷新状态。";
       return;
     }
-    if (action === "test" && window.confirm(`将向已保存的地址实际发送一条确认码，预期群为“${name}”（${chatID}）。重新确认前，需要走备用的群文本会进死信，需手动重放。现在发送？`)) {
+    if (action === "test" && window.confirm(`将向已保存的地址实际发送一条确认码，预期群为“${name}”（${chatID}）。重新确认前，需要走备用的群消息会进死信，需手动重放。现在发送？`)) {
       void request({action, confirm_send: true});
     } else if (action === "confirm") {
       void request({action, code: input("code").value.trim()});
