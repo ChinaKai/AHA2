@@ -106,7 +106,10 @@ async function measure() {
       stats.starts.push(performance.now());
       const response = await fetch(...args);
       if (!response.ok) stats.failed = response.status;
-      if (window.holdReply) await window.holdReply;
+      if (window.holdReply) {
+        stats.heldStatus = response.status;
+        await window.holdReply;
+      }
       if (window.lag) await new Promise(resolve => setTimeout(resolve, window.lag));
       if (fallback || slowWS) {
         stats.inFlight--;
@@ -215,26 +218,29 @@ async function measure() {
     if (upgradeCase) {
       const click = upgradeCase.startsWith("click");
       const key = upgradeCase.startsWith("key");
-      const during = upgradeCase.endsWith("during");
-      const count = click || key ? 1 : 2;
+      const blur = upgradeCase === "key-blur";
+      const during = !upgradeCase.endsWith("after");
+      const count = click || blur ? 1 : 2;
       const retry = origin + "/api/fixture/retry";
       assert.ok((await page.request.get(retry, {timeout: 5000})).ok());
-      const checkImage = (busy = false) => surface.evaluate((el, pendingKey) => document.activeElement === el &&
-        el.complete && el.naturalWidth > 0 && el.getClientRects().length > 0 &&
-        (pendingKey || el.getAttribute("aria-disabled") === "false"), busy);
+      const imageState = () => surface.evaluate(el => ({
+        focused: document.activeElement === el,
+        editor: document.activeElement === document.querySelector("#desktop-text-input"),
+        visible: el.complete && el.naturalWidth > 0 && el.getClientRects().length > 0,
+        enabled: el.getAttribute("aria-disabled") === "false",
+      }));
+      let atRefusal, pinned, atRelease;
       const refuse = async () => {
         assert.ok((await page.request.post(retry)).ok());
         await page.waitForFunction(() => stats.closedSockets === 2, null, {timeout: 3000});
-        assert.ok(await checkImage(key && during), "the same HTTP image must remain visible and focused");
+        atRefusal = await imageState();
       };
-      assert.ok(await checkImage());
+      assert.deepEqual(await imageState(), {focused: true, editor: false, visible: true, enabled: true});
       if (click) {
         await page.mouse.down();
-        if (during) {
-          const pinned = await surface.boundingBox();
-          await refuse();
-          assert.deepEqual(await surface.boundingBox(), pinned);
-        }
+        pinned = await surface.boundingBox();
+        if (during) await refuse();
+        atRelease = await surface.boundingBox();
         await page.mouse.up();
       } else {
         // Keep the first write outstanding until the input sequence lands.
@@ -246,29 +252,38 @@ async function measure() {
           await page.mouse.wheel(0, 120);
         }
         await page.waitForFunction(isKey => (isKey || stats.inputs.length === 2) &&
-          stats.inFlight === 1, key, {timeout: 3000});
+          stats.inFlight === 1 && stats.heldStatus === 200 && !stats.replies.length, key, {timeout: 3000});
+        if (blur) await page.locator("#desktop-text-input").focus();
         if (during) await refuse();
         await page.evaluate(() => window.releaseReply());
       }
       if (!during) {
-        await page.waitForFunction(n => stats.replies.length === n && !stats.inFlight, count, {timeout: 3000});
+        await page.waitForFunction(n => stats.replies.length === n && !stats.inFlight, key ? 1 : count, {timeout: 3000});
         await refuse();
       }
+      if (key) {
+        await page.waitForFunction(() => stats.replies.length === 1 && stats.replies[0].status === 200 &&
+          !stats.inFlight && stats.sequence === 1, null, {timeout: 3000});
+        // No refocusing: dispatch only if focus survived the rejected upgrade.
+        await page.mouse.wheel(0, 120);
+      }
       await page.waitForTimeout(600);
-      const end = await snapshot(), applied = await executed();
-      console.log({upgradeCase, inputs: end.inputs.length, delta: end.inputDelta, writes: end.starts.length,
-        sent: end.wheelTotal, peak: end.maxInFlight, applied, shown: end.sequence});
-      assert.ok(await checkImage(), "focus must survive the acknowledgement");
-      if (!key) assert.equal(end.inputs.length, count);
+      const end = await snapshot(), applied = await executed(), final = await imageState();
+      console.log(JSON.stringify({upgradeCase, atRefusal, final, inputs: end.inputs.length, delta: end.inputDelta,
+        writes: end.starts.length, sent: end.wheelTotal, peak: end.maxInFlight, applied, shown: end.sequence}));
+      assert.deepEqual(atRefusal, {focused: !blur, editor: blur, visible: true, enabled: !(key && during)});
+      assert.deepEqual(final, {focused: !blur, editor: blur, visible: true, enabled: true});
+      if (click) assert.deepEqual(atRelease, pinned);
+      assert.equal(end.inputs.length, key ? 1 : count);
       assert.equal(end.starts.length, count);
       assert.deepEqual(end.replies.map(r => r.status), Array(count).fill(200));
       assert.equal(end.maxInFlight, 1);
       assert.equal(end.inFlight, 0);
       assert.ok(!end.failed && !end.invalidFrame);
-      assert.equal(new Set(end.receipts).size, 1);
-      assert.ok(click || key || end.inputDelta > 0);
-      assert.equal(end.wheelTotal, end.inputDelta);
-      assert.deepEqual(applied, {actions: count, delta: end.inputDelta});
+      assert.equal(new Set(end.receipts).size, key && !blur ? 2 : 1);
+      assert.equal(end.inputDelta, click ? 0 : key ? 80 : 160);
+      assert.equal(end.wheelTotal, blur ? 0 : end.inputDelta);
+      assert.deepEqual(applied, {actions: count, delta: end.wheelTotal});
       assert.equal(end.sequence, count);
       return;
     }

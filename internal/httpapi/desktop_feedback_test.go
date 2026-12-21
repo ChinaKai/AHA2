@@ -161,7 +161,7 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		if mode == "http-upgrade" {
 			scenarios = []testCase{
 				{"click-during", 0}, {"click-after", 0}, {"wheel-during", 0}, {"wheel-after", 0},
-				{"key-during", 0}, {"key-after", 0},
+				{"key-during", 0}, {"key-after", 0}, {"key-blur", 0},
 			}
 		}
 		for _, scenario := range scenarios {
@@ -174,6 +174,8 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 				case "click-during", "click-after":
 					want = []string{"click"}
 				case "key-during", "key-after":
+					want = []string{"key:LEFT", "scroll"}
+				case "key-blur":
 					want = []string{"key:LEFT"}
 				case "wheel-during", "wheel-after":
 					want = []string{"scroll", "scroll"}

@@ -1090,7 +1090,8 @@ function closeStream(binding: Binding, keepHTTP = false): void {
     decoder.src = "";
   }
   binding.decoders.clear();
-  cancelPendingInput(binding);
+  // A failed upgrade owns neither the live HTTP receipt nor its input.
+  if (!keepHTTP) cancelPendingInput(binding);
   binding.decodePending = 0;
   const socket = binding.socket;
   binding.socket = null;
@@ -1139,10 +1140,10 @@ function setStatus(binding: Binding, status: Status): void {
 
 function streamFailure(binding: Binding, message: string, terminal = false): void {
   if (!current(binding)) return;
-  // A rejected upgrade never owned the displayed HTTP receipt. Hiding
-  // the image here would also take focus away from the user's wheel.
+  // A pending action temporarily disables controls but does not revoke
+  // the HTTP receipt. Keep the image focused without granting another write.
   const keepHTTP = !terminal && !binding.socketReady && binding.socket?.readyState !== WebSocket.OPEN && !binding.imageURL &&
-    Boolean(binding.state.observation?.image) && pointerReady(binding);
+    Boolean(binding.state.observation?.image) && actionable(binding.state, Boolean(binding.write && binding.inputKind));
   closeStream(binding, keepHTTP);
   binding.lastStatusAt = 0;
   binding.retries++;
@@ -1152,7 +1153,11 @@ function streamFailure(binding: Binding, message: string, terminal = false): voi
     binding.retries = 3;
     binding.state.denied = true;
     binding.state.error = message;
-  } else if (message) binding.state.error = binding.state.actionError || message;
+  } else if (message && !keepHTTP) {
+    // The transport label already reports fallback. A transient banner
+    // would resize a live HTTP image and invalidate the pinned coordinates.
+    binding.state.error = binding.state.actionError || message;
+  }
   updateDOM(binding);
   if (!terminal && !binding.read && !binding.write) void poll(binding);
 }
