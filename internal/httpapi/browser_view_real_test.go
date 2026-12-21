@@ -59,7 +59,7 @@ func TestBrowserViewReal(t *testing.T) {
 	f.server = srv
 	_, data := f.do(t, "POST", "/api/v1/browser/profiles", map[string]any{"name": "Test", "browser_kind": "edge"})
 	profile := data["profile"].(map[string]any)["id"].(string)
-	res, data := f.do(t, "POST", "/api/v1/tasks/"+f.task.ID+"/browser-sessions", map[string]any{"profile_id": profile, "capabilities": []string{"open_tab", "navigate", "snapshot", "interact"}})
+	res, data := f.do(t, "POST", "/api/v1/tasks/"+f.task.ID+"/browser-sessions", map[string]any{"profile_id": profile, "shared_window": os.Getenv("AHA2_VIEW_WINDOW") == "1", "capabilities": []string{"open_tab", "navigate", "snapshot", "interact"}})
 	if res.StatusCode != 201 {
 		t.Fatalf("grant failed %d %v", res.StatusCode, data["error"])
 	}

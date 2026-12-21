@@ -171,7 +171,12 @@ async function startRealHost({downloadOptions = null} = {}) {
     await new Promise(resolve => host.server.close(resolve));
     await new Promise(resolve => server.close(resolve));
   };
-  return {host, root, origin, call, close};
+  const stream = (scope, tab, id) => fetch(base + `/v1/profiles/${PROFILE}/tabs/${tab}/view`, {
+    headers: {Authorization: `Bearer ${TOKEN}`, "X-AHA2-Session-ID": scope.id,
+      "X-AHA2-Grant": scope.grant, "X-AHA2-View": id},
+    signal: AbortSignal.timeout(15000),
+  });
+  return {host, root, origin, call, close, stream};
 }
 
 async function openTab(host, url, fence = "") {
@@ -855,12 +860,28 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     }
     assert.equal(await owner.inputValue("#alpha"), "owner");
     for (const foreign of [right, ownerID]) {
+      assert.equal((await host.stream(a.scope, foreign, "wrong-window")).status, 404);
       for (const suffix of ["/snapshot", "/frame"]) assert.equal((await a.call("GET", "/tabs/" + foreign + suffix)).status, 404);
       for (const suffix of ["/activate", "/navigate", "/uploads", "/actions"]) {
         assert.equal((await a.call("POST", "/tabs/" + foreign + suffix, {})).status, 404);
       }
       assert.equal((await a.call("DELETE", "/tabs/" + foreign)).status, 404);
     }
+    await pageA.bringToFront();
+    const live = await host.stream(a.scope, left, "left-view");
+    assert.equal(live.status, 200);
+    const reader = live.body.getReader();
+    assert.equal((await reader.read()).done, false);
+    const size = await pageA.evaluate(() => ({width: innerWidth, height: innerHeight}));
+    const action = {kind:"down", view_id:"left-view", x:30, y:15, ...size};
+    assert.equal((await b.call("POST", "/tabs/" + right + "/actions", action)).status, 409);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", {...action, width:size.width+1})).status, 400);
+    await owner.bringToFront();
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", action)).status, 200);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", {...action, kind:"up"})).status, 200);
+    await reader.cancel();
+    await waitFor(() => !a.scope.tabs.get(left).view);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", action)).status, 409);
     await pageA.bringToFront();
     const frame = await a.call("GET", "/tabs/" + left + "/frame");
     assert.equal(frame.status, 200);

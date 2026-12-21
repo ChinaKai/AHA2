@@ -137,6 +137,8 @@ func TestOwnerActionsUseOwnerSetAndKeepPayloadsOutOfAudit(t *testing.T) {
 	// The Agent set is closed: Owner-only kinds must not become Agent powers.
 	for name, action := range map[string]browser.HostAction{
 		"context click": {Kind: "context_click", X: intPtr(10), Y: intPtr(20)},
+		"stream press":  {Kind: "down", X: intPtr(1), Y: intPtr(1)},
+		"second click":  {Kind: "second_click", X: intPtr(1), Y: intPtr(1)},
 		"text":          {Kind: "text", Text: "owner-only-2FA-654321"},
 		"drag":          {Kind: "drag", X: intPtr(1), Y: intPtr(2), ToX: intPtr(3), ToY: intPtr(4)},
 	} {
