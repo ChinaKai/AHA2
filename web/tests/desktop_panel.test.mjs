@@ -2760,6 +2760,57 @@ test("refused upgrade keeps the pinned HTTP gesture but a real resize or blur ca
   }
 });
 
+test("a resize invalidates all contacts until the final finger lifts, including a pending two-finger scroll", async () => {
+  for (const phase of ["first", "both", "css", "timer"]) {
+    const h = harness("touch-invalid-" + phase, ({url}) => {
+      if (url.endsWith("/windows")) return {windows: []};
+      if (url.includes("/observation?")) return {observation: foregroundObservation()};
+      return {status: foregroundStatus(foregroundSession())};
+    });
+    try {
+      const view = h.panel.querySelector("#desktop-viewport");
+      view.clientWidth = view.clientHeight = 200;
+      const events = new Node();
+      window.addEventListener = events.addEventListener.bind(events);
+      window.removeEventListener = events.removeEventListener.bind(events);
+      h.bind();
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      let size = 200;
+      image.getBoundingClientRect = () => ({left: 0, top: 0, width: size, height: size});
+      const finger = (type, id, y = 80) => image.fire(type, {
+        pointerType: "touch", pointerId: id, button: 0, clientX: id === 1 ? 60 : 100, clientY: y,
+      });
+      finger("pointerdown", 1);
+      if (phase === "both" || phase === "timer") finger("pointerdown", 2);
+      if (phase === "timer") finger("pointermove", 2, 45);
+      size = 160;
+      if (phase === "first" || phase === "both") {
+        view.clientHeight = size;
+        events.fire("resize");
+      }
+      if (phase === "first" || phase === "css") finger("pointerdown", 2);
+      if (phase === "timer") h.tick();
+      finger("pointermove", 1, 45);
+      finger("pointermove", 2, 45);
+      finger("pointerup", 1, 45);
+      // A third finger must not revive the pair, even at the new size.
+      finger("pointerdown", 3);
+      finger("pointerup", 2, 45);
+      finger("pointerup", 3);
+      await flush();
+      const writes = () => h.calls.filter(call => call.url.endsWith("/actions"));
+      assert.equal(writes().length, 0, phase);
+      finger("pointerdown", 1);
+      finger("pointerdown", 2);
+      finger("pointerup", 2);
+      finger("pointerup", 1);
+      await flush();
+      assert.deepEqual(writes().map(({payload: a}) => [a.kind, a.button, a.x, a.y]), [["click", "right", 50, 50]], phase);
+    } finally { h.close(); }
+  }
+});
+
 test("a translated or rescaled image cancels only the press pinned to its old coordinates", async () => {
   const h = harness("moved-image", ({url}) => {
     if (url.endsWith("/windows")) return {windows: []};

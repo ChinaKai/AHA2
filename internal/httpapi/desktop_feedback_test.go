@@ -60,6 +60,9 @@ func (p *feedbackFixture) ActForeground(ctx context.Context, w desktop.Window, a
 				event = fmt.Sprintf("%s(%.2f,%.2f -> %.2f,%.2f)", event, a.X, a.Y, a.EndX, a.EndY)
 			}
 		}
+		if a.Button == "right" {
+			event += ":right"
+		}
 		p.actions = append(p.actions, event)
 		if p.trace {
 			fmt.Printf("action %d %s %d\n", time.Now().UnixMilli(), event, len(p.actions))
@@ -171,6 +174,10 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 				{"click-during", 0}, {"click-after", 0}, {"wheel-during", 0}, {"wheel-after", 0},
 				{"drag-during", 0}, {"click-shift-during", 0}, {"click-shift-after", 0},
 				{"click-resize-during", 0}, {"click-resize-after", 0},
+				{"touch-resize-during", 0}, {"touch-resize-after", 0},
+				{"touch-css-during", 0}, {"touch-css-after", 0},
+				{"touch-both-during", 0}, {"touch-both-after", 0},
+				{"touch-stable-during", 0}, {"touch-stable-after", 0}, {"touch-drag-during", 0},
 				{"key-during", 0}, {"key-after", 0}, {"key-blur", 0},
 			}
 		}
@@ -181,7 +188,10 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 				switch scenario.name {
 				case "recovery-key":
 					want = []string{"scroll", "scroll", "key:LEFT"}
-				case "drag-during":
+				case "touch-resize-during", "touch-resize-after", "touch-css-during", "touch-css-after",
+					"touch-both-during", "touch-both-after", "touch-stable-during", "touch-stable-after":
+					want = []string{"click:right"}
+				case "drag-during", "touch-drag-during":
 					want = []string{"drag"}
 				case "click-during", "click-after", "click-shift-during", "click-shift-after", "click-resize-during", "click-resize-after":
 					want = []string{"click"}

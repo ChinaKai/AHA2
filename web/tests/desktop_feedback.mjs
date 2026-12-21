@@ -13,12 +13,70 @@ const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
 const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE, headless: true, args: ["--no-proxy-server"]});
+// CDP injects trusted contacts into the synthetic page only. Keep finger one
+// down while changing the viewport or just the CSS box, then add finger two.
+async function touchUpgrade(page, surface, scenario, refuse) {
+  const client = await page.context().newCDPSession(page);
+  const send = (type, ...touchPoints) => client.send("Input.dispatchTouchEvent", {type, touchPoints});
+  const pair = rect => [-24, 24].map((offset, i) => ({
+    id: i+1, x: rect.x + rect.width/2 + offset, y: rect.y + rect.height/2,
+  }));
+  const before = await surface.boundingBox();
+  const [first, second] = pair(before);
+  const drag = scenario.startsWith("touch-drag");
+  const both = scenario.startsWith("touch-both");
+  const css = scenario.startsWith("touch-css");
+  const changed = both || css || scenario.startsWith("touch-resize");
+  await surface.evaluate(el => {
+    window.contacts = [];
+    window.resizes = 0;
+    window.addEventListener("resize", () => window.resizes++);
+    for (const type of ["pointerdown", "pointerup"]) el.addEventListener(type, e => {
+      if (e.pointerType === "touch" && e.isTrusted) window.contacts.push([type, e.clientX, e.clientY]);
+    });
+  });
+  const center = {...first, x: first.x + 24};
+  await send("touchStart", drag ? center : first);
+  if (both) await send("touchStart", first, second);
+  if (changed) {
+    if (css) {
+      await surface.evaluate(el => Object.assign(el.style, {
+        position: "fixed", left: "168.5px", top: "86px", width: "1104px", height: "621px",
+      }));
+    } else {
+      await page.setViewportSize({width: 1440, height: 760});
+      await page.waitForFunction(() => window.resizes && document.querySelector("#desktop-image")
+        .getBoundingClientRect().height === 621, null, {timeout: 3000});
+    }
+  }
+  if (!both && !drag) await send("touchStart", first, second);
+  if (!scenario.endsWith("after")) await refuse();
+  const atRelease = await surface.boundingBox();
+  if (drag) await send("touchMove", {...center, x: center.x + before.width/4});
+  await send("touchEnd");
+  if (changed && scenario.endsWith("after")) await refuse();
+  const result = await page.evaluate(() => ({contacts: window.contacts, resizes: window.resizes, writes: stats.starts.length}));
+  console.log(JSON.stringify({scenario, before, atRelease, ...result}));
+  assert.deepEqual(atRelease, changed ? {x: 168.5, y: 86, width: 1104, height: 621} : before);
+  assert.equal(result.resizes > 0, changed && !css);
+  if (drag) return 1;
+  const downs = result.contacts.filter(([type]) => type === "pointerdown").map(([,x,y]) => [x,y]);
+  const ups = result.contacts.filter(([type]) => type === "pointerup").map(([,x,y]) => [x,y]);
+  assert.deepEqual(downs, [[first.x, first.y], [second.x, second.y]]);
+  assert.deepEqual(ups.sort((a,b) => a[0]-b[0]), downs);
+  if (!changed) return 2;
+  assert.equal(result.writes, 0, "a stale contact must not start a right click");
+  await send("touchStart", ...pair(atRelease));
+  await send("touchEnd");
+  return 4;
+}
+
+const pageErrors = [];
 async function measure() {
   const page = await browser.newPage({viewport: {width: 1440, height: 900}, deviceScaleFactor: 1.5});
   await page.context().addCookies(Object.entries(cookies).map(([name, value]) => ({name, value, url: origin})));
   const trace = fallback && process.env.AHA_DESKTOP_TRACE === "1";
-  const pageErrors = [];
-  if (trace) page.on("pageerror", error => pageErrors.push(error.name));
+  page.on("pageerror", error => pageErrors.push(error.name));
   if (trace) page.on("console", msg => {
     if (msg.text().startsWith("preview-test ")) console.log(msg.text());
   });
@@ -237,6 +295,7 @@ async function measure() {
     await page.evaluate(() => window.lag = 110);
     const executed = () => page.evaluate(async () => (await fetch("/api/fixture/executed")).json());
     if (upgradeCase) {
+      const touch = upgradeCase.startsWith("touch-");
       const drag = upgradeCase === "drag-during";
       const press = drag || upgradeCase.startsWith("click");
       const shift = upgradeCase.startsWith("click-shift");
@@ -245,7 +304,7 @@ async function measure() {
       const key = upgradeCase.startsWith("key");
       const blur = upgradeCase === "key-blur";
       const during = !upgradeCase.endsWith("after");
-      const count = press || blur ? 1 : 2;
+      const count = touch || press || blur ? 1 : 2;
       const retry = origin + "/api/fixture/retry";
       assert.ok((await page.request.get(retry, {timeout: 5000})).ok());
       const imageState = () => surface.evaluate(el => ({
@@ -261,7 +320,10 @@ async function measure() {
         atRefusal = await imageState();
       };
       assert.deepEqual(await imageState(), {focused: true, editor: false, visible: true, enabled: true});
-      if (press) {
+      let expectedInputs = key ? 1 : remapped ? 2 : count;
+      if (touch) {
+        expectedInputs = await touchUpgrade(page, surface, upgradeCase, refuse);
+      } else if (press) {
         await surface.evaluate(el => {
           window.pressPoints = [];
           for (const type of ["pointerdown", "pointerup"]) {
@@ -307,7 +369,7 @@ async function measure() {
         if (during) await refuse();
         await page.evaluate(() => window.releaseReply());
       }
-      if (!during) {
+      if (!during && !atRefusal) {
         await page.waitForFunction(n => stats.replies.length === n && !stats.inFlight, key ? 1 : count, {timeout: 3000});
         await refuse();
       }
@@ -324,14 +386,14 @@ async function measure() {
       assert.deepEqual(atRefusal, {focused: !blur, editor: blur, visible: true, enabled: !(key && during)});
       assert.deepEqual(final, {focused: !blur, editor: blur, visible: true, enabled: true});
       if (press && !remapped) assert.deepEqual(atRelease, pinned);
-      assert.equal(end.inputs.length, key ? 1 : remapped ? 2 : count);
+      assert.equal(end.inputs.length, expectedInputs);
       assert.equal(end.starts.length, count);
       assert.deepEqual(end.replies.map(r => r.status), Array(count).fill(200));
       assert.equal(end.maxInFlight, 1);
       assert.equal(end.inFlight, 0);
       assert.ok(!end.failed && !end.invalidFrame);
       assert.equal(new Set(end.receipts).size, key && !blur ? 2 : 1);
-      assert.equal(end.inputDelta, press ? 0 : key ? 80 : 160);
+      assert.equal(end.inputDelta, touch || press ? 0 : key ? 80 : 160);
       assert.equal(end.wheelTotal, blur ? 0 : end.inputDelta);
       assert.deepEqual(applied, {actions: count, delta: end.wheelTotal});
       assert.equal(end.sequence, count);
@@ -405,7 +467,6 @@ async function measure() {
       last: visible.at(-1), parityChanges: end.parityChanges.filter(n => n < 32).length,
       maxInFlight: settled.maxInFlight, settledReads: settled.reads.length-end.reads.length,
       settledDelta: settled.wheelTotal}));
-    assert.deepEqual(pageErrors, [], "unexpected exception in diagnostic page");
     assert.ok(focused, "shared image lost focus before the burst");
     assert.equal(end.pageEvents, 32, "expected 32 browser wheel events before the cutoff");
     assert.equal(end.inputs.length, 32);
@@ -535,6 +596,7 @@ async function measure() {
 
 try {
   await measure();
+  assert.deepEqual(pageErrors, [], "unexpected exception in diagnostic page");
 } finally {
   await browser.close();
 }
