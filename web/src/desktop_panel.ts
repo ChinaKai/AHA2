@@ -133,7 +133,8 @@ interface Binding {
   removeVisibility: () => void;
   changingTarget?: boolean;
   chooserActive: boolean; inputKind: InputKind | null; inputs: PendingInput[]; gesture: Gesture | null;
-  touchPointers: Map<number, {x: number; y: number}>; touchGesture: (TouchGesture & {bounds: DOMRectReadOnly}) | null;
+  touchPointers: Map<number, {x: number; y: number}>; touchGesture: TouchGesture | null;
+  touchBounds?: DOMRectReadOnly;
   wheelQueue: WheelQueue; scrollSpeedIndex: number;
   mouseOpen: boolean; mouseDrag: MouseControlDrag | null; mouseSuppressClick: boolean;
   pointerQueue: PointerQueue; pointerDrag: PointerDrag | null; pointerLocalAt: number;
@@ -988,8 +989,9 @@ function layoutPreview(binding: Binding): void {
     if (size.width && size.height) {
       const width = `${size.width}px`, height = `${size.height}px`;
       if (Math.abs(binding.previewWidth - size.width) > .1 || Math.abs(binding.previewHeight - size.height) > .1) {
-        if (binding.gesture) {
+        if (binding.gesture || binding.touchGesture?.mode === "pending") {
           cancelGesture(binding);
+          if (binding.touchPointers.size) invalidateTouchMapping(binding);
           binding.epoch++;
           schedule(binding);
         }
@@ -2000,9 +2002,16 @@ function applyZoomAt(binding: Binding, zoom: number, anchor?: {clientX: number; 
   }
 }
 
-function cancelTouchGesture(binding: Binding): void {
+// Keep the contact IDs until their ups. Clearing them on resize would let
+// the next finger start a new press while the original one is still down.
+function invalidateTouchMapping(binding: Binding): void {
   if (binding.touchGesture?.classifyTimer) window.clearTimeout(binding.touchGesture.classifyTimer);
   binding.touchGesture = null;
+  binding.touchBounds = undefined;
+}
+
+function cancelTouchGesture(binding: Binding): void {
+  invalidateTouchMapping(binding);
   binding.touchPointers.clear();
 }
 
@@ -2028,6 +2037,14 @@ function pinchGeometry(pointers: Map<number, {x: number; y: number}>): {centerX:
 
 function classifyTouchGesture(binding: Binding, touch: TouchGesture, settle = false): void {
   if (touch.mode !== "pending") return;
+  // CSS can change the image box without a resize event. Check before a
+  // deferred classification can turn a stale tap into a remote scroll.
+  const image = binding.root.querySelector<HTMLImageElement>("#desktop-image");
+  if (!image || !binding.touchBounds || !sameImageBounds(binding.touchBounds, image.getBoundingClientRect())) {
+    invalidateTouchMapping(binding);
+    schedule(binding);
+    return;
+  }
   const geometry = pinchGeometry(binding.touchPointers);
   if (!geometry || touch.initialDistance <= 0) return;
   const centerMoved = Math.hypot(geometry.centerX - touch.initialCenterX, geometry.centerY - touch.initialCenterY);
@@ -2101,15 +2118,21 @@ function bindInput(binding: Binding): void {
   listen(binding, image, "pointerdown", event => {
     if (document.hidden) return;
     if (event.pointerType === "touch") {
+      if (!binding.touchPointers.size) binding.touchBounds = image.getBoundingClientRect();
       binding.touchPointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
       if (binding.touchPointers.size >= 2) {
+        if (!binding.touchBounds || !sameImageBounds(binding.touchBounds, image.getBoundingClientRect())) {
+          cancelGesture(binding);
+          invalidateTouchMapping(binding);
+          schedule(binding);
+          event.preventDefault();
+          return;
+        }
         const geometry = pinchGeometry(binding.touchPointers);
         if (geometry) {
-          const bounds = binding.gesture?.bounds ?? image.getBoundingClientRect();
           cancelGesture(binding);
           pauseObservation(binding);
           binding.touchGesture ||= {
-            bounds,
             pointers: binding.touchPointers,
             startPointers: new Map(binding.touchPointers),
             initialCenterX: geometry.centerX,
@@ -2135,7 +2158,8 @@ function bindInput(binding: Binding): void {
     if (binding.gesture || binding.touchGesture) return;
     if (!foreground(state)) return; // background pointer handling lives on click
     if (!pointerReady(binding) || !["click", "drag"].some(kind => inputAllowed(state, kind as InputKind))) return;
-    const bounds = image.getBoundingClientRect();
+    const bounds = event.pointerType === "touch" ? binding.touchBounds : image.getBoundingClientRect();
+    if (!bounds) return;
     const point = imagePointAt(binding, event.clientX, event.clientY, bounds);
     if (!point || ![0, 1, 2].includes(event.button)) return;
     setVirtualPointer(binding, point.x, point.y);
@@ -2158,6 +2182,7 @@ function bindInput(binding: Binding): void {
     touch.lastCenterX = geometry.centerX;
     touch.lastCenterY = geometry.centerY;
     classifyTouchGesture(binding, touch);
+    if (binding.touchGesture !== touch) return;
     if (touch.mode === "pending" && touch.moved && !touch.classifyTimer) {
       touch.classifyTimer = window.setTimeout(() => {
         touch.classifyTimer = 0;
@@ -2194,7 +2219,7 @@ function bindInput(binding: Binding): void {
       schedule(binding);
       if (gesture.mode === "pending" && !gesture.moved && Date.now() - gesture.startedAt <= 500) {
         const bounds = image.getBoundingClientRect();
-        if (!sameImageBounds(gesture.bounds, bounds)) return;
+        if (!binding.touchBounds || !sameImageBounds(binding.touchBounds, bounds)) return;
         const point = imagePointAt(binding, gesture.initialCenterX, gesture.initialCenterY, bounds);
         if (point && pointerReady(binding) && inputAllowed(state, "click")) {
           setVirtualPointer(binding, point.x, point.y);
