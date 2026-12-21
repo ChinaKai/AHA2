@@ -95,7 +95,8 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     client.setCSRF(csrf);
   },{csrf});
   await page.evaluate(installWheelMeter);
-  if (["document-http","http-overflow","resize-http","stale-key-http","iframe-http","paste-http","paste-long-http","restore-http","queued-key-http","resume-paused-http"].includes(process.env.AHA2_VIEW_CHECKS)) {
+  const checks = process.env.AHA2_VIEW_CHECKS || "";
+  if (checks.endsWith("-http") || checks === "http-overflow") {
     await page.evaluate(() => { window.savedSocket = WebSocket; window.WebSocket = undefined; });
   }
   const cold = ["resume-first", "resume-paused", "resume-paused-http"].includes(process.env.AHA2_VIEW_CHECKS);
@@ -146,10 +147,14 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   await page.locator("#desktop-browser-control-toggle").click();
   const box=await page.locator("#desktop-browser-frame").boundingBox();
   const x=box.x+box.width/2, y=box.y+box.height/2;
-  if (process.env.AHA2_VIEW_CHECKS === "late-frame") return checkLateFrame(page,remote,tab);
+  if (["late-frame","late-frame-http"].includes(checks)) return checkLateFrame(page,remote,tab);
   if (process.env.AHA2_VIEW_CHECKS === "still-timeout") return checkStillTimeout(page,remote,tab);
   if (["queued-key","queued-key-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkQueuedKey(page,remote,scope);
   if (["stale-key","stale-key-http","iframe","iframe-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkUnseen(page,remote,tab,x,y,process.env.AHA2_VIEW_CHECKS);
+  if (["paste-targets","paste-targets-http"].includes(checks)) return checkPasteTargets(page,remote,scope,grant);
+  if (["cells","cells-http"].includes(checks)) return checkCells(page,remote);
+  if (["churn","churn-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkChurn(page,remote);
+  if (["multiline","multiline-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkMultiline(page,remote,tab);
   if (["paste","paste-http","paste-long","paste-long-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkPaste(page,remote);
   if (process.env.AHA2_VIEW_CHECKS === "restore-http") return checkRestore(page,remote,grant,x,y);
   if (process.env.AHA2_VIEW_CHECKS === "resume-switch") return checkResume(page,remote,scope,grant,tab);
@@ -474,6 +479,10 @@ async function checkLegacy(page, remote, x, y) {
   console.log("old host", JSON.stringify(actions));
   assert.deepEqual(await remote.evaluate(() => counts), {click:2, dblclick:1});
   assert.deepEqual(actions.filter(a => a[0] !== "hover"), [["double_click", 200]]);
+  await pasteText(page,"one\ntwo");
+  await drained(page);
+  assert.match(await page.locator("#desktop-browser-control-hint").innerText(),/粘贴未发送/);
+  assert.deepEqual(actions.filter(a => a[0] !== "hover"), [["double_click", 200]]);
 }
 
 async function checkHandoff(page, remote, tab, delayC) {
@@ -628,6 +637,12 @@ function installWheelMeter() {
       this.addEventListener("message", e => {
         if (typeof e.data !== "string" || e.syntheticAck) return;
         const msg = JSON.parse(e.data);
+        if (msg.type === "input" && msg.seq === this.heldPaste) {
+          e.stopImmediatePropagation();
+          this.heldPaste = null;
+          window.releaseChunk = () => this.dispatchEvent(new MessageEvent("message",{data:e.data}));
+          return;
+        }
         if (msg.type !== "input" || !pending.has(msg.seq)) return;
         const dy = pending.get(msg.seq);
         pending.delete(msg.seq);
@@ -645,6 +660,10 @@ function installWheelMeter() {
     send(raw) {
       const msg = JSON.parse(raw);
       if (msg.type === "ack" && msg.seq === 1) stats.view++;
+      if (window.holdPaste && msg.type === "input" && msg.action.kind === "paste") {
+        window.sentChunks++;
+        this.heldPaste = msg.seq;
+      }
       if (msg.type === "input" && msg.action.kind === "hover") stats.hovers++;
       if (msg.type === "input" && msg.action.kind === "scroll") {
         add("sent", msg.action.delta_y);
@@ -1307,8 +1326,11 @@ async function checkUnseen(page, remote, tab, x, y, mode) {
     const img = document.querySelector("#desktop-browser-frame");
     return [stats.last,img && !img.hidden && img.naturalWidth > 0,panelHandle.inputBacklog()];
   });
-  if (child) await page.mouse.up();
-  else await page.keyboard.press("q");
+  if (child) {
+    await page.mouse.up();
+    await pasteText(page,"unseen");
+    assert.match(await page.locator("#desktop-browser-control-hint").innerText(),/输入已暂停|输入未发送/);
+  } else await page.keyboard.press("q");
   await drained(page);
   const unseen = await target.evaluate(() => hits.slice());
   const trace = await page.evaluate(() => [attempts,panelHandle.inputBacklog()]);
@@ -1328,14 +1350,194 @@ async function checkUnseen(page, remote, tab, x, y, mode) {
   if (http) assert.ok(!tab.view);
 }
 
-async function checkPaste(page, remote) {
-  const send = async text => page.evaluate(text => {
+async function pasteText(page, text) {
+  await page.evaluate(text => {
     const data = new DataTransfer();
     data.setData("text/plain",text);
     const sink = document.querySelector("#desktop-browser-input");
     sink.focus();
     sink.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));
   },text);
+}
+
+
+// Withhold the receipt only after the first real chunk has executed.
+// Both the rest of the paste and a following key must stay cancellable.
+async function checkPasteTargets(page, remote, scope, grant) {
+  assert.ok(!scope.window,"run paste-targets in an exclusive session");
+  const http = process.env.AHA2_VIEW_CHECKS.endsWith("-http");
+  await page.evaluate(http => {
+    window.sentChunks = 0;
+    if (http) {
+      const post = client.ownerBrowserAction.bind(client);
+      client.ownerBrowserAction = async (...args) => {
+        const result = await post(...args);
+        if (args[2].kind === "paste") {
+          sentChunks++;
+          await new Promise(resolve=>window.releaseChunk=resolve);
+        }
+        return result;
+      };
+    } else {
+      window.holdPaste = true;
+    }
+  },http);
+  const start = async target => {
+    await target.evaluate(()=>{
+      document.body.innerHTML = '<textarea id="editor"></textarea>';
+      editor.focus();
+    });
+    await page.evaluate(()=>window.releaseChunk=null);
+    await pasteText(page,"x".repeat(4095)+"\n"+"y".repeat(1024));
+    await page.waitForFunction(()=>!!window.releaseChunk,null,{timeout:3000});
+    await page.keyboard.press("q");
+    const backlog = await page.evaluate(()=>panelHandle.inputBacklog());
+    console.log("held paste receipt",JSON.stringify(backlog));
+    assert.deepEqual(backlog,{queued:2,http:http?1:0,unconfirmed:http?0:1});
+    assert.equal(await target.inputValue("#editor"),"x".repeat(4095)+"\n");
+  };
+  await start(remote);
+  // Leave one slot. A two-part paste must be rejected in full before
+  // sending its prefix, without replacing any of the earlier inputs.
+  await page.evaluate(()=>{
+    const sink = document.querySelector("#desktop-browser-input");
+    for (let i=0;i<61;i++) sink.dispatchEvent(new KeyboardEvent("keydown",{key:"a"}));
+  });
+  assert.equal((await page.evaluate(()=>panelHandle.inputBacklog())).queued,63);
+  await pasteText(page,"p".repeat(4097));
+  assert.equal((await page.evaluate(()=>panelHandle.inputBacklog())).queued,63);
+  assert.match(await page.locator("#desktop-browser-control-hint").innerText(),/粘贴未发送/);
+  console.log("63 pending, two-chunk paste rejected before dispatch");
+  const url = remote.url()+"?paste-second";
+  const id = await page.evaluate(async ({grant,url}) => (await client.openTaskBrowserTab(grant,url)).tab.id,{grant,url});
+  const other = [...scope.tabs.values()].find(t=>t.page.url()===url);
+  await other.page.evaluate(()=>{flag.style.background="lime";window.writes=0;document.oninput=()=>writes++;});
+  await page.locator('[data-browser-tab="'+id+'"]').evaluate(button=>button.click());
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await page.evaluate(()=>releaseChunk());
+  await drained(page);
+  assert.equal(await other.page.evaluate(()=>writes),0);
+  assert.equal(await remote.inputValue("#editor"),"x".repeat(4095)+"\n");
+  assert.equal(await page.evaluate(()=>sentChunks),1);
+  // A switch can display an HTTP preview while the socket backs off.
+  // Gate the next WS receipt only after the new tab has a confirmed frame.
+  if (!http) await page.waitForFunction(()=>wheels.view >= 2,null,{timeout:5000});
+  await start(other.page);
+  await page.evaluate(grant=>client.releaseTaskBrowserGrant(grant),grant);
+  await page.waitForFunction(()=>!document.querySelector("#desktop-browser-frame")?.naturalWidth);
+  await page.evaluate(()=>releaseChunk());
+  await drained(page);
+  assert.equal(await page.evaluate(()=>sentChunks),2);
+  assert.equal(await other.page.inputValue("#editor"),"x".repeat(4095)+"\n");
+  console.log("paste switch and revoke, one chunk each, no suffix or queued key");
+}
+
+async function checkCells(page, remote) {
+  const setup = navigate => remote.evaluate(navigate => {
+    document.body.innerHTML = '<input maxlength="1">'.repeat(6);
+    const cells = [...document.querySelectorAll("input")];
+    window.edits = 0;
+    cells.forEach((cell,index) => cell.oninput = () => {
+      edits++;
+      if (navigate) location.href = "/?paste-destination";
+      else cells[index+1]?.focus();
+    });
+    cells[0].focus();
+  },navigate);
+  await setup(false);
+  await pasteText(page,"ABCDEF");
+  await drained(page);
+  const actual = await remote.evaluate(()=>[...Array.from(document.querySelectorAll("input"), el=>el.value),edits]);
+  console.log("cells", JSON.stringify(actual));
+  assert.deepEqual(actual,["A","B","C","D","E","F",6]);
+  await setup(true);
+  const nav = remote.waitForURL("**/?paste-destination");
+  await pasteText(page,"ABCDEF");
+  await nav;
+  console.log("cells destination before paint", (await remote.inputValue("#b")).length);
+  assert.equal(await remote.inputValue("#b"),"");
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await drained(page);
+  assert.equal(await remote.inputValue("#b"),"");
+  await page.keyboard.press("w");
+  await drained(page);
+  assert.equal(await remote.inputValue("#b"),"w");
+  console.log("cells navigation, no suffix, next key once");
+}
+
+async function checkChurn(page, remote) {
+  await remote.evaluate(()=>{
+    document.body.innerHTML = '<input id="parentField"><iframe src="/?child"></iframe>';
+    parentField.focus();
+    const frame = document.querySelector("iframe");
+    window.changes = 0;
+    frame.onload = () => changes++;
+    window.refreshTimer = setInterval(()=>frame.src="/?child",100);
+  });
+  await remote.waitForFunction(()=>changes>=2);
+  const keys = "abcdefghijklmnopqrstuvwxyz0123456789abcd";
+  const start = performance.now();
+  for (const [i,key] of [...keys].entries()) {
+    await page.keyboard.press(key);
+    await sleep(Math.max(0,start+(i+1)*50-performance.now()));
+  }
+  const sample = await remote.evaluate(()=>{
+    clearInterval(refreshTimer);
+    document.body.style.background="lime";
+    return {changes,received:parentField.value.length,focused:document.activeElement===parentField};
+  });
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await drained(page);
+  const before = await remote.inputValue("#parentField");
+  const notices = await page.evaluate(()=>window.notices.filter(s=>/画面|输入|操作/.test(s)));
+  console.log("parent keys",JSON.stringify({...sample,sent:keys.length,final:before.length,notices}));
+  assert.ok(sample.focused && sample.changes>=3);
+  await page.keyboard.press("z");
+  await drained(page);
+  assert.equal(await remote.inputValue("#parentField"),before+"z");
+  if (before !== keys) assert.ok(notices.length,"partial input must be reported");
+  let at = 0;
+  for (const char of before) {
+    at = keys.indexOf(char,at);
+    assert.ok(at >= 0,"input repeated or reordered");
+    at++;
+  }
+  console.log("parent input recovered once after last paint");
+}
+
+async function checkMultiline(page, remote, tab) {
+  const http = process.env.AHA2_VIEW_CHECKS === "multiline-http";
+  assert.equal(Boolean(tab.view), !http);
+  await remote.evaluate(() => {
+    document.body.innerHTML = '<textarea id="editor"></textarea>';
+    window.enters = 0;
+    editor.onkeydown = event => { if (event.key === "Enter") enters++; };
+    editor.focus();
+  });
+  const lines = Array.from({length:40}, (_,i)=>String(i).padStart(5,"0")).join("\n");
+  assert.equal(Buffer.byteLength(lines),239);
+  for (const text of [lines, "汉字🌊".repeat(821)+"abcdefg", "标题\r\n\r\n" + "汉字🌊".repeat(821) + "a\n", "\n"]) {
+    await remote.evaluate(() => { editor.value = ""; editor.focus(); });
+    await pasteText(page,text);
+    await page.keyboard.press("z");
+    await drained(page);
+    const expected = text.replace(/\r\n?/g,"\n")+"z";
+    const result = await remote.evaluate(()=>({value:editor.value,enters}));
+    console.log("multiline",JSON.stringify({http,bytes:Buffer.byteLength(text),lines:expected.split("\n").length,
+      pasteBytes:Buffer.byteLength(result.value.slice(0,-1)),same:result.value===expected,enters:result.enters,
+      overload:await page.evaluate(()=>notices.some(msg=>msg.includes("操作太频繁")))}));
+    assert.equal(result.value,expected);
+    assert.equal(result.enters,0);
+  }
+  await page.keyboard.press("Enter");
+  await drained(page);
+  assert.deepEqual(await remote.evaluate(()=>[editor.value,enters]),["\nz\n",1]);
+  assert.equal(await page.evaluate(()=>notices.some(msg=>msg.includes("操作太频繁"))),false);
+  console.log("explicit Enter once");
+}
+
+async function checkPaste(page, remote) {
+  const send = text => pasteText(page,text);
   await remote.evaluate(() => {
     document.body.innerHTML = '<input id="a">';
     a.focus();
@@ -1482,8 +1684,9 @@ async function checkRestore(page, remote, grant, x, y) {
 // Let the fallback JPEG finish only after a new document has been painted
 // over a fresh socket. Waiting for the HTTP loop to retry would deadlock.
 async function checkLateFrame(page, remote, tab) {
+  const http = process.env.AHA2_VIEW_CHECKS === "late-frame-http";
   const old = tab.view;
-  assert.ok(old);
+  assert.equal(!!old,!http);
   const capture = remote.screenshot.bind(remote);
   let release, held = false, returned = false;
   const gate = new Promise(resolve => release = resolve);
@@ -1497,7 +1700,7 @@ async function checkLateFrame(page, remote, tab) {
     return data;
   };
   try {
-    old.close();
+    old?.close();
     await waitUntil(() => held, "HTTP screenshot in flight");
     await remote.reload();
     await remote.evaluate(() => {
@@ -1506,7 +1709,8 @@ async function checkLateFrame(page, remote, tab) {
       document.onkeydown = e => keys.push(e.key);
     });
     await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
-    assert.ok(tab.view && tab.view !== old);
+    if (http) assert.ok(!tab.view);
+    else assert.ok(tab.view && tab.view !== old);
     assert.equal(returned,false);
   } finally {
     release();
@@ -1516,7 +1720,7 @@ async function checkLateFrame(page, remote, tab) {
   await drained(page);
   assert.equal(await page.evaluate(()=>stats.last),"green");
   assert.deepEqual(await remote.evaluate(()=>keys),["w"]);
-  console.log("new socket painted before late HTTP frame, next key once");
+  console.log(http ? "HTTP recovery" : "new socket","painted before late HTTP frame, next key once");
 }
 
 // Hold the actual host writer. A key accepted on the old image must fail

@@ -5,7 +5,7 @@ import {tmpdir} from "node:os";
 import {dirname, join} from "node:path";
 import {createHostServer} from "./server.mjs";
 import {createDownloadStore} from "./downloads.mjs";
-import {MAX_ACTION_TEXT_BYTES, captureElements} from "./interact.mjs";
+import {MAX_ACTION_TEXT_BYTES, captureElements, normalizeAction} from "./interact.mjs";
 
 const futureFence = id => `${id}@${Date.now() + 60_000}`;
 
@@ -1223,4 +1223,13 @@ test("path upload rejects linked staging directories without sweeping the link t
   const {upload} = await streamFixture(t, root);
   assert.equal((await upload()).status, 502);
   assert.equal(await readFile(keep, "utf8"), "user");
+});
+
+test("only a document-bound owner paste accepts literal line feeds", () => {
+  const input = {kind:"paste", text:"a\nb", width:900, height:600, document_epoch:3};
+  assert.equal(normalizeAction(input).text,input.text);
+  for (const change of [{kind:"text"},{kind:"type",x:1,y:1},{width:0},{document_epoch:0},
+    {text:"a\r"},{text:"a\x00"},{text:"a\x7f"},{text:"a".repeat(4097)},{keys:["Enter"]},{x:1,y:1}]) {
+    assert.throws(()=>normalizeAction({...input,...change}),{code:"browser_action_invalid"});
+  }
 });

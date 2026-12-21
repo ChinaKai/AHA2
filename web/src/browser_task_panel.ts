@@ -622,6 +622,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   let retryDelay = 1500;
   let inputSent = 0;
   let inputAck = 0;
+  let pasteSeq = 0;
+  let lastKeyboardSeq = 0;
   let frameTimer = 0;
   let frameAbort: AbortController | null = null;
   let frameURL = "";
@@ -659,7 +661,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // Switching target or losing a connection discards unsent input.
   let controlGeneration = 0;
   const controlQueue: {action: BrowserPageAction; documentEpoch: number; width: number; height: number}[] = [];
-  let controlInFlight: {generation: number} | null = null;
+  let controlInFlight: {generation: number; keyboard: boolean} | null = null;
   let lastClick: {x: number; y: number; at: number} | null = null;
   let wheelFraction: {x: number; y: number; width: number; height: number; dx: number; dy: number} | null = null;
   let controlHover: {x: number; y: number} | null = null;
@@ -711,6 +713,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (!controlCapable()) return "当前授权不含页面操作能力；重新开启共享后可控制页面";
     if (state.host && !state.host.available) return "浏览器宿主不可用，输入已停用";
     if (!selectedTab()) return "当前没有可控制的页面";
+    if (state.controlMode && observedEpoch !== documentEpoch) return "画面更新中，输入已暂停，请等新画面显示后再输入";
     if (state.controlMode && !frameViewportReady()) return BROWSER_VIEWPORT_WAITING_NOTICE;
     if (state.controlNotice) return state.controlNotice;
     if (state.controlMode) return "控制中 · 点击画面操作页面；Shift+Esc 退出";
@@ -825,11 +828,18 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     controlCompositionDone = {text: "", at: 0};
   };
 
+  const isKeyboardInput = (action: BrowserPageAction): boolean =>
+    action.kind === "text" || action.kind === "paste" || action.kind === "key";
   const observeDocument = (epoch: number): boolean => {
     if (epoch < observedEpoch) return false;
     if (epoch !== observedEpoch) {
+      const interrupted = controlComposing || lastKeyboardSeq > inputAck
+        || (controlInFlight?.generation === controlGeneration && controlInFlight.keyboard)
+        || controlQueue.some(item => isKeyboardInput(item.action));
       observedEpoch = epoch;
       resetControlInput();
+      if (interrupted && state.controlMode) controlNotice("画面正在切换，部分输入可能未送达，请核对内容");
+      else if (state.controlMode) paintControlBar();
     }
     return true;
   };
@@ -930,7 +940,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       controlNotice("操作太频繁，已取消未发送的操作，请核对页面");
       return false;
     }
-    state.controlNotice = "";
+    if (action.kind !== "hover") state.controlNotice = "";
     controlQueue.push(item);
     if (deferClick) {
       legacyClickTimer = window.setTimeout(() => {
@@ -944,7 +954,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     return true;
   };
 
-  const handleControlFailure = (error: unknown): void => {
+  const handleControlFailure = (error: unknown, paste = false): void => {
     const details = errorDetails(error);
     const status = (error as {status?: number}).status;
     if (details.code === "browser_document_changed") {
@@ -970,6 +980,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       void syncState();
       return;
     }
+    if (paste) {
+      controlNotice("粘贴未完成，剩余操作已取消，请核对内容");
+      return;
+    }
     if (details.code === "browser_operation_busy") {
       controlNotice("页面正忙，操作未发送，请稍后重试");
       return;
@@ -991,15 +1005,19 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (legacyClickTimer && controlQueue.length === 1) return;
     if (socketReady && socket) {
       if (socket.readyState !== WebSocket.OPEN) return;
-      while (controlQueue.length > (legacyClickTimer ? 1 : 0) && inputSent - inputAck < 4) {
+      // An edit can navigate. Keep later chunks and keys behind the
+      // current paste receipt, while ordinary inputs still pipeline.
+      while (!pasteSeq && controlQueue.length > (legacyClickTimer ? 1 : 0) && inputSent - inputAck < 4) {
         const item = controlQueue.shift()!;
         socket.send(JSON.stringify({type: "input", seq: ++inputSent, ...item}));
+        if (item.action.kind === "paste") pasteSeq = inputSent;
+        if (isKeyboardInput(item.action)) lastKeyboardSeq = inputSent;
       }
       return;
     }
     const item = controlQueue.shift();
     if (!item) return;
-    const ticket = {generation: controlGeneration};
+    const ticket = {generation: controlGeneration, keyboard: isKeyboardInput(item.action)};
     controlInFlight = ticket;
     try {
       await api.ownerBrowserAction(grant.id, tab.id, item.action, item.width, item.height, item.documentEpoch);
@@ -1011,7 +1029,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           && terminalStreamKey !== streamKey()) schedule(0);
       }
     } catch (error) {
-      if (ticket.generation === controlGeneration) handleControlFailure(error);
+      if (ticket.generation === controlGeneration) {
+        if (item.action.kind === "paste") resetControlInput();
+        handleControlFailure(error, item.action.kind === "paste");
+      }
     } finally {
       if (controlInFlight === ticket) {
         controlInFlight = null;
@@ -1030,6 +1051,28 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     if (!paste && bytes > BROWSER_CONTROL_MAX_TEXT_BYTES * 4) {
       controlNotice("输入内容过长");
+      return;
+    }
+    if (paste) {
+      const normalized = value.replace(/\r\n?/g, "\n");
+      if (/[\u0000\u007f]/.test(normalized)) {
+        controlNotice("粘贴内容包含无效字符，未发送");
+        return;
+      }
+      if (!documentEpoch || !frameViewportReady()) {
+        controlNotice("无法确认粘贴目标，请更新浏览器宿主或等待画面恢复，本次粘贴未发送");
+        return;
+      }
+      // Reserve the complete paste before sending any part. Adjacent keys
+      // stay behind its chunks, each pinned to this same displayed document.
+      const chunks = splitBrowserText(normalized);
+      if (controlQueue.length + chunks.length > BROWSER_CONTROL_MAX_QUEUE) {
+        controlNotice("待发送的操作过多，本次粘贴未发送");
+        return;
+      }
+      for (const text of chunks) {
+        if (!enqueueControl({kind: "paste", text})) break;
+      }
       return;
     }
     for (const action of browserTextActions(value)) if (!enqueueControl(action)) break;
@@ -1453,14 +1496,15 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     // A composition can end after the panel has replaced this sink for
     // another tab. Neither the commit nor its trailing input may follow it.
     const target = streamKey();
-    const acceptsInput = () => controlReady() && target === streamKey()
-      && container.querySelector("#desktop-browser-input") === sink;
+    const acceptsInput = () => {
+      if (target !== streamKey() || container.querySelector("#desktop-browser-input") !== sink) return false;
+      if (controlReady()) return true;
+      if (state.controlMode && !paused && !disposed) controlNotice("正在切换画面，输入未发送");
+      return false;
+    };
     sink.addEventListener("keydown", event => {
       if (!acceptsInput()) {
         event.preventDefault();
-        if (state.controlMode && (!state.frameLive || observedEpoch !== documentEpoch)) {
-          controlNotice("正在切换画面，输入未发送");
-        }
         return;
       }
       if (event.key === "Escape" && event.shiftKey) {
@@ -2038,6 +2082,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           }
           if (reply.type !== "input" || reply.seq !== inputAck + 1 || reply.seq > inputSent) return fail();
           inputAck = reply.seq;
+          if (inputAck === pasteSeq) pasteSeq = 0;
           if (reply.staleEpoch && reply.staleEpoch === observedEpoch) {
             resetControlInput();
             controlNotice("画面已切换，旧操作已取消");
@@ -2095,7 +2140,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           if (previous) URL.revokeObjectURL(previous);
           await new Promise(requestAnimationFrame);
           if (active() && seq === last && frameURL === next) {
-            documentEpoch = nextEpoch;
+            if (documentEpoch !== nextEpoch) {
+              documentEpoch = nextEpoch;
+              paintControlBar();
+            }
             ws.send(JSON.stringify({type: "ack", seq}));
           }
         } finally {
@@ -2116,7 +2164,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     socketReady = false;
     window.clearTimeout(retryTimer);
     retryTimer = 0;
-    inputSent = inputAck = 0;
+    inputSent = inputAck = pasteSeq = lastKeyboardSeq = 0;
     window.clearTimeout(socketTimer);
     previous?.close();
     streamGeneration++;
@@ -2272,7 +2320,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       paintFrameStatus();
       if (nextEpoch !== documentEpoch) {
         await new Promise(requestAnimationFrame);
-        if (generation === streamGeneration && frameURL === nextURL && nextEpoch === observedEpoch) documentEpoch = nextEpoch;
+        if (generation === streamGeneration && frameURL === nextURL && nextEpoch === observedEpoch) {
+          documentEpoch = nextEpoch;
+          paintControlBar();
+        }
       }
     } catch (error) {
       if (disposed || paused || (error instanceof DOMException && error.name === "AbortError")) return;
@@ -2288,6 +2339,16 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // tab-sync timer restarts the preview once /browser reports it healthy.
       if (status === httpStatusServiceUnavailable || code === browserHostUnavailableCode) {
         stopStream();
+        paintFrameStatus();
+        return;
+      }
+      if (status === httpStatusConflict && code === "browser_document_changed") {
+        // An obsolete HTTP screenshot was retired during navigation.
+        // Retry the same selection without ever activating it.
+        resetControlInput();
+        passiveKey = key;
+        retryAfter = 0;
+        frameDelay = BROWSER_FRAME_MIN_DELAY_MS;
         paintFrameStatus();
         return;
       }

@@ -251,12 +251,12 @@ function normalizeKeyToken(token) {
 }
 
 // The host accepts a closed action set. The first six kinds are the Agent set;
-// context_click, text and drag are Owner-only additions (AHA enforces the
+// context_click, text, paste and drag are Owner-only additions (AHA enforces the
 // boundary before the host call; the host still validates every field).
 export function normalizeAction(input) {
   const kind = String(input && input.kind || "").trim();
   if (!["click", "double_click", "hover", "type", "key", "scroll",
-    "context_click", "text", "drag", "second_click"].includes(kind)) {
+    "context_click", "text", "paste", "drag", "second_click"].includes(kind)) {
     throw invalid("unsupported action");
   }
   const hasRef = typeof input.ref === "string" && input.ref.trim() !== "";
@@ -293,12 +293,16 @@ export function normalizeAction(input) {
   if (kind === "click" || kind === "second_click" || kind === "double_click" || kind === "hover" || kind === "context_click") {
     if (!hasRef && !hasCoords) throw invalid("element ref or coordinates are required");
     if (hasExtraPayload()) throw invalid("this action does not accept input content");
-  } else if (kind === "text") {
+  } else if (kind === "text" || kind === "paste") {
     if (hasRef || hasCoords) throw invalid("text action does not accept a target");
     const text = String(input.text || "");
     if (!text) throw invalid("text is required");
     if (Buffer.byteLength(text, "utf8") > MAX_ACTION_TEXT_BYTES) throw invalid("text is too long");
-    if (/[\u0000\r\n\u007f]/.test(text)) throw invalid("text contains control characters");
+    if (kind === "paste" && (!Number.isSafeInteger(input.document_epoch) || input.document_epoch <= 0 ||
+        !Number.isInteger(input.width) || input.width <= 0 || !Number.isInteger(input.height) || input.height <= 0)) {
+      throw invalid("paste requires a displayed document");
+    }
+    if (/[\u0000\r\u007f]/.test(text) || (kind !== "paste" && text.includes("\n"))) throw invalid("text contains control characters");
     if ((Array.isArray(input.keys) && input.keys.length > 0) ||
         (Number.isInteger(input.delta_x) && input.delta_x !== 0) ||
         (Number.isInteger(input.delta_y) && input.delta_y !== 0)) {
@@ -367,6 +371,42 @@ async function checkViewport(page, x, y) {
   if (x > size.width || y > size.height) throw invalid("coordinates are outside the viewport");
 }
 
+// A native insert into maxlength=1 truncates a whole code. Only follow
+// focus through an existing run of empty one-character inputs. Keep the
+// handle in the original execution context so a new document cannot take
+// over the suffix. Never move focus, retry a partial edit or dispatch keys.
+async function pasteAtFocus(page, text, checkInput) {
+  if (/^[A-Za-z0-9]{2,12}$/.test(text)) {
+    const cells = await page.evaluateHandle(length => {
+      const first = document.activeElement;
+      if (!(first instanceof HTMLInputElement) || first.maxLength !== 1) return null;
+      const inputs = Array.from(document.querySelectorAll("input"));
+      const start = inputs.indexOf(first);
+      const group = inputs.slice(start, start + length);
+      return group.length === length && group.every(el => el.form === first.form &&
+        el.maxLength === 1 && !el.disabled && !el.readOnly && !el.value) ? group : null;
+    }, text.length);
+    try {
+      if (await cells.evaluate(group => !!group)) {
+        for (let index = 0; index < text.length; index++) {
+          checkInput();
+          const written = await cells.evaluate((group, {index, char}) => {
+            const cell = group[index];
+            return cell.isConnected && cell.ownerDocument === document && document.activeElement === cell &&
+              cell.maxLength === 1 && !cell.value && document.execCommand("insertText", false, char);
+          }, {index, char:text[index]});
+          if (!written) throw invalid("paste focus changed");
+        }
+        return;
+      }
+    } finally {
+      await cells.dispose();
+    }
+  }
+  checkInput();
+  await page.keyboard.insertText(text);
+}
+
 export async function performAction(page, tab, action, checkInput) {
   const target = action.ref ? await elementLocator(page, tab, action.ref) : null;
   if (!target && action.x !== null) await checkViewport(page, action.x, action.y);
@@ -404,6 +444,9 @@ export async function performAction(page, tab, action, checkInput) {
       checkInput?.();
       if (checkInput && action.text.length > 1) await page.keyboard.insertText(action.text);
       else await page.keyboard.type(action.text);
+      break;
+    case "paste":
+      await pasteAtFocus(page, action.text, checkInput);
       break;
     case "text":
       // Type into the page's current focus. The Owner clicks the target first

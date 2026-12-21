@@ -480,8 +480,10 @@ function attachPage(session, page, id = "", options = {}) {
   const invalidate = frame => {
     tab.documentEpoch++;
     tab.frame = tab.framePending = null;
-    if (frame === page.mainFrame()) tab.view?.close();
-    else tab.view?.refresh();
+    if (frame === page.mainFrame()) {
+      tab.cancelPreview?.();
+      tab.view?.close();
+    } else tab.view?.refresh();
   };
   page.on?.("framenavigated", invalidate);
   page.on?.("framedetached", invalidate);
@@ -951,6 +953,41 @@ function sessionPayload(session, reused = false) {
 
 function tabPayload(tab) {
   return {tab: {id: tab.id, url: tab.url, title: tab.title}};
+}
+
+// Playwright serializes screenshots. A capture already waiting on a
+// replaced document can occupy its queue for the full five seconds. Stop
+// waiting for that result immediately, but keep at most one such capture
+// and one short-lived CDP read until Playwright releases the slot.
+async function previewJPEG(tab) {
+  if (tab.pendingJPEG) {
+    if (tab.recoveryJPEG) return null;
+    let expired = false, client;
+    const read = (async () => {
+      client = await tab.page.context().newCDPSession(tab.page);
+      if (expired) {
+        await client.detach().catch(() => {});
+        return null;
+      }
+      const {data} = await client.send("Page.captureScreenshot", {
+        format:"jpeg", quality:FRAME_QUALITY, fromSurface:true, captureBeyondViewport:false,
+      });
+      return Buffer.from(data,"base64");
+    })();
+    tab.recoveryJPEG = read;
+    read.finally(() => { tab.recoveryJPEG = null; }).catch(() => {});
+    try {
+      return await settleWithin(() => read, 5000, null);
+    } finally {
+      expired = true;
+      if (client) void client.detach().catch(() => {});
+    }
+  }
+  const shot = tab.page.screenshot({type:"jpeg", quality:FRAME_QUALITY, timeout:5000, scale:"css"});
+  tab.pendingJPEG = shot;
+  const changed = new Promise(resolve => { tab.cancelPreview = () => resolve(null); });
+  shot.finally(() => { tab.pendingJPEG = tab.cancelPreview = null; }).catch(() => {});
+  return Promise.race([shot, changed]);
 }
 
 // The frame is a screenshot of the page viewport, but its pixel size can differ
@@ -1651,12 +1688,12 @@ export function createHostServer(options) {
                 return {width: 0, height: 0};
               })();
               const [buffer, viewport] = await Promise.all([
-                // "css" makes the image pixels match the CSS viewport even on
-                // a device-scale-factor display; the Web UI still requires the
-                // explicit viewport headers to map input.
-                tab.page.screenshot({type: "jpeg", quality: FRAME_QUALITY, timeout: 5000, scale: "css"}),
+                // Recovery images can use device pixels. Always pair
+                // the actual image with its explicit CSS viewport.
+                previewJPEG(tab),
                 viewportProbe,
               ]);
+              if (epoch !== tab.documentEpoch) return null;
               if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
                 throw new Error("browser screenshot returned no data");
               }
@@ -1670,13 +1707,14 @@ export function createHostServer(options) {
               if (tab.framePending === capture) tab.framePending = null;
             }).catch(() => {});
           }
-          const {buffer, viewport} = await tab.framePending;
-          if (!await previewSelected(session, tab)) {
+          const result = await tab.framePending;
+          if (!await previewSelected(session, tab) || (session.window && !await stillOwned())) {
             return json(response, 409, fail(409, "browser_tab_not_active", "页面已切换").body);
           }
-          if (epoch !== tab.documentEpoch) {
-            return json(response, 502, fail(502, "browser_frame_failed", "页面已更新").body);
+          if (!result || epoch !== tab.documentEpoch) {
+            return json(response, 409, fail(409, "browser_document_changed", "页面已更新").body);
           }
+          const {buffer, viewport} = result;
           tab.frame = {at: Date.now(), buffer, viewport};
           return sendFrame(response, buffer, false, viewport, epoch);
         } catch (error) {

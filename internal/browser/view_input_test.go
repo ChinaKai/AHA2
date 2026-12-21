@@ -49,3 +49,20 @@ func TestBrowserViewFrameDocumentHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserViewRejectsInvalidPaste(t *testing.T) {
+	x := 1
+	paste := HostAction{Kind: "paste", Text: "one\ntwo"}
+	for _, a := range []HostAction{
+		paste.WithViewport(900, 600), paste.WithDocument(1),
+		{Kind: "paste", Text: "x\r", documentEpoch: 1, width: 900, height: 600},
+		{Kind: "paste", Text: "x\x00", documentEpoch: 1, width: 900, height: 600},
+		{Kind: "paste", Text: "x\x7f", documentEpoch: 1, width: 900, height: 600},
+		{Kind: "paste", Text: "x", X: &x, Y: &x, documentEpoch: 1, width: 900, height: 600},
+		{Kind: "text", Text: "a\nb", documentEpoch: 1, width: 900, height: 600},
+	} {
+		if _, err := normalizeAction(a, true); Code(err) != "browser_action_invalid" {
+			t.Errorf("accepted invalid %s", a.Kind)
+		}
+	}
+}

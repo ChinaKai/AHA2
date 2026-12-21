@@ -38,7 +38,7 @@ const (
 )
 
 // agentActionKinds is the closed Agent action set. Owner input additionally
-// allows context_click, text and drag: a Web session can press the right
+// allows context_click, text, paste and drag: a Web session can press the right
 // mouse button, type into the page's current focus and drag a selection, which
 // the Agent API deliberately does not expose.
 var agentActionKinds = map[string]bool{
@@ -49,7 +49,7 @@ var agentActionKinds = map[string]bool{
 var ownerActionKinds = map[string]bool{
 	"click": true, "double_click": true, "hover": true,
 	"type": true, "key": true, "scroll": true,
-	"context_click": true, "text": true, "drag": true, "second_click": true,
+	"context_click": true, "text": true, "paste": true, "drag": true, "second_click": true,
 }
 
 // Act runs one Agent page interaction under the Task grant, its capability and
@@ -191,7 +191,7 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 		if len(action.Keys) > 0 || action.DeltaX != 0 || action.DeltaY != 0 {
 			return HostAction{}, badRequest("browser_action_invalid", "该操作不接受按键或滚动参数")
 		}
-	case "text":
+	case "text", "paste":
 		// Owner typing targets the page's current focus. The Owner clicks the
 		// input first, so continuous typing must not re-click or move focus.
 		if hasRef || hasCoords {
@@ -200,7 +200,19 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 		if action.Text == "" {
 			return HostAction{}, badRequest("browser_action_invalid", "请输入要键入的文本")
 		}
-		if len(action.Text) > MaxActionTextBytes || !utf8.ValidString(action.Text) || hasControlChars(action.Text, false) {
+		// Clipboard line feeds are literal text, never Enter commands.
+		// Keep the keyboard/Agent restrictions and the per-action byte limit.
+		if len(action.Text) > MaxActionTextBytes || !utf8.ValidString(action.Text) {
+			return HostAction{}, badRequest("browser_action_invalid", "输入文本过长或包含无效字符")
+		}
+		checked := action.Text
+		if action.Kind == "paste" {
+			if action.documentEpoch == 0 || action.width <= 0 || action.height <= 0 {
+				return HostAction{}, badRequest("browser_action_invalid", "粘贴需要当前画面")
+			}
+			checked = strings.ReplaceAll(checked, "\n", "")
+		}
+		if hasControlChars(checked, false) {
 			return HostAction{}, badRequest("browser_action_invalid", "输入文本过长或包含无效字符")
 		}
 		if len(action.Keys) > 0 || action.DeltaX != 0 || action.DeltaY != 0 {

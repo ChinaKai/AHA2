@@ -1246,10 +1246,10 @@ export interface BrowserFrame {
 }
 
 // Owner Web page input. The browser-host accepts this closed set; the Agent
-// action set is narrower (no context_click/text/drag).
+// action set is narrower (no context_click/text/paste/drag).
 export type BrowserPageActionKind =
   "click" | "second_click" | "double_click" | "context_click" | "hover" |
-  "type" | "text" | "key" | "scroll" | "drag";
+  "type" | "text" | "paste" | "key" | "scroll" | "drag";
 
 export interface BrowserPageAction {
   kind: BrowserPageActionKind;

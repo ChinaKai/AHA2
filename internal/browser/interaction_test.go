@@ -173,8 +173,19 @@ func TestOwnerActionsUseOwnerSetAndKeepPayloadsOutOfAudit(t *testing.T) {
 		t.Fatalf("owner drag result=%#v", result)
 	}
 
+	paste := browser.HostAction{Kind: "paste", Text: "one\nowner-only-2FA-654321"}.WithDocument(3).WithViewport(900, 600)
+	if _, err := f.service.Act(ctx, "agent:a@turn", grant.ID, tab.ID, paste); browser.Code(err) != "browser_action_invalid" {
+		t.Fatalf("agent paste allowed: %v", err)
+	}
+	if _, err := f.service.ActOwner(ctx, "owner", grant.ID, tab.ID, paste); err != nil {
+		t.Fatalf("owner paste: %v", err)
+	}
+	if len(f.host.ActionCalls) != 4 || f.host.ActionCalls[3].Text != paste.Text {
+		t.Fatal("multiline paste was not delivered in one action")
+	}
+
 	events, err := f.store.BrowserAuditEvents(ctx, "browser_tab.action", 10)
-	if err != nil || len(events) != 3 {
+	if err != nil || len(events) != 4 {
 		t.Fatalf("owner action audit=%#v err=%v", events, err)
 	}
 	for _, event := range events {
