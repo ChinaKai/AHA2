@@ -590,3 +590,36 @@ for mode in http-fallback http-boundary synthetic ws-slow; do
   AHA_DESKTOP_FEEDBACK=$mode go test -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
 done
 ```
+
+### 第一指落下后改变图像尺寸（基线 b336bb49）
+
+在 Linux Chromium 159 的合成页面中按住 (696.5, 466.5)，视口从 1440×900 缩到 1440×760，等图像矩形变为 (168.5, 86, 1104, 621)，再按下 (744.5, 466.5)，两指在原处抬起。第二次 WS 握手分别在抬起前、抬起后返回 503。对照组只通过 CSS 得到同一矩形，没有窗口 resize 事件。
+
+| 顺序 | b336bb49 | 2d018a12 |
+| --- | --- | --- |
+| 第一指 → 真实 resize → 第二指 | 两种时序各误发一次右键 (960, 661.74) | 两种时序均零写 |
+| 第一指 → CSS 改框 → 第二指 | 零写 | 零写 |
+| 两指都已落下 → 真实 resize | 零写 | 零写 |
+| 图像稳定，两指轻触 | 一次中心右键 | 一次中心右键 |
+| 图像稳定，单指拖动跨 503 | 一次拖动 | 一次拖动 |
+
+旧版在 resize 时清掉单指手势，却保留了第一指坐标。第二指落下时又按新矩形解释旧触点。现在第一指落下就记录图像边界，尺寸变化会取消待识别手势和定时器，保留已按下的触点编号直到全部抬起。没有 resize 通知时，在第二指落下、识别手势和发送右键前核对实际矩形。单测也覆盖第三指加入、旧手势延迟识别和恢复。已识别的本地双指缩放仍可连续调整。
+
+使用同版测试脚本与 Go 测试程序。设置 `AHA_DESKTOP_BUILD` 指向基线的 web/build 只切换被测 Web。旧版触控组 7/9，退出 1。候选完整升级组 21 项各两轮，共 42/42，写峰值 1。每个失效组都另做一次新双指轻触，验证只收到一次中心右键，最终画面序号为 1。原有鼠标、滚轮、按键和主动移焦断言、等待上限都保留。页面异常检查移至所有正常返回共用的出口。在临时测试副本的 click-during 注入一次异步异常，旧检查在诊断模式误通过，修订后追踪开关为 0 和 1 均因页面异常退出 1。正式脚本不含故障注入。
+
+```sh
+AHA_DESKTOP_FEEDBACK=http-upgrade go test -p 8 -parallel 8 -count=2 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_FEEDBACK=http-upgrade go test -p 8 -parallel 8 -race -v -count=1 ./internal/httpapi -run '^TestDesktopFeedbackLoopback$/^touch-resize-'
+AHA_DESKTOP_TRACE=1 AHA_DESKTOP_FEEDBACK=http-upgrade go test -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$/^(touch-resize-|click-during)'
+```
+
+Windows 复验使用同版 Web、测试脚本和 httpapi.test.exe，在隔离环境的 internal/httpapi 目录执行。先不设追踪变量。
+
+```powershell
+$env:AHA_DESKTOP_FEEDBACK = 'http-upgrade'
+.\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$/^touch-' -test.count=2 -test.parallel=8
+```
+
+上节的额外压力对照仍未通过。在合成采集再加 60 ms，270 档另加 100 ms 成功响应延迟，6 个 200 都在新写发出后才到达，另有 1 个 409。320 档无额外回程延迟，7 个请求全部 409。两档停手前均无可见更新，最长等待分别为 353、352 ms。每档 32 次滚动，最终发送和执行位移均为 2560，写峰值 1。本次未修改 400 ms 输入有效期、调度或旧帧校验。
+
+本轮独立目录为 `/srv/build/users/kaikai/tmp-for-build/task-1281.aXNaEA`。上述三条 Linux 命令均退出 0，定向 race 2/2、追踪组 3/3。临时 Go overlay 对收到的右键做精确坐标检查，8 个场景各收到一次 (960, 540)。复用上节的构建、单测、浏览器、Go、race、vet、Windows amd64 交叉编译和其余四种回环命令，均退出 0。Web 单测 85/85、浏览器 3/3、HTTP 回退 7/7、边界 4/4。普通 Go 和 race 组默认跳过的合成回环已单独运行。标准 WS 在回执额外 0/110 ms 时绘制 9.40/8.69 FPS，慢 WS 为 2.19/3.38 FPS，仍低于目标。未运行 Windows 二进制、真实桌面或系统输入。
