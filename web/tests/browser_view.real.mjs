@@ -120,9 +120,21 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   const x=box.x+box.width/2, y=box.y+box.height/2;
   const readWheel = await trackWheelDelivery(page, remote);
   if (process.env.AHA2_VIEW_CHECKS === "wheel") return checkWheelBackpressure(page,remote,scope,tab,grant,readWheel,x,y);
+  if (process.env.AHA2_VIEW_CHECKS === "regions") return checkRegions(page,remote,x,y);
   if (legacy) return checkLegacy(page, remote, x, y);
   if (process.env.AHA2_VIEW_CHECKS === "cancel") return checkCancel(page, remote, tab, x, y);
-  if (process.env.AHA2_VIEW_CHECKS === "handoff") return checkHandoff(page, remote, tab);
+  if (["handoff", "handoff-late"].includes(process.env.AHA2_VIEW_CHECKS)) {
+    const delayC = process.env.AHA2_VIEW_CHECKS === "handoff-late";
+    try {
+      await checkHandoff(page, remote, tab, delayC);
+    } finally {
+      // Keep evidence even if a barrier or an assertion failed.
+      const trace = await page.evaluate(() => window.delivery);
+      const actual = await remote.evaluate(() => ({value:window.field?.value, executed:window.executed}));
+      console.log("synthetic handoff", JSON.stringify({delayC, ...trace, ...actual}));
+    }
+    return;
+  }
   if (process.env.AHA2_VIEW_CHECKS === "only") {
     await sleep(500);
     return checkInputs(page, remote, tab, grant, x, y);
@@ -343,6 +355,7 @@ async function waitUntil(check, label) {
 }
 
 async function checkCancel(page, remote, tab, x, y) {
+  const results = [];
   for (const embedded of [true, false]) {
     await remote.evaluate(embedded => {
       const html = '<button style="position:fixed;inset:0">Click</button>';
@@ -353,7 +366,10 @@ async function checkCancel(page, remote, tab, x, y) {
     await frame.waitForSelector("button");
     await frame.evaluate(() => {
       const button = document.querySelector("button");
-      window.trace = {down:0, up:0, click:0, held:false};
+      window.trace = {down:0, up:0, click:0, delegated:0, held:false};
+      window.addEventListener("click", event => {
+        if (event.target === button) trace.delegated++;
+      }, true);
       button.onpointerdown = e => {
         button.setPointerCapture(e.pointerId);
         trace.down++;
@@ -370,14 +386,22 @@ async function checkCancel(page, remote, tab, x, y) {
     assert.ok(before);
     await page.evaluate(() => window.dispatchEvent(new Event("blur")));
     await waitUntil(() => tab.view !== before, "release host input slot");
-    assert.deepEqual(await frame.evaluate(() => trace), {down:1, up:1, click:0, held:false});
+    const cancelled = await frame.evaluate(() => {
+      const button = document.querySelector("button");
+      return {...trace, capture:button.hasPointerCapture(1), active:button.matches(":active")};
+    });
     await page.mouse.up();
     await waitUntil(() => tab.view, "reconnect after cancellation");
     await sleep(350);
     await page.mouse.click(x, y);
     await frame.waitForFunction(() => trace.up === 2, null, {timeout:3000});
-    assert.deepEqual(await frame.evaluate(() => trace), {down:2, up:2, click:1, held:false});
-    console.log(embedded ? "iframe" : "top", "capture cancelled before local up, next click once");
+    const normal = await frame.evaluate(() => trace);
+    console.log(embedded ? "iframe" : "top", "before local up / after next click", JSON.stringify([cancelled, normal]));
+    results.push({cancelled, normal});
+  }
+  for (const {cancelled, normal} of results) {
+    assert.deepEqual(cancelled, {down:1, up:1, click:0, delegated:0, held:false, capture:false, active:false});
+    assert.deepEqual(normal, {down:2, up:2, click:1, delegated:1, held:false});
   }
 }
 
@@ -398,30 +422,52 @@ async function checkLegacy(page, remote, x, y) {
   assert.deepEqual(actions.filter(a => a[0] !== "hover"), [["double_click", 200]]);
 }
 
-async function checkHandoff(page, remote, tab) {
+async function checkHandoff(page, remote, tab, delayC) {
   await remote.evaluate(() => {
     document.body.innerHTML = '<input id="field">';
+    window.executed = [];
+    field.addEventListener("input", event => executed.push(event.data));
     field.focus();
   });
-  await page.evaluate(() => {
-    // Hold one HTTP reply across the first live frame. The socket must
-    // not overtake this action even when the user keeps typing.
-    const action = client.ownerBrowserAction.bind(client);
+  await page.evaluate(delayC => {
+    const trace = window.delivery = {sent:[], confirmed:[], held:[], painted:0};
+    const http = client.ownerBrowserAction.bind(client);
     client.ownerBrowserAction = async (...args) => {
-      const result = await action(...args);
-      if (args[2].text === "b") await new Promise(resolve => window.finishHTTP = resolve);
+      const key = args[2].text;
+      if (key) trace.sent.push(["HTTP",key]);
+      const result = await http(...args);
+      if (key === "b") await new Promise(resolve => window.finishHTTP = resolve);
+      if (key) trace.confirmed.push(["HTTP",key]);
       return result;
     };
+    let connection = 0;
     const Native = WebSocket;
     window.WebSocket = class extends Native {
       constructor(...args) {
         super(...args);
-        this.addEventListener("message", e => {
-          if (window.dropAck && typeof e.data === "string" && JSON.parse(e.data).type === "input") {
-            e.stopImmediatePropagation();
-            window.dropAck = false;
-            this.close();
+        this.number = ++connection;
+        this.keys = new Map();
+        this.addEventListener("message", event => {
+          if (typeof event.data !== "string") return;
+          const ack = JSON.parse(event.data);
+          if (ack.type !== "input") return;
+          const key = this.keys.get(ack.seq);
+          if (!key) return;
+          const receipt = [this.number, ack.seq, key];
+          if (key === "c" && delayC && !window.releaseC) {
+            event.stopImmediatePropagation();
+            trace.held.push(receipt);
+            window.releaseC = () => this.dispatchEvent(new MessageEvent("message", {data:event.data}));
+            return;
           }
+          // No wildcard "next ack": the sequence belongs to this socket.
+          if (key === "z" && this === window.zSocket && ack.seq === trace.zSeq) {
+            event.stopImmediatePropagation();
+            trace.held.push(receipt);
+            trace.zReceived = true;
+            return;
+          }
+          trace.confirmed.push(receipt);
         });
       }
       send(raw) {
@@ -434,12 +480,21 @@ async function checkHandoff(page, remote, tab) {
           };
           return;
         }
-        if (message.type === "ack") window.painted = true;
+        if (message.type === "ack") trace.painted = this.number;
+        if (message.type === "input" && message.action.text) {
+          const key = message.action.text;
+          this.keys.set(message.seq, key);
+          trace.sent.push([this.number, message.seq, key]);
+          if (key === "z" && !window.zSocket) {
+            window.zSocket = this;
+            trace.zSeq = message.seq;
+          }
+        }
         super.send(raw);
       }
     };
     document.querySelector("#desktop-browser-input").focus();
-  });
+  }, delayC);
   const fallback = page.waitForResponse(r => r.url().endsWith("/frame") && r.ok());
   tab.view.close();
   await fallback;
@@ -454,21 +509,41 @@ async function checkHandoff(page, remote, tab) {
     sink.dispatchEvent(new InputEvent("input", {data:"中文"}));
     resumeHandshake();
   });
-  await page.waitForFunction(() => window.painted, null, {timeout:3000});
+  await page.waitForFunction(() => delivery.painted, null, {timeout:3000});
   await page.keyboard.press("c");
   assert.equal(await remote.inputValue("#field"), "ab");
   await page.evaluate(() => finishHTTP());
   await remote.waitForFunction(() => field.value === "ab中文c", null, {timeout:3000});
-  // Close after the action has run but before the client sees its ack.
+  if (delayC) await page.waitForFunction(() => !!window.releaseC, null, {timeout:3000});
   const old = tab.view;
-  await page.evaluate(() => { window.dropAck = true; });
   await page.keyboard.press("z");
+  await page.waitForFunction(() => delivery.zReceived, null, {timeout:3000});
+  // The page has executed z. Deliver the earlier c only now and require
+  // the panel to account for every input except the withheld z.
+  assert.equal(await remote.inputValue("#field"), "ab中文cz");
+  const cut = await page.evaluate(() => {
+    delivery.beforeRelease = panelHandle.inputBacklog();
+    if (window.releaseC) releaseC();
+    delivery.cut = panelHandle.inputBacklog();
+    zSocket.close();
+    return delivery.cut;
+  });
+  assert.deepEqual(cut, {queued:0, http:0, unconfirmed:1});
   await waitUntil(() => tab.view && tab.view !== old, "reconnect after uncertain delivery");
+  // Preserve the original handoff timing for d: it may still take HTTP.
   await page.keyboard.press("d");
-  await remote.waitForFunction(() => field.value.endsWith("d"), null, {timeout:3000});
-  assert.equal(await remote.inputValue("#field"), "ab中文czd");
-  console.log("ordered HTTP to WebSocket input, composition and lost ack passed");
+  await page.waitForFunction(() => delivery.painted > zSocket.number, null, {timeout:6000});
+  await page.waitForFunction(() => delivery.confirmed.some(row => row.at(-1) === "d"), null, {timeout:3000});
+  const trace = await page.evaluate(() => delivery);
+  const actual = await remote.evaluate(() => ({value:field.value, executed}));
+  if (delayC) assert.equal(trace.beforeRelease.unconfirmed, 2);
+  assert.deepEqual(trace.sent.map(row => row.at(-1)), ["a","b","中文","c","z","d"]);
+  assert.deepEqual(trace.confirmed, trace.sent.filter(row => row.at(-1) !== "z"));
+  assert.deepEqual(trace.held, trace.sent.filter(row => row.at(-1) === "z" || (delayC && row.at(-1) === "c")));
+  assert.equal(actual.value, "ab中文czd");
+  assert.equal(actual.executed.join(""), "ab中文czd");
 }
+
 // Observe the real panel's input boundary without changing the queue. Track
 // positive and negative pixel totals separately: zero net can hide lost input.
 function installWheelMeter() {
@@ -666,4 +741,67 @@ async function checkWheelBackpressure(page, remote, scope, tab, grant, read, x, 
   assert.equal(await remote.evaluate(() => scrollY), after.y);
   assert.equal(await other.page.evaluate(() => scrollY), sentToOther);
   console.log("queued wheel, key and stale receipts isolated after switch PASS");
+}
+
+// Feed a synchronous burst through the real panel and transport. The two
+// targets can have the right net sum while each has the wrong displacement.
+async function checkRegions(page, remote, x, y) {
+  await remote.evaluate(() => {
+    document.body.innerHTML = "";
+    window.regions = [];
+    window.route = [];
+    for (const name of ["left", "right"]) {
+      const box = document.createElement("div");
+      box.style.cssText = "position:fixed;top:0;bottom:0;width:50%;overflow:auto;" + name + ":0";
+      box.innerHTML = '<div style="height:24000px"></div>';
+      document.body.append(box);
+      box.scrollTop = 4000;
+      const item = {box, positive:0, negative:0};
+      box.addEventListener("wheel", event => {
+        const dy = event.deltaY;
+        route.push([name,dy]);
+        if (dy > 0) item.positive += dy;
+        else item.negative -= dy;
+      }, {passive:true});
+      regions.push(item);
+    }
+  });
+  await page.evaluate(({x,y}) => {
+    const stage = document.querySelector("#desktop-browser-stage");
+    const emit = (side,dy) => stage.dispatchEvent(new WheelEvent("wheel", {
+      clientX:x+side*100,clientY:y,deltaY:dy,cancelable:true,bubbles:true,
+    }));
+    for (let i=0; i<6; i++) emit(-1,1000);
+    for (let i=0; i<3; i++) emit(1,-800);
+  }, {x,y});
+  await page.waitForFunction(() => {
+    const {queued, unconfirmed} = panelHandle.inputBacklog();
+    return queued === 0 && unconfirmed === 0;
+  }, null, {timeout:4000});
+  await remote.waitForFunction(() => regions.every(item =>
+    item.box.scrollTop === 4000 + item.positive - item.negative), null, {timeout:3000});
+  const result = await remote.evaluate(() => ({
+    route, rows:regions.map(({box,positive,negative}) => [box.scrollTop,positive,negative]),
+  }));
+  console.log("wheel regions", JSON.stringify(result));
+  assert.deepEqual(result.rows, [[10000,6000,0],[1600,0,2400]]);
+  const firstRight = result.route.findIndex(([side]) => side === "right");
+  assert.ok(firstRight > 0 && result.route.slice(firstRight).every(([side]) => side === "right"));
+
+  // Fill the four receipt slots and all 64 queue slots with alternating
+  // directions. One further event must abort instead of growing the queue.
+  const pressure = await page.evaluate(({x,y}) => {
+    const stage = document.querySelector("#desktop-browser-stage");
+    const emit = deltaY => stage.dispatchEvent(new WheelEvent("wheel", {
+      clientX:x-100, clientY:y, deltaY, bubbles:true, cancelable:true,
+    }));
+    for (let i=0; i<68; i++) emit(i%2 ? -2 : 2);
+    const full = panelHandle.inputBacklog();
+    emit(2);
+    return {full, after:panelHandle.inputBacklog()};
+  }, {x,y});
+  assert.deepEqual(pressure.full, {queued:64, unconfirmed:4, http:0});
+  assert.deepEqual(pressure.after, pressure.full);
+  await page.waitForFunction(() => panelHandle.inputBacklog().queued === 0, null, {timeout:3000});
+  console.log("wheel queue bounded and cleared", JSON.stringify(pressure));
 }
