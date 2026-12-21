@@ -84,8 +84,9 @@ GET /api/v1/auth/status	httpapi	internal/httpapi/server.go	authStatus	transport_
 GET /api/v1/browser-grants/{id}	httpapi	internal/httpapi/browser_handlers.go	browserGrantDetail	owner_session	v2:d47b8bcd660e	pending	pending	pending	pending	pending
 GET /api/v1/browser-grants/{id}/bookmarks	httpapi	internal/httpapi/browser_handlers.go	browserGrantBookmarks	owner_session	v2:023560715e46	pending	pending	pending	pending	pending
 GET /api/v1/browser-grants/{id}/tabs	httpapi	internal/httpapi/browser_handlers.go	listBrowserGrantTabs	owner_session	v2:0f46c055b661	pending	pending	pending	pending	pending
-GET /api/v1/browser-grants/{id}/tabs/{tab}/frame	httpapi	internal/httpapi/browser_handlers.go	browserTabFrame	owner_session	v2:5de62cee77b4	pending	pending	pending	pending	pending
+GET /api/v1/browser-grants/{id}/tabs/{tab}/frame	httpapi	internal/httpapi/browser_handlers.go	browserTabFrame	owner_session	v2:03f55cfe318f	pending	pending	pending	pending	pending
 GET /api/v1/browser-grants/{id}/tabs/{tab}/snapshot	httpapi	internal/httpapi/browser_handlers.go	snapshotBrowserTab	owner_session	v2:e14c7d22b6f4	pending	pending	pending	pending	pending
+GET /api/v1/browser-grants/{id}/tabs/{tab}/stream	httpapi	internal/httpapi/browser_handlers.go	browserStream	owner_session	v2:7c702289a7a7	pending	pending	pending	pending	pending
 GET /api/v1/browser/host	httpapi	internal/httpapi/browser_handlers.go	browserHostHealth	owner_session	v2:566aab109e09	pending	pending	pending	pending	pending
 GET /api/v1/browser/profiles	httpapi	internal/httpapi/browser_handlers.go	listBrowserProfiles	owner_session	v2:57e2b3197702	pending	pending	pending	pending	pending
 GET /api/v1/browser/profiles/{id}	httpapi	internal/httpapi/browser_handlers.go	browserProfileDetail	owner_session	v2:6ad048eb8833	pending	pending	pending	pending	pending
@@ -206,7 +207,7 @@ GET /api/v1/tasks/{id}/context	httpapi	internal/httpapi/server.go	taskContext	ow
 GET /api/v1/tasks/{id}/conversation	httpapi	internal/httpapi/server.go	taskConversation	owner_session	v2:2b3310c5e593	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop	httpapi	internal/httpapi/desktop_handlers.go	desktopStatus	owner_session	v2:52b4d609669a	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop/observation	httpapi	internal/httpapi/desktop_handlers.go	desktopObserve	owner_session	v2:04b27016da7c	pending	pending	pending	pending	pending
-GET /api/v1/tasks/{id}/desktop/stream	httpapi	internal/httpapi/desktop_handlers.go	desktopStream	owner_session	v2:75fe87525d6b	pending	pending	pending	pending	pending
+GET /api/v1/tasks/{id}/desktop/stream	httpapi	internal/httpapi/desktop_handlers.go	desktopStream	owner_session	v2:044250e8261b	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop/targets	httpapi	internal/httpapi/desktop_handlers.go	desktopTargets	owner_session	v2:4bcbc6f681c3	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop/windows	httpapi	internal/httpapi/desktop_handlers.go	desktopWindows	owner_session	v2:f4e7cf8ce0b9	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/events	httpapi	internal/httpapi/server.go	taskEvents	owner_session	v2:2d3f3923fa55	pending	pending	pending	pending	pending
@@ -322,7 +323,7 @@ POST /api/v1/auth/recover	httpapi	internal/httpapi/server.go	authRecover	transpo
 POST /api/v1/auth/register	httpapi	internal/httpapi/server.go	authRegister	transport_auth	v2:fa9bbba74fcd	pending	pending	pending	pending	pending
 POST /api/v1/browser-grants/{id}/tabs	httpapi	internal/httpapi/browser_handlers.go	openBrowserTab	owner_session	v2:5153790bb41b	pending	pending	pending	pending	pending
 POST /api/v1/browser-grants/{id}/tabs/current	httpapi	internal/httpapi/browser_handlers.go	adoptBrowserCurrentTab	owner_session	v2:c3f8222c564d	pending	pending	pending	pending	pending
-POST /api/v1/browser-grants/{id}/tabs/{tab}/actions	httpapi	internal/httpapi/browser_handlers.go	ownerBrowserAction	owner_session	v2:c97e4d998ed8	pending	pending	pending	pending	pending
+POST /api/v1/browser-grants/{id}/tabs/{tab}/actions	httpapi	internal/httpapi/browser_handlers.go	ownerBrowserAction	owner_session	v2:b9fa21b837cc	pending	pending	pending	pending	pending
 POST /api/v1/browser-grants/{id}/tabs/{tab}/activate	httpapi	internal/httpapi/browser_handlers.go	activateBrowserTab	owner_session	v2:1460b77421ef	pending	pending	pending	pending	pending
 POST /api/v1/browser-grants/{id}/tabs/{tab}/navigate	httpapi	internal/httpapi/browser_handlers.go	navigateBrowserTab	owner_session	v2:36b066b34fec	pending	pending	pending	pending	pending
 POST /api/v1/browser-sessions/{id}/close	httpapi	internal/httpapi/browser_handlers.go	closeBrowserSession	owner_session	v2:3aae1155b84b	pending	pending	pending	pending	pending
