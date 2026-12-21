@@ -1098,12 +1098,14 @@ async function streamFixture(t, root) {
   const session = host.host.state.get("browser_profile_1");
   const path = streamProfile + "/tabs/" + id;
   await host.call("GET", path + "/snapshot");
-  const upload = (ref = "e1-4", body = tinyBatch, signal) =>
+  const upload = (target = "e1-4", body = tinyBatch, signal) =>
     fetch(`http://127.0.0.1:${host.host.server.address().port}${path}/uploads/stream`, {
       method: "POST", body, signal, duplex: "half",
       headers: {
         Authorization: "Bearer test-token", "X-AHA2-Session-Id": session.id,
-        "X-AHA2-Fence": fence, "X-AHA2-Upload-Ref": ref,
+        "X-AHA2-Fence": fence,
+        ...(typeof target === "string" ? {"X-AHA2-Upload-Ref": target}
+          : {"X-AHA2-Upload-X": String(target.x), "X-AHA2-Upload-Y": String(target.y)}),
       },
     });
   return {host, upload, fence, directory: join(host.root, ".uploads", session.profileID)};
@@ -1128,12 +1130,14 @@ test("path upload rolls back chooser, setter, transport and fence failures", asy
   const locator = host.page.locator;
   host.page.locator = selector => {
     const target = locator(selector);
-    target.setInputFiles = async () => { throw new Error(directory); };
+    target.setInputFiles = async () => { throw Object.assign(new Error(directory), {code: "EACCES"}); };
     return target;
   };
   const failed = await upload();
   assert.equal(failed.status, 502);
-  assert.ok(!(await failed.text()).includes(host.root));
+  const failure = await failed.text();
+  assert.equal(JSON.parse(failure).error.code, "browser_upload_failed");
+  assert.ok(!failure.includes(host.root));
   host.page.locator = locator;
   assert.deepEqual(await readdir(directory), []);
 
@@ -1160,8 +1164,16 @@ test("path upload rolls back chooser, setter, transport and fence failures", asy
   assert.deepEqual(host.calls.uploads, []);
 });
 
-test("path upload quota refuses new batches without evicting earlier selections", async t => {
+test("path upload preserves out-of-viewport errors and refuses excess batches without eviction", async t => {
   const {host, upload, directory, fence} = await streamFixture(t);
+  const outside = await upload({x: 1281, y: 1});
+  assert.equal(outside.status, 502);
+  assert.equal((await outside.json()).error.code, "browser_action_invalid");
+  assert.deepEqual(host.calls.actions, []);
+  assert.deepEqual(host.calls.uploads, []);
+  assert.deepEqual(await readdir(directory), []);
+
+  // The rejected selection must leave all 128 batch slots available.
   for (let i = 0; i < 127; i++) assert.equal((await upload()).status, 200);
   const results = await Promise.all([upload(), upload()]);
   assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);

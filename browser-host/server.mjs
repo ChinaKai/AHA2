@@ -1699,7 +1699,7 @@ export function createHostServer(options) {
         }
         if (response.headersSent) return;
         if (uploadErr) {
-          const code = ["browser_element_not_found", "browser_element_stale", "browser_upload_invalid"].includes(uploadErr.code)
+          const code = ["browser_element_not_found", "browser_element_stale", "browser_upload_invalid", "browser_action_invalid"].includes(uploadErr.code)
             ? uploadErr.code : "browser_upload_failed";
           const status = code === "browser_element_not_found" ? 404
             : code === "browser_element_stale" ? 409
