@@ -652,8 +652,15 @@ func (p browserActionPayload) action() browser.HostAction {
 
 // Only the owner can bind ordinary text to a displayed top-level field.
 type ownerActionPayload struct {
+	PasteID uint32 `json:"pasteId,omitempty"`
+	Part    int    `json:"part,omitempty"`
+	Parts   int    `json:"parts,omitempty"`
 	browserActionPayload
 	EditorID uint32 `json:"editorId,omitempty"`
+}
+
+func (p ownerActionPayload) ownerAction() browser.HostAction {
+	return p.action().WithEditor(p.EditorID).WithPastePart(p.PasteID, p.Part, p.Parts)
 }
 
 func (s *Server) ownerBrowserAction(writer http.ResponseWriter, request *http.Request) {
@@ -666,7 +673,7 @@ func (s *Server) ownerBrowserAction(writer http.ResponseWriter, request *http.Re
 		writeErrorDetail(writer, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	action := payload.action().WithEditor(payload.EditorID)
+	action := payload.ownerAction()
 	if raw := request.Header.Get("X-AHA2-Document"); raw != "" {
 		epoch, err := strconv.ParseUint(raw, 10, 53)
 		if err != nil || epoch == 0 {

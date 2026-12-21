@@ -174,6 +174,7 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   if (["queued-key","queued-key-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkQueuedKey(page,remote,scope);
   if (["stale-key","stale-key-http","iframe","iframe-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkUnseen(page,remote,tab,x,y,process.env.AHA2_VIEW_CHECKS);
   if (["paste-targets","paste-targets-http"].includes(checks)) return checkPasteTargets(page,remote,scope,grant);
+  if (["paste-focus","paste-focus-http"].includes(checks)) return checkPasteFocus(page,remote);
   if (["cells","cells-http"].includes(checks)) return checkCells(page,remote);
   if (["parent-click","parent-click-http"].includes(checks)) return checkParentClicks(page,remote,x,y);
   if (["parent","parent-http","refocus","refocus-http","replace","replace-http"].includes(checks))
@@ -731,7 +732,7 @@ function installWheelMeter() {
     send(raw) {
       const msg = JSON.parse(raw);
       if (msg.type === "ack" && msg.seq === 1) stats.view++;
-      if (window.holdPaste && msg.type === "input" && msg.action.kind === "paste") {
+      if (window.holdPaste && msg.type === "input" && msg.action.kind === "paste_chunk") {
         window.sentChunks++;
         this.heldPaste = msg.seq;
       }
@@ -1443,7 +1444,7 @@ async function checkPasteTargets(page, remote, scope, grant) {
       const post = client.ownerBrowserAction.bind(client);
       client.ownerBrowserAction = async (...args) => {
         const result = await post(...args);
-        if (args[2].kind === "paste") {
+        if (args[2].kind === "paste_chunk") {
           sentChunks++;
           await new Promise(resolve=>window.releaseChunk=resolve);
         }
@@ -1983,4 +1984,29 @@ async function checkParentClicks(page, remote, x, y) {
   await drained(page);
   assert.deepEqual(await hits(),[0,1]);
   console.log("target proof clicks parent/child 0/0 before, 0/1 after");
+}
+
+// A second chunk is not a new clipboard gesture. A focus change after
+// the first edit must not redirect it into a different field or a code.
+async function checkPasteFocus(page, remote) {
+  await remote.evaluate(()=>{
+    document.body.innerHTML='<textarea id="a"></textarea>'+'<input maxlength="1">'.repeat(6);
+    document.body.style.background="blue";
+    const cells=[...document.querySelectorAll("input")];
+    cells.forEach((el,i)=>el.oninput=()=>cells[i+1]?.focus());
+    a.oninput=()=>cells[0].focus();
+    a.focus();
+  });
+  await pasteText(page,"x".repeat(4096)+"ABCDEF");
+  await drained(page);
+  const counts=()=>remote.evaluate(()=>[a.value.length,...Array.from(document.querySelectorAll("input"),e=>e.value.length)]);
+  const after=await counts();
+  console.log("paste target lengths",JSON.stringify(after));
+  assert.deepEqual(after,[4096,0,0,0,0,0,0]);
+  await remote.evaluate(()=>{document.body.style.background="lime";});
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await pasteText(page,"ABCDEF");
+  await drained(page);
+  assert.deepEqual(await counts(),[4096,1,1,1,1,1,1]);
+  console.log("fresh code paste once");
 }

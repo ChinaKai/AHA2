@@ -49,7 +49,7 @@ var agentActionKinds = map[string]bool{
 var ownerActionKinds = map[string]bool{
 	"click": true, "double_click": true, "hover": true,
 	"type": true, "key": true, "scroll": true,
-	"context_click": true, "text": true, "paste": true, "drag": true, "second_click": true,
+	"context_click": true, "text": true, "paste": true, "paste_chunk": true, "drag": true, "second_click": true,
 }
 
 // Act runs one Agent page interaction under the Task grant, its capability and
@@ -135,6 +135,14 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 	if action.editorID != 0 && (!allowOwner || action.Kind != "text" || action.documentEpoch == 0 || action.width <= 0 || action.height <= 0) {
 		return HostAction{}, badRequest("browser_action_invalid", "当前输入框无法确认")
 	}
+	if action.Kind == "paste_chunk" {
+		// 16 KiB can span five 4096-byte parts at UTF-8 boundaries.
+		if action.pasteID == 0 || action.parts < 2 || action.parts > 5 || action.part < 1 || action.part > action.parts {
+			return HostAction{}, badRequest("browser_action_invalid", "粘贴分段无效")
+		}
+	} else if action.pasteID != 0 || action.part != 0 || action.parts != 0 {
+		return HostAction{}, badRequest("browser_action_invalid", "仅分段粘贴允许携带序号")
+	}
 	if !kinds[action.Kind] {
 		return HostAction{}, badRequest("browser_action_invalid", "不支持的页面操作")
 	}
@@ -194,7 +202,7 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 		if len(action.Keys) > 0 || action.DeltaX != 0 || action.DeltaY != 0 {
 			return HostAction{}, badRequest("browser_action_invalid", "该操作不接受按键或滚动参数")
 		}
-	case "text", "paste":
+	case "text", "paste", "paste_chunk":
 		// Owner typing targets the page's current focus. The Owner clicks the
 		// input first, so continuous typing must not re-click or move focus.
 		if hasRef || hasCoords {
@@ -209,7 +217,7 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 			return HostAction{}, badRequest("browser_action_invalid", "输入文本过长或包含无效字符")
 		}
 		checked := action.Text
-		if action.Kind == "paste" {
+		if action.Kind == "paste" || action.Kind == "paste_chunk" {
 			if action.documentEpoch == 0 || action.width <= 0 || action.height <= 0 {
 				return HostAction{}, badRequest("browser_action_invalid", "粘贴需要当前画面")
 			}

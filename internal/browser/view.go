@@ -147,6 +147,12 @@ func (a HostAction) WithEditor(id uint32) HostAction {
 	return a
 }
 
+// WithPastePart keeps the order of chunks in a single owner clipboard edit.
+func (a HostAction) WithPastePart(id uint32, part, parts int) HostAction {
+	a.pasteID, a.part, a.parts = id, part, parts
+	return a
+}
+
 // WithViewport pins an HTTP fallback action to the CSS dimensions the owner
 // saw. Both transports accept only complete mouse gestures.
 func (a HostAction) WithViewport(width, height int) HostAction {

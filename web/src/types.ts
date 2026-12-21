@@ -1250,9 +1250,12 @@ export interface BrowserFrame {
 // action set is narrower (no context_click/text/paste/drag).
 export type BrowserPageActionKind =
   "click" | "second_click" | "double_click" | "context_click" | "hover" |
-  "type" | "text" | "paste" | "key" | "scroll" | "drag";
+  "type" | "text" | "paste" | "paste_chunk" | "key" | "scroll" | "drag";
 
 export interface BrowserPageAction {
+  pasteId?: number;
+  part?: number;
+  parts?: number;
   editorId?: number;
   kind: BrowserPageActionKind;
   ref?: string;

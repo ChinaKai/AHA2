@@ -98,3 +98,21 @@ func TestBrowserViewEditorHeaderAndScope(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserViewPastePartsAreOwnerOnlyAndOrdered(t *testing.T) {
+	chunk := HostAction{Kind: "paste_chunk", Text: "a\nb"}.WithDocument(2).WithViewport(970, 610)
+	valid := chunk.WithPastePart(41, 2, 5)
+	if got, err := normalizeAction(valid, true); err != nil || got.pasteID != 41 || got.part != 2 || got.parts != 5 {
+		t.Fatalf("invalid part metadata %v", err)
+	}
+	if _, err := normalizeAction(valid, false); Code(err) != "browser_action_invalid" {
+		t.Fatal("agent accepted paste part")
+	}
+	single := valid
+	single.Kind = "paste"
+	for _, action := range []HostAction{single, chunk, chunk.WithPastePart(0, 1, 2), chunk.WithPastePart(1, 2, 1), chunk.WithPastePart(1, 0, 2), chunk.WithPastePart(1, 1, 6), chunk.WithPastePart(1, 3, 2), valid.WithDocument(0), valid.WithEditor(7)} {
+		if _, err := normalizeAction(action, true); Code(err) != "browser_action_invalid" {
+			t.Fatalf("accepted malformed %s", action.Kind)
+		}
+	}
+}

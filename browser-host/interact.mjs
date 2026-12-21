@@ -256,7 +256,7 @@ function normalizeKeyToken(token) {
 export function normalizeAction(input) {
   const kind = String(input && input.kind || "").trim();
   if (!["click", "double_click", "hover", "type", "key", "scroll",
-    "context_click", "text", "paste", "drag", "second_click"].includes(kind)) {
+    "context_click", "text", "paste", "paste_chunk", "drag", "second_click"].includes(kind)) {
     throw invalid("unsupported action");
   }
   const hasRef = typeof input.ref === "string" && input.ref.trim() !== "";
@@ -285,6 +285,12 @@ export function normalizeAction(input) {
     toX: hasToX ? input.to_x : null, toY: hasToY ? input.to_y : null,
     text: "", keys: [], deltaX: 0, deltaY: 0,
   };
+  if (kind === "paste_chunk") {
+    if (!Number.isInteger(input.paste_id) || input.paste_id < 1 || input.paste_id > 0xffffffff ||
+        !Number.isInteger(input.part) || !Number.isInteger(input.parts) ||
+        input.parts < 2 || input.parts > 5 || input.part < 1 || input.part > input.parts) throw invalid();
+    Object.assign(action,{pasteId:input.paste_id, part:input.part, parts:input.parts, epoch:input.document_epoch});
+  } else if (input.paste_id || input.part || input.parts) throw invalid();
   const hasExtraPayload = () => String(input.text || "") !== "" ||
     (Array.isArray(input.keys) && input.keys.length > 0) ||
     (Number.isInteger(input.delta_x) && input.delta_x !== 0) ||
@@ -293,16 +299,16 @@ export function normalizeAction(input) {
   if (kind === "click" || kind === "second_click" || kind === "double_click" || kind === "hover" || kind === "context_click") {
     if (!hasRef && !hasCoords) throw invalid("element ref or coordinates are required");
     if (hasExtraPayload()) throw invalid("this action does not accept input content");
-  } else if (kind === "text" || kind === "paste") {
+  } else if (kind === "text" || kind === "paste" || kind === "paste_chunk") {
     if (hasRef || hasCoords) throw invalid("text action does not accept a target");
     const text = String(input.text || "");
     if (!text) throw invalid("text is required");
     if (Buffer.byteLength(text, "utf8") > MAX_ACTION_TEXT_BYTES) throw invalid("text is too long");
-    if (kind === "paste" && (!Number.isSafeInteger(input.document_epoch) || input.document_epoch <= 0 ||
+    if (kind !== "text" && (!Number.isSafeInteger(input.document_epoch) || input.document_epoch <= 0 ||
         !Number.isInteger(input.width) || input.width <= 0 || !Number.isInteger(input.height) || input.height <= 0)) {
       throw invalid("paste requires a displayed document");
     }
-    if (/[\u0000\r\u007f]/.test(text) || (kind !== "paste" && text.includes("\n"))) throw invalid("text contains control characters");
+    if (/[\u0000\r\u007f]/.test(text) || (kind === "text" && text.includes("\n"))) throw invalid("text contains control characters");
     if ((Array.isArray(input.keys) && input.keys.length > 0) ||
         (Number.isInteger(input.delta_x) && input.delta_x !== 0) ||
         (Number.isInteger(input.delta_y) && input.delta_y !== 0)) {
@@ -369,6 +375,74 @@ async function checkViewport(page, x, y) {
   }
   if (!size || typeof size.width !== "number" || typeof size.height !== "number") return;
   if (x > size.width || y > size.height) throw invalid("coordinates are outside the viewport");
+}
+
+// A multipart paste owns one focus binding, not one per chunk. Store no
+// clipboard text. Any intervening action or loss of focus ends this edit.
+export function cancelPaste(tab) {
+  const paste = tab.paste;
+  if (!paste) return;
+  tab.paste = null;
+  clearTimeout(paste.timer);
+  void paste.handle.evaluate(target => target.stop()).catch(() => {}).finally(() => paste.handle.dispose().catch(() => {}));
+}
+
+async function pasteTarget(page) {
+  let frame = page.mainFrame();
+  for (let depth = 0; frame && depth < 12; depth++) {
+    const handle = await frame.evaluateHandle(() => {
+      const el = document.activeElement;
+      if (el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement) return el;
+      if (!el || !(el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement || el.isContentEditable)) return null;
+      let ended = false;
+      const blur = () => { ended = true; };
+      el.addEventListener("blur", blur, {once:true,passive:true});
+      return {
+        valid: () => !ended && el.isConnected && el.ownerDocument === document && document.activeElement === el &&
+          !el.disabled && !el.readOnly && document.visibilityState === "visible" &&
+          (window === window.top || document.hasFocus()),
+        stop: () => el.removeEventListener("blur", blur),
+      };
+    });
+    const child = handle.asElement();
+    if (!child) {
+      if (await handle.evaluate(target => !!target)) return handle;
+      await handle.dispose();
+      break;
+    }
+    try { frame = await child.contentFrame(); } finally { await child.dispose(); }
+  }
+  throw invalid("paste target unavailable", "browser_document_changed");
+}
+
+async function pastePart(page, tab, action, checkInput) {
+  const {pasteId,part,parts,epoch,text} = action;
+  let paste = tab.paste;
+  if (part === 1) {
+    cancelPaste(tab);
+    const handle = await pasteTarget(page);
+    paste = tab.paste = {handle,pasteId,parts,epoch,next:1,bytes:0};
+    paste.timer = setTimeout(()=>{ if (tab.paste === paste) cancelPaste(tab); },20000);
+    paste.timer.unref?.();
+  }
+  // A late suffix for another group cannot cancel the current one.
+  if (!paste || paste.pasteId !== pasteId) throw invalid("paste changed", "browser_document_changed");
+  let keep = false;
+  try {
+    checkInput();
+    const bytes = paste.bytes + Buffer.byteLength(text);
+    if (paste.epoch !== epoch || paste.parts !== parts || paste.next !== part || bytes > 16 * 1024) {
+      throw invalid("paste sequence changed", "browser_document_changed");
+    }
+    const written = await paste.handle.evaluate((target,value) =>
+      target.valid() && document.execCommand("insertText",false,value), text).catch(()=>false);
+    if (!written) throw invalid("paste target changed", "browser_document_changed");
+    paste.bytes = bytes;
+    paste.next++;
+    keep = part < parts;
+  } finally {
+    if (!keep && tab.paste === paste) cancelPaste(tab);
+  }
 }
 
 // A native insert into maxlength=1 truncates a whole code. Only follow
@@ -444,6 +518,9 @@ export async function performAction(page, tab, action, checkInput) {
       checkInput?.();
       if (checkInput && action.text.length > 1) await page.keyboard.insertText(action.text);
       else await page.keyboard.type(action.text);
+      break;
+    case "paste_chunk":
+      await pastePart(page, tab, action, checkInput);
       break;
     case "paste":
       await pasteAtFocus(page, action.text, checkInput);

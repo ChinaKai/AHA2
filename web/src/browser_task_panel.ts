@@ -833,8 +833,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     controlCompositionDone = {text: "", at: 0};
   };
 
+  const isPaste = (action: BrowserPageAction): boolean => action.kind === "paste" || action.kind === "paste_chunk";
   const isKeyboardInput = (action: BrowserPageAction): boolean =>
-    action.kind === "text" || action.kind === "paste" || action.kind === "key";
+    action.kind === "text" || isPaste(action) || action.kind === "key";
   const resetComposite = (): void => {
     // Keep only an uninterrupted run of text for the same visible field.
     // A queued click, paste or shortcut may have changed the intended target.
@@ -1027,7 +1028,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       while (!pasteSeq && controlQueue.length > (legacyClickTimer ? 1 : 0) && inputSent - inputAck < 4) {
         const item = controlQueue.shift()!;
         socket.send(JSON.stringify({type: "input", seq: ++inputSent, ...item}));
-        if (item.action.kind === "paste") pasteSeq = inputSent;
+        if (isPaste(item.action)) pasteSeq = inputSent;
         if (isKeyboardInput(item.action)) lastKeyboardSeq = inputSent;
       }
       return;
@@ -1047,8 +1048,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
     } catch (error) {
       if (ticket.generation === controlGeneration) {
-        if (item.action.kind === "paste") resetControlInput();
-        handleControlFailure(error, item.action.kind === "paste");
+        if (isPaste(item.action)) resetControlInput();
+        handleControlFailure(error, isPaste(item.action));
       }
     } finally {
       if (controlInFlight === ticket) {
@@ -1087,8 +1088,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         controlNotice("待发送的操作过多，本次粘贴未发送");
         return;
       }
-      for (const text of chunks) {
-        if (!enqueueControl({kind: "paste", text})) break;
+      if (chunks.length === 1) {
+        enqueueControl({kind: "paste", text: normalized});
+        return;
+      }
+      const pasteId = crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+      for (const [index, text] of chunks.entries()) {
+        if (!enqueueControl({kind: "paste_chunk", text, pasteId, part:index+1, parts:chunks.length})) break;
       }
       return;
     }
@@ -2101,7 +2107,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           if (reply.type !== "input" || reply.seq !== inputAck + 1 || reply.seq > inputSent) return fail();
           inputAck = reply.seq;
           if (inputAck === pasteSeq) pasteSeq = 0;
-          if (reply.staleEpoch && reply.staleEpoch === observedEpoch) {
+          if (reply.staleEpoch && reply.staleEpoch === observedEpoch
+              && (!reply.staleEditor || reply.staleEditor === observedEditor)) {
             resetControlInput();
             controlNotice("画面已切换，旧操作已取消");
           }
@@ -2368,11 +2375,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (status === httpStatusConflict && code === "browser_document_changed") {
         // An obsolete HTTP screenshot was retired during navigation.
         // Retry the same selection without ever activating it.
+        // Allow a single immediate acquisition after a discarded image.
+        // Continuous navigation must not turn this into a polling loop.
+        frameDelay = replacedFrame ? BROWSER_FRAME_MIN_DELAY_MS : 0;
         replacedFrame = true;
         resetComposite();
         passiveKey = key;
         retryAfter = 0;
-        frameDelay = BROWSER_FRAME_MIN_DELAY_MS;
         paintFrameStatus();
         return;
       }

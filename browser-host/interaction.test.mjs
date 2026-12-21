@@ -1233,3 +1233,24 @@ test("only a document-bound owner paste accepts literal line feeds", () => {
     assert.throws(()=>normalizeAction({...input,...change}),{code:"browser_action_invalid"});
   }
 });
+
+test("a paste suffix cannot start a fresh edit or reuse another group", async () => {
+  const {performAction} = await import("./interact.mjs");
+  const wire = {kind:"paste_chunk", paste_id:17, part:2, parts:2,
+    width:970, height:610, document_epoch:3, text:"ABCDEF"};
+  const suffix = normalizeAction(wire);
+  const changed = {code:"browser_document_changed"};
+  await assert.rejects(performAction({}, {}, suffix, ()=>{}), changed);
+  let writes = 0;
+  const handle = {evaluate:async(fn, value)=>{if (value) writes++; return true;}, dispose:async()=>{}};
+  const tab = {paste:{handle,pasteId:18,epoch:3,parts:2,next:2,bytes:4096}};
+  await assert.rejects(performAction({}, tab, suffix, ()=>{}), changed);
+  assert.equal(writes,0);
+  assert.equal(tab.paste.pasteId,18);
+  await performAction({},tab,normalizeAction({...wire,paste_id:18}),()=>{});
+  assert.equal(writes,1);
+  assert.equal(tab.paste,null);
+  for (const change of [{kind:"paste"},{paste_id:0},{part:3},{part:0},{parts:1},{parts:6},{document_epoch:0}]) {
+    assert.throws(()=>normalizeAction({...wire,...change}),{code:"browser_action_invalid"});
+  }
+});

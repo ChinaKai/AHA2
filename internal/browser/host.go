@@ -121,6 +121,8 @@ type HostElement struct {
 // coordinates used only when the ActionEndpoint allows them. Text and Keys are
 // input payloads and must never be persisted or audited.
 type HostAction struct {
+	pasteID       uint32
+	part, parts   int
 	editorID      uint32
 	documentEpoch uint64
 	viewID        string
@@ -666,6 +668,9 @@ func (h *HTTPHost) CloseTab(ctx context.Context, profileID, sessionID, tabID, fe
 }
 
 type hostActionWire struct {
+	PasteID       uint32   `json:"paste_id,omitempty"`
+	Part          int      `json:"part,omitempty"`
+	Parts         int      `json:"parts,omitempty"`
 	EditorID      uint32   `json:"editor_id,omitempty"`
 	DocumentEpoch uint64   `json:"document_epoch,omitempty"`
 	ViewID        string   `json:"view_id,omitempty"`
@@ -690,6 +695,7 @@ func (h *HTTPHost) Action(ctx context.Context, profileID, sessionID, tabID strin
 		Action HostActionResult `json:"action"`
 	}
 	body := hostActionWire{
+		PasteID: action.pasteID, Part: action.part, Parts: action.parts,
 		EditorID: action.editorID, DocumentEpoch: action.documentEpoch, ViewID: action.viewID, Width: action.width, Height: action.height,
 		SessionID: sessionID, Fence: fence, Kind: action.Kind, Ref: action.Ref,
 		X: action.X, Y: action.Y, ToX: action.ToX, ToY: action.ToY,

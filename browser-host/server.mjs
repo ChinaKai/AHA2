@@ -12,7 +12,7 @@ import {openView, viewport, withEmulatedSurface, captureEditor, confirmEditor, f
 import {createTaskWindow, nativeWindowID} from "./windows.mjs";
 import {navigatePage, openTabPage, START_PAGE_URL} from "./tabs.mjs";
 import {
-  captureElements, performAction, performUpload, performUploadFiles, normalizeAction,
+  cancelPaste, captureElements, performAction, performUpload, performUploadFiles, normalizeAction,
   validateUploadFilename, MAX_UPLOAD_BODY_BYTES, MAX_UPLOAD_FILES, MAX_STREAM_UPLOAD_TOTAL_BYTES,
 } from "./interact.mjs";
 import {createDownloadStore} from "./downloads.mjs";
@@ -392,6 +392,7 @@ function markTabActive(session, tab) {
   if (session.activeTabId !== tab.id) {
     // A delayed HTTP input from an earlier visit cannot become valid again
     // merely because the same document was selected a second time.
+    cancelPaste(tab);
     tab.documentEpoch++;
     tab.frame = tab.framePending = null;
     forgetEditor(tab);
@@ -479,6 +480,7 @@ function attachPage(session, page, id = "", options = {}) {
   // The bitmap covers the frame tree, not just the main document. Never
   // let a replacement child inherit input from the previous document.
   const invalidate = frame => {
+    cancelPaste(tab);
     tab.documentEpoch++;
     tab.frame = tab.framePending = null;
     if (frame === page.mainFrame()) {
@@ -491,6 +493,7 @@ function attachPage(session, page, id = "", options = {}) {
   page.on?.("framedetached", invalidate);
   try {
     page.on("close", () => {
+      cancelPaste(tab);
       forgetEditor(tab);
       void session.uploads.releasePage(page);
       const current = session.tabs.get(tab.id);
@@ -1064,7 +1067,7 @@ export function createHostServer(options) {
     clearTimeout(scope.timer);
     scope.retired = true;
     scope.fence = "released:" + scope.grant;
-    for (const tab of scope.tabs.values()) { forgetEditor(tab); tab.view?.close(); }
+    for (const tab of scope.tabs.values()) { cancelPaste(tab); forgetEditor(tab); tab.view?.close(); }
     scope.closing = withSessionGate(scope, "write", fenceWaitTimeoutMs, async () => {
       await scope.window?.close();
       await scope.downloads.close();
@@ -1392,7 +1395,7 @@ export function createHostServer(options) {
       // readers may still run (and fail if their fence is stale), which lets
       // the next holder take a snapshot while an old operation is paused.
       session.fence = nextFence;
-      for (const tab of session.tabs.values()) { forgetEditor(tab); tab.view?.close(); }
+      for (const tab of session.tabs.values()) { cancelPaste(tab); forgetEditor(tab); tab.view?.close(); }
       try {
         const release = await session.gate.acquire("write", fenceWaitTimeoutMs);
         session.autoOpen = false; // Owner login or exclusive control took over.
@@ -1814,6 +1817,7 @@ export function createHostServer(options) {
                 }
               } : undefined;
               const perform = () => {
+                if (action.kind !== "paste_chunk") cancelPaste(tab);
                 if (!bound) return performAction(tab.page, tab, action, checkInput);
                 checkInput();
                 return insertBoundText(editor, action.text);
