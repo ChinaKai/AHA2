@@ -64,6 +64,7 @@ type Element struct {
 }
 
 type Observation struct {
+	AfterActionID *string `json:"after_action_id,omitempty"`
 	pixelHash     string
 	unchanged     bool
 	ID            string          `json:"id"`

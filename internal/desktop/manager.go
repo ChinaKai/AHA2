@@ -87,7 +87,11 @@ type sharedSession struct {
 	captureID      string
 	captureWaiters map[string]context.CancelFunc
 	actionEpoch    uint64
-	inputFinished  chan struct{}
+	lastAction     struct {
+		epoch     uint64
+		actor, id string
+	}
+	inputFinished chan struct{}
 }
 
 // Manager holds explicitly granted, short-lived host access. Nothing is persisted:
@@ -725,6 +729,18 @@ func (m *Manager) observe(ctx context.Context, taskID, sessionID, actor string, 
 	if changes != nil && changes.unchanged(observation, *options, signature, m.now()) {
 		return Observation{}, nil
 	}
+	// Only the same owner view may correlate a concurrent HTTP preview
+	// with a completed write. Never trust a stamp supplied by a provider.
+	observation.AfterActionID = nil
+	if !streaming && options != nil && strings.HasPrefix(actor, "owner:") {
+		// An empty stamp advertises support to this view, without revealing
+		// an action from any other view, grant or epoch.
+		id := ""
+		if entry.lastAction.actor == actor && entry.lastAction.epoch == epoch {
+			id = entry.lastAction.id
+		}
+		observation.AfterActionID = &id
+	}
 	observation.ID, observation.SessionID, observation.Revision = token(), sessionID, revision
 	observation.Window = window
 	if observation.Elements == nil {
@@ -827,6 +843,9 @@ func (m *Manager) Act(ctx context.Context, taskID, actor string, request ActionR
 		}
 		entry.Revision++
 		return Status{}, nativeErr
+	}
+	if request.ActionID != "" && strings.HasPrefix(actor, "owner:") {
+		entry.lastAction.epoch, entry.lastAction.actor, entry.lastAction.id = entry.actionEpoch, actor, request.ActionID
 	}
 	return m.statusLocked(taskID), nil
 }

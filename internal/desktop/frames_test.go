@@ -242,3 +242,57 @@ func TestCloseRevokesSessionsAndPreventsNewGrants(t *testing.T) {
 	_, err = m.OpenWithMode(context.Background(), "t", "w1", "foreground", true)
 	wantError(t, err, "unsupported")
 }
+
+func TestPreviewStampRequiresSuccessfulActionInSameViewAndEpoch(t *testing.T) {
+	forged := "untrusted"
+	p := &staticStreamFixture{frame: Observation{Width: 800, Height: 600, Surface: "owned", Image: "YQ==",
+		AfterActionID: &forged, InputActions: []string{"click"}}}
+	m := New(p)
+	defer m.Close()
+	ctx := context.Background()
+	s := shareForeground(t, m, "t", "w1")
+	check := func(actor, want string) {
+		t.Helper()
+		o, err := m.ObservePreview(ctx, "t", s.ID, actor, FrameOptions{})
+		if err != nil || o.AfterActionID == nil || *o.AfterActionID != want {
+			t.Fatalf("wrong HTTP action stamp for %s, error %v", actor, err)
+		}
+	}
+	check("owner:a", "")
+	a := viewRequest(t, m, s, "a")
+	a.ActionID = "completed"
+	if _, err := m.Act(ctx, "t", "owner", a); err != nil {
+		t.Fatal(err)
+	}
+	check("owner:a", "completed")
+	check("owner:b", "")
+	for _, mode := range []string{"full", "stream"} {
+		var frame Observation
+		var err error
+		if mode == "full" {
+			frame, err = m.Observe(ctx, "t", s.ID, "owner:a")
+		} else {
+			release, openErr := m.RegisterStream("t", s.ID, "owner:a")
+			if openErr != nil {
+				t.Fatal(openErr)
+			}
+			frame, err = m.ObserveStream(ctx, "t", s.ID, "owner:a", FrameOptions{})
+			release()
+		}
+		if err != nil || frame.AfterActionID != nil {
+			t.Fatalf("unexpected %s stamp, error %v", mode, err)
+		}
+	}
+	b := viewRequest(t, m, s, "b")
+	if _, err := m.Act(ctx, "t", "owner", b); err != nil {
+		t.Fatal(err)
+	}
+	check("owner:a", "")
+	p.input = func(context.Context, Window, Action, Observation) error { return failure("input_partial") }
+	a = viewRequest(t, m, s, "a")
+	a.ActionID = "uncertain"
+	if _, err := m.Act(ctx, "t", "owner", a); err == nil {
+		t.Fatal("expected uncertain native failure")
+	}
+	check("owner:a", "")
+}

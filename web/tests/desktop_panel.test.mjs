@@ -2562,3 +2562,106 @@ test("a lost stream cannot replay an unconfirmed key after HTTP fallback and rec
     assert.deepEqual(writes[0].payload.keys, ["LEFT"]);
   } finally { Date.now = now; fixture.close(); }
 });
+
+test("a rejected upgrade preserves only a live HTTP frame, without refocusing or reviving revoked input", async () => {
+  const now = Date.now;
+  for (const outcome of ["retry", "blur", "denied"]) {
+    const fixture = socketHarness("upgrade-" + outcome);
+    const {h} = fixture;
+    try {
+      h.bind();
+      await flush();
+      fixture.sockets[0].close();
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      image.focus();
+      Date.now = () => now() + 1200;
+      h.tick();
+      await flush();
+      const retry = fixture.sockets[1];
+      assert.ok(retry);
+      if (outcome === "denied") {
+        retry.open();
+        retry.message(JSON.stringify({type: "error", error: "desktop_stream_unauthorized"}));
+        assert.equal(h.panel.querySelector("#desktop-preview").hidden, true);
+      } else {
+        if (outcome === "blur") {
+          h.document.activeElement = null;
+          image.fire("blur");
+        }
+        retry.close();
+        assert.equal(h.panel.querySelector("#desktop-preview").hidden, false, "never hide the HTTP image on failed handshake");
+      }
+      image.fire("wheel", {clientX: 20, clientY: 50, deltaX: 0, deltaY: 120});
+      await flush();
+      assert.equal(h.calls.filter(c => c.url.endsWith("/actions")).length, outcome === "retry" ? 1 : 0);
+    } finally { Date.now = now; fixture.close(); }
+  }
+});
+
+test("overlapping preview must follow the exact completed write and remain current", async () => {
+  const now = Date.now, clock = globalThis.performance;
+  for (const outcome of ["ok", "older", "late", "stop", "failed", "old-server"]) {
+    const status = foregroundStatus(foregroundSession());
+    const conflict = deferred(), preview = deferred(), write = deferred(), second = deferred();
+    let time = 0, reads = 0, writes = 0;
+    Date.now = () => now() + time;
+    globalThis.performance = {now: () => time};
+    const h = harness("preview-stamp-" + outcome, ({url}) => {
+      if (url.endsWith("/windows")) return {windows: []};
+      if (url.endsWith("/stop")) return {status: foregroundStatus(null)};
+      if (url.endsWith("/actions")) return ++writes === 1 ? write.promise : second.promise;
+      if (url.includes("/observation?")) {
+        if (++reads === 2) return conflict.promise;
+        if (reads === 3) return preview.promise;
+        return {observation: foregroundObservation({after_action_id: outcome === "old-server" ? undefined : ""})};
+      }
+      return {status};
+    });
+    try {
+      h.bind();
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      const wheel = () => image.fire("wheel", {clientX: 20, clientY: 50, deltaX: 0, deltaY: 120});
+      image.focus();
+      h.tick();
+      time += 345;
+      conflict.reject(Object.assign(new Error("crossed action"), {code: "desktop_frame_superseded"}));
+      await flush();
+      wheel();
+      time += 16;
+      h.tick();
+      await flush();
+      if (outcome === "old-server") {
+        assert.equal(reads, 2, "no speculation with a legacy provider");
+        continue;
+      }
+      assert.equal(reads, 3);
+      const id = h.calls.find(c => c.url.endsWith("/actions")).payload.action_id;
+      const read = h.calls.filter(c => c.url.includes("/observation?")).at(-1);
+      wheel();
+      assert.equal(writes, 1);
+      time += 94;
+      if (outcome === "failed") write.reject(new Error("uncertain"));
+      else write.resolve({status});
+      await flush();
+      assert.equal(writes, 1, "confirmed write may wait on the one outstanding capture");
+      if (outcome === "stop") h.panel.querySelector("#desktop-stop").fire("click");
+      if (outcome === "late") {
+        time += 300;
+        h.tick();
+        await flush();
+        assert.equal(writes, 2);
+      }
+      preview.resolve({observation: foregroundObservation({id: "fresh", image: "YmFy",
+        after_action_id: outcome === "older" ? "another" : id})});
+      await flush();
+      if (outcome === "ok") assert.match(image.src, /YmFy$/);
+      else assert.doesNotMatch(image.src || "", /YmFy$/);
+      if (outcome === "stop" || outcome === "failed") {
+        assert.equal(read.options.signal.aborted, true);
+        assert.equal(writes, 1);
+      } else assert.equal(writes, 2);
+    } finally { Date.now = now; globalThis.performance = clock; h.close(); }
+  }
+});

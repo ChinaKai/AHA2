@@ -29,6 +29,7 @@ interface Session {
 }
 interface Status { supported: boolean; foreground_supported?: boolean; stream_supported?: boolean; targets_supported?: boolean; shared_control_supported?: boolean; reason?: string; session: Session | null }
 interface Observation {
+  after_action_id?: string;
   id: string; session_id: string; revision: number; window: SharedWindow;
   elements: SharedElement[]; image: string; width: number; height: number; capture_error?: string; control_error?: string;
   input_actions?: string[]; surface?: string;
@@ -123,6 +124,7 @@ interface PendingInput {
 }
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
+  latestActionID?: string;
   previewRead?: AbortController; captureBudgetMS: number; feedbackTimer?: number;
   read: AbortController | null; write: AbortController | null; epoch: number;
   removeVisibility: () => void;
@@ -1080,7 +1082,7 @@ function clearImage(binding: Binding): void {
   binding.imageURL = "";
 }
 
-function closeStream(binding: Binding): void {
+function closeStream(binding: Binding, keepHTTP = false): void {
   binding.socketGeneration++;
   window.clearTimeout(binding.socketTimer);
   for (const [decoder, timer] of binding.decoders) {
@@ -1098,10 +1100,12 @@ function closeStream(binding: Binding): void {
   if (socket) {
     socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
     socket.close();
-    binding.state.observation = null;
-    binding.state.observedAt = 0;
+    if (!keepHTTP) {
+      binding.state.observation = null;
+      binding.state.observedAt = 0;
+    }
   }
-  binding.captureBudgetMS = initialCaptureBudgetMS;
+  if (!keepHTTP) binding.captureBudgetMS = initialCaptureBudgetMS;
   binding.lastFrameAt = 0;
   binding.state.fps = 0;
   binding.state.transport = "预览已暂停";
@@ -1135,7 +1139,11 @@ function setStatus(binding: Binding, status: Status): void {
 
 function streamFailure(binding: Binding, message: string, terminal = false): void {
   if (!current(binding)) return;
-  closeStream(binding);
+  // A rejected upgrade never owned the displayed HTTP receipt. Hiding
+  // the image here would also take focus away from the user's wheel.
+  const keepHTTP = !terminal && !binding.socketReady && binding.socket?.readyState !== WebSocket.OPEN && !binding.imageURL &&
+    Boolean(binding.state.observation?.image) && pointerReady(binding);
+  closeStream(binding, keepHTTP);
   binding.lastStatusAt = 0;
   binding.retries++;
   binding.retryAt = Date.now() + [1000, 3000, 8000][Math.min(binding.retries - 1, 2)];
@@ -1442,15 +1450,15 @@ function schedule(binding: Binding): void {
 }
 
 async function request<T>(binding: Binding, suffix: string, signal: AbortSignal, payload?: object): Promise<T> {
-  if (suffix === "/actions" && payload) payload = {...payload, view_id: binding.viewID, action_id: randomID()};
   return api.request<T>(`/api/v1/tasks/${encodeURIComponent(binding.state.taskID)}/desktop${suffix}`, {
     signal, ...(payload ? {method: "POST", body: JSON.stringify(payload)} : {}),
   });
 }
 
-async function poll(binding: Binding, windows = false, feedback = false): Promise<void> {
+async function poll(binding: Binding, windows = false, feedback = false, afterAction = ""): Promise<void> {
   if (windows) binding.refreshWindows = true;
-  if (!current(binding) || binding.state.remote || (binding.state.denied && !windows) || binding.read || binding.write) return;
+  if (!current(binding) || binding.state.remote || (binding.state.denied && !windows) || binding.read ||
+      (binding.write && !afterAction)) return;
   if (document.hidden) { schedule(binding); return; }
   const controller = new AbortController();
   binding.read = controller;
@@ -1522,6 +1530,16 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
         state.observation = null;
         state.error = state.actionError || "控制状态已变化，正在重新读取";
       } else {
+        // This read may have outrun its POST. Never display it unless
+        // the manager confirms that the exact write preceded capture.
+        if (afterAction && (observation.after_action_id !== afterAction || binding.latestActionID !== afterAction)) {
+          if (state.observation && (inputTarget(state.observation) !== inputTarget(observation) ||
+              observation.control_error || observation.capture_error)) {
+            cancelPendingInput(binding);
+            state.observedAt = 0;
+          }
+          return;
+        }
         clearImage(binding);
         acceptObservation(binding, observation);
         const now = performance.now();
@@ -1577,19 +1595,23 @@ function clearFeedbackWait(binding: Binding): void {
 
 // The POST has already completed. Only pace continuous pointer events;
 // with an empty queue a key can interrupt this read like any other preview.
-function refreshBetweenInputs(binding: Binding, kind: InputKind | null): boolean {
+function refreshBetweenInputs(binding: Binding, kind: InputKind | null, early?: Promise<void>, deferToNextWrite = false): boolean {
   const {state, inputs} = binding;
   const continuous = kind === "scroll" || kind === "move";
   const recovering = continuous && binding.captureBudgetMS > initialCaptureBudgetMS;
-  if ((!inputs.length && !recovering) || binding.read || binding.socket || binding.gesture ||
+  if ((!inputs.length && !recovering) || (binding.read && !early) || binding.socket || binding.gesture ||
       binding.touchGesture?.mode === "pending" || !actionable(state)) return false;
   const head = inputs[0];
+  // A collision can arrive while the next POST is in flight. Starting
+  // another read only at ACK would repeat the same losing schedule.
+  if (deferToNextWrite && head && continuous && binding.captureBudgetMS >= extendedCaptureLimitMS &&
+      (head.kind === "scroll" || head.kind === "move")) return false;
   const remaining = head ? head.until - Date.now() : pendingInputLifetimeMS;
   const canExtend = continuous && (!head || head.kind === "scroll" || head.kind === "move");
   const allowance = canExtend ? binding.captureBudgetMS : Math.min(normalCaptureLimitMS, binding.captureBudgetMS);
   const age = Date.now() - state.observedAt;
   let budget = Math.min(allowance, remaining - pointerFlushMS);
-  if (allowance > normalCaptureLimitMS && age < 2 * pendingInputLifetimeMS) {
+  if (!early && allowance > normalCaptureLimitMS && age < 2 * pendingInputLifetimeMS) {
     // Prefer a fresh scroll batch for a long capture. Send an older one
     // now if a capture would push its total wait past 300 ms. When the
     // display is overdue, still give it a bounded turn to avoid starvation.
@@ -1605,7 +1627,7 @@ function refreshBetweenInputs(binding: Binding, kind: InputKind | null): boolean
   };
   const timer = window.setTimeout(release, budget);
   binding.feedbackTimer = timer;
-  void poll(binding, false, true).finally(release);
+  void (early || poll(binding, false, true)).finally(release);
   return true;
 }
 
@@ -1625,6 +1647,10 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   binding.write = controller;
   binding.inputKind = kind;
   let confirmed = false;
+  let early: Promise<void> | undefined;
+  let earlyTimer = 0;
+  const canOverlap = typeof state.observation?.after_action_id === "string";
+  const readAtDispatch = Boolean(binding.previewRead);
   const valid = () => current(binding) && binding.write === controller && !controller.signal.aborted;
   state.loading = false;
   state.busy = busy;
@@ -1647,7 +1673,20 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   }
   updateDOM(binding);
   try {
-    const response = await request<{status: Status}>(binding, suffix, controller.signal, payload);
+    const actionID = kind ? randomID() : "";
+    if (kind) payload = {...payload, view_id: binding.viewID, action_id: actionID};
+    binding.latestActionID = actionID;
+    const pendingReply = request<{status: Status}>(binding, suffix, controller.signal, payload);
+    // With a saturated capture budget, start the GET one display tick
+    // after dispatch. Only the manager's stamp proves ordering, not this delay.
+    if (canOverlap && (kind === "scroll" || kind === "move") && binding.captureBudgetMS >= extendedCaptureLimitMS &&
+        !binding.socket && !binding.read && Date.now() - state.observedAt >= extendedCaptureLimitMS) {
+      earlyTimer = window.setTimeout(() => {
+        if (!valid() || binding.socket || binding.read || binding.gesture || !actionable(state, true)) return;
+        early = poll(binding, false, true, actionID);
+      }, 16);
+    }
+    const response = await pendingReply;
     if (!valid()) return;
     if (suffix === "/actions") {
       const session = state.status?.session;
@@ -1686,12 +1725,14 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
       }
     }
   } finally {
+    window.clearTimeout(earlyTimer);
     if (valid()) {
       binding.pendingText = null;
       binding.write = null;
       binding.inputKind = null;
       state.busy = "";
-      const feedbackStarted = confirmed && refreshBetweenInputs(binding, kind);
+      const feedbackStarted = confirmed && refreshBetweenInputs(binding, kind, binding.previewRead ? early : undefined,
+        canOverlap && readAtDispatch);
       if (confirmed && !feedbackStarted && flushNextInput(binding)) return;
       updateDOM(binding);
       if (binding.wheelQueue.pendingX || binding.wheelQueue.pendingY) scheduleWheelFlush(binding);
