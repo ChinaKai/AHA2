@@ -15,6 +15,7 @@ type StreamChanges struct {
 	profile            FrameOptions
 	lastSent           time.Time
 	refined            bool
+	repeated, stable   bool
 	surface, pixelHash string
 	signature          [32]byte
 }
@@ -27,7 +28,12 @@ func (m *Manager) ObserveStreamUpdate(ctx context.Context, taskID, sessionID, ac
 	if err != nil {
 		return Observation{}, err
 	}
-	return m.observe(ctx, taskID, sessionID, actor, &options, true, changes)
+	frame, err := m.observe(ctx, taskID, sessionID, actor, &options, true, changes)
+	if err != nil && changes != nil {
+		// A failed or superseded capture is not evidence of a quiet scene.
+		*changes = StreamChanges{}
+	}
+	return frame, err
 }
 
 func (c *StreamChanges) prepare(op *captureOperation, options *FrameOptions, now time.Time) {
@@ -35,8 +41,9 @@ func (c *StreamChanges) prepare(op *captureOperation, options *FrameOptions, now
 		*c = StreamChanges{stream: op.streamID, epoch: op.epoch, profile: *options}
 	}
 	elapsed := now.Sub(c.lastSent)
-	// Refine once after a quiet interval. Respect the reduced network tiers.
-	refine := !c.lastSent.IsZero() && (c.refined || elapsed >= 500*time.Millisecond) && options.Quality >= 75
+	// A slow capture, blocked write or delayed ACK can consume the entire
+	// idle interval without a single repeated image.
+	refine := (c.refined || c.stable) && options.Quality >= 75
 	if refine {
 		options.MaxWidth, options.MaxHeight, options.Quality = 1920, 1080, 85
 	}
@@ -64,13 +71,20 @@ func (c *StreamChanges) unchanged(o Observation, options FrameOptions, signature
 		*c = StreamChanges{}
 		return false
 	}
-	if options.compare && (o.unchanged || signature == c.signature && o.pixelHash == c.pixelHash) {
+	same := o.unchanged || signature == c.signature && o.pixelHash == c.pixelHash
+	if options.compare && same {
+		// Require two verified repeats, with the latest at least 500 ms
+		// after the original. Only the following capture can be refined.
+		c.stable = c.repeated && now.Sub(c.lastSent) >= 500*time.Millisecond
+		c.repeated = true
 		return true
 	}
+	// A profile change alters encoded bytes even for identical pixels.
+	// Once refined, stay there only across identical heartbeat refreshes.
+	c.refined = options.Quality >= 75 && (c.refined && same || !c.refined && c.stable)
+	c.repeated, c.stable = false, false
 	c.surface, c.pixelHash, c.signature = o.Surface, o.pixelHash, signature
 	c.lastSent = now
-	// On spontaneous motion, return to the negotiated active tier.
-	c.refined = options.Quality == 85 && (!c.refined || !options.compare)
 	return false
 }
 

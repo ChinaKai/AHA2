@@ -53,6 +53,10 @@ func TestStreamChangesPreserveReceiptsAndRefreshAfterInput(t *testing.T) {
 		t.Fatal("idle probes consumed frame history")
 	}
 	now = now.Add(100 * time.Millisecond)
+	if capture().ID != "" || p.last.Quality != 80 {
+		t.Fatal("must verify the quiet interval at negotiated quality")
+	}
+	now = now.Add(100 * time.Millisecond)
 	if capture().ID == "" || p.last.MaxWidth != 1920 || p.last.MaxHeight != 1080 || p.last.Quality != 85 {
 		t.Fatal("idle text refresh missing")
 	}
@@ -99,5 +103,57 @@ func TestStreamChangesPreserveReceiptsAndRefreshAfterInput(t *testing.T) {
 	p.frame.Image = "Yg=="
 	if capture().ID == "" {
 		t.Fatal("changed pixels skipped")
+	}
+}
+
+func TestStreamRefinementNeedsRepeatedValidSamples(t *testing.T) {
+	p := &staticStreamFixture{frame: Observation{Surface: "same", Width: 1920, Height: 1080}}
+	m := New(p)
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	session := shareForeground(t, m, "stream-change", "w1")
+	const actor = "owner:slow"
+	release, err := m.RegisterStream(session.TaskID, session.ID, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var changes StreamChanges
+	active := FrameOptions{MaxWidth: 1440, MaxHeight: 810, Quality: 76}
+	sample := func(elapsed time.Duration, image string, refined, send bool) {
+		t.Helper()
+		now = now.Add(elapsed)
+		p.frame.Image = image
+		frame, err := m.ObserveStreamUpdate(context.Background(), session.TaskID, session.ID, actor, active, &changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := active
+		if refined {
+			expected = FrameOptions{MaxWidth: 1920, MaxHeight: 1080, Quality: 85}
+		}
+		if p.last.MaxWidth != expected.MaxWidth || p.last.MaxHeight != expected.MaxHeight || p.last.Quality != expected.Quality {
+			t.Errorf("image %s after %v: requested %dx%d/%d, want %dx%d/%d", image, elapsed, p.last.MaxWidth, p.last.MaxHeight, p.last.Quality, expected.MaxWidth, expected.MaxHeight, expected.Quality)
+		}
+		if (frame.ID != "") != send {
+			t.Errorf("image %s after %v: expected send=%t", image, elapsed, send)
+		}
+	}
+	for _, image := range []string{"YQ==", "Yg==", "Yw==", "ZA==", "ZQ=="} {
+		sample(600*time.Millisecond, image, false, true)
+	}
+	// Time without observations and a single repeat do not prove inactivity.
+	sample(600*time.Millisecond, "ZQ==", false, false)
+	sample(600*time.Millisecond, "Zg==", false, true)
+	for range 5 {
+		sample(100*time.Millisecond, "Zg==", false, false)
+	}
+	sample(100*time.Millisecond, "Zg==", true, true)
+	sample(600*time.Millisecond, "Zg==", true, false)
+	// The first changed image can already be in the idle tier. Subsequent
+	// captures must immediately return to the negotiated rate and geometry.
+	sample(600*time.Millisecond, "Zw==", true, true)
+	for _, image := range []string{"aA==", "aQ==", "ag=="} {
+		sample(600*time.Millisecond, image, false, true)
 	}
 }

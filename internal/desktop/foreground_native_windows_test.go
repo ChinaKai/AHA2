@@ -166,20 +166,25 @@ func TestForegroundNativeOwnedWindow(t *testing.T) {
 	// The viewer sends one physical pair per release, both can reference the
 	// displayed receipt. Confirm Windows recognizes exactly one double-click.
 	receipt := observe()
+	beforePairs := fixture.command("status", nil).Doubles
 	for range 2 {
 		if err := p.ActForeground(ctx, fixture.window, Action{Kind: "click", ElementID: "$surface", X: s.Canvas.X, Y: s.Canvas.Y}, receipt); err != nil {
 			t.Fatal(err)
 		}
 	}
 	time.Sleep(60 * time.Millisecond)
-	if got := fixture.command("status", nil).Doubles; got != s.Doubles+1 {
-		t.Fatalf("two native releases produced %d double clicks", got-s.Doubles)
+	if got := fixture.command("status", nil).Doubles; got != beforePairs+1 {
+		t.Fatalf("two native releases produced %d double clicks", got-beforePairs)
 	}
+	beforeExplicit := fixture.command("status", nil).Doubles
 	act(Action{Kind: "double_click", X: s.Canvas.X - 40, Y: s.Canvas.Y})
+	if got := fixture.command("status", nil).Doubles; got != beforeExplicit+1 {
+		t.Fatalf("explicit double_click produced %d double clicks", got-beforeExplicit)
+	}
 	act(Action{Kind: "drag", X: s.Canvas.X - 50, Y: s.Canvas.Y, EndX: s.Canvas.X + 50, EndY: s.Canvas.Y + 15})
 	act(Action{Kind: "scroll", X: s.Canvas.X, Y: s.Canvas.Y, DeltaY: 120})
 	s = fixture.command("status", nil)
-	if s.Clicks < 1 || s.Doubles < 1 || s.Drags < 1 || s.Wheels < 1 {
+	if s.Clicks < 1 || s.Drags < 1 || s.Wheels < 1 {
 		t.Fatalf("real input counts: clicks=%d doubles=%d drags=%d wheels=%d", s.Clicks, s.Doubles, s.Drags, s.Wheels)
 	}
 	fixture.command("other", nil)
