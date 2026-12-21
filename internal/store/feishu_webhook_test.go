@@ -180,6 +180,9 @@ func TestFeishuWebhookExclusionsAndRate(t *testing.T) {
 	}
 	for _, kind := range []string{"attachment", "action_result", "confirmation", "menu_card", "provider_media", "mixed"} {
 		original := enqueue()
+		// Corrupt the leased part after the claim-time dependency check.
+		// Webhook preparation must still reject it independently.
+		d := hookClaim(t, f, original.ID)
 		if kind == "mixed" {
 			if _, err := f.database.db.ExecContext(f.ctx, `UPDATE channel_source_events SET semantic_payload_json=json_set(semantic_payload_json,'$.attachments',json('[{}]')) WHERE sequence=?`, original.SourceEventSequence); err != nil {
 				t.Fatal(err)
@@ -187,7 +190,6 @@ func TestFeishuWebhookExclusionsAndRate(t *testing.T) {
 		} else if _, err := f.database.db.ExecContext(f.ctx, `UPDATE channel_delivery_outbox SET semantic_payload_json=json_set(semantic_payload_json,'$.kind',?) WHERE id=?`, kind, original.ID); err != nil {
 			t.Fatal(err)
 		}
-		d := hookClaim(t, f, original.ID)
 		p, err := f.database.PrepareFeishuHook(f.ctx, h.InstanceID, d.ID, d.LeaseID, false, "", f.now)
 		if kind == "attachment" || kind == "mixed" {
 			if err != nil || p == nil || p.Failure != "feishu_webhook_media_invalid" {

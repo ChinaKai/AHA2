@@ -25,6 +25,34 @@ type FeishuHookDelivery struct {
 	links                            []string
 }
 
+// Only split Feishu group messages depend on a body. An attachment can
+// follow other attachments. Replays keep the original stream sequence, so
+// inspect the newest generation of the body, not the previous queue row.
+func feishuAttachmentBlocked(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
+	var blocked bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM channel_delivery_outbox a
+		JOIN channel_instances i ON i.id=a.instance_id
+		JOIN channel_plugins p ON p.id=i.plugin_id AND p.provider_key='feishu'
+		JOIN channel_conversations c ON c.id=a.conversation_id AND c.instance_id=i.id
+		JOIN channel_endpoints e ON e.id=c.endpoint_id AND e.kind='group_digital_human'
+		JOIN channel_source_events src ON src.sequence=a.source_event_sequence
+		WHERE a.id=? AND src.event_type IN ('agent_reply','agent_outreach')
+		  AND trim(COALESCE(json_extract(src.semantic_payload_json,'$.text'),''))<>''
+		  AND NOT COALESCE((
+			SELECT b.state='delivered' AND b.outcome_certainty='provider_accepted'
+			       AND json_extract(b.semantic_payload_json,'$.text')=json_extract(src.semantic_payload_json,'$.text')
+			FROM channel_delivery_outbox b
+			WHERE b.instance_id=a.instance_id AND b.conversation_id=a.conversation_id
+			  AND b.subscription_id=a.subscription_id AND b.source_event_sequence=a.source_event_sequence
+			  AND b.stream_sequence<a.stream_sequence
+			  AND COALESCE(json_extract(b.semantic_payload_json,'$.kind'),src.event_type)=src.event_type
+			ORDER BY b.stream_sequence DESC,b.replay_generation DESC LIMIT 1
+		  ),0)
+	)`, id).Scan(&blocked)
+	return blocked, err
+}
+
 func (s *Store) PrepareFeishuHook(ctx context.Context, instance, id, lease string, monthly bool, requestID string, now time.Time) (*FeishuHookDelivery, error) {
 	return s.prepareFeishuHook(ctx, instance, id, lease, monthly, requestID, false, now)
 }
@@ -157,18 +185,14 @@ func (s *Store) prepareFeishuHook(ctx context.Context, instance, id, lease strin
 			return nil, err
 		}
 	}
-	if plan.Failure == "" && attachment {
-		// Never release an orphaned attachment after the body failed,
-		// timed out or was skipped. An accepted body is never resent.
-		var accepted bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_delivery_outbox b JOIN channel_delivery_outbox a
- ON b.source_event_sequence=a.source_event_sequence AND b.subscription_id=a.subscription_id AND b.conversation_id=a.conversation_id
- WHERE a.id=? AND b.stream_sequence<a.stream_sequence AND COALESCE(json_extract(b.semantic_payload_json,'$.kind'),'')<>'attachment'
- AND b.state='delivered' AND b.outcome_certainty='provider_accepted')`, id).Scan(&accepted)
+	// A callback may belong to a lease issued before the claim-time
+	// check was introduced. Recheck before switching or resuming it.
+	if attachment && plan.Failure == "" && (monthly || uploaded) {
+		blocked, err := feishuAttachmentBlocked(ctx, tx, id)
 		if err != nil {
 			return nil, err
 		}
-		if !accepted {
+		if blocked {
 			plan.Failure = "feishu_webhook_body_unconfirmed"
 		}
 	}

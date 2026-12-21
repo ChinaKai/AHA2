@@ -338,6 +338,20 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 			domain.NewID("channel_delivery_attempt"), item.ID, item.Attempts, leaseID, "leased", "", 0, "", timeString(now), "", threadID, revisions[id]); err != nil {
 			return nil, err
 		}
+		// Decide before handing the lease to either transport. Mode, quota
+		// and even the existence of a webhook can change between parts.
+		if item.SemanticPayload["kind"] == "attachment" {
+			blocked, err := feishuAttachmentBlocked(ctx, tx, id)
+			if err != nil {
+				return nil, err
+			}
+			if blocked {
+				if err := nackChannelDeliveryTx(ctx, tx, instanceID, id, leaseID, "feishu_webhook_body_unconfirmed", "confirmed_failure", 0, true, "", now); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		claimed = append(claimed, item)
 	}
 	if err := tx.Commit(); err != nil {
@@ -412,17 +426,24 @@ func (s *Store) AckChannelDelivery(ctx context.Context, instanceID, id, leaseID,
 }
 
 func (s *Store) NackChannelDelivery(ctx context.Context, instanceID, id, leaseID, errorCode, certainty string, retryAfter time.Duration, permanent bool, providerRequestID string, at time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := nackChannelDeliveryTx(ctx, tx, instanceID, id, leaseID, errorCode, certainty, retryAfter, permanent, providerRequestID, at); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func nackChannelDeliveryTx(ctx context.Context, tx *sql.Tx, instanceID, id, leaseID, errorCode, certainty string, retryAfter time.Duration, permanent bool, providerRequestID string, at time.Time) error {
 	state := "pending"
 	available := at.Add(retryAfter)
 	if permanent {
 		state = "dead_letter"
 		available = at
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state=?,available_at=?,lease_id='',lease_until='',last_error_code=?,outcome_certainty=?,updated_at=? WHERE id=? AND instance_id=? AND state='leased' AND lease_id=?`+appDeliveryLease,
 		state, timeString(available), errorCode, certainty, timeString(at), id, instanceID, leaseID)
 	if err != nil {
@@ -440,7 +461,7 @@ func (s *Store) NackChannelDelivery(ctx context.Context, instanceID, id, leaseID
 		state, errorCode, retryAfter.Milliseconds(), providerRequestID, timeString(at), certainty, id, leaseID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) ReplayChannelDelivery(ctx context.Context, id, ownerInstanceID string, at time.Time) (domain.ChannelDelivery, error) {
