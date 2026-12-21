@@ -132,8 +132,7 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 	if allowOwner {
 		kinds = ownerActionKinds
 	}
-	pointer := action.Kind == "down" || action.Kind == "down2" || action.Kind == "up" || action.Kind == "move"
-	if !kinds[action.Kind] && !(allowOwner && action.viewID != "" && pointer) {
+	if !kinds[action.Kind] {
 		return HostAction{}, badRequest("browser_action_invalid", "不支持的页面操作")
 	}
 	hasRef := action.Ref != ""
@@ -169,8 +168,8 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 	}
 	hasPayload := action.Text != "" || len(action.Keys) > 0 || action.DeltaX != 0 || action.DeltaY != 0
 	switch action.Kind {
-	case "click", "double_click", "hover", "context_click", "second_click", "down", "down2", "move", "up":
-		if (pointer || action.Kind == "second_click") && !hasCoords {
+	case "click", "double_click", "hover", "context_click", "second_click":
+		if action.Kind == "second_click" && !hasCoords {
 			return HostAction{}, badRequest("browser_action_invalid", "请提供坐标")
 		}
 		if !hasRef && !hasCoords {

@@ -873,12 +873,11 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     const reader = live.body.getReader();
     assert.equal((await reader.read()).done, false);
     const size = await pageA.evaluate(() => ({width: innerWidth, height: innerHeight}));
-    const action = {kind:"down", view_id:"left-view", x:30, y:15, ...size};
+    const action = {kind:"click", view_id:"left-view", x:30, y:15, ...size};
     assert.equal((await b.call("POST", "/tabs/" + right + "/actions", action)).status, 409);
     assert.equal((await a.call("POST", "/tabs/" + left + "/actions", {...action, width:size.width+1})).status, 400);
     await owner.bringToFront();
     assert.equal((await a.call("POST", "/tabs/" + left + "/actions", action)).status, 200);
-    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", {...action, kind:"up"})).status, 200);
     await reader.cancel();
     await waitFor(() => !a.scope.tabs.get(left).view);
     assert.equal((await a.call("POST", "/tabs/" + left + "/actions", action)).status, 409);
@@ -941,7 +940,7 @@ test("real chromium: shared windows isolate two grants and the owner across focu
   }
 });
 
-test("real chromium: release captured presses on disconnect, tab switch and revocation", {
+test("real chromium: reject partial mouse gestures and detach on disconnect, tab switch and revocation", {
   skip: !enabled, timeout: 45_000,
 }, async () => {
   const host = await startRealHost();
@@ -972,8 +971,10 @@ test("real chromium: release captured presses on disconnect, tab switch and revo
       assert.equal((await reader.read()).done, false);
       const size = await page.evaluate(() => ({width: innerWidth, height: innerHeight}));
       const action = {view_id:reason, fence, ...size, x:70, y:70, kind:"down"};
-      assert.equal((await host.call("POST", path + "/actions", action)).status, 200);
-      assert.ok(await page.evaluate(() => document.querySelector("button").hasPointerCapture(1)));
+      for (const kind of ["down", "down2", "move", "up"]) {
+        assert.equal((await host.call("POST", path + "/actions", {...action, kind})).status, 400);
+      }
+      assert.deepEqual(await page.evaluate(() => events), []);
       if (reason === "disconnect") {
         await reader.cancel();
       } else if (reason === "switch") {
@@ -988,9 +989,9 @@ test("real chromium: release captured presses on disconnect, tab switch and revo
       assert.deepEqual(await page.evaluate(() => {
         const button = document.querySelector("button");
         return [events, button.hasPointerCapture(1), button.matches(":active")];
-      }), [["down","up"],false,false], reason);
+      }), [[],false,false], reason);
       await page.mouse.click(70,70);
-      assert.deepEqual(await page.evaluate(() => events), ["down","up","down","up","click"], reason);
+      assert.deepEqual(await page.evaluate(() => events), ["down","up","click"], reason);
     }
   } finally {
     await host.close();

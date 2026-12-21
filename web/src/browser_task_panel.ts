@@ -645,12 +645,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const painted = new WeakMap<HTMLElement, string>();
 
   // --- Owner control state -------------------------------------------------
-  // A small acknowledgement window lets the socket pipeline a press and
-  // release. The server applies them serially. HTTP sends one at a time.
+  // The socket pipelines complete actions. The server applies them
+  // serially. HTTP sends one at a time.
   // Switching target or losing a connection discards unsent input.
   let controlGeneration = 0;
-  type Input = BrowserPageAction | {kind: "down" | "down2" | "move" | "up"; x: number; y: number};
-  const controlQueue: {action: Input; width: number; height: number}[] = [];
+  const controlQueue: {action: BrowserPageAction; width: number; height: number}[] = [];
   let controlInFlight: {generation: number} | null = null;
   let lastClick: {x: number; y: number; at: number} | null = null;
   let wheelFraction: {x: number; y: number; width: number; height: number; dx: number; dy: number} | null = null;
@@ -669,7 +668,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     startY: number;
     lastX: number;
     lastY: number;
-    live?: boolean;
+    startPoint: BrowserPoint | null;
+    viewportWidth: number;
+    viewportHeight: number;
     pointerId: number;
     pointerType: string;
     button: number;
@@ -816,7 +817,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const exitControlMode = (reason = ""): void => {
     if (!state.controlMode) return;
-    if (controlGesture?.live || inputSent !== inputAck) socket?.close();
+    if (controlGesture || inputSent !== inputAck) socket?.close();
     state.controlMode = false;
     state.controlNotice = reason;
     resetControlInput();
@@ -871,7 +872,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     focusControlInput(false);
   };
 
-  const enqueueControl = (action: Input, deferClick = 0): boolean => {
+  const enqueueControl = (action: BrowserPageAction, deferClick = 0): boolean => {
     if (!controlReady()) return false;
     if (action.kind !== "scroll") wheelFraction = null;
     if (action.kind !== "hover") {
@@ -895,10 +896,6 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         tail.action.delta_y = ay + by;
         return true;
       }
-    }
-    if (action.kind === "move" && tail?.action.kind === "move") {
-      controlQueue[controlQueue.length - 1] = item;
-      return true;
     }
     if (legacyClickTimer) {
       // Only the tail may be deferred. Any subsequent intent commits it
@@ -975,11 +972,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       return;
     }
     const item = controlQueue.shift();
-    if (!item || ["down","down2","move","up"].includes(item.action.kind)) return;
+    if (!item) return;
     const ticket = {generation: controlGeneration};
     controlInFlight = ticket;
     try {
-      await api.ownerBrowserAction(grant.id, tab.id, item.action as BrowserPageAction, item.width, item.height);
+      await api.ownerBrowserAction(grant.id, tab.id, item.action, item.width, item.height);
       if (ticket.generation === controlGeneration) {
         // The host invalidated its cached frame; fetch the result at the live
         // rate instead of waiting out an unchanged-page backoff.
@@ -1253,23 +1250,26 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       focusSinkAt(event.clientX, event.clientY);
       controlPointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
       if (controlPointers.size > 1) {
-        if (controlGesture?.live) socket?.close();
         // No pinch support: a second finger cancels the in-flight gesture
         // instead of turning it into an accidental drag or click.
         controlGesture = null;
         return;
       }
+      // Chromium has no mouse cancellation that both clears arbitrary
+      // document drag state and guarantees no click/drop. Commit a whole
+      // gesture only after local pointerup, over either transport.
+      window.clearTimeout(controlHoverTimer);
+      controlHoverTimer = 0;
+      controlHover = null;
       controlGesture = {
+        startPoint: pointAt(event.clientX, event.clientY),
+        viewportWidth: state.frameViewportWidth, viewportHeight: state.frameViewportHeight,
         startX: event.clientX, startY: event.clientY,
         lastX: event.clientX, lastY: event.clientY,
         pointerId: event.pointerId, pointerType: event.pointerType,
         button: event.button, startedAt: Date.now(), moved: false, scrolling: false,
         contextQueued: false,
       };
-      const point = pointAt(event.clientX, event.clientY);
-      if (socketReady && point && event.pointerType === "mouse" && event.button === 0 && !event.ctrlKey) {
-        controlGesture.live = enqueueControl({kind: secondClick(point, false) ? "down2" : "down", ...point});
-      }
       try { stage.setPointerCapture(event.pointerId); } catch { /* synthetic pointer */ }
     });
 
@@ -1290,10 +1290,6 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       const distance = layoutPixels(Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY));
       // A hand click wobbles a few pixels; only a deliberate move becomes a drag.
       if (distance > 8) gesture.moved = true;
-      if (gesture.live) {
-        const point = pointAt(event.clientX, event.clientY);
-        if (point) enqueueControl({kind: "move", ...point});
-      }
       if (gesture.pointerType === "touch") {
         if (!gesture.scrolling && distance > 10) gesture.scrolling = true;
         if (gesture.scrolling) {
@@ -1323,13 +1319,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         missingViewportNotice();
         return;
       }
-      const startPoint = pointAt(gesture.startX, gesture.startY);
+      if (gesture.viewportWidth !== state.frameViewportWidth || gesture.viewportHeight !== state.frameViewportHeight) return;
+      const startPoint = gesture.startPoint;
       const endPoint = pointAt(event.clientX, event.clientY);
-      if (gesture.live) {
-        if (gesture.moved) lastClick = null;
-        if (!endPoint || !enqueueControl({kind: "up", ...endPoint})) socket?.close();
-        return;
-      }
       if (gesture.pointerType === "touch") {
         if (gesture.scrolling) {
           wheelFraction = null;
@@ -1361,7 +1353,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // do not also send the normal click.
       if (gesture.contextQueued) return;
       if (!startPoint || !endPoint) return;
-      if (gesture.moved) {
+      if (gesture.moved || layoutPixels(Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY)) > 8) {
+        lastClick = null;
         if (Math.hypot(endPoint.x - startPoint.x, endPoint.y - startPoint.y) > 4) {
           enqueueControl({
             kind: "drag", x: startPoint.x, y: startPoint.y,
@@ -1374,10 +1367,12 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     });
 
     stage.addEventListener("lostpointercapture", event => {
-      if (controlGesture?.live && controlGesture.pointerId === event.pointerId) socket?.close();
+      if (controlGesture?.pointerId === event.pointerId) {
+        controlGesture = null;
+        controlPointers.clear();
+      }
     });
     stage.addEventListener("pointercancel", () => {
-      if (controlGesture?.live) socket?.close();
       controlGesture = null;
       controlPointers.clear();
       wheelFraction = null;
@@ -1903,7 +1898,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     if (setNodeHTML(container, controlHTML(session))) {
       // Replacing the captured element can lose pointerup altogether.
-      if (controlGesture?.live) socket?.close();
+      controlGesture = null;
+      controlPointers.clear();
       bindControl();
       // A repaint while the Owner is typing must not steal focus from the
       // address bar or drop the page input sink. Only restore the sink when it
@@ -1973,7 +1969,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         socket = null;
         ws.close();
       } else {
-        const interrupted = inputSent !== inputAck || controlQueue.length || controlGesture?.live;
+        const interrupted = inputSent !== inputAck || controlQueue.length;
         stopStream();
         if (interrupted) controlNotice("连接中断，未确认的操作不会重发，请核对页面");
       }
@@ -2022,7 +2018,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
             ws.send(JSON.stringify({type: "ack", seq}));
             return;
           }
-          if (controlGesture?.live && (state.frameViewportWidth !== width || state.frameViewportHeight !== height)) return fail();
+          if (controlGesture && (controlGesture.viewportWidth !== width || controlGesture.viewportHeight !== height)) {
+            controlGesture = null;
+            controlPointers.clear();
+          }
           if (!socketReady) {
             // Retire only the HTTP preview. An outstanding HTTP action
             // retains the input slot until its response settles.
@@ -2794,7 +2793,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const onWindowBlur = (): void => {
-    if (controlGesture?.live || inputSent !== inputAck) socket?.close();
+    if (controlGesture || inputSent !== inputAck) socket?.close();
     resetControlInput();
   };
 

@@ -1636,13 +1636,7 @@ export function createHostServer(options) {
       if (parts.length === 6 && parts[5] === "actions" && request.method === "POST") {
         let action = null;
         try {
-          if (body.view_id && ["down","down2","move","up"].includes(body.kind)) {
-            action = normalizeAction({...body,kind:"hover"});
-            if (action.ref || action.x === null) throw new Error("coordinates required");
-            action.kind = body.kind;
-          } else {
-            action = normalizeAction(body);
-          }
+          action = normalizeAction(body);
         } catch (error) {
           const code = error && error.code ? error.code : "browser_action_invalid";
           return json(response, 400, fail(400, code, "invalid page action").body);
