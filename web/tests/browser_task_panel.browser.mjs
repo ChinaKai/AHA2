@@ -1396,12 +1396,12 @@ try {
     "letterbox clicks must not reach the page");
 
   await page.mouse.dblclick(center.x, center.y);
-  await waitFor(page, () => window.__actions.some(action => action.kind === "double_click"));
+  await waitFor(page, () => window.__actions.some(action => action.kind === "second_click"));
   await page.waitForTimeout(450);
   actions = await page.evaluate(() => window.__actions);
-  assert.equal(actions.filter(action => action.kind === "click").length, 1,
-    "the first click of a double click must not be sent separately");
-  assert.equal(actions.filter(action => action.kind === "double_click").length, 1);
+  assert.equal(actions.filter(action => action.kind === "click").length, 2,
+    "the first press of a double click is immediate");
+  assert.equal(actions.filter(action => action.kind === "second_click").length, 1);
 
   const beforeRight = actions.length;
   await page.mouse.click(center.x, center.y, {button: "right"});
@@ -1471,17 +1471,13 @@ try {
   assert.equal(ordered.filter(action => action.kind === "click").length, 1,
     "the flushed click must not be sent again by the 300ms timer");
 
-  // A double click still sends exactly one double_click and no plain click,
-  // even though explicit input now flushes a pending click first.
+  // HTTP fallback must send two presses in order, never a third click.
   await page.evaluate(() => { window.__actions = []; });
   await page.mouse.dblclick(center.x, center.y);
-  await waitFor(page, () => window.__actions.some(action => action.kind === "double_click"));
+  await waitFor(page, () => window.__actions.some(action => action.kind === "second_click"));
   await page.waitForTimeout(400);
   const doubled = await page.evaluate(() => window.__actions.filter(action => action.kind !== "hover"));
-  assert.equal(doubled.filter(action => action.kind === "double_click").length, 1,
-    "a double click must produce exactly one double_click");
-  assert.equal(doubled.filter(action => action.kind === "click").length, 0,
-    "a double click must not also send a plain click");
+  assert.deepEqual(doubled.map(action => action.kind), ["click", "second_click"]);
 
   // Scroll and drag created inside the same click window also follow the click.
   const orderedKinds = actionsList => actionsList.filter(action => action.kind !== "hover").map(action => action.kind);

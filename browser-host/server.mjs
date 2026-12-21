@@ -8,7 +8,7 @@ import {randomBytes, timingSafeEqual} from "node:crypto";
 import {constants as fsConstants, promises as fs} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {createProfileLocks, profileDir, safeProfileID} from "./lock.mjs";
-import {openView} from "./view.mjs";
+import {openView, viewport} from "./view.mjs";
 import {createTaskWindow} from "./windows.mjs";
 import {navigatePage, openTabPage, START_PAGE_URL} from "./tabs.mjs";
 import {
@@ -1654,6 +1654,16 @@ export function createHostServer(options) {
             const fenceCode = fenceStatus(session, body.fence, hold);
             if (fenceCode) return fenceFailure(response, fenceCode);
             try {
+              if (!body.view_id && (body.width || body.height)) {
+                const size = await viewport(tab.page);
+                if (size.width !== body.width || size.height !== body.height ||
+                    (session.displayMode === "headless" && session.activeTabId && session.activeTabId !== tab.id)) {
+                  return json(response, 400, fail(400, "browser_action_invalid", "viewport changed").body);
+                }
+                if ((session.window && !await stillOwned()) || fenceStatus(session, body.fence, hold)) {
+                  return fenceFailure(response, "browser_fence_stale");
+                }
+              }
               const view = tab.view;
               if (body.view_id && (!view || view.id !== body.view_id)) return fenceFailure(response, "browser_fence_stale");
               const perform = () => performAction(tab.page, tab, action);

@@ -116,3 +116,10 @@ func (v *View) Input(ctx context.Context, actor string, action HostAction, width
 	_, err := v.service.ActOwner(ctx, actor, v.grant, v.tab, action)
 	return err
 }
+
+// WithViewport pins an HTTP fallback action to the CSS dimensions the owner
+// saw. Raw presses remain restricted to a live, server-assigned view ID.
+func (a HostAction) WithViewport(width, height int) HostAction {
+	a.width, a.height = width, height
+	return a
+}

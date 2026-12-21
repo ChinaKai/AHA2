@@ -75,6 +75,7 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 	// the host immediately. Never continue a gesture after overflow or failure.
 	acks := make(chan uint32, 1)
 	inputs := make(chan browserStreamMessage, 8)
+	pongs := make(chan struct{}, 1)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -89,6 +90,12 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 			case "ack":
 				select {
 				case acks <- msg.Seq:
+				default:
+					return
+				}
+			case "pong":
+				select {
+				case pongs <- struct{}{}:
 				default:
 					return
 				}
@@ -148,7 +155,7 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return
 				}
-				ack, _ := json.Marshal(browserStreamMessage{Type: "input", Seq: seq})
+				ack, _ := json.Marshal(map[string]any{"type": "input", "seq": seq})
 				if !write(websocket.MessageText, ack) {
 					return
 				}
@@ -163,19 +170,19 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 	var sent time.Time
 	var frames <-chan []byte = latest
 	lastPing := time.Now()
+	lastPong := lastPing
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-pongs:
+			lastPong = time.Now()
 		case <-tick.C:
-			if !allowed() || (!sent.IsZero() && time.Since(sent) > 5*time.Second) {
+			if time.Since(lastPong) > 12*time.Second || !allowed() || (!sent.IsZero() && time.Since(sent) > 5*time.Second) {
 				return
 			}
 			if time.Since(lastPing) > 5*time.Second {
-				ping, stop := context.WithTimeout(ctx, 3*time.Second)
-				err := ws.Ping(ping)
-				stop()
-				if err != nil {
+				if !write(websocket.MessageText, []byte(`{"type":"heartbeat"}`)) {
 					return
 				}
 				lastPing = time.Now()

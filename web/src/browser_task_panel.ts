@@ -601,6 +601,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     window.clearTimeout(bookmarkHoverTimer);
     bookmarkHoverTimer = 0;
   };
+  let socket: WebSocket | null = null;
+  let socketReady = false;
+  let socketTimer = 0;
+  let retryAfter = 0;
+  let retryDelay = 1500;
+  let inputSent = 0;
+  let inputAck = 0;
   let frameTimer = 0;
   let frameAbort: AbortController | null = null;
   let frameURL = "";
@@ -633,16 +640,14 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const painted = new WeakMap<HTMLElement, string>();
 
   // --- Owner control state -------------------------------------------------
-  // The queue is explicit user intent (click/key/text/scroll). It is sent one
-  // action at a time so the host input slot never has to interleave gestures.
-  // A generation bump (tab/mode/lease change) discards pending input and makes
-  // an in-flight reply harmless. Hover is a separate best-effort hint and never
-  // blocks or reorders explicit input.
+  // A small acknowledgement window lets the socket pipeline a press and
+  // release. The server applies them serially. HTTP sends one at a time.
+  // Switching target or losing a connection discards unsent input.
   let controlGeneration = 0;
-  const controlQueue: BrowserPageAction[] = [];
+  type Input = BrowserPageAction | {kind: "down" | "down2" | "move" | "up"; x: number; y: number};
+  const controlQueue: {action: Input; width: number; height: number}[] = [];
   let controlInFlight: {generation: number} | null = null;
-  let controlPendingClick: {x: number; y: number; at: number} | null = null;
-  let controlClickTimer = 0;
+  let lastClick: {x: number; y: number; at: number} | null = null;
   let controlWheel: {x: number; y: number; dx: number; dy: number} | null = null;
   let controlWheelTimer = 0;
   let controlHover: {x: number; y: number} | null = null;
@@ -660,6 +665,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     startY: number;
     lastX: number;
     lastY: number;
+    live?: boolean;
     pointerId: number;
     pointerType: string;
     button: number;
@@ -677,7 +683,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
   const controlCapable = (): boolean => Boolean(state.grant?.capabilities?.includes("interact"));
   const controlReady = (): boolean => state.controlMode && Boolean(state.grant) && Boolean(selectedTab())
-    && !(state.host && !state.host.available);
+    && !paused && !disposed && document.visibilityState !== "hidden" && controlCapable()
+    && (!socket || (socketReady && socket.readyState === WebSocket.OPEN)) && !(state.host && !state.host.available);
   // Coordinate actions need both the frame and the CSS viewport it belongs to.
   // Without that pair a click cannot be mapped safely (DPR is unknowable), so
   // the panel refuses the action instead of guessing from image pixels.
@@ -789,9 +796,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     controlGeneration++;
     controlQueue.length = 0;
     controlInFlight = null;
-    window.clearTimeout(controlClickTimer);
-    controlClickTimer = 0;
-    controlPendingClick = null;
+    lastClick = null;
     window.clearTimeout(controlWheelTimer);
     controlWheelTimer = 0;
     controlWheel = null;
@@ -806,6 +811,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const exitControlMode = (reason = ""): void => {
     if (!state.controlMode) return;
+    if (controlGesture?.live || inputSent !== inputAck) socket?.close();
     state.controlMode = false;
     state.controlNotice = reason;
     resetControlInput();
@@ -860,21 +866,26 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     focusControlInput(false);
   };
 
-  // enqueueControl is the single entry point for explicit input. A pending
-  // single click is still waiting out the 300ms double-click discriminator; it
-  // must be flushed first or the later text/key/scroll/drag executes before the
-  // click it was meant for. flushPendingClick clears its timer, so the click
-  // cannot be sent twice. The click paths themselves enqueue with flushClick
-  // false only after they cleared the pending click.
-  const enqueueControl = (action: BrowserPageAction, flushClick = true): boolean => {
+  const enqueueControl = (action: Input): boolean => {
     if (!controlReady()) return false;
-    if (flushClick) flushPendingClick();
+    if (action.kind !== "scroll" && controlWheel) flushControlWheel();
+    if (action.kind !== "hover") {
+      window.clearTimeout(controlHoverTimer);
+      controlHoverTimer = 0;
+      controlHover = null;
+    }
+    const item = {action, width: state.frameViewportWidth, height: state.frameViewportHeight};
+    if (action.kind === "move" && controlQueue.at(-1)?.action.kind === "move") {
+      controlQueue[controlQueue.length - 1] = item;
+      return true;
+    }
     if (controlQueue.length >= BROWSER_CONTROL_MAX_QUEUE) {
+      if (socket) socket.close();
       controlNotice("操作太频繁，请稍后再试");
       return false;
     }
     state.controlNotice = "";
-    controlQueue.push(action);
+    controlQueue.push(item);
     paintControlBar();
     void pumpControl();
     return true;
@@ -917,12 +928,20 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const grant = state.grant;
     const tab = selectedTab();
     if (!grant || !tab) return;
-    const action = controlQueue.shift();
-    if (!action) return;
+    if (socket) {
+      if (!socketReady || socket.readyState !== WebSocket.OPEN) return;
+      while (controlQueue.length && inputSent - inputAck < 4) {
+        const item = controlQueue.shift()!;
+        socket.send(JSON.stringify({type: "input", seq: ++inputSent, ...item}));
+      }
+      return;
+    }
+    const item = controlQueue.shift();
+    if (!item || ["down","down2","move","up"].includes(item.action.kind)) return;
     const ticket = {generation: controlGeneration};
     controlInFlight = ticket;
     try {
-      await api.ownerBrowserAction(grant.id, tab.id, action);
+      await api.ownerBrowserAction(grant.id, tab.id, item.action as BrowserPageAction, item.width, item.height);
       if (ticket.generation === controlGeneration) {
         // The host invalidated its cached frame; fetch the result at the live
         // rate instead of waiting out an unchanged-page backoff.
@@ -953,45 +972,19 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     for (const action of browserTextActions(value)) enqueueControl(action);
   };
 
-  const flushPendingClick = (): void => {
-    window.clearTimeout(controlClickTimer);
-    controlClickTimer = 0;
-    const pending = controlPendingClick;
-    controlPendingClick = null;
-    // The click is being flushed by this call; do not re-enter the flush.
-    if (pending) enqueueControl({kind: "click", x: pending.x, y: pending.y}, false);
+  // The second press supplies clickCount=2. The first press is already
+  // delivered, so sending a complete double_click here would triple-click.
+  const secondClick = (point: BrowserPoint, touch: boolean): boolean => {
+    const now = performance.now();
+    const second = Boolean(lastClick && now - lastClick.at <= BROWSER_CONTROL_CLICK_DELAY_MS + (touch ? 60 : 0)
+      && Math.hypot(point.x - lastClick.x, point.y - lastClick.y) <= 12);
+    lastClick = second ? null : {...point, at: now};
+    return second;
   };
 
   const queueControlClick = (point: BrowserPoint, kind: "click" | "context_click", pointerType: string): void => {
-    if (!controlReady()) return;
-    flushControlWheel();
-    if (kind === "context_click") {
-      flushPendingClick();
-      enqueueControl({kind: "context_click", x: point.x, y: point.y});
-      return;
-    }
-    const now = Date.now();
-    const doubleClickWindow = pointerType === "touch" ? BROWSER_CONTROL_CLICK_DELAY_MS + 60 : BROWSER_CONTROL_CLICK_DELAY_MS;
-    if (controlPendingClick && now - controlPendingClick.at <= doubleClickWindow &&
-        Math.hypot(point.x - controlPendingClick.x, point.y - controlPendingClick.y) <= 12) {
-      window.clearTimeout(controlClickTimer);
-      controlClickTimer = 0;
-      const first = controlPendingClick;
-      controlPendingClick = null;
-      // The first click was still waiting; send only the double-click so the
-      // page does not see three clicks. The pending click was cleared above.
-      enqueueControl({kind: "double_click", x: first.x, y: first.y}, false);
-      return;
-    }
-    flushPendingClick();
-    controlPendingClick = {x: point.x, y: point.y, at: now};
-    const delay = pointerType === "touch" ? BROWSER_CONTROL_CLICK_DELAY_MS + 40 : BROWSER_CONTROL_CLICK_DELAY_MS;
-    controlClickTimer = window.setTimeout(() => {
-      controlClickTimer = 0;
-      const pending = controlPendingClick;
-      controlPendingClick = null;
-      if (pending) enqueueControl({kind: "click", x: pending.x, y: pending.y}, false);
-    }, delay);
+    if (kind === "context_click") lastClick = null;
+    enqueueControl({kind: kind === "click" && secondClick(point, pointerType === "touch") ? "second_click" : kind, ...point});
   };
 
   const flushControlWheel = (): void => {
@@ -1032,7 +1025,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       controlWheelTimer = window.setTimeout(() => {
         controlWheelTimer = 0;
         flushControlWheel();
-      }, 40);
+      }, socketReady ? 12 : 40);
     }
   };
 
@@ -1047,14 +1040,14 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       const hover = controlHover;
       controlHover = null;
       if (!hover || !controlReady() || controlInFlight || controlQueue.length
-        || controlPendingClick || controlGesture) {
+        || controlGesture) {
         if (hover) queueControlHover(hover);
         return;
       }
       const grant = state.grant;
       const tab = selectedTab();
       if (!grant || !tab) return;
-      void api.ownerBrowserAction(grant.id, tab.id, {kind: "hover", x: hover.x, y: hover.y}).catch(() => {});
+      enqueueControl({kind: "hover", ...hover});
     }, 120);
   };
 
@@ -1230,6 +1223,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       focusSinkAt(event.clientX, event.clientY);
       controlPointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
       if (controlPointers.size > 1) {
+        if (controlGesture?.live) socket?.close();
         // No pinch support: a second finger cancels the in-flight gesture
         // instead of turning it into an accidental drag or click.
         controlGesture = null;
@@ -1242,6 +1236,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         button: event.button, startedAt: Date.now(), moved: false, scrolling: false,
         contextQueued: false,
       };
+      const point = pointAt(event.clientX, event.clientY);
+      if (socketReady && point && event.pointerType === "mouse" && event.button === 0 && !event.ctrlKey) {
+        controlGesture.live = enqueueControl({kind: secondClick(point, false) ? "down2" : "down", ...point});
+      }
       try { stage.setPointerCapture(event.pointerId); } catch { /* synthetic pointer */ }
     });
 
@@ -1262,6 +1260,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       const distance = layoutPixels(Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY));
       // A hand click wobbles a few pixels; only a deliberate move becomes a drag.
       if (distance > 8) gesture.moved = true;
+      if (gesture.live) {
+        const point = pointAt(event.clientX, event.clientY);
+        if (point) enqueueControl({kind: "move", ...point});
+      }
       if (gesture.pointerType === "touch") {
         if (!gesture.scrolling && distance > 10) gesture.scrolling = true;
         if (gesture.scrolling) {
@@ -1278,7 +1280,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }, {passive: false});
 
     stage.addEventListener("pointerup", event => {
-      if (isOverlayTarget(event.target)) return;
+      if (!controlGesture && isOverlayTarget(event.target)) return;
       controlPointers.delete(event.pointerId);
       const gesture = controlGesture;
       if (!gesture || gesture.pointerId !== event.pointerId) return;
@@ -1293,6 +1295,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
       const startPoint = pointAt(gesture.startX, gesture.startY);
       const endPoint = pointAt(event.clientX, event.clientY);
+      if (gesture.live) {
+        if (gesture.moved) lastClick = null;
+        if (!endPoint || !enqueueControl({kind: "up", ...endPoint})) socket?.close();
+        return;
+      }
       if (gesture.pointerType === "touch") {
         if (gesture.scrolling) {
           flushControlWheel();
@@ -1336,7 +1343,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       queueControlClick(startPoint, "click", "mouse");
     });
 
+    stage.addEventListener("lostpointercapture", event => {
+      if (controlGesture?.live && controlGesture.pointerId === event.pointerId) socket?.close();
+    });
     stage.addEventListener("pointercancel", () => {
+      if (controlGesture?.live) socket?.close();
       controlGesture = null;
       controlPointers.clear();
       flushControlWheel();
@@ -1854,6 +1865,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
     }
     if (setNodeHTML(container, controlHTML(session))) {
+      // Replacing the captured element can lose pointerup altogether.
+      if (controlGesture?.live) socket?.close();
       bindControl();
       // A repaint while the Owner is typing must not steal focus from the
       // address bar or drop the page input sink. Only restore the sink when it
@@ -1900,7 +1913,101 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     (folderEntry || bookmarkEntry || next.querySelector<HTMLElement>("[data-browser-bookmark-menu-folder], [data-browser-bookmark-index]"))?.focus({preventScroll: true});
   };
 
+  // A socket always belongs to one selected grant + tab + display generation.
+  // Reconnect from the HTTP loop, never replay an unacknowledged input.
+  const connectView = (grantID: string, tabID: string): boolean => {
+    if (typeof window.WebSocket !== "function" || !api.csrfToken() || Date.now() < retryAfter
+        || controlInFlight || controlGesture || controlQueue.length) return false;
+    const url = new URL(`/api/v1/browser-grants/${encodeURIComponent(grantID)}/tabs/${encodeURIComponent(tabID)}/stream`, location.href);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    let ws: WebSocket;
+    try { ws = new WebSocket(url); } catch { return false; }
+    socket = ws;
+    ws.binaryType = "arraybuffer";
+    const key = streamKey();
+    const active = () => socket === ws && ws.readyState === WebSocket.OPEN && !disposed && !paused && current()
+      && document.visibilityState !== "hidden" && streamKey() === key;
+    const fail = () => {
+      if (socket !== ws) return;
+      const interrupted = inputSent !== inputAck || controlQueue.length || controlGesture?.live;
+      stopStream();
+      if (interrupted) controlNotice("连接中断，未确认的操作不会重发，请核对页面");
+      retryAfter = Date.now() + retryDelay;
+      retryDelay = Math.min(30000, retryDelay * 2);
+      if (!disposed && !paused && current() && document.visibilityState !== "hidden") schedule(0);
+    };
+    socketTimer = window.setTimeout(fail, 3000);
+    ws.onclose = ws.onerror = fail;
+    ws.onopen = () => {
+      if (!active()) return fail();
+      ws.send(JSON.stringify({type: "start", csrf: api.csrfToken()}));
+    };
+    let last = 0;
+    ws.onmessage = async event => {
+      if (!active()) return fail();
+      window.clearTimeout(socketTimer);
+      socketTimer = window.setTimeout(fail, 12000);
+      try {
+        if (typeof event.data === "string") {
+          const reply = JSON.parse(event.data);
+          if (reply.type === "heartbeat") {
+            ws.send(JSON.stringify({type: "pong"}));
+            return;
+          }
+          if (reply.type !== "input" || reply.seq !== inputAck + 1 || reply.seq > inputSent) return fail();
+          inputAck = reply.seq;
+          void pumpControl();
+          return;
+        }
+        const data = new DataView(event.data);
+        const seq = data.getUint32(0);
+        const width = data.getUint16(4), height = data.getUint16(6);
+        if (seq <= last || !width || !height) return fail();
+        last = seq;
+        const type = data.getUint8(8) === 137 ? "image/png" : "image/jpeg";
+        const next = URL.createObjectURL(new Blob([new Uint8Array(event.data, 8)], {type}));
+        try {
+          const decoded = new Image();
+          decoded.src = next;
+          await decoded.decode();
+          if (!active() || seq !== last) return;
+          // A resize can race a compositor callback. Never expose a frame
+          // whose aspect ratio disagrees with its advertised CSS viewport.
+          if (Math.abs(decoded.naturalWidth * height - decoded.naturalHeight * width) > 2 * Math.max(width, height)) {
+            ws.send(JSON.stringify({type: "ack", seq}));
+            return;
+          }
+          if (controlGesture?.live && (state.frameViewportWidth !== width || state.frameViewportHeight !== height)) return fail();
+          const previous = frameURL;
+          frameURL = next;
+          state.frameViewportWidth = width;
+          state.frameViewportHeight = height;
+          state.frameError = "";
+          state.frameLive = true;
+          if (state.controlNotice === BROWSER_VIEWPORT_WAITING_NOTICE) state.controlNotice = "";
+          socketReady = true;
+          retryDelay = 1500;
+          paintFrameStatus();
+          if (previous) URL.revokeObjectURL(previous);
+          await new Promise(requestAnimationFrame);
+          if (active() && seq === last) ws.send(JSON.stringify({type: "ack", seq}));
+        } finally {
+          if (frameURL !== next) URL.revokeObjectURL(next);
+        }
+      } catch { fail(); }
+    };
+    return true;
+  };
+
   const stopStream = (): void => {
+    resetControlInput();
+    const previous = socket;
+    socket = null;
+    socketReady = false;
+    inputSent = inputAck = 0;
+    window.clearTimeout(socketTimer);
+    previous?.close();
+    state.frameViewportWidth = state.frameViewportHeight = 0;
     streamGeneration++;
     window.clearTimeout(frameTimer);
     frameTimer = 0;
@@ -1921,7 +2028,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const schedule = (delay: number): void => {
     window.clearTimeout(frameTimer);
     frameTimer = 0;
-    if (disposed || paused) return;
+    if (disposed || paused || socket) return;
     // Clear the id when the timer fires: `frameTimer` then means "a frame is
     // pending", which lets the sync timer restart a loop that the host-down
     // early return left unscheduled.
@@ -1981,6 +2088,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       paintFrameStatus();
       return;
     }
+    if (socket || connectView(grant.id, tab.id)) return;
     const controller = new AbortController();
     frameAbort = controller;
     const generation = streamGeneration;
@@ -1990,9 +2098,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       const frame = await api.browserTabFrame(grant.id, tab.id, controller.signal);
       // The owner may have switched tabs or closed the panel while this frame
       // was in flight; a stale tab screenshot must never reach the new view.
-      if (disposed || paused || generation !== streamGeneration) return;
+      if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
       const buffer = new Uint8Array(await frame.blob.arrayBuffer());
-      if (disposed || paused || generation !== streamGeneration) return;
+      if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
       const nextSignature = browserFrameSignature(buffer);
       frameDelay = nextBrowserFrameDelay(frameSignature, nextSignature, frameDelay);
       frameSignature = nextSignature;
@@ -2216,8 +2324,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     // A revoked/expired/transferred lease or a dead host drops the mode back
     // to read-only immediately; pending input is cleared, never replayed.
+    if (state.host && !state.host.available) stopStream();
     if (state.controlMode) {
       if (!active) exitControlMode("浏览器共享已结束，已退出控制模式");
+      else if (!controlCapable()) exitControlMode("操作权限已撤销，已退出控制模式");
       else if (active.id !== beforeGrant) exitControlMode("浏览器共享已更换，已退出控制模式");
       else if (state.host && !state.host.available) exitControlMode("浏览器宿主不可用，已退出控制模式");
     }
@@ -2278,7 +2388,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
       if (applied.selectionChanged || applied.grantChanged) {
         startStream();
-      } else if (!frameTimer && !frameAbort && state.grant && selectedTab()
+      } else if (!socket && !frameTimer && !frameAbort && state.grant && selectedTab()
         && !(state.host && !state.host.available) && terminalStreamKey !== streamKey()) {
         startStream();
       } else {
@@ -2375,6 +2485,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (!tabID) return;
     invalidateStateSync();
     lastManualSelectAt = Date.now();
+    stopStream();
     state.selectedTabID = tabID;
     if (url) state.urlDraft = url;
     state.frameError = "";
@@ -2461,6 +2572,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (!state.grant) return;
     // Any state read still in flight belongs to the lease being released.
     invalidateStateSync();
+    stopStream();
     exitControlMode();
     const grantID = state.grant.id;
     const sharedWindow = state.grant.shared_window;
@@ -2608,6 +2720,11 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     startStream();
   };
 
+  const onWindowBlur = (): void => {
+    if (controlGesture?.live || inputSent !== inputAck) socket?.close();
+    resetControlInput();
+  };
+
   const onVisibility = (): void => {
     if (document.visibilityState === "hidden") {
       // Drop the bitmap as well as the timer: an AHA Web tab hidden behind the
@@ -2626,7 +2743,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     // terminal 403/409 answer survives the pause: syncState() only restarts on
     // a new selection/lease, and this fallback must not clear its suppression.
     void syncState().finally(() => {
-      if (!disposed && !paused && !state.loading && !frameTimer && !frameAbort && terminalStreamKey !== streamKey()) startStream();
+      if (!disposed && !paused && !state.loading && !socket && !frameTimer && !frameAbort && terminalStreamKey !== streamKey()) startStream();
     });
   };
 
@@ -2659,6 +2776,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   paint();
   void load();
   scheduleSync();
+  window.addEventListener("blur", onWindowBlur);
   document.addEventListener("visibilitychange", onVisibility);
   document.addEventListener("pointerdown", onOutsidePointer, true);
   document.addEventListener("pointermove", onBookmarkPointerMove, {passive: true});
@@ -2681,6 +2799,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // An accepted stop outlives the panel: dispose must not cancel the
       // pending release timer, or switching control mode mid-open would keep
       // the exclusive lease alive with no UI to release it.
+      window.removeEventListener("blur", onWindowBlur);
       document.removeEventListener("visibilitychange", onVisibility);
       document.removeEventListener("pointerdown", onOutsidePointer, true);
       document.removeEventListener("pointermove", onBookmarkPointerMove);
@@ -2714,7 +2833,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         startStream();
       }
       void syncState().finally(() => {
-        if (!disposed && !paused && !state.loading && !frameTimer && !frameAbort
+        if (!disposed && !paused && !state.loading && !socket && !frameTimer && !frameAbort
           && state.grant && selectedTab() && !(state.host && !state.host.available)
           && terminalStreamKey !== streamKey()) {
           startStream();

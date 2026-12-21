@@ -651,8 +651,18 @@ func (s *Server) ownerBrowserAction(writer http.ResponseWriter, request *http.Re
 		writeErrorDetail(writer, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	action := payload.action()
+	if request.Header.Get("X-AHA2-Viewport-Width") != "" || request.Header.Get("X-AHA2-Viewport-Height") != "" {
+		width, _ := strconv.Atoi(request.Header.Get("X-AHA2-Viewport-Width"))
+		height, _ := strconv.Atoi(request.Header.Get("X-AHA2-Viewport-Height"))
+		if width < 1 || height < 1 || width > 65535 || height > 65535 {
+			writeError(writer, http.StatusBadRequest, "browser_action_invalid")
+			return
+		}
+		action = action.WithViewport(width, height)
+	}
 	result, err := service.ActOwner(request.Context(), browserActor(request),
-		request.PathValue("id"), request.PathValue("tab"), payload.action())
+		request.PathValue("id"), request.PathValue("tab"), action)
 	if err != nil {
 		writeBrowserFailure(writer, err)
 		return
