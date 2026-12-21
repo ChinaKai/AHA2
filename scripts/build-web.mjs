@@ -126,7 +126,7 @@ async function buildModules() {
     "app_resources.js": ["api", "i18n", "icons", "app_viewer"],
     "app_viewer.js": ["api", "i18n", "icons"],
     "mcp_page.js": ["api", "i18n", "icons"],
-    "task_apps.js": ["api", "i18n", "app_viewer"],
+    "task_apps.js": ["api", "i18n", "icons", "app_viewer"],
     "desktop_panel.js": ["task_apps", "api", "i18n", "icons", "browser_task_panel", "shared_control_state"],
     "prompt_admin.js": ["api"],
     "proxy_settings.js": ["api", "icons"],

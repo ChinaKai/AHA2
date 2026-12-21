@@ -1,7 +1,7 @@
 import {api} from "./api.js";
 import {currentLocale} from "./i18n.js";
 import {icon} from "./icons.js";
-import {openAppViewer} from "./app_viewer.js";
+import {openAppViewer, revealAppViewer, startForViewer} from "./app_viewer.js";
 
 export const local = (zh: string, en: string) => currentLocale() === "en-US" ? en : zh;
 
@@ -299,6 +299,7 @@ export function bindAppResources(): void {
     const action = button.dataset.act;
     if (action === "bind") return createDialog(refreshCurrentApps, item);
     if (!action || item.state === "busy") return;
+    if (action === "open" && revealAppViewer(item.id)) return;
     const identity = [item.name, item.location?.trim() || inventory?.location?.trim(), item.id].filter(Boolean).join(" · ");
     const warning = local("未保存的内容会丢失，所有共享视图将断开。","Unsaved changes will be lost and all shared views will disconnect.");
     const body: Record<string,string> = {};
@@ -332,9 +333,10 @@ export function bindAppResources(): void {
       row.append(progress);
     }
     try {
-      await changeApp(item.id, action === "open" ? "start" : action, body);
+      if (action === "open") await startForViewer(item.id);
+      else await changeApp(item.id, action, body);
       if (action === "open" && currentVisit === visit && currentVisit.openRequest === request && !document.querySelector("dialog[open]")) {
-        openAppViewer(item, refreshCurrentApps, currentVisit.controller.signal);
+        openAppViewer(item, undefined, refreshCurrentApps);
       }
     } catch (error) {
       alert.textContent = problem((error as {code?: string}).code);

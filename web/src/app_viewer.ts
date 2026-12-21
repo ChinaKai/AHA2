@@ -16,17 +16,111 @@ for (const [first, row] of [
   [108, "AltRight"], [110, "Home ArrowUp PageUp ArrowLeft ArrowRight End ArrowDown PageDown Insert Delete"],
 ] as const) row.split(" ").forEach((code, i) => keys[code] = first + i);
 
-export function openAppViewer(item: {id: string; name: string; template: string}, reload: () => void, visit?: AbortSignal): void {
-  if (visit?.aborted) return;
-  const dialog = document.createElement("dialog");
-  dialog.className = "hosted-viewer";
+type App = {id: string; name: string; template: string};
+type Panel = {taskCode?: string; stage: HTMLElement; accepts: (id: string) => boolean; render: () => void};
+type Viewer = {
+  inline: (stage: HTMLElement) => boolean; origin?: string; release: () => void; close: () => void;
+  update: () => void; reveal: () => boolean;
+};
+const panels = new Map<string, Panel>();
+const viewers = new Map<string, Viewer>();
+const starts = new Map<string, Promise<unknown>>();
+let topWindow = 65;
+
+// Coalesce only explicit owner opens. Neither navigation nor a socket retry
+// enters this path, and each caller checks its own page before showing a view.
+export function startForViewer(id: string) {
+  let pending = starts.get(id);
+  if (!pending) {
+    const operation = "start";
+    pending = api.request(`/api/v1/apps/${id}/${operation}`, {method:"POST", body:"{}"})
+      .finally(() => starts.delete(id));
+    starts.set(id, pending);
+  }
+  return pending;
+}
+
+export function revealAppViewer(id: string) {
+  return viewers.get(id)?.reveal() ?? false;
+}
+
+export function appPanel(taskID: string, taskCode: string | undefined, stage: HTMLElement, accepts: Panel["accepts"], render: Panel["render"]) {
+  panels.set(taskID, {taskCode, stage, accepts, render});
+  const inline = () => Array.from(viewers.values()).find(view => view.inline(stage));
+  const update = () => viewers.forEach(view => { if (view.origin === taskID) view.update(); });
+  const closeInline = () => inline()?.close();
+  return {
+    closeInline, update,
+    pause() { inline()?.release(); update(); },
+    dispose() {
+      if (panels.get(taskID)?.stage === stage) panels.delete(taskID);
+      closeInline();
+      update();
+    },
+  };
+}
+
+// Pointer and keyboard resizing share viewport bounds. Keep the title and
+// close control reachable after zoom, rotation or a window resize.
+function positionWindow(root: HTMLElement, handle: HTMLElement, grip: HTMLElement) {
+  let box: {x: number; y: number; w: number; h: number} | undefined;
+  const layout = () => {
+    if (!root.classList.contains("floating")) return;
+    const w = Math.min(innerWidth - 12, 820);
+    const h = Math.min(innerHeight - 12, innerWidth < 640 ? innerHeight * .58 : 620);
+    box ??= {x: innerWidth < 640 ? (innerWidth - w) / 2 : innerWidth - w - 12, y: Math.min(88, (innerHeight - h) / 2), w, h};
+    box.w = Math.min(innerWidth, Math.max(300, box.w));
+    box.h = Math.min(innerHeight, Math.max(250, box.h));
+    box.x = Math.max(0, Math.min(innerWidth - box.w, box.x));
+    box.y = Math.max(0, Math.min(innerHeight - box.h, box.y));
+    for (const [name, value] of Object.entries(box)) root.style.setProperty("--app-"+name, value+"px");
+  };
+  for (const control of [handle, grip]) {
+    const offset = (dx: number, dy: number) => {
+      if (!box) return;
+      if (control === handle) { box.x += dx; box.y += dy; }
+      else { box.w += dx; box.h += dy; }
+      layout();
+    };
+    control.onkeydown = event => {
+      if (!root.classList.contains("floating") || !event.key.startsWith("Arrow")) return;
+      event.preventDefault();
+      offset(event.key === "ArrowLeft" ? -16 : event.key === "ArrowRight" ? 16 : 0,
+        event.key === "ArrowUp" ? -16 : event.key === "ArrowDown" ? 16 : 0);
+    };
+    control.onpointerdown = event => {
+      if (event.button !== 0 || !event.isPrimary || !root.classList.contains("floating") || !box) return;
+      control.setPointerCapture(event.pointerId);
+      const start = {...box};
+      control.onpointermove = move => {
+        if (!control.hasPointerCapture(move.pointerId)) return;
+        box = {...start};
+        offset(move.clientX - event.clientX, move.clientY - event.clientY);
+      };
+    };
+    control.onlostpointercapture = () => { control.onpointermove = null; };
+  }
+  return layout;
+}
+
+export function openAppViewer({id, name, template}: App, origin?: string, reload?: () => void) {
+  // Never retain a Task grant in the owner viewer.
+  const item = {id, name, template};
+  if (revealAppViewer(item.id)) return;
+  if (origin && !panels.get(origin)?.accepts(item.id)) return;
+  const root = document.createElement("section");
+  root.className = "hosted-viewer";
+  root.setAttribute("role", "region");
+  let alive = true;
   const close = local("关闭视图","Close view");
-  dialog.innerHTML = `<section class="hosted-window">
+  root.innerHTML = `<section class="hosted-window">
     <header>
-      <strong></strong>
+      <strong data-drag></strong>
+      <button data-pop></button>
       <button data-mode></button>
       <button data-size>${local("原尺寸","Actual size")}</button>
-      <button data-full></button>
+      <button data-full class="icon-button"></button>
+      <button class="icon-button" data-minimize title="${local("最小化","Minimize")}" aria-label="${local("最小化","Minimize")}">−</button>
       <button class="icon-button" data-close aria-label="${close}" title="${close}">${icon("close")}</button>
     </header>
     <div class="hosted-screen">
@@ -37,8 +131,8 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     <form class="hosted-input"><input maxlength="64" autocomplete="off" spellcheck="false" placeholder="${local("输入中文或使用手机键盘","Type with IME or mobile keyboard")}" aria-label="${local("输入文字","Type text")}">
       <button type="submit">${local("输入","Type")}</button><button type="button" data-enter>Enter</button><button type="button" data-back>⌫</button>
     </form>
-  </section>`;
-  const get = <T extends HTMLElement = HTMLButtonElement>(selector: string) => dialog.querySelector<T>(selector)!;
+  </section><button data-resize title="${local("调整大小","Resize")}" aria-label="${local("调整大小","Resize")}"></button>`;
+  const get = <T extends HTMLElement = HTMLButtonElement>(selector: string) => root.querySelector<T>(selector)!;
   const surface = get<HTMLElement>(".hosted-window");
   const canvas = get<HTMLCanvasElement>("canvas");
   const screen = get<HTMLElement>(".hosted-screen");
@@ -49,8 +143,6 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   const mode = get("[data-mode]");
   const full = get("[data-full]");
   const field = get<HTMLInputElement>("input");
-  get("strong").textContent = item.name;
-  dialog.setAttribute("aria-label", item.name);
   canvas.setAttribute("aria-label", item.name);
   let socket: WebSocket | undefined;
   let heartbeat = 0;
@@ -65,9 +157,10 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   // deliver pointerup instead of pointercancel, even after a long swipe.
   let tap: {id:number; x:number; y:number; left:number; top:number; start:number} | undefined;
   const cancelTap = () => { tap = undefined; };
-  const release = () => { cancelTap(); send({type: "release"}); };
+  const held = new Set<number>();
+  const release = () => { held.clear(); cancelTap(); send({type: "release"}); };
   screen.onscroll = cancelTap;
-  canvas.onlostpointercapture = cancelTap;
+  canvas.onlostpointercapture = event => { if (event.buttons) release(); else cancelTap(); };
   window.addEventListener("blur", release);
   const state = (message: string, action?: "retry" | "back") => {
     cancelTap();
@@ -78,32 +171,54 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     if (message) screen.scrollTo(0,0);
     mode.disabled = Boolean(message);
     field.disabled = Boolean(message);
-    dialog.querySelectorAll<HTMLButtonElement>(".hosted-input button").forEach(button => button.disabled = Boolean(message));
+    root.querySelectorAll<HTMLButtonElement>(".hosted-input button").forEach(button => button.disabled = Boolean(message));
   };
   const labelMode = () => {
     mode.textContent = desktop ? local("返回应用","Back to app") : local("完整桌面","Desktop");
   };
   labelMode();
   mode.onclick = () => {
-    cancelTap();
+    release();
     desktop = !desktop;
     send({type: "view", desktop});
     labelMode();
     canvas.focus();
   };
+  // Without the native fullscreen API a fixed descendant of the panel
+  // would be clipped by its container. Move the same node to the body.
+  let fallbackParent: HTMLElement | undefined;
+  const exitFallback = () => {
+    root.classList.remove("expanded");
+    if (fallbackParent) fallbackParent.append(root);
+    fallbackParent = undefined;
+    setFull();
+  };
   const setFull = () => {
-    full.textContent = document.fullscreenElement || dialog.classList.contains("expanded")
+    const expanded = document.fullscreenElement === surface || root.classList.contains("expanded");
+    full.innerHTML = icon(expanded ? "compress" : "expand");
+    full.title = expanded
       ? local("退出全屏","Exit full screen") : local("全屏","Full screen");
+    full.setAttribute("aria-label", full.title);
+    full.setAttribute("aria-pressed",String(expanded));
+    root.classList.toggle("full", expanded);
   };
   full.onclick = async () => {
-    if (document.fullscreenElement) await document.exitFullscreen();
-    else if (dialog.classList.contains("expanded")) dialog.classList.remove("expanded");
+    if (document.fullscreenElement === surface) await document.exitFullscreen();
+    else if (root.classList.contains("expanded")) exitFallback();
     else {
       try { await surface.requestFullscreen(); }
-      catch { dialog.classList.add("expanded"); }
+      catch {
+        if (!alive || root.hidden || !root.getClientRects().length) return;
+        if (root.parentElement !== document.body) {
+          fallbackParent = root.parentElement!;
+          document.body.append(root);
+        }
+        root.classList.add("expanded");
+      }
     }
+    if (!alive) return;
     setFull();
-    canvas.focus();
+    canvas.focus({preventScroll:true});
   };
   setFull();
   document.addEventListener("fullscreenchange", setFull);
@@ -158,13 +273,14 @@ export function openAppViewer(item: {id: string; name: string; template: string}
       if (event.type === "pointerup") {
         cancelTap();
         if (event.button === 0) {
+          canvas.focus({preventScroll:true});
           for (const down of [true,false]) send({type:"button",code:1,x,y,down});
         }
       }
       return;
     }
     if (event.type === "pointermove") {
-      if (socket && socket.bufferedAmount < 8192) send({type:"move", x, y});
+      if (document.activeElement === canvas && socket && socket.bufferedAmount < 8192) send({type:"move", x, y});
       return;
     }
     if (event.button < 0 || event.button > 2) return;
@@ -176,7 +292,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   };
   canvas.onpointercancel = release;
   canvas.onwheel = event => {
-    if (!event.deltaY || !status.hidden || screen.classList.contains("actual-size")) return;
+    if (document.activeElement !== canvas || !event.deltaY || !status.hidden || screen.classList.contains("actual-size")) return;
     const position = point(event);
     if (!position) return;
     event.preventDefault();
@@ -184,7 +300,12 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     for (const down of [true,false]) send({type:"button",code:event.deltaY<0?4:5,down,x,y});
   };
   canvas.onkeydown = canvas.onkeyup = event => {
-    if (!keys[event.code] || event.isComposing || event.metaKey) return;
+    if (event.key === "Escape" && root.classList.contains("expanded")) return;
+    if (document.activeElement !== canvas || !status.hidden || event.isComposing || event.keyCode === 229 || event.metaKey) return;
+    const code = keys[event.code];
+    if (!code || (event.key === "Tab" && event.shiftKey)) return;
+    if (event.type === "keyup" && !held.delete(code)) return;
+    if (event.type === "keydown") held.add(code);
     event.preventDefault();
     event.stopPropagation();
     send({type:"key",code:keys[event.code],down:event.type==="keydown"});
@@ -194,6 +315,14 @@ export function openAppViewer(item: {id: string; name: string; template: string}
   };
   get("[data-enter]").onclick = () => press(keys.Enter);
   get("[data-back]").onclick = () => press(keys.Backspace);
+  let composed = -Infinity;
+  field.addEventListener("compositionend", () => { composed = performance.now(); });
+  field.addEventListener("keydown", event => {
+    // WebKit can commit composition just before dispatching Enter.
+    if (event.key === "Enter" && !event.isComposing && (event.keyCode === 229 || performance.now() - composed <= 50)) {
+      event.preventDefault();
+    }
+  });
   get<HTMLFormElement>("form").onsubmit = event => {
     event.preventDefault();
     // Keep printable content from a pasted IME commit. Control characters
@@ -216,7 +345,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     const controller = new AbortController();
     probe = controller;
     const {signal} = controller;
-    const active = () => dialog.open && !signal.aborted && probe === controller;
+    const active = () => alive && !signal.aborted && probe === controller;
     const delays = [400, 800, 1600, 3200, 6000, 8000, 10000];
     let timer = 0;
     const deadline = window.setTimeout(unknown, 32000);
@@ -261,7 +390,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     void check(0);
   };
   const connect = () => {
-    if (!dialog.open || visit?.aborted) return;
+    if (!alive) return;
     probe?.abort();
     clearTimeout(reconnect);
     state(local("正在连接…","Connecting…"));
@@ -270,7 +399,7 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     const ws = socket = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
-      if (socket !== ws || !dialog.open) { ws.close(); return; }
+      if (socket !== ws || !alive) { ws.close(); return; }
       ws.send(JSON.stringify({id:item.id,csrf:api.csrfToken()}));
       if (desktop) send({type:"view",desktop});
       heartbeat = window.setInterval(() => send({type:"heartbeat"}), 5000);
@@ -280,17 +409,18 @@ export function openAppViewer(item: {id: string; name: string; template: string}
       const serial = ++frame;
       try {
         const bitmap = await createImageBitmap(new Blob([event.data], {type:"image/jpeg"}));
-        if (ws === socket && serial === frame && dialog.open) {
+        if (ws === socket && serial === frame && alive) {
           context.drawImage(bitmap, 0, 0);
-          if (!status.hidden) { state(""); canvas.focus(); }
+          if (!status.hidden) state("");
           attempts = 0;
         }
         bitmap.close();
       } catch { ws.close(); }
     };
     ws.onclose = event => {
-      if (ws !== socket || !dialog.open) return;
+      if (ws !== socket || !alive) return;
       socket = undefined;
+      release();
       clearInterval(heartbeat);
       context.clearRect(0,0,1280,800);
       if (event.code !== 1008 && attempts++ < 2) {
@@ -307,25 +437,131 @@ export function openAppViewer(item: {id: string; name: string; template: string}
     };
   };
   retry.onclick = () => { if (!retry.hidden) { attempts = 0; connect(); } };
-  const leave = () => { probe?.abort(); dialog.close(); };
-  get("[data-close]").onclick = back.onclick = leave;
-  visit?.addEventListener("abort", leave, {once:true});
-  const navigation = ["pagehide", "popstate", "hashchange"];
-  navigation.forEach(name => window.addEventListener(name, leave));
-  dialog.onclose = () => {
+  const pop = get("[data-pop]");
+  const minimize = get("[data-minimize]");
+  const handle = get<HTMLElement>("[data-drag]");
+  const grip = get("[data-resize]");
+  const restore = document.createElement("button");
+  const source = origin ? (panels.get(origin)?.taskCode || "Task " + origin) : local("资源", "Resources");
+  const title = local("所有者", "Owner") + " · " + source + " · " + item.name;
+  handle.textContent = title;
+  handle.title = title;
+  handle.setAttribute("aria-label", title + " · " + local("方向键移动","Arrow keys to move"));
+  root.setAttribute("aria-label", title);
+  restore.textContent = title;
+  restore.dataset.restoreApp = item.id;
+  restore.title = local("还原应用","Restore app") + " · " + title;
+  let floating = !origin;
+  const home = () => origin ? panels.get(origin) : undefined;
+  const layout = positionWindow(root, handle, grip);
+  const raise = () => {
+    if (!floating) return;
+    if (topWindow >= 95) {
+      topWindow = 65;
+      const windows = Array.from(document.querySelectorAll<HTMLElement>(".hosted-viewer.floating"));
+      windows.sort((a,b) => Number(a.style.zIndex) - Number(b.style.zIndex));
+      windows.forEach(node => node.style.zIndex = String(++topWindow));
+    }
+    root.style.zIndex = String(++topWindow);
+  };
+  const update = () => {
+    const canReturn = home()?.accepts(item.id);
+    pop.hidden = !origin;
+    pop.disabled = floating && !canReturn;
+    pop.textContent = floating ? local("嵌回","Dock") : local("浮出","Float");
+    pop.title = floating && !canReturn ? local("请先回到原 Task 并选择此应用","Select this app in its original Task first") : pop.textContent;
+    minimize.hidden = grip.hidden = !floating;
+    handle.tabIndex = floating ? 0 : -1;
+    root.classList.toggle("floating", floating);
+    if (!floating) root.style.removeProperty("z-index");
+    layout();
+  };
+  const present = () => {
+    release();
+    const parent = floating ? document.body : home()?.stage;
+    if (!parent) return;
+    const scroll = [screen.scrollLeft,screen.scrollTop];
+    parent.append(root);
+    update();
+    raise();
+    home()?.render();
+    screen.scrollTo(scroll[0],scroll[1]);
+  };
+  const unminimize = () => {
+    const dock = restore.parentElement;
+    restore.remove();
+    if (dock && !dock.childElementCount) dock.remove();
+    root.hidden = false;
+    layout();
+    raise();
+  };
+  restore.onclick = () => { unminimize(); minimize.focus(); };
+  minimize.onclick = () => {
+    release();
+    root.hidden = true;
+    let dock = document.querySelector<HTMLElement>(".hosted-dock");
+    if (!dock) {
+      dock = document.createElement("div");
+      dock.className = "hosted-dock";
+      document.body.append(dock);
+    }
+    dock.append(restore);
+    restore.focus();
+  };
+  pop.onclick = () => {
+    if (floating && (!home()?.accepts(item.id) || home()?.stage.childElementCount)) return;
+    floating = !floating;
+    present();
+    pop.focus({preventScroll:true});
+  };
+  root.onpointerdown = raise;
+  root.addEventListener("focusin", raise);
+  root.onkeydown = root.onkeyup = event => {
+    event.stopPropagation();
+    if (event.key === "Escape" && root.classList.contains("expanded")) {
+      exitFallback();
+    }
+  };
+  const visibility = () => { if (document.hidden) release(); };
+  const leave = () => {
+    if (!alive) return;
+    alive = false;
+    viewers.delete(item.id);
+    release();
     probe?.abort();
-    visit?.removeEventListener("abort", leave);
-    navigation.forEach(name => window.removeEventListener(name, leave));
+    window.removeEventListener("pagehide", leave);
+    window.removeEventListener("aha-logout", leave);
+    window.removeEventListener("resize", layout);
     window.removeEventListener("blur", release);
+    document.removeEventListener("visibilitychange", visibility);
     document.removeEventListener("fullscreenchange", setFull);
     clearTimeout(reconnect);
     clearInterval(heartbeat);
     socket?.close();
     socket = undefined;
-    dialog.remove();
-    if (!visit?.aborted) reload();
+    unminimize();
+    root.remove();
+    home()?.render();
+    reload?.();
   };
-  document.body.append(dialog);
-  dialog.showModal();
+  get("[data-close]").onclick = back.onclick = leave;
+  window.addEventListener("pagehide", leave);
+  window.addEventListener("aha-logout", leave);
+  window.addEventListener("resize", layout);
+  document.addEventListener("visibilitychange", visibility);
+  viewers.set(item.id, {
+    inline: stage => stage.contains(root) || fallbackParent === stage, origin, release, close: leave, update,
+    reveal() {
+      if (!back.hidden || !retry.hidden) {
+        leave();
+        return false;
+      }
+      unminimize();
+      if (!floating && !home()?.accepts(item.id)) { floating = true; present(); }
+      if (floating) handle.focus({preventScroll:true});
+      return true;
+    },
+  });
+  present();
   connect();
 }

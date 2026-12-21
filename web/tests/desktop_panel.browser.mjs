@@ -153,8 +153,8 @@ try {
     await page.waitForFunction(() => !document.querySelector("#desktop-window").disabled);
   };
   // A deterministic bitmap fixture makes screenshot geometry and image rendering observable.
-  let shared = false;
-  await page.route("**/api/v1/apps/editor/start", route => route.fulfill({json:{ok:true}}));
+  let shared = false, appStarts = 0;
+  await page.route("**/api/v1/apps/editor/start", route => { appStarts++; return route.fulfill({json:{ok:true}}); });
   await page.route("**/api/v1/tasks/test-task/apps", route => {
     if (route.request().method()==="POST") {
       const body=route.request().postDataJSON();
@@ -175,7 +175,9 @@ try {
   await page.click('[data-task-app-action="revoke"]');
   await page.waitForSelector('[data-task-app-action="share"]');
   assert.equal(shared,false);
-  await page.keyboard.press("Escape");
+  assert.equal(appStarts,0);
+  assert.equal(await page.locator("dialog[open]").count(),0);
+  await page.click('[data-desktop-surface="display"]');
   await page.setViewportSize({width:1280,height:720});
   const image = await page.evaluate(() => {
     const canvas = document.createElement("canvas");

@@ -155,7 +155,7 @@ export async function verifyFeedback(browser, base, csrf, locale) {
     assert.equal(handshakes.length,sessions);
     item.state="running";
     await close();
-    // Leave with a probe in flight. Its late running result cannot reopen the viewer.
+    // Navigation keeps the owner window. Closing it cancels its probe even on another page.
     await open();
     item.state="busy";
     const beforeLeave=checks.length;
@@ -165,6 +165,9 @@ export async function verifyFeedback(browser, base, csrf, locale) {
     await live.close({code:1008,reason:"app_busy"});
     await probe;
     await owner.evaluate(()=>{location.hash="resources?tab=hardware";});
+    await owner.waitForSelector('[data-resources-tab="hardware"]');
+    assert.equal(await owner.locator(".hosted-viewer.floating").count(),1);
+    await close();
     await aborted;
     await owner.waitForSelector(".hosted-viewer",{state:"detached"});
     item.state="running";

@@ -1,91 +1,126 @@
 import {api} from "./api.js";
+import {icon} from "./icons.js";
 import {currentLocale} from "./i18n.js";
-import {openAppViewer} from "./app_viewer.js";
+import {appPanel, openAppViewer, revealAppViewer, startForViewer} from "./app_viewer.js";
 
 const local = (zh: string, en: string) => currentLocale() === "en-US" ? en : zh;
 export const taskAppLabel = () => local("应用", "Apps");
 type Item = {id: string; name: string; template: string; grant?: string; location?: string};
 type Response = {instances: Item[]};
 
-export function openTaskApps(taskID: string) {
-  const dialog = document.createElement("dialog");
-  dialog.className = "browser-profile-dialog task-apps";
-  dialog.innerHTML = `<form method="dialog">
-    <div class="dialog-head"><h2>${local("共享应用","Share apps")}</h2></div>
-    <p class="field-help">${local("共享会启动应用。你和当前 Task 都能看画面、操作应用及其中的文件。解除共享会断开 Task，应用和数据保留。",
-      "Sharing starts the app. You and this Task can both see and operate it, including its files. Revoking disconnects the Task and keeps the app and data.")}</p>
-    <section data-shared-list></section>
-    <div role="status"></div>
-    <div class="dialog-actions"><button type="button" data-refresh>${local("刷新","Refresh")}</button><button>${local("关闭","Close")}</button></div>
-  </form>`;
-  const list = dialog.querySelector<HTMLElement>("[data-shared-list]")!;
-  const status = dialog.querySelector<HTMLElement>('[role="status"]')!;
-  const refresh = dialog.querySelector<HTMLButtonElement>("[data-refresh]")!;
-  const isCurrent = () => dialog.open && document.querySelector<HTMLElement>("#desktop-tool")?.dataset.taskId === taskID;
-  const observer = new MutationObserver(() => { if (dialog.open && !isCurrent()) dialog.close(); });
-  observer.observe(document.body, {childList:true, subtree:true});
+// A change may finish after the panel closes. On return, fetch a fresh
+// snapshot after that write settles, without applying its old response.
+const changes = new Map<string, Promise<Response>>();
+
+export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: string | undefined, changed: (shared: boolean) => void) {
+  root.innerHTML = `<div class="task-app-controls">
+    <select aria-label="${local("选择应用实例","Select app instance")}"></select>
+    <button type="button" data-share></button>
+    <button type="button" data-refresh>${local("刷新","Refresh")}</button>
+  </div>
+  <div class="task-app-hint" role="status"></div>
+  <div class="task-app-view">
+    <div class="task-app-stage"></div>
+    <div class="desktop-empty-stage is-empty-target">
+      <span class="desktop-empty-icon" aria-hidden="true">${icon("monitor")}</span>
+      <strong class="desktop-capture-notice"></strong>
+      <button type="button" class="desktop-empty-target primary" data-task-app-action="open">${local("打开","Open")}</button>
+    </div>
+  </div>`;
+  const select = root.querySelector("select")!;
+  const open = root.querySelector<HTMLButtonElement>("[data-task-app-action]")!;
+  const share = root.querySelector<HTMLButtonElement>("[data-share]")!;
+  const refresh = root.querySelector<HTMLButtonElement>("[data-refresh]")!;
+  const caption = root.querySelector<HTMLElement>(".desktop-capture-notice")!;
+  const status = root.querySelector<HTMLElement>('[role="status"]')!;
+  const stage = root.querySelector<HTMLElement>(".task-app-stage")!;
   const path = `/api/v1/tasks/${encodeURIComponent(taskID)}/apps`;
-  const run = async (action = "", item?: Item) => {
-    if (refresh.disabled || !isCurrent()) return;
-    refresh.disabled = true;
-    list.querySelectorAll("button").forEach(button => button.disabled = true);
-    status.textContent = local("处理中…","Working…");
+  let items: Item[] = [];
+  let request: AbortController | undefined;
+  const selected = () => items.find(item => item.id === select.value);
+  const current = () => root.isConnected && root.closest<HTMLElement>("#desktop-tool")?.dataset.taskId === taskID;
+  const render = () => {
+    const item = selected();
+    const busy = Boolean(request);
+    refresh.disabled = busy;
+    select.disabled = busy || !items.length;
+    open.disabled = busy || !item;
+    open.hidden = !item;
+    caption.textContent = item?.name || (busy ? "" : local("暂无应用","No apps yet"));
+    share.disabled = busy || !item;
+    share.dataset.taskAppAction = item?.grant ? "revoke" : "share";
+    share.textContent = item?.grant ? local("解除共享","Revoke") : local("共享","Share");
+    if (busy) return;
+    status.textContent = !item ? local("请先在资源 → 应用中新建应用。","Create an app in Resources → Apps first.")
+      : item.grant ? local("已共享 · 解除共享会断开 Task，应用继续运行。","Shared · Revoking disconnects the Task and keeps the app running.")
+      : local("未共享 · 共享后 Task 可启动和操作此实例，访问其中的文件。","Not shared · Sharing lets this Task start the app and access its files.");
+  };
+  const panel = appPanel(taskID, taskCode, stage, id => current() && !root.hidden && select.value === id, render);
+  const run = async (action: "open" | "share" | "revoke" | "list") => {
+    if (request || !current() || root.hidden) return;
+    const item = selected();
+    if (action !== "list" && !item) return;
+    if (action === "open" && revealAppViewer(item!.id)) return;
+    const controller = request = new AbortController();
+    const {signal} = controller;
+    const valid = () => !signal.aborted && current() && !root.hidden;
+    render();
+    status.textContent = action === "open" ? local("正在打开，首次启动可能需要几分钟…","Opening. The first build can take several minutes…") : local("处理中…","Working…");
+    let failed = false;
     try {
-      if (item && (action === "open" || action === "share")) {
-        const operation = "start";
-        await api.request(`/api/v1/apps/${item.id}/${operation}`, {method:"POST",body:"{}"});
-        if (!isCurrent()) return;
-        if (action === "open") {
-          dialog.close();
-          openAppViewer(item, () => {});
-          return;
-        }
+      if (action === "open") {
+        await startForViewer(item!.id);
+        if (valid()) openAppViewer(item!, taskID);
+        return;
       }
-      const result = item ? await api.request<Response>(path, {
-        method:"POST", body:JSON.stringify({id:item.id, action, grant:item.grant || ""}),
-      }) : await api.request<Response>(path);
-      if (!isCurrent()) return;
-      list.replaceChildren();
-      status.textContent = result.instances.length ? "" : local("请先在资源 → 应用中新建应用。","Create an app in Resources → Apps first.");
-      for (const app of result.instances) {
-        const row = document.createElement("div");
-        row.className = "task-app-row";
-        const label = document.createElement("span");
-        const name = document.createElement("strong");
-        name.textContent = app.name;
-        const info = document.createElement("small");
-        info.textContent = [app.location, app.id.slice(0,8)].filter(Boolean).join(" · ");
-        label.append(name, info);
-        if (app.grant) {
-          const state = document.createElement("small");
-          state.className = "browser-state ready";
-          state.textContent = local("已共享","Shared");
-          label.append(state);
-        }
-        row.append(label);
-        const button = (kind: string, text: string) => {
-          const el = document.createElement("button");
-          el.type = "button";
-          el.dataset.taskAppAction = kind;
-          el.textContent = text;
-          el.onclick = () => void run(kind,app);
-          row.append(el);
-        };
-        button("open", local("打开","Open"));
-        if (app.grant) button("revoke", local("解除共享","Revoke"));
-        else button("share", local("共享","Share"));
-        list.append(row);
+      let result: Response;
+      if (action === "list") {
+        await changes.get(taskID)?.catch(() => {});
+        if (!valid()) return;
+        result = await api.request<Response>(path, {signal});
+      } else {
+        const change = api.request<Response>(path, {
+          method:"POST", body:JSON.stringify({id:item!.id, action, grant:item!.grant || ""}),
+        });
+        changes.set(taskID, change);
+        try { result = await change; }
+        finally { if (changes.get(taskID) === change) changes.delete(taskID); }
       }
+      if (!valid()) return;
+      items = result.instances;
+      select.replaceChildren(...items.map(app => new Option(
+        [app.name, app.location, app.id.slice(0,8), app.grant ? local("已共享","Shared") : ""].filter(Boolean).join(" · "), app.id,
+      )));
+      if (item && items.some(entry => entry.id === item.id)) select.value = item.id;
+      if (item && item.id !== select.value) panel.closeInline();
+      panel.update();
+      changed(items.some(app => Boolean(app.grant)));
     } catch {
-      status.textContent = local("操作未完成，请刷新确认。启动失败时请在资源 → 应用中检查环境。","Refresh to verify the result. If startup failed, check the environment in Resources → Apps.");
+      failed = true;
     } finally {
-      refresh.disabled = false;
-      list.querySelectorAll("button").forEach(button => button.disabled = false);
+      if (request === controller) request = undefined;
+      if (valid()) {
+        render();
+        if (failed) status.textContent = local("操作未完成，请刷新确认。启动失败时请在资源 → 应用中检查环境。","Refresh to verify the result. If startup failed, check the environment in Resources → Apps.");
+      }
     }
   };
-  refresh.onclick = () => void run();
-  document.body.append(dialog);
-  dialog.onclose = () => { observer.disconnect(); dialog.remove(); };
-  dialog.showModal();
-  void run();
+  select.onchange = () => {
+    panel.closeInline();
+    panel.update();
+    render();
+  };
+  open.onclick = () => void run("open");
+  refresh.onclick = () => void run("list");
+  share.onclick = () => void run(selected()?.grant ? "revoke" : "share");
+  const pause = () => {
+    request?.abort();
+    request = undefined;
+    panel.pause();
+  };
+  return {
+    pause,
+    resume() { panel.update(); void run("list"); },
+    dispose() { pause(); panel.dispose(); },
+  };
 }

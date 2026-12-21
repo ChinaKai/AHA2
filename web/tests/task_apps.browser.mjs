@@ -1,0 +1,307 @@
+// Both production entry points, real routing, panels, input and CSP. Only
+// the owner API and editor transport are fixtures, with no external services.
+import assert from "node:assert/strict";
+import {randomUUID} from "node:crypto";
+import {readFile, mkdir} from "node:fs/promises";
+import {createServer} from "node:http";
+import {extname, resolve, sep} from "node:path";
+import {pathToFileURL} from "node:url";
+import {setTimeout as delay} from "node:timers/promises";
+
+const root = resolve(import.meta.dirname,"../..");
+const {chromium} = await import(pathToFileURL(process.env.AHA_PLAYWRIGHT_MODULE ||
+  resolve(root,".tools/web-validation/node_modules/playwright/index.mjs")));
+const csp = (await readFile(resolve(root,"internal/httpapi/server.go"),"utf8")).match(/Set\("Content-Security-Policy", "([^"]+)"\)/)[1];
+const browser = await chromium.launch({executablePath:process.env.AHA_BROWSER_EXECUTABLE,headless:true});
+const shots = process.env.AHA_BROWSER_SCREENSHOT_DIR;
+if (shots) await mkdir(shots,{recursive:true});
+const time = "2026-12-20T12:00:00Z";
+const tasks = ["A","B"].map(id => ({id,code:"task-"+id,title:"Editor "+id,status:"waiting_user",
+  project_id:"project-"+id,workspace_id:"workspace-"+id,collaboration_mode:"single",max_agents:1,created_at:time,updated_at:time}));
+const apps = ["notes","extra"].map(id => ({id,name:id === "notes" ? "Notes" : "Draft",template:"editor",location:"Linux",state:"running"}));
+
+async function check(base, target, width, language) {
+  const zh = language === "zh-CN";
+  const context = await browser.newContext({viewport:{width,height:width<500?844:920},locale:language,hasTouch:width<500});
+  const page = await context.newPage();
+  const csrf = randomUUID();
+  const errors = [], starts = [], inputs = [], changes = [], sockets = [];
+  let pending, release, empty = true;
+  const grants = new Map();
+  page.setDefaultTimeout(5500);
+  page.on("pageerror",e=>errors.push(e.message));
+  const capture = async name => {
+    if (shots) await page.screenshot({path:resolve(shots,`${target}-apps-${width}-${name}.png`)});
+  };
+  await page.route("**/api/v1/**",async route=>{
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname.slice("/api/v1/".length);
+    const send = json => route.fulfill({json});
+    if (path==="auth/status") return send({authenticated:true,owner_id:"test",username:"tester",csrf_token:csrf});
+    if (path==="settings/general") return send({general:{language}});
+    if (path==="assistant") return send({assistant:{enabled:false},messages:[],models:[],tools:[]});
+    if (path==="tasks") return send({tasks,counts:{}});
+    if (path==="workspaces") return send({workspaces:tasks.map(t=>({id:t.workspace_id,project_id:t.project_id,name:"Lab "+t.id,transport:"native",health:"ready"}))});
+    if (path==="projects") return send({projects:tasks.map(t=>({id:t.project_id,name:"Project "+t.id}))});
+    if (path==="apps") return send({instances:apps,location:"linux"});
+    if (/^apps\/.+\/start$/.test(path)) {
+      assert.equal(req.method(),"POST");
+      assert.ok(req.headers()["x-csrf-token"]===csrf);
+      starts.push(path);
+      if (pending) await pending;
+      return send({ok:true});
+    }
+    const task = tasks.find(t=>path.split("/")[1]===t.id);
+    if (!task) return send({});
+    if (path==="tasks/"+task.id) return send({task,agents:[{agent_id:"main",role:"main",status:"idle",backend:"agy",
+      runtime_config_valid:true,model_source:"agy_native",wire_model:"default",filesystem:"workspace-write",approval:"never"}],turns:[],memory:{}});
+    if (path.includes("/conversation")) return send({conversation:{items:url.searchParams.has("after")?[]:[
+      {task_id:task.id,id:"chat",sequence:1,category:"chat",kind:"user_message",summary:zh?"请在编辑器里记录今天的安排。":"Please record today's plan in the editor.",created_at:time}
+    ],latest_sequence:1}});
+    if (path.endsWith("/channel-routes")) return send({destinations:[],contacts:[],members:[]});
+    if (path.endsWith("/mail")) return send({accounts:[],messages:[],templates:[]});
+    if (path.endsWith("/desktop")) return send({status:{supported:true,foreground_supported:true,shared_control_supported:true,session:null}});
+    if (path.endsWith("/desktop/windows")) return send({windows:[]});
+    if (path.endsWith("/apps")) {
+      if (req.method()==="POST") {
+        const body = req.postDataJSON();
+        assert.ok(req.headers()["x-csrf-token"]===csrf && task.id==="A" && body.id==="notes");
+        changes.push(body.action);
+        if (body.action==="share") grants.set(task.id,randomUUID());
+        else {assert.ok(body.grant===grants.get(task.id)); grants.delete(task.id);}
+      }
+      return send({instances:empty?[]:apps.map(app=>({...app,grant:app.id==="notes"?grants.get(task.id):undefined}))});
+    }
+    return send({});
+  });
+  await page.addInitScript(task=>{
+    window.EventSource = class extends EventTarget {close(){}};
+    sessionStorage.setItem("aha2.navigation",JSON.stringify({view:"tasks",taskID:task.id,task,agentID:"main"}));
+  },tasks[0]);
+  const frame = Buffer.from(await page.evaluate(()=>{
+    const c=document.createElement("canvas");
+    c.width=1280; c.height=800;
+    const ctx=c.getContext("2d");
+    ctx.fillStyle="#ffffff";ctx.fillRect(0,0,1280,800);
+    ctx.fillStyle="#e7edf6";ctx.fillRect(0,0,1280,74);
+    ctx.fillStyle="#284466";ctx.font="bold 28px sans-serif";ctx.fillText("Notes.txt   ·   Editor",30,47);
+    ctx.font="32px monospace";
+    ["Today","", "09:00   Check shared notes","10:30   Review changes","14:00   Team meeting"].forEach((line,i)=>ctx.fillText(line,48,145+i*56));
+    ctx.fillRect(48,398,3,35);
+    return c.toDataURL("image/jpeg").split(",")[1];
+  }),"base64");
+  await page.routeWebSocket("**/api/v1/apps/*/stream",socket=>{
+    socket.onMessage(raw=>{
+      const e=JSON.parse(raw);
+      if ("csrf" in e) {
+        assert.ok(e.csrf===csrf && socket.url().endsWith("/"+e.id+"/stream"));
+        sockets.push(socket);
+        socket.send(frame);
+      } else inputs.push(e);
+    });
+  });
+  const click = selector => page.locator(selector).click();
+  const viewer = page.locator(".hosted-viewer");
+  const chat = page.locator("#message-form textarea:enabled");
+  const action = kind => click(`[data-task-app-action="${kind}"]`);
+  const ready = () => page.waitForSelector(".hosted-status[hidden]",{state:"attached"});
+  const tab = '[data-task-tool="browser"]';
+  const surface = name => click(`[data-desktop-surface="${name}"]`);
+  const fits = async selector => {
+    const metrics=await page.locator(selector).evaluate(el=>{
+      const r=el.getBoundingClientRect();
+      return [r.x,r.right,r.width,el.clientWidth,el.scrollWidth];
+    });
+    const [left,right,w,client,scroll]=metrics;
+    assert.ok(left>=-1 && right<=width+1 && w>0 && scroll<=client+1,selector+" "+metrics);
+  };
+  try {
+    await page.goto(base);
+    await chat.waitFor();
+    await page.waitForSelector('[data-message-id="chat"]');
+    await click(tab);
+    await surface("apps");
+    await page.getByText(zh?/请先在资源/:/Create an app in Resources/).waitFor();
+    if (width===390) await capture("empty");
+    empty=false;
+    await click(".task-apps [data-refresh]");
+    await action("share");
+    await page.waitForSelector('[data-task-app-action="revoke"]:enabled');
+    assert.deepEqual(starts,[]);
+    assert.deepEqual(await page.locator("[data-desktop-surface]").evaluateAll(els=>els.map(el=>el.ariaPressed)),["false","false","true"]);
+    assert.equal(await page.locator("[data-task-apps]").innerText(),zh?"应用":"Apps");
+    const heights=await page.locator("[data-desktop-surface]").evaluateAll(els=>els.map(el=>el.offsetHeight));
+    assert.equal(new Set(heights).size,1);
+    if (width===1440) await capture("picker");
+    await action("open");
+    await ready();
+    assert.equal(await page.locator(".task-app-stage .hosted-viewer").count(),1);
+    assert.equal(await page.locator("dialog[open]").count(),0);
+    assert.equal(sockets.length,1);
+    for (const sel of [".task-apps",".task-app-controls",".hosted-window header",".hosted-input",".desktop-surface-switch"]) await fits(sel);
+    if(width<500) await click(".hosted-window [data-size]");
+    await capture("inline");
+    await click(".hosted-screen canvas");
+    await page.keyboard.press("Control+k");
+    await page.keyboard.down("Shift");
+    if(width>=1200) {
+      await chat.click();
+      await page.keyboard.up("Shift");
+      await page.keyboard.type("chat only");
+      assert.equal(await chat.inputValue(),"chat only");
+      await delay(80);
+      assert.deepEqual(inputs.filter(e=>e.type==="key").map(e=>e.down?e.code:-e.code),[37,45,-45,-37,50]);
+      assert.ok(inputs.some(e=>e.type==="release"));
+    } else await page.keyboard.up("Shift");
+    await click(".hosted-window [data-mode]");
+    if (width===320) await page.evaluate(()=>{HTMLElement.prototype.requestFullscreen = undefined;});
+    await click(".hosted-window [data-full]");
+    await page.waitForSelector(".hosted-viewer.full");
+    const fullscreen=await page.locator(".hosted-window").boundingBox();
+    assert.ok(Math.abs(fullscreen.width-width)<2,"fullscreen clipped");
+    if (width===1440) await capture("full");
+    await click(".hosted-window [data-full]");
+    await page.waitForSelector(".hosted-viewer:not(.full)");
+    const field=page.locator(".hosted-input input");
+    await field.fill("我的草稿");
+    await field.evaluate(el=>{
+      el.dispatchEvent(new CompositionEvent("compositionend",{data:"稿",bubbles:true}));
+      const e=new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true});
+      if (el.dispatchEvent(e)) throw new Error("composition Enter not intercepted");
+    });
+    await click("[data-pop]");
+    await page.waitForSelector("body > .hosted-viewer.floating");
+    await fits(".hosted-window header");
+    await capture("floating");
+    if(width>=1000) {
+      for (const [control,axis] of [["[data-drag]","x"],["[data-resize]","width"]]) {
+        const before=await viewer.boundingBox();
+        const r=await page.locator(control).boundingBox();
+        await page.mouse.move(r.x+r.width/2,r.y+r.height/2);
+        await page.mouse.down();
+        await page.mouse.move(r.x+r.width/2-55,r.y+r.height/2+10,{steps:5});
+        await page.mouse.up();
+        assert.ok((await viewer.boundingBox())[axis]<before[axis]-40,control);
+      }
+    }
+    await click("[data-minimize]");
+    await page.waitForSelector("[data-restore-app]");
+    if (width===390) await capture("minimized");
+    assert.ok(!await viewer.isVisible());
+    await action("open");
+    assert.equal(await viewer.count(),1);
+    await click("[data-pop]");
+    await page.waitForSelector(".task-app-stage .hosted-viewer");
+    assert.equal(await field.inputValue(),"我的草稿");
+    assert.equal(await page.locator(".hosted-viewer [data-mode]").innerText(),zh?"返回应用":"Back to app");
+    await surface("display");
+    assert.ok(!await viewer.isVisible());
+    await surface("browser");
+    await surface("apps");
+    await page.waitForSelector('[data-task-app-action="revoke"]:enabled');
+    assert.equal(await field.inputValue(),"我的草稿");
+    assert.equal(sockets.length,1);
+    assert.equal(starts.length,1);
+    await action("revoke");
+    await page.waitForSelector('[data-task-app-action="share"]:enabled');
+    assert.deepEqual(changes,["share","revoke"]);
+    assert.equal(sockets.length,1);
+    if (width>=1200) {
+      await click("#pin-task-tool");
+      await click("[data-pop]");
+      await click("[data-minimize]");
+      await click('[data-task-band-open="B"]');
+      await page.waitForSelector('#desktop-tool[data-task-id="B"]');
+      await surface("apps");
+      await page.waitForSelector('[data-task-app-action="share"]:enabled');
+      assert.equal(await page.locator(".task-app-stage canvas").count(),0);
+      await click("[data-restore-app]");
+      assert.ok(await page.locator("[data-pop]").isDisabled());
+      assert.match(await page.locator("[data-drag]").innerText(),/task-A/);
+      await click("[data-minimize]");
+      await click('[data-task-band-open="A"]');
+      await page.waitForSelector('#desktop-tool[data-task-id="A"]');
+      await page.waitForSelector('[data-task-app-action="share"]:enabled');
+      await click("[data-restore-app]");
+      await click("[data-pop]");
+      await page.waitForSelector(".task-app-stage .hosted-viewer");
+      assert.equal(await field.inputValue(),"我的草稿");
+      await chat.fill("keep focus");
+      await sockets[0].close({code:4000});
+      await page.waitForSelector(".hosted-status:visible");
+      await ready();
+      assert.equal(sockets.length,2);
+      assert.ok(await chat.evaluate(el=>el===document.activeElement));
+      assert.equal(starts.length,1);
+    }
+    await page.selectOption(".task-app-controls select","extra");
+    assert.equal(await viewer.count(),0);
+    pending=new Promise(done=>release=done);
+    await action("open");
+    await page.waitForFunction(()=>document.querySelector(".task-app-controls select").disabled);
+    await surface("display");
+    release();
+    await delay(180);
+    assert.equal(await viewer.count(),0);
+    assert.deepEqual(starts,["apps/notes/start","apps/extra/start"]);
+    if (width===1440) {
+      // Open a fresh owner-only window from Resources, then request the same
+      // instance in a Task. Do not rebind or duplicate it across chunks.
+      await click('[data-view="resources"]:visible');
+      await click('[data-resources-tab="apps"]');
+      await click('[data-app-id="notes"] [data-act="open"]');
+      await ready();
+      await page.waitForSelector(".hosted-viewer.floating");
+      assert.equal(await page.locator("[data-pop]").isVisible(),false);
+      await capture("resources");
+      await click("[data-minimize]");
+      await click('[data-view="tasks"]:visible');
+      await click('[data-task="A"] .task-card-main');
+      await page.waitForSelector('#desktop-tool[data-task-id="A"]');
+      await surface("apps");
+      await action("open");
+      await viewer.waitFor({state:"visible"});
+      assert.equal(await viewer.count(),1);
+      assert.equal(await page.locator("[data-pop]").isVisible(),false);
+      assert.equal(await page.locator(".task-app-stage canvas").count(),0);
+      assert.equal(starts.length,3);
+      assert.equal(sockets.length,3);
+      assert.deepEqual(changes,["share","revoke"]);
+      await click(".hosted-window [data-close]");
+      assert.equal(await viewer.count(),0);
+      if (target==="build") {
+        const urls=await page.evaluate(()=>performance.getEntriesByType("resource")
+          .map(e=>new URL(e.name)).filter(u=>u.pathname==="/app_viewer.js").map(u=>u.search));
+        assert.equal(new Set(urls).size,1);
+        assert.ok(urls[0].startsWith("?v="));
+      }
+    }
+    assert.deepEqual(errors,[]);
+    console.log(target,width,language,"passed",starts.length,"explicit starts",sockets.length,"owner connections");
+  } catch(error) {
+    await capture("failed");
+    console.error(target,width,errors);
+    throw error;
+  } finally { release?.(); await context.close(); }
+}
+
+try {
+  for (const target of ["build","dist"]) {
+    const folder=resolve(root,"web",target);
+    const server=createServer(async(req,res)=>{
+      const path=new URL(req.url,"http://localhost").pathname;
+      const file=resolve(folder,path==="/"? "index.html" : path.slice(1));
+      if (!file.startsWith(folder+sep)) return res.writeHead(404).end();
+      try {
+        const type={".html":"text/html",".js":"text/javascript",".css":"text/css",".png":"image/png",".svg":"image/svg+xml"}[extname(file)];
+        res.writeHead(200,{"Content-Security-Policy":csp,"Content-Type":type||"application/octet-stream"}).end(await readFile(file));
+      } catch {res.end();}
+    });
+    await new Promise(ok=>server.listen(0,"127.0.0.1",ok));
+    try {
+      for(const [width,lang] of [[1440,"zh-CN"],[1120,"en-US"],[390,"zh-CN"],[320,"en-US"]])
+        await check("http://127.0.0.1:"+server.address().port,target,width,lang);
+    } finally { server.close(); }
+  }
+} finally {await browser.close();}

@@ -300,6 +300,7 @@ web/src/api.ts	POST	/api/v1/workspaces/${id}/detect	1
 web/src/app_resources.ts	POST	/api/v1/apps	1
 web/src/app_resources.ts	POST	/api/v1/apps/${id}/${action}	1
 web/src/app_resources.ts	POST	/api/v1/apps/environments	1
+web/src/app_viewer.ts	POST	/api/v1/apps/${id}/${operation}	1
 web/src/app_viewer.ts	GET/see-source	/api/v1/apps/${item.id}/stream	1
 web/src/browser_login.ts	GET/see-source	/api/v1/browser/profiles/${encodeURIComponent(profile)}/login/${encodeURIComponent(login)}	1
 web/src/channels.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/access	1
@@ -335,7 +336,6 @@ web/src/system_update.ts	GET/see-source	/api/v1/system/update	1
 web/src/system_update.ts	POST	/api/v1/system/update/apply	1
 web/src/system_update.ts	GET/see-source	/api/v1/system/update/changes	1
 web/src/system_update.ts	POST	/api/v1/system/update/check	1
-web/src/task_apps.ts	POST	/api/v1/apps/${item.id}/${operation}	1
 web/src/task_apps.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(taskID)}/apps	1
 web/src/update_badge.ts	GET/see-source	/api/v1/system/update/check	1
 web/src/workspace_viewer.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(task)}/workspace-targets	1

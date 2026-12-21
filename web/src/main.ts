@@ -7861,6 +7861,7 @@ function render(): void {
   // (logout) releases and aborts it before any other render path can return
   // early. A changed programmatic tab is followed on the preserved page.
   if (!state.auth?.authenticated) {
+    window.dispatchEvent(new Event("aha-logout"));
     leaveProjectVisit();
     delete petWorkbenchSnapshots.overview;
     delete petWorkbenchSnapshots.records;

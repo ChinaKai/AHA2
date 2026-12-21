@@ -223,6 +223,10 @@ test("browser tool keeps its persisted ID and renders shared control, not a plac
   const html = tools.renderTaskToolPanel("browser", detail("render-test"), "main", "", "split", "", false, "", desktop.renderDesktopPanel);
   assert.match(html, /id="desktop-tool"/);
   assert.doesNotMatch(html, /后续版本|task-tool-placeholder/);
+  assert.deepEqual(Array.from(html.matchAll(/data-desktop-surface="(.*?)"/g),m=>m[1]),["display","browser","apps"]);
+  assert.match(html, /data-task-apps[^>]+aria-pressed="false"/);
+  assert.doesNotMatch(html, /data-task-apps[^>]+aria-haspopup/);
+  assert.match(html, /class="task-apps"[^>]+hidden/);
   assert.match(desktop.renderDesktopPanel(detail('task"><script>')), /data-task-id="task&quot;&gt;&lt;script&gt;"/);
 });
 

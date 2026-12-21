@@ -167,6 +167,18 @@ async function verify(target) {
     await open(page);
     await ready(page);
     assert.equal(authenticated,1);
+    assert.equal(await page.locator("dialog[open]").count(),0);
+    assert.equal(await page.locator("body > .hosted-viewer.floating").count(),1);
+    assert.equal(await page.locator(".hosted-viewer [data-pop]").isVisible(),false);
+    await page.locator(".hosted-input input").fill("Draft");
+    await page.click(".hosted-viewer [data-minimize]");
+    await page.click('[data-resources-tab="hardware"]');
+    await page.click('[data-resources-tab="apps"]');
+    await page.waitForSelector("[data-app-id] .ready");
+    await open(page);
+    assert.equal(await page.locator(".hosted-viewer").count(),1);
+    assert.equal(await page.locator(".hosted-input input").inputValue(),"Draft");
+    assert.equal(authenticated,1);
     if (target === "build") {
       for (const name of ["api.js","i18n.js"]) {
         const imports = await page.evaluate(name => performance.getEntriesByType("resource")
