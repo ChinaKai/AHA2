@@ -149,3 +149,99 @@ Web: delayed/throttled mock transport, adaptive downgrade/recovery, input coordi
 mapping at different resolutions, dropdown/gestures/drafts and reconnect cleanup.
 Native: actual owned fixture warm performance + compressed sizes, input regression.
 Report simulated WAN separately from real public-network measurement.
+
+## 共享桌面和窗口的自动预览与输入（task-1281）
+
+Web 自动档从 1440×810、JPEG 76、100 ms 开始。连续 8 个轻量且解码快的活动帧可以升到 1920×1080、82、80 ms。连续两次过慢就降档。如果刚升档就回退，再次尝试前需要的快帧数翻倍，最多 64 帧。单帧体积大不会单独触发降档。手动清晰、手动省流和未指定参数的旧客户端仍用原来的设置。HTTP 回退仍走单次请求，轮询间隔至少 120 ms。
+
+协议版本仍为 1。服务端用 `ready.changes=true` 声明支持变化检测。仅在收到该声明且已显示自动档帧后，Web 才在 ACK 里发 `changes=true`。丢弃帧的 ACK 释放额度并请求恢复完整预览。较早帧的迟到 ACK 只能释放额度。最多两帧未确认，超过 10 秒未确认会断开。输入继续走 HTTP。
+
+- 每个连接单独记录画面摘要。Windows 读取原尺寸位图并完成遮挡和空白检查后，在缩放前对全部像素做比对。相同目标、相同配置和操作序号下，静止探测可跳过缩放与编码。采集后的身份和控制检查照常执行。无法计算原始摘要时，仍可对编码结果和元数据做比对。等尺寸时直接编码，保留现有 GDI+ JPEG 编码器和上限，未改变色度采样方式。
+- 自动档质量至少为 75 时，约 500 ms 无变化会补一帧，最高 1920×1080、85。保持宽高比，不放大小窗口。静止时约每 3 秒刷新一次帧凭据。跳过的探测不占 64 帧历史。下一帧的 `idle=true` 表示期间省略过相同帧，客户端不拿这段间隔判断网络拥塞。低带宽档不强行补大图。
+- 操作结束会唤醒串流检查。交互档按上次发出帧的采集起点计算，最快约 67 ms 后再次采集。跨越输入的采集仍作废。两帧可同时解码，按到达序号防止旧帧覆盖，换连接时释放解码器和 Blob URL。
+- 从按下到释放固定显示帧，释放时立即发送一次完整点击。两次释放各一对按下和抬起，双击由 Windows 按实际到达间隔和系统设置识别。网络延迟过大可能分成两次单击。不会追加第三次，也不会重发结果不确定的请求。
+- 指针操作串行，等待回执时视频继续更新。最多暂存 4 个尚未发送的指针操作，每个最多等 400 ms。同一帧、同一坐标、同方向的相邻滚轮可在原有 2400 限制内合并。只在上一个请求明确成功后发送下一项，用原始帧 ID 和独立动作 ID。失焦、切换、断开、过期、权限或原生表面变化会丢弃待发项。文字草稿和快捷键不进入该队列。坐标取原始宽高和当前图像边界，和 JPEG 尺寸无关。
+
+### 复验入口
+
+在隔离目录准备对应提交的源码、Go、Node、锁文件指定的 Web 依赖和 Playwright。运行 Web 夹具前执行 `npm --prefix web run build`。`AHA2_WEB_VALIDATION_DIR` 指向含 `node_modules/playwright` 的目录，`AHA_BROWSER_EXECUTABLE` 指向 Chromium 可执行文件。默认使用本次构建的 `web/build`，也可用 `AHA_DESKTOP_BUILD` 指定绝对路径。使用临时浏览器上下文，禁止使用日常 Profile 和真实账号。
+
+**无桌面输入的回环测量**可在 Linux 运行。它启动临时内存数据库、自建测试账号和只监听回环的 Go 服务，使用真实会话校验、HTTP、WS 和 Chromium。画面由 Go 生成，输入只改变内存计数器。
+
+```sh
+AHA_DESKTOP_FEEDBACK=synthetic go test -count=1 -p 8 -parallel 8 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+node --test --test-concurrency=8 web/tests/*desktop*.test.mjs
+node --test --test-concurrency=8 web/tests/desktop*.browser.mjs
+```
+
+后两条命令中，浏览器套件从仓库相对位置 `.tools/web-validation` 加载 Playwright。设置 `AHA_BROWSER_SCREENSHOT_DIR` 到本轮临时目录。只测输入顺序、慢回执和解码乱序时，运行 `web/tests/desktop_panel.test.mjs` 即可。Go 测试 `TestFramesDelayedDeliveryViewsAndReplay`、`TestSharedInputRemainsSingleFlightAndOwnerStopCancels`、`TestDesktopBatchExecutionAndFailFast` 使用模拟提供方，不注入系统输入。
+
+**Windows 离屏编码**只需 `desktop.test.exe`、Windows PowerShell 5.1、.NET Framework 桌面程序集和临时测试环境。可在 Linux 交叉生成。不要对测试二进制省略运行过滤器。
+
+```sh
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -p 8 -parallel 8 -c -o "$TMPDIR/desktop.test.exe" ./internal/desktop
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -p 8 -parallel 8 -c -o "$TMPDIR/httpapi.test.exe" ./internal/httpapi
+```
+
+```powershell
+$env:AHA_DESKTOP_FEEDBACK = 'offscreen'
+.\desktop.test.exe -test.v -test.run '^TestNativePreviewOffscreen$'
+```
+
+该入口只编译助手代码并绘制 1920×1080 内存位图，检查右下角单像素变化、三档缩放和 JPEG 解码标记，输出各 20 次热编码的字节数与耗时。它不创建业务窗口、不枚举窗口、不读屏、不调用输入。不能据此推断真实抓图、显示 FPS 或系统双击。现有真实抓图用例经过 Windows 输入桌面检查，没有验证过可在非交互桌面运行的真实读屏入口。
+
+**以下命令只允许在一次性、独立登录的 Windows 交互虚拟机中运行**。不要在日常桌面运行。先准备隔离的临时用户、Profile 和测试目录，退出其他应用。按 100%、150% 和 200% DPI 记录屏幕尺寸、实际窗口尺寸、网络及运行模式。先跑基线，再在同一环境跑候选，分别保留测试输出和退出码。每条命令单独执行，失败时先检查测试环境和窗口身份。
+
+```powershell
+$env:AHA_NATIVE_STREAM_TEST = '1'
+go test -count=1 -p 8 -parallel 8 -v ./internal/desktop -run '^TestNativeResidentPreviewPerformance$'
+$env:AHA_FOREGROUND_FIXTURE_TEST = '1'
+go test -count=1 -p 8 -parallel 8 -v ./internal/desktop -run '^TestForegroundNativeOwnedWindow$'
+$env:AHA_FOREGROUND_DESKTOP_TEST = '1'
+go test -count=1 -p 8 -parallel 8 -v ./internal/desktop -run '^TestForegroundNativeOwnNewDesktop$'
+$env:AHA_DESKTOP_FEEDBACK = 'isolated-windows'
+go test -count=1 -p 8 -parallel 8 -v ./internal/httpapi -run '^TestDesktopFeedbackOwnedWindow$'
+```
+
+第一项只抓自建非激活窗口。第二项实测两次独立点击能否触发一次双击，以及拖动、滚轮、中文、焦点、过期几何和取消后按键释放。第三项会创建、切换和清理测试虚拟桌面，检查显示器坐标和实际输入。第四项通过同一个 Web 测量脚本操作自建 WinForms 文字窗口，测真实单窗采集和输入到 Chromium 首次可见标记的回环耗时。它需要构建好的 Web、Playwright 和 Chromium。使用交叉编译的 `httpapi.test.exe` 时，在源码树的 `internal/httpapi` 目录用 `-test.v -test.run '^TestDesktopFeedbackOwnedWindow$'` 运行，保留相邻的 `internal/desktop/*.cs`、`foreground_native_fixture.ps1`、`web/tests/desktop_feedback.mjs` 和 `web/build`。这些入口都不提供跨机局域网测量。
+
+### 2026-12-21 同机对照
+
+基线产品代码为 `b131e8cd979c2200abf9f04fe536778762b201b8`，候选代码为 `72e81387cf13d7a32bd5ee3965eba6d7218d7371`。复现时在两个独立目录分别解包 `git archive 5cc56d9d` 和候选。前者只在基线上加入了测量夹具。将候选的 `web/tests/desktop_feedback.mjs` 同样放入基线目录，Windows 实测还要同步 `internal/desktop/foreground_native_fixture.ps1` 以保持文字窗口尺寸和绘制一致。分别构建 Web，按上述命令先后测量，不能共用一个 `web/build`。
+
+本轮使用 AHA2-BUILDER-SERVER、Linux amd64、Go 1.27.4、Node 24.21.0、Chromium 159.0.8154.6 无头临时上下文。视口 1440×900 CSS px，DPR 1.5，源为 1920×1080 合成字形页，无物理显示器 DPI。网络为 127.0.0.1，无额外带宽限制。单击从 pointerup 计时，滚轮从 wheel 计时，到首次在 requestAnimationFrame 中从可见图像读到变化的红蓝标记。该时刻不包含显示器扫描输出。独立输入交替执行，每次都等标记变化。分位数用近邻秩，单位 ms。
+
+| 指标 | 基线 | 候选 |
+| --- | ---: | ---: |
+| 单击 20 次 P50 / P95 | 395.4 / 412.5 | 62.6 / 63.5 |
+| 滚轮 20 次 P50 / P95 | 72.8 / 74.0 | 57.6 / 58.0 |
+| 40 次输入到发起 HTTP P50 / P95 | 2.1 / 301.2 | 1.0 / 1.2 |
+| 服务端合成和编码 n，P50 / P95 | 266，18 / 20 | 138，26 / 29 |
+| 面板解码 n，P50 / P95 | 180，6.9 / 7.9 | 138，10 / 11.4 |
+| 静止分辨率 | 1280×720 | 1920×1080 |
+| 静止字形 RGB 平均绝对误差（0–255，越低越好） | 20.72 | 2.14 |
+| 静止 4 秒的 WS 二进制负载 MB/s | 2.709 | 0.146 |
+
+字形误差按浏览器把静止 JPEG 恢复到源尺寸后，顶部 1920×360 区域与已知字形逐通道比较。它反映这个测试页的细节保留，不能推断 Windows 字体渲染或 GDI+ 色度采样。采集和解码分位数覆盖整轮已发送帧和实际进入解码的帧，包含静止及连续滚动。合成提供方每次都编码，不测原生提前跳过编码的收益。没有单独测网络传输耗时。
+
+每段活动连续发 50 次滚轮，每次调用返回后等 80 ms。第二段人为推迟浏览器处理 HTTP 回执 110 ms，视频不加延迟。显示 FPS 按每个绘制周期可见的新图像计数，同时统计不同标记的出现频率。流量按十进制 MB 计，含帧元数据，不含 HTTP、ACK 或传输层开销。写请求数是该时间窗口内启动的请求，滚轮可合并，不等于执行成功的物理事件数。
+
+| 回执 | 版本 | 实测秒数 | 显示 FPS | 标记变化/秒 | MB/s | 写请求 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 正常 | 基线 | 5.00 | 9.80 | 9.80 | 2.781 | 50 |
+| 正常 | 候选 | 5.04 | 9.93 | 9.93 | 3.986 | 50 |
+| +110 ms | 基线 | 5.03 | 4.97 | 4.77 | 2.758 | 25 |
+| +110 ms | 候选 | 5.05 | 8.72 | 8.72 | 3.508 | 45 |
+
+另测过相同序列的 1600×900、80、80 ms 起步档，单次滚轮 P50 / P95 为 91.8 / 92.6 ms，活动 4.84 MB/s。只把检查周期放到 100 ms 后为 58.5 / 76.3 ms，活动 4.83 MB/s。最终采用 1440×810、76、100 ms，减少连续操作时的大帧开销，静止再补 1080p。正常活动流量仍比基线高约 43%，静止低约 95%。正常滚动接近 10 FPS，延迟回执下未达 10 FPS。未验证实际局域网 ≤150 ms、Windows 原生性能或真实输入。
+
+Linux 验证在任务专属目录 `/srv/build/users/kaikai/tmp-for-build/task-1281.uVZzTh7r` 中放置构建副本和临时文件，TMPDIR 与 GOTMPDIR 均指向该处。运行前设置 GOMAXPROCS=8。以下命令及上面的合成回环、Web 构建、74 项相关单测、3 套 Chromium 回归、两个 Windows 测试程序交叉编译均退出 0。常规 HTTP 测试中的可选回环测试另行显式开启。未运行完整仓库测试、Windows 二进制或部署流程。
+
+```sh
+go test -count=1 -p 8 -parallel 8 ./internal/desktop
+go test -count=1 -p 8 -parallel 8 ./internal/httpapi -run Desktop
+go test -count=1 -race -p 8 -parallel 8 ./internal/desktop
+go test -count=1 -race -p 8 -parallel 8 ./internal/httpapi -run Desktop
+go vet -p 8 ./internal/desktop ./internal/httpapi
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -p 8 ./internal/desktop ./internal/httpapi
+```
