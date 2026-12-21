@@ -60,7 +60,10 @@ interface PanelState {
   probeDesktopActive: boolean;
   probeDesktopKnown: boolean;
 }
-interface Gesture { x: number; y: number; button: string; pointerID: number; observationID: string }
+interface Gesture {
+  x: number; y: number; button: string; pointerID: number; observationID: string;
+  bounds: DOMRectReadOnly;
+}
 type TouchGestureMode = "pending" | "pinch" | "scroll";
 interface TouchGesture {
   pointers: Map<number, {x: number; y: number}>;
@@ -130,7 +133,7 @@ interface Binding {
   removeVisibility: () => void;
   changingTarget?: boolean;
   chooserActive: boolean; inputKind: InputKind | null; inputs: PendingInput[]; gesture: Gesture | null;
-  touchPointers: Map<number, {x: number; y: number}>; touchGesture: TouchGesture | null;
+  touchPointers: Map<number, {x: number; y: number}>; touchGesture: (TouchGesture & {bounds: DOMRectReadOnly}) | null;
   wheelQueue: WheelQueue; scrollSpeedIndex: number;
   mouseOpen: boolean; mouseDrag: MouseControlDrag | null; mouseSuppressClick: boolean;
   pointerQueue: PointerQueue; pointerDrag: PointerDrag | null; pointerLocalAt: number;
@@ -1904,12 +1907,17 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
   binding.inputs.push({kind, payload, target, until: Math.min(Date.now() + pendingInputLifetimeMS, state.observedAt + 25000)});
 }
 
-function imagePointAt(binding: Binding, clientX: number, clientY: number): {x: number; y: number} | null {
+// Centering can translate the image without resizing it. Both ends of a
+// press must use the same viewport-to-image mapping, even before resize fires.
+function sameImageBounds(a: DOMRectReadOnly, b: DOMRectReadOnly): boolean {
+  return a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+}
+
+function imagePointAt(binding: Binding, clientX: number, clientY: number,
+  bounds = binding.root.querySelector<HTMLImageElement>("#desktop-image")?.getBoundingClientRect()): {x: number; y: number} | null {
   const observation = binding.state.observation;
-  const image = binding.root.querySelector<HTMLImageElement>("#desktop-image");
-  if (!observation || !image || (!observation.image && !binding.imageURL) || observation.width <= 0 || observation.height <= 0) return null;
-  const bounds = image.getBoundingClientRect();
-  if (bounds.width <= 0 || bounds.height <= 0) return null;
+  if (!observation || (!observation.image && !binding.imageURL) || observation.width <= 0 || observation.height <= 0) return null;
+  if (!bounds || bounds.width <= 0 || bounds.height <= 0) return null;
   return {
     x: Math.max(0, Math.min(observation.width - 1, (clientX - bounds.left) / bounds.width * observation.width)),
     y: Math.max(0, Math.min(observation.height - 1, (clientY - bounds.top) / bounds.height * observation.height)),
@@ -2097,9 +2105,11 @@ function bindInput(binding: Binding): void {
       if (binding.touchPointers.size >= 2) {
         const geometry = pinchGeometry(binding.touchPointers);
         if (geometry) {
+          const bounds = binding.gesture?.bounds ?? image.getBoundingClientRect();
           cancelGesture(binding);
           pauseObservation(binding);
           binding.touchGesture ||= {
+            bounds,
             pointers: binding.touchPointers,
             startPointers: new Map(binding.touchPointers),
             initialCenterX: geometry.centerX,
@@ -2125,13 +2135,14 @@ function bindInput(binding: Binding): void {
     if (binding.gesture || binding.touchGesture) return;
     if (!foreground(state)) return; // background pointer handling lives on click
     if (!pointerReady(binding) || !["click", "drag"].some(kind => inputAllowed(state, kind as InputKind))) return;
-    const point = imagePoint(binding, event);
+    const bounds = image.getBoundingClientRect();
+    const point = imagePointAt(binding, event.clientX, event.clientY, bounds);
     if (!point || ![0, 1, 2].includes(event.button)) return;
     setVirtualPointer(binding, point.x, point.y);
     pauseObservation(binding);
     image.focus({preventScroll: true});
     event.preventDefault();
-    binding.gesture = {...point, button: ["left", "middle", "right"][event.button],
+    binding.gesture = {...point, bounds, button: ["left", "middle", "right"][event.button],
       pointerID: event.pointerId, observationID: state.observation!.id};
     image.setPointerCapture(event.pointerId);
   });
@@ -2182,7 +2193,9 @@ function bindInput(binding: Binding): void {
       binding.touchGesture = null;
       schedule(binding);
       if (gesture.mode === "pending" && !gesture.moved && Date.now() - gesture.startedAt <= 500) {
-        const point = imagePointAt(binding, gesture.initialCenterX, gesture.initialCenterY);
+        const bounds = image.getBoundingClientRect();
+        if (!sameImageBounds(gesture.bounds, bounds)) return;
+        const point = imagePointAt(binding, gesture.initialCenterX, gesture.initialCenterY, bounds);
         if (point && pointerReady(binding) && inputAllowed(state, "click")) {
           setVirtualPointer(binding, point.x, point.y);
           performInput(binding, "click", {...point, button: "right"}, gesture.initialObservationID);
@@ -2197,7 +2210,9 @@ function bindInput(binding: Binding): void {
     binding.gesture = null;
     schedule(binding);
     if (image.hasPointerCapture(event.pointerId)) image.releasePointerCapture(event.pointerId);
-    const point = imagePoint(binding, event);
+    const bounds = image.getBoundingClientRect();
+    if (!sameImageBounds(gesture.bounds, bounds)) return;
+    const point = imagePointAt(binding, event.clientX, event.clientY, bounds);
     if (!point) return;
     const moved = Math.hypot(point.x - gesture.x, point.y - gesture.y) > 5;
     if (moved) {

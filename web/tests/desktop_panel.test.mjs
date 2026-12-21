@@ -2760,6 +2760,43 @@ test("refused upgrade keeps the pinned HTTP gesture but a real resize or blur ca
   }
 });
 
+test("a translated or rescaled image cancels only the press pinned to its old coordinates", async () => {
+  const h = harness("moved-image", ({url}) => {
+    if (url.endsWith("/windows")) return {windows: []};
+    if (url.includes("/observation?")) return {observation: foregroundObservation()};
+    return {status: foregroundStatus(foregroundSession())};
+  });
+  try {
+    h.bind();
+    await flush();
+    const image = h.panel.querySelector("#desktop-image");
+    let rect = image.getBoundingClientRect();
+    image.getBoundingClientRect = () => ({...rect});
+    const press = (type, id = 1, pointerType = "mouse") =>
+      image.fire(type, {pointerType, pointerId: id, clientX: 80 + 10*id, clientY: 100, button: 0});
+    const writes = () => h.calls.filter(call => call.url.endsWith("/actions"));
+    // No resize notification. Even a shift below the drag threshold invalidates a click.
+    for (const change of [{left: 40}, {top: 1}, {width: 180}, {height: 180}]) {
+      press("pointerdown");
+      Object.assign(rect, change);
+      press("pointerup");
+    }
+    press("pointerdown", 1, "touch");
+    press("pointerdown", 2, "touch");
+    rect.top += 20;
+    press("pointerup", 2, "touch");
+    press("pointerup", 1, "touch");
+    await flush();
+    assert.equal(writes().length, 0);
+    press("pointerdown");
+    press("pointerup");
+    await flush();
+    assert.deepEqual(writes().map(w => w.payload.kind), ["click"]);
+    assert.equal(writes()[0].payload.x, (90 - rect.left) / rect.width * 100);
+    assert.equal(writes()[0].payload.y, (100 - rect.top) / rect.height * 100);
+  } finally { h.close(); }
+});
+
 test("only unsent valid wheel input survives a refused upgrade, without replaying an uncertain POST", async () => {
   const now = Date.now;
   for (const reason of ["live", "blur", "expired", "stop", "lost", "revision", "denied", "uncertain"]) {

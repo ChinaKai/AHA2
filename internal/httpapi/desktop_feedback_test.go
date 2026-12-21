@@ -52,6 +52,14 @@ func (p *feedbackFixture) ActForeground(ctx context.Context, w desktop.Window, a
 		if a.Kind == "key" && slices.Equal(a.Keys, []string{"LEFT"}) {
 			event = "key:LEFT"
 		}
+		if event == "click" || event == "drag" {
+			// Synthetic presses begin at the center of the 1920x1080 surface.
+			// A deliberate drag ends three quarters of the way across.
+			if a.X < 959 || a.X > 961 || a.Y < 539 || a.Y > 541 ||
+				(event == "drag" && (a.EndX < 1439 || a.EndX > 1441 || a.EndY < 539 || a.EndY > 541)) {
+				event = fmt.Sprintf("%s(%.2f,%.2f -> %.2f,%.2f)", event, a.X, a.Y, a.EndX, a.EndY)
+			}
+		}
 		p.actions = append(p.actions, event)
 		if p.trace {
 			fmt.Printf("action %d %s %d\n", time.Now().UnixMilli(), event, len(p.actions))
@@ -161,6 +169,8 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		if mode == "http-upgrade" {
 			scenarios = []testCase{
 				{"click-during", 0}, {"click-after", 0}, {"wheel-during", 0}, {"wheel-after", 0},
+				{"drag-during", 0}, {"click-shift-during", 0}, {"click-shift-after", 0},
+				{"click-resize-during", 0}, {"click-resize-after", 0},
 				{"key-during", 0}, {"key-after", 0}, {"key-blur", 0},
 			}
 		}
@@ -171,7 +181,9 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 				switch scenario.name {
 				case "recovery-key":
 					want = []string{"scroll", "scroll", "key:LEFT"}
-				case "click-during", "click-after":
+				case "drag-during":
+					want = []string{"drag"}
+				case "click-during", "click-after", "click-shift-during", "click-shift-after", "click-resize-during", "click-resize-after":
 					want = []string{"click"}
 				case "key-during", "key-after":
 					want = []string{"key:LEFT", "scroll"}

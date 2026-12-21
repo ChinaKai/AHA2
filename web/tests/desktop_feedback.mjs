@@ -216,11 +216,15 @@ async function measure() {
     await page.evaluate(() => window.lag = 110);
     const executed = () => page.evaluate(async () => (await fetch("/api/fixture/executed")).json());
     if (upgradeCase) {
-      const click = upgradeCase.startsWith("click");
+      const drag = upgradeCase === "drag-during";
+      const press = drag || upgradeCase.startsWith("click");
+      const shift = upgradeCase.startsWith("click-shift");
+      const resize = upgradeCase.startsWith("click-resize");
+      const remapped = shift || resize;
       const key = upgradeCase.startsWith("key");
       const blur = upgradeCase === "key-blur";
       const during = !upgradeCase.endsWith("after");
-      const count = click || blur ? 1 : 2;
+      const count = press || blur ? 1 : 2;
       const retry = origin + "/api/fixture/retry";
       assert.ok((await page.request.get(retry, {timeout: 5000})).ok());
       const imageState = () => surface.evaluate(el => ({
@@ -236,12 +240,37 @@ async function measure() {
         atRefusal = await imageState();
       };
       assert.deepEqual(await imageState(), {focused: true, editor: false, visible: true, enabled: true});
-      if (click) {
+      if (press) {
+        await surface.evaluate(el => {
+          window.pressPoints = [];
+          for (const type of ["pointerdown", "pointerup"]) {
+            el.addEventListener(type, e => window.pressPoints.push([e.clientX, e.clientY]), {once: true});
+          }
+        });
         await page.mouse.down();
         pinned = await surface.boundingBox();
+        if (remapped) {
+          await page.setViewportSize(shift ? {width: 1600, height: 900} : {width: 1440, height: 760});
+          await page.waitForFunction(({shift, pinned}) => {
+            const rect = document.querySelector("#desktop-image").getBoundingClientRect();
+            return shift ? rect.x === pinned.x + 80 : rect.height !== pinned.height;
+          }, {shift, pinned}, {timeout: 3000});
+        }
         if (during) await refuse();
         atRelease = await surface.boundingBox();
+        if (drag) await page.mouse.move(pinned.x + pinned.width*.75, pinned.y + pinned.height*y);
         await page.mouse.up();
+        if (remapped) {
+          const points = await page.evaluate(() => window.pressPoints);
+          const writesAtRelease = (await snapshot()).starts.length;
+          console.log(JSON.stringify({upgradeCase, pinned, atRelease, points, writesAtRelease}));
+          assert.equal(points.length, 2);
+          assert.deepEqual(points[0], points[1]);
+          if (shift) assert.deepEqual(atRelease, {...pinned, x: pinned.x + 80});
+          else assert.notEqual(atRelease.height, pinned.height);
+          assert.equal(writesAtRelease, 0, "a changed mapping must cancel the original press");
+          await page.mouse.click(atRelease.x + atRelease.width*x, atRelease.y + atRelease.height*y);
+        }
       } else {
         // Keep the first write outstanding until the input sequence lands.
         // Only the position of the 503 differs between the paired runs.
@@ -273,15 +302,15 @@ async function measure() {
         writes: end.starts.length, sent: end.wheelTotal, peak: end.maxInFlight, applied, shown: end.sequence}));
       assert.deepEqual(atRefusal, {focused: !blur, editor: blur, visible: true, enabled: !(key && during)});
       assert.deepEqual(final, {focused: !blur, editor: blur, visible: true, enabled: true});
-      if (click) assert.deepEqual(atRelease, pinned);
-      assert.equal(end.inputs.length, key ? 1 : count);
+      if (press && !remapped) assert.deepEqual(atRelease, pinned);
+      assert.equal(end.inputs.length, key ? 1 : remapped ? 2 : count);
       assert.equal(end.starts.length, count);
       assert.deepEqual(end.replies.map(r => r.status), Array(count).fill(200));
       assert.equal(end.maxInFlight, 1);
       assert.equal(end.inFlight, 0);
       assert.ok(!end.failed && !end.invalidFrame);
       assert.equal(new Set(end.receipts).size, key && !blur ? 2 : 1);
-      assert.equal(end.inputDelta, click ? 0 : key ? 80 : 160);
+      assert.equal(end.inputDelta, press ? 0 : key ? 80 : 160);
       assert.equal(end.wheelTotal, blur ? 0 : end.inputDelta);
       assert.deepEqual(applied, {actions: count, delta: end.wheelTotal});
       assert.equal(end.sequence, count);
