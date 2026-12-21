@@ -8,6 +8,7 @@ import {randomBytes, timingSafeEqual} from "node:crypto";
 import {constants as fsConstants, promises as fs} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {createProfileLocks, profileDir, safeProfileID} from "./lock.mjs";
+import {openView} from "./view.mjs";
 import {createTaskWindow} from "./windows.mjs";
 import {navigatePage, openTabPage, START_PAGE_URL} from "./tabs.mjs";
 import {
@@ -936,6 +937,7 @@ export function createHostServer(options) {
     clearTimeout(scope.timer);
     scope.retired = true;
     scope.fence = "released:" + scope.grant;
+    for (const tab of scope.tabs.values()) tab.view?.close();
     scope.closing = withSessionGate(scope, "write", fenceWaitTimeoutMs, async () => {
       await scope.window?.close();
       await scope.downloads.close();
@@ -1263,6 +1265,7 @@ export function createHostServer(options) {
       // readers may still run (and fail if their fence is stale), which lets
       // the next holder take a snapshot while an old operation is paused.
       session.fence = nextFence;
+      for (const tab of session.tabs.values()) tab.view?.close();
       try {
         const release = await session.gate.acquire("write", fenceWaitTimeoutMs);
         session.autoOpen = false; // Owner login or exclusive control took over.
@@ -1496,6 +1499,19 @@ export function createHostServer(options) {
           }
         });
       }
+      if (parts.length === 6 && parts[5] === "view" && request.method === "GET") {
+        const id = request.headers["x-aha2-view"];
+        const fence = request.headers["x-aha2-grant"];
+        if (!id || !fence || fence !== session.fence || suppliedSession !== session.id || tab.view) {
+          return fenceFailure(response, "browser_fence_stale");
+        }
+        const valid = async () => (!session.window || await stillOwned()) &&
+          state.get(profileID) === parent && !session.retired && !session.switching &&
+          session.fence === fence && (!session.expiry || session.expiry > Date.now()) &&
+          session.tabs.get(tab.id) === tab && isTabPageLive(tab) &&
+          (session.displayMode !== "headless" || !session.activeTabId || session.activeTabId === tab.id);
+        return openView({tab, session, response, id, valid, maxBytes:MAX_FRAME_BYTES});
+      }
       if (parts.length === 6 && parts[5] === "frame" && request.method === "GET") {
         // Read-only preview: one JPEG of the page viewport. Frames are throttled
         // to FRAME_MIN_INTERVAL_MS and reused while the tab is unchanged, so a
@@ -1616,7 +1632,13 @@ export function createHostServer(options) {
       if (parts.length === 6 && parts[5] === "actions" && request.method === "POST") {
         let action = null;
         try {
-          action = normalizeAction(body);
+          if (body.view_id && ["down","down2","move","up"].includes(body.kind)) {
+            action = normalizeAction({...body,kind:"hover"});
+            if (action.ref || action.x === null) throw new Error("coordinates required");
+            action.kind = body.kind;
+          } else {
+            action = normalizeAction(body);
+          }
         } catch (error) {
           const code = error && error.code ? error.code : "browser_action_invalid";
           return json(response, 400, fail(400, code, "invalid page action").body);
@@ -1632,7 +1654,10 @@ export function createHostServer(options) {
             const fenceCode = fenceStatus(session, body.fence, hold);
             if (fenceCode) return fenceFailure(response, fenceCode);
             try {
-              const result = await performAction(tab.page, tab, action);
+              const view = tab.view;
+              if (body.view_id && (!view || view.id !== body.view_id)) return fenceFailure(response, "browser_fence_stale");
+              const perform = () => performAction(tab.page, tab, action);
+              const result = body.view_id ? await view.input(action, body.width, body.height, perform) : await perform();
               markTabActive(session, tab);
               tab.frame = null;
               return json(response, 200, {action: result});

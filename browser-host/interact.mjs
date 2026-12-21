@@ -256,7 +256,7 @@ function normalizeKeyToken(token) {
 export function normalizeAction(input) {
   const kind = String(input && input.kind || "").trim();
   if (!["click", "double_click", "hover", "type", "key", "scroll",
-    "context_click", "text", "drag"].includes(kind)) {
+    "context_click", "text", "drag", "second_click"].includes(kind)) {
     throw invalid("unsupported action");
   }
   const hasRef = typeof input.ref === "string" && input.ref.trim() !== "";
@@ -289,7 +289,8 @@ export function normalizeAction(input) {
     (Array.isArray(input.keys) && input.keys.length > 0) ||
     (Number.isInteger(input.delta_x) && input.delta_x !== 0) ||
     (Number.isInteger(input.delta_y) && input.delta_y !== 0);
-  if (kind === "click" || kind === "double_click" || kind === "hover" || kind === "context_click") {
+  if (kind === "second_click" && !hasCoords) throw invalid("coordinates required");
+  if (kind === "click" || kind === "second_click" || kind === "double_click" || kind === "hover" || kind === "context_click") {
     if (!hasRef && !hasCoords) throw invalid("element ref or coordinates are required");
     if (hasExtraPayload()) throw invalid("this action does not accept input content");
   } else if (kind === "text") {
@@ -373,6 +374,11 @@ export async function performAction(page, tab, action) {
     case "click":
       if (target) await target.click({timeout: 5000});
       else await page.mouse.click(action.x, action.y);
+      break;
+    case "second_click":
+      await page.mouse.move(action.x, action.y);
+      await page.mouse.down({clickCount: 2});
+      await page.mouse.up({clickCount: 2});
       break;
     case "double_click":
       if (target) await target.dblclick({timeout: 5000});

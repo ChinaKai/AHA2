@@ -121,17 +121,19 @@ type HostElement struct {
 // coordinates used only when the ActionEndpoint allows them. Text and Keys are
 // input payloads and must never be persisted or audited.
 type HostAction struct {
-	Kind   string   `json:"kind"`
-	Ref    string   `json:"ref,omitempty"`
-	X      *int     `json:"x,omitempty"`
-	Y      *int     `json:"y,omitempty"`
-	ToX    *int     `json:"to_x,omitempty"`
-	ToY    *int     `json:"to_y,omitempty"`
-	Text   string   `json:"text,omitempty"`
-	Keys   []string `json:"keys,omitempty"`
-	DeltaX int      `json:"delta_x,omitempty"`
-	DeltaY int      `json:"delta_y,omitempty"`
-	WaitMS int      `json:"wait_ms,omitempty"`
+	viewID        string
+	width, height int
+	Kind          string   `json:"kind"`
+	Ref           string   `json:"ref,omitempty"`
+	X             *int     `json:"x,omitempty"`
+	Y             *int     `json:"y,omitempty"`
+	ToX           *int     `json:"to_x,omitempty"`
+	ToY           *int     `json:"to_y,omitempty"`
+	Text          string   `json:"text,omitempty"`
+	Keys          []string `json:"keys,omitempty"`
+	DeltaX        int      `json:"delta_x,omitempty"`
+	DeltaY        int      `json:"delta_y,omitempty"`
+	WaitMS        int      `json:"wait_ms,omitempty"`
 }
 
 // HostActionResult echoes only non-sensitive addressing metadata. Page text,
@@ -656,6 +658,9 @@ func (h *HTTPHost) CloseTab(ctx context.Context, profileID, sessionID, tabID, fe
 }
 
 type hostActionWire struct {
+	ViewID    string   `json:"view_id,omitempty"`
+	Width     int      `json:"width,omitempty"`
+	Height    int      `json:"height,omitempty"`
 	SessionID string   `json:"session_id"`
 	Fence     string   `json:"fence"`
 	Kind      string   `json:"kind"`
@@ -675,6 +680,7 @@ func (h *HTTPHost) Action(ctx context.Context, profileID, sessionID, tabID strin
 		Action HostActionResult `json:"action"`
 	}
 	body := hostActionWire{
+		ViewID: action.viewID, Width: action.width, Height: action.height,
 		SessionID: sessionID, Fence: fence, Kind: action.Kind, Ref: action.Ref,
 		X: action.X, Y: action.Y, ToX: action.ToX, ToY: action.ToY,
 		Text: action.Text, Keys: action.Keys,

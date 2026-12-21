@@ -48,6 +48,7 @@ func (s *Server) registerBrowserRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/browser-grants/{id}/tabs/{tab}/navigate", s.withAuth(http.HandlerFunc(s.navigateBrowserTab)))
 	mux.Handle("GET /api/v1/browser-grants/{id}/tabs/{tab}/snapshot", s.withAuth(http.HandlerFunc(s.snapshotBrowserTab)))
 	mux.Handle("GET /api/v1/browser-grants/{id}/tabs/{tab}/frame", s.withAuth(http.HandlerFunc(s.browserTabFrame)))
+	mux.Handle("GET /api/v1/browser-grants/{id}/tabs/{tab}/stream", s.withAuth(http.HandlerFunc(s.browserStream)))
 	// Owner Web input: clicks, typing, keys, scrolling, right-click and drag.
 	// It shares the Agent action endpoint's grant/lease/fence/input-slot path
 	// and adds an explicit owner actor/source in the audit trail.

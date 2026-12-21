@@ -1,0 +1,118 @@
+package browser
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+)
+
+// View pins both generations and the exact task window. Only the server
+// chooses the host identifiers. Re-check the binding even for an idle view.
+type View struct {
+	service                                                *Service
+	profile, session, grant, tab, hostSession, hostTab, id string
+}
+
+func (s *Service) OwnerView(ctx context.Context, grantID, tabID string) (*View, error) {
+	grant, tab, err := s.authorize(ctx, grantID, domain.BrowserCapabilitySnapshot, tabID)
+	if err != nil {
+		return nil, err
+	}
+	session, err := s.sessionForGrant(ctx, grant)
+	if err != nil {
+		return nil, err
+	}
+	if tab == nil || tab.HostTabID == "" || session.HostSessionID == "" {
+		return nil, conflict("browser_session_changed", "浏览器会话已更换")
+	}
+	return &View{service: s, profile: grant.ProfileID, session: grant.SessionID, grant: grant.ID,
+		tab: tab.ID, hostSession: session.HostSessionID, hostTab: tab.HostTabID}, nil
+}
+
+func (v *View) Check(ctx context.Context) error {
+	current, err := v.service.OwnerView(ctx, v.grant, v.tab)
+	if err != nil {
+		return err
+	}
+	current.id = v.id
+	if *current != *v {
+		return conflict("browser_session_changed", "浏览器会话已更换")
+	}
+	return nil
+}
+
+type viewHost interface {
+	openView(context.Context, *View) (io.ReadCloser, error)
+}
+
+func (v *View) Open(ctx context.Context) (io.ReadCloser, error) {
+	host, ok := v.service.host.(viewHost)
+	if !ok {
+		return nil, errors.New("browser stream unavailable")
+	}
+	v.id = domain.NewID("view")
+	return host.openView(ctx, v)
+}
+
+func (m *HostManager) openView(ctx context.Context, v *View) (io.ReadCloser, error) {
+	h, err := m.available()
+	if err != nil {
+		return nil, err
+	}
+	return h.openView(ctx, v)
+}
+
+func (h *HTTPHost) openView(ctx context.Context, v *View) (io.ReadCloser, error) {
+	path := profilePath(v.profile) + "/tabs/" + url.PathEscape(v.hostTab) + "/view"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+h.token)
+	req.Header.Set("X-AHA2-Session-ID", v.hostSession)
+	req.Header.Set("X-AHA2-Grant", v.grant)
+	req.Header.Set("X-AHA2-View", v.id)
+	resp, err := h.streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/octet-stream" {
+		resp.Body.Close()
+		return nil, errors.New("browser stream unavailable")
+	}
+	return resp.Body, nil
+}
+
+// Length | CSS width | CSS height | JPEG/PNG. The socket replaces length
+// with a sequence number. Keep the image binary on both legs.
+func ReadViewFrame(r io.Reader) ([]byte, error) {
+	var header [8]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, err
+	}
+	n := binary.BigEndian.Uint32(header[:])
+	if n < 2 || n > maxHostFrameBytes || binary.BigEndian.Uint16(header[4:]) == 0 || binary.BigEndian.Uint16(header[6:]) == 0 {
+		return nil, errors.New("invalid browser frame")
+	}
+	frame := make([]byte, 8+n)
+	copy(frame, header[:])
+	_, err := io.ReadFull(r, frame[8:])
+	return frame, err
+}
+
+func (v *View) Input(ctx context.Context, actor string, action HostAction, width, height int) error {
+	if v.id == "" || action.Ref != "" || action.WaitMS != 0 || width < 1 || height < 1 || width > 65535 || height > 65535 {
+		return badRequest("browser_action_invalid", "画面或操作无效")
+	}
+	if err := v.Check(ctx); err != nil {
+		return err
+	}
+	action.viewID, action.width, action.height = v.id, width, height
+	_, err := v.service.ActOwner(ctx, actor, v.grant, v.tab, action)
+	return err
+}

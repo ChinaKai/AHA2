@@ -30,11 +30,11 @@ const (
 	MaxUploadTotalBytes  = 20 << 20
 	MaxUploadStreamBytes = 200 << 20
 	MaxFilenameBytes     = 255
-	MaxCookies          = 300
-	MaxCookieNameBytes  = 256
-	MaxCookieValueBytes = 4096
-	MaxCookiePathBytes  = 1024
-	MaxCookieDomain     = 253
+	MaxCookies           = 300
+	MaxCookieNameBytes   = 256
+	MaxCookieValueBytes  = 4096
+	MaxCookiePathBytes   = 1024
+	MaxCookieDomain      = 253
 )
 
 // agentActionKinds is the closed Agent action set. Owner input additionally
@@ -49,7 +49,7 @@ var agentActionKinds = map[string]bool{
 var ownerActionKinds = map[string]bool{
 	"click": true, "double_click": true, "hover": true,
 	"type": true, "key": true, "scroll": true,
-	"context_click": true, "text": true, "drag": true,
+	"context_click": true, "text": true, "drag": true, "second_click": true,
 }
 
 // Act runs one Agent page interaction under the Task grant, its capability and
@@ -132,7 +132,8 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 	if allowOwner {
 		kinds = ownerActionKinds
 	}
-	if !kinds[action.Kind] {
+	pointer := action.Kind == "down" || action.Kind == "down2" || action.Kind == "up" || action.Kind == "move"
+	if !kinds[action.Kind] && !(allowOwner && action.viewID != "" && pointer) {
 		return HostAction{}, badRequest("browser_action_invalid", "不支持的页面操作")
 	}
 	hasRef := action.Ref != ""
@@ -168,7 +169,10 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 	}
 	hasPayload := action.Text != "" || len(action.Keys) > 0 || action.DeltaX != 0 || action.DeltaY != 0
 	switch action.Kind {
-	case "click", "double_click", "hover", "context_click":
+	case "click", "double_click", "hover", "context_click", "second_click", "down", "down2", "move", "up":
+		if (pointer || action.Kind == "second_click") && !hasCoords {
+			return HostAction{}, badRequest("browser_action_invalid", "请提供坐标")
+		}
 		if !hasRef && !hasCoords {
 			return HostAction{}, badRequest("browser_action_invalid", "请提供元素 ref 或坐标")
 		}

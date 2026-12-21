@@ -1,6 +1,7 @@
 host.mjs
 browsers.mjs
 server.mjs
+view.mjs
 tabs.mjs
 windows.mjs
 interact.mjs
