@@ -47,3 +47,23 @@ test("falls back only for a missing display, preserves the browser and enables L
   }}, "/profile", options, true, "linux"), /sandbox/);
   assert.equal(attempts, 1);
 });
+
+test("Task launch starts without a window and keeps the Profile, pipe and Linux sandbox", async () => {
+  const calls = [];
+  const chromium = {launchPersistentContext(directory, options) {
+    calls.push(options);
+    return {};
+  }};
+  const options = {autoOpen: true, args: ["--disable-features=msEdgeSidebar,msDownloadsHub"]};
+  for (const headed of [true, false]) {
+    await launchBrowser(chromium, "/profile", options, headed, "linux");
+    const launch = calls.at(-1);
+    assert.equal(launch.ignoreDefaultArgs, true);
+    assert.equal(launch.chromiumSandbox, true);
+    for (const flag of ["--no-startup-window", "--remote-debugging-pipe", "--user-data-dir=/profile", options.args[0]]) {
+      assert.ok(launch.args.includes(flag));
+    }
+    assert.equal(launch.args.includes("--headless=new"), !headed);
+    assert.ok(!launch.args.some(arg => arg === "--no-sandbox" || arg.startsWith("--remote-debugging-port")));
+  }
+});

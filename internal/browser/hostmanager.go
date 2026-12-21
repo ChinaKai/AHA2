@@ -803,6 +803,14 @@ func (m *HostManager) Open(ctx context.Context, profileID, browserKind string) (
 	return host.Open(ctx, profileID, browserKind)
 }
 
+func (m *HostManager) OpenForTask(ctx context.Context, profileID, browserKind string) (HostSession, error) {
+	host, err := m.available()
+	if err != nil {
+		return HostSession{}, err
+	}
+	return host.OpenForTask(ctx, profileID, browserKind)
+}
+
 func (m *HostManager) Session(ctx context.Context, profileID string) (HostSession, error) {
 	host, err := m.available()
 	if err != nil {

@@ -113,7 +113,13 @@ host 内串行化。崩溃遗留的 stale 锁通过 `.reclaim` 文件仲裁回�
 
 分窗保持一个 Profile 一个持久上下文。服务通过 `POST /v1/profiles/{id}/windows` 传入宿主会话 ID、任务 ID、授权 ID、预期 fence、到期毫秒数（0 表示持续授权）以及 `open` 或 `release`。宿主返回的 `window_grants` 和 `window_tasks` 仅供控制面核对。分窗请求内部使用 `<宿主会话 ID>#<授权 ID>` 作为 `session_id`，读请求也要提供。写请求还须携带对应的操作 fence。分窗期间拒绝无窗口范围的页面请求。内置登录状态仍为全 Profile 共用，具体范围见 [共享浏览器设计](../docs/shared-browser-poc.md)。
 
-宿主按目标 ID 和窗口 ID 验证新窗口与弹出页。Edge 关闭下载窗口时可能留下短暂的下载面板目标，因此宿主启动 Edge 时禁用该面板，下载仍由页面事件接收。可在独立环境把 `AHA2_PLAYWRIGHT_MODULE` 指向 Playwright 的 `index.mjs`，把 `AHA2_CHROMIUM_EXECUTABLE` 指向完整浏览器可执行文件，再运行 `node --test --test-name-pattern="shared windows" real-chromium.test.mjs`。测试使用临时 Profile、本地页面和无头模式，不验证桌面窗口的显示效果。
+Task 调用 `browser_open` 时，控制面只在需要启动宿主会话时发送 `auto_open: true`。宿主复用现有会话时忽略这个字段。新启动的分窗会话用 `--no-startup-window` 从零页开始，首个窗口只使用宿主刚创建并核实的页面。Playwright 1.49 默认会加上 `about:blank` 并等待初始页，因此这条启动路径单独指定启动参数。升级 Playwright 时要复核这些参数和零页启动行为。
+
+关闭最后一个受管标签或释放授权时，宿主会核对原自动会话。只有分窗和实际页面都已清空，宿主才会结束该会话并释放目录锁。手动新建的空白页、移出窗口的标签都会保留。自动启动后 60 秒仍未分配窗口且无人使用的空会话也会结束。Owner 手动启动、登录、独占授权沿用原流程。
+
+宿主按目标 ID 和窗口 ID 验证新窗口与弹出页。Edge 关闭下载窗口时可能留下短暂的下载面板目标，因此宿主启动 Edge 时禁用该面板，下载仍由页面事件接收。
+
+在隔离环境中把 `AHA2_PLAYWRIGHT_MODULE` 指向 Playwright 的 `index.mjs`，把 `AHA2_CHROMIUM_EXECUTABLE` 指向完整浏览器可执行文件。在本目录运行 `node --test --test-name-pattern="auto-open|shared windows|start page" real-chromium.test.mjs`。测试使用临时 Profile 和本地页面，默认无头。在隔离桌面上设置 `AHA2_CHROMIUM_HEADED=1` 可验证有头模式。分窗用例会检查实际显示模式，回退到无头时会失败。
 
 AHA 侧业务请求客户端超时 60s，覆盖 host 的 30s 页面导航期限；启动就绪探针
 单独使用 5s 客户端（每次探测上下文 2s），不会把慢导航误判为宿主超时。导航

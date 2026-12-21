@@ -215,3 +215,28 @@ func TestHTTPHostFrameReturnsImageAndMapsHostFailures(t *testing.T) {
 		t.Fatalf("background frame error mapping: %v", err)
 	}
 }
+
+func TestHTTPHostLaunchIntent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || body["browser_kind"] != "edge" {
+			t.Error("invalid launch request")
+		}
+		if r.URL.Path == "/v1/profiles/task/session" {
+			if body["auto_open"] != true {
+				t.Error("missing auto_open for task")
+			}
+		} else if _, ok := body["auto_open"]; ok {
+			t.Error("owner request changed")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"session": browser.HostSession{ID: "session"}})
+	}))
+	defer server.Close()
+	host := browser.NewHTTPHost(server.URL, "fixture")
+	if _, err := host.Open(context.Background(), "owner", "edge"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.OpenForTask(context.Background(), "task", "edge"); err != nil {
+		t.Fatal(err)
+	}
+}

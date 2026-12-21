@@ -22,8 +22,21 @@ async function identity(context, page) {
   });
 }
 
-async function newWindow(context) {
+async function newWindow(context, autoOpen) {
   const existing = context.pages();
+  if (autoOpen && !existing.length) {
+    // A windowless launch has no CDP page to send Target.createTarget
+    // through. Only the Page returned by our own request can be the first
+    // Task page. Never adopt a startup/restored/native page.
+    const page = await context.newPage();
+    const info = await identity(context, page);
+    for (const other of context.pages()) {
+      if (other !== page && (await identity(context, other)).windowId === info.windowId) {
+        throw new Error("no distinct browser window");
+      }
+    }
+    return {page, ...info};
+  }
   const before = await Promise.all(existing.map(page => identity(context, page)));
   const {targetId} = await withCDP(context, existing[0], client =>
     client.send("Target.createTarget", {url: "about:blank", newWindow: true}));
@@ -43,8 +56,8 @@ async function newWindow(context) {
   throw new Error("window target unavailable");
 }
 
-export async function createTaskWindow(context, attach, onEmpty) {
-  const first = await newWindow(context);
+export async function createTaskWindow(context, attach, onEmpty, autoOpen = false) {
+  const first = await newWindow(context, autoOpen);
   const pages = new Map();
   let closed = false;
   const forget = page => {
