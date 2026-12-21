@@ -123,7 +123,7 @@ interface PendingInput {
 }
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
-  previewRead?: AbortController; captureBudgetMS: number;
+  previewRead?: AbortController; captureBudgetMS: number; feedbackTimer?: number;
   read: AbortController | null; write: AbortController | null; epoch: number;
   removeVisibility: () => void;
   changingTarget?: boolean;
@@ -171,6 +171,7 @@ const maxMouseOpacity = 100;
 const pointerFlushMS = 50;
 const pendingInputLifetimeMS = 400;
 const initialCaptureBudgetMS = 75;
+const normalCaptureLimitMS = pendingInputLifetimeMS / 2;
 const pointerMoveScale = 1.6;
 
 export function desktopPreviewSize(width: number, height: number, availableWidth: number, availableHeight: number, zoom = 1): {width: number; height: number} {
@@ -1447,7 +1448,7 @@ async function request<T>(binding: Binding, suffix: string, signal: AbortSignal,
 
 async function poll(binding: Binding, windows = false, feedback = false): Promise<void> {
   if (windows) binding.refreshWindows = true;
-  if (!current(binding) || binding.state.remote || (binding.state.denied && !windows) || binding.read || (binding.write && !feedback)) return;
+  if (!current(binding) || binding.state.remote || (binding.state.denied && !windows) || binding.read || binding.write) return;
   if (document.hidden) { schedule(binding); return; }
   const controller = new AbortController();
   binding.read = controller;
@@ -1541,8 +1542,10 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
         // Only a confirmed overlap earns a larger window. A late successful
         // download can overlap the next action without losing a capture.
         const elapsed = performance.now() - previewStarted;
-        binding.captureBudgetMS = Math.min(pendingInputLifetimeMS / 2,
-          Math.max(binding.captureBudgetMS * 1.5, elapsed * 1.25));
+        // A capture that actually took longer than the ordinary allowance
+        // can borrow one more quarter of the queue lifetime for scrolling.
+        const limit = elapsed > normalCaptureLimitMS ? pendingInputLifetimeMS * .75 : normalCaptureLimitMS;
+        binding.captureBudgetMS = Math.min(limit, Math.max(binding.captureBudgetMS * 1.5, elapsed * 1.25));
       }
       if (code === "desktop_busy" || code === "desktop_frame_superseded") {
         // Capture contention is not an input failure. Preserve the displayed
@@ -1565,30 +1568,45 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
   }
 }
 
-// The server discards captures that cross a native action. Give a due
-// fallback capture a short head start after a confirmed write. A slower
-// download can finish alongside the next write, still one read at a time.
-async function refreshBetweenInputs(binding: Binding): Promise<void> {
-  const head = binding.inputs[0];
+function clearFeedbackWait(binding: Binding): void {
+  window.clearTimeout(binding.feedbackTimer);
+  binding.feedbackTimer = undefined;
+}
+
+// The POST has already completed. Only pace continuous pointer events;
+// with an empty queue a key can interrupt this read like any other preview.
+function refreshBetweenInputs(binding: Binding, kind: InputKind | null): boolean {
+  const {state, inputs} = binding;
+  const continuous = kind === "scroll" || kind === "move";
+  const recovering = continuous && binding.captureBudgetMS > initialCaptureBudgetMS;
+  if ((!inputs.length && !recovering) || binding.read || binding.socket || binding.gesture ||
+      binding.touchGesture?.mode === "pending" || !actionable(state)) return false;
+  const head = inputs[0];
   const remaining = head ? head.until - Date.now() : pendingInputLifetimeMS;
-  // Never spend the last part of an input's lifetime waiting for video.
-  const budget = Math.min(binding.captureBudgetMS, remaining - pointerFlushMS);
-  if (budget <= 0) return;
-  let timer = 0;
-  try {
-    await Promise.race([
-      poll(binding, false, true),
-      new Promise<void>(resolve => { timer = window.setTimeout(resolve, budget); }),
-    ]);
-  } finally {
-    window.clearTimeout(timer);
-  }
+  const canExtend = continuous && (!head || head.kind === "scroll" || head.kind === "move");
+  const allowance = canExtend ? binding.captureBudgetMS : Math.min(normalCaptureLimitMS, binding.captureBudgetMS);
+  const budget = Math.min(allowance, remaining - pointerFlushMS);
+  // Space out unusually expensive captures so more writes can proceed
+  // between them. Reserve the last 50 ms of the oldest event's lifetime.
+  const interval = frameOptions(binding).interval_ms;
+  const due = budget > normalCaptureLimitMS ? Math.max(interval, budget) : interval;
+  if (budget <= 0 || Date.now() - state.observedAt < due) return false;
+  const release = () => {
+    if (binding.feedbackTimer !== timer) return;
+    clearFeedbackWait(binding);
+    if (current(binding) && !binding.write && inputs.length && !flushNextInput(binding)) updateDOM(binding);
+  };
+  const timer = window.setTimeout(release, budget);
+  binding.feedbackTimer = timer;
+  void poll(binding, false, true).finally(release);
+  return true;
 }
 
 async function mutate(binding: Binding, suffix: string, payload: object, busy: string, urgent = false): Promise<void> {
   if (!current(binding) || binding.state.remote || (binding.write && !urgent)) return;
   const {state} = binding;
   window.clearTimeout(binding.timer);
+  clearFeedbackWait(binding);
   if (suffix !== "/actions") binding.epoch++;
   const kind = suffix === "/actions" ? (payload as {kind: InputKind}).kind : null;
   if (!binding.previewRead || binding.read !== binding.previewRead || (kind !== "scroll" && kind !== "move")) {
@@ -1600,7 +1618,6 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   binding.write = controller;
   binding.inputKind = kind;
   let confirmed = false;
-  let feedbackStarted = false;
   const valid = () => current(binding) && binding.write === controller && !controller.signal.aborted;
   state.loading = false;
   state.busy = busy;
@@ -1650,15 +1667,6 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
     }
     if (suffix === "/stop") state.sessionNote = "共享已停止";
     if (suffix === "/actions") state.dirty = false;
-    // With fast replies the queue can be empty at every ACK. After a
-    // collision, protect the next due read even in that case.
-    const recovering = binding.captureBudgetMS > initialCaptureBudgetMS && (kind === "scroll" || kind === "move");
-    if (confirmed && (binding.inputs.length || recovering) && !binding.read && !binding.socket && !binding.gesture &&
-        binding.touchGesture?.mode !== "pending" && actionable(state, true) &&
-        Date.now() - state.observedAt >= frameOptions(binding).interval_ms) {
-      feedbackStarted = true;
-      await refreshBetweenInputs(binding);
-    }
   } catch (error) {
     if (valid()) {
       if (binding.previewRead) pauseObservation(binding);
@@ -1676,14 +1684,16 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
       binding.write = null;
       binding.inputKind = null;
       state.busy = "";
-      if (confirmed && flushNextInput(binding)) return;
+      const feedbackStarted = confirmed && refreshBetweenInputs(binding, kind);
+      if (confirmed && !feedbackStarted && flushNextInput(binding)) return;
       updateDOM(binding);
       if (binding.wheelQueue.pendingX || binding.wheelQueue.pendingY) scheduleWheelFlush(binding);
       if (binding.pointerDrag && binding.pointerQueue.dirty) schedulePointerMove(binding);
+      if (feedbackStarted) return; // The preview schedules its own next read.
       // Retain operation errors until the next scheduled status refresh.
       if (suffix === "/switch" && state.error) void poll(binding);
       else if (state.error) schedule(binding);
-      else if (confirmed && (binding.socketReady || feedbackStarted) && !binding.refreshWindows) schedule(binding);
+      else if (confirmed && binding.socketReady && !binding.refreshWindows) schedule(binding);
       else void poll(binding);
     }
   }
@@ -1719,6 +1729,7 @@ function cancelGesture(binding: Binding): void {
 }
 
 function cancelPendingInput(binding: Binding): void {
+  clearFeedbackWait(binding);
   binding.inputs.length = 0;
   cancelGesture(binding);
   cancelTouchGesture(binding);
@@ -1777,8 +1788,9 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     return;
   }
   const canWait = ["click", "scroll", "move", "drag"].includes(kind) && pointerReady(binding);
-  if (document.hidden || (!actionable(state) && !canWait) || (observationID && state.observation?.id !== observationID)) {
-    state.error = state.busy ? "上一项操作尚未完成，本次输入未发送" : "画面或控制状态已变化，本次输入未发送";
+  if (document.hidden || ((!actionable(state) || binding.inputs.length) && !canWait) ||
+      (observationID && state.observation?.id !== observationID)) {
+    state.error = state.busy || binding.inputs.length ? "上一项操作尚未完成，本次输入未发送" : "画面或控制状态已变化，本次输入未发送";
     updateDOM(binding);
     if (!binding.write) schedule(binding);
     return;
@@ -1795,7 +1807,8 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
   const frame = state.observation!;
   const payload: Record<string, unknown> = {...fields, session_id: session.id, revision: session.revision,
     observation_id: frame.id, kind, element_id: "$surface"};
-  if (!binding.write) {
+  const paced = binding.feedbackTimer !== undefined && (kind === "scroll" || kind === "move");
+  if (!binding.write && !binding.inputs.length && !paced) {
     void mutate(binding, "/actions", payload, "正在操作目标软件...");
     return;
   }

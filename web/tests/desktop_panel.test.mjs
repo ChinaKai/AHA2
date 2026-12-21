@@ -2474,3 +2474,91 @@ test("HTTP capture learns from supersession, bounds a hung read and lets stop pr
     h.close();
   }
 });
+
+test("a completed scroll releases the keyboard while recovery still protects continuous input", async () => {
+  const status = foregroundStatus(foregroundSession());
+  const first = deferred(), key = deferred(), read = deferred();
+  let reads = 0;
+  const h = harness("recovery-key", ({url, payload}) => {
+    if (url.endsWith("/windows")) return {windows: []};
+    if (url.includes("/observation?")) {
+      if (++reads === 2) throw Object.assign(new Error("superseded"), {code: "desktop_frame_superseded"});
+      if (reads === 3) return read.promise;
+      return {observation: foregroundObservation({id: "frame-" + reads})};
+    }
+    if (url.endsWith("/actions")) return payload.kind === "key" ? key.promise : first.promise;
+    return {status};
+  });
+  const now = Date.now;
+  let ms = now();
+  Date.now = () => ms;
+  try {
+    h.bind();
+    await flush();
+    const image = h.panel.querySelector("#desktop-image");
+    image.focus();
+    const left = () => image.fire("keydown", {key: "ArrowLeft"});
+    const writes = () => h.calls.filter(c => c.url.endsWith("/actions"));
+    h.tick();
+    await flush();
+    image.fire("wheel", {clientX: 25, clientY: 50, deltaX: 0, deltaY: 120});
+    left();
+    assert.equal(writes().length, 1, "an unconfirmed write still blocks a key");
+    ms += 110;
+    first.resolve({status});
+    await flush();
+    assert.equal(reads, 3);
+    const preview = h.calls.filter(c => c.url.includes("/observation?")).at(-1);
+    assert.equal(preview.options.signal.aborted, false);
+    assert.equal(writes().length, 1, "no replay of the previously rejected key");
+    ms += 25;
+    left();
+    assert.deepEqual(writes().map(c => c.payload.kind), ["scroll", "key"]);
+    assert.deepEqual(writes()[1].payload.keys, ["LEFT"]);
+    assert.equal(writes()[1].payload.observation_id, "frame-1");
+    assert.equal(preview.options.signal.aborted, true);
+    read.resolve({observation: foregroundObservation({id: "late", image: "YmFy"})});
+    await flush();
+    assert.doesNotMatch(image.src, /YmFy$/);
+    left();
+    assert.equal(writes().length, 2, "late GET completion cannot release a real key POST");
+    key.resolve({status});
+    await flush();
+    h.tick();
+    await flush();
+    assert.equal(writes().length, 2);
+  } finally { Date.now = now; h.close(); }
+});
+
+test("a lost stream cannot replay an unconfirmed key after HTTP fallback and reconnect", async () => {
+  const held = deferred();
+  const fixture = socketHarness("lost-key", () => held.promise);
+  const {h} = fixture;
+  const now = Date.now;
+  try {
+    h.bind();
+    await flush();
+    const socket = fixture.ready();
+    socket.message(framePacket());
+    await flush();
+    const image = h.panel.querySelector("#desktop-image");
+    image.focus();
+    image.fire("keydown", {key: "ArrowLeft"});
+    socket.close();
+    held.reject(new Error("unknown delivery"));
+    await flush();
+    h.tick();
+    await flush();
+    assert.match(h.panel.querySelector("#desktop-video-metrics").textContent, /HTTP/);
+    Date.now = () => now() + 1500;
+    h.tick();
+    await flush();
+    assert.equal(fixture.sockets.length, 2);
+    fixture.ready().message(framePacket({id: "reconnected"}));
+    await flush();
+    assert.match(image.src, /^blob:/);
+    const writes = h.calls.filter(c => c.url.endsWith("/actions"));
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].payload.keys, ["LEFT"]);
+  } finally { Date.now = now; fixture.close(); }
+});
