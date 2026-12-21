@@ -107,13 +107,19 @@ public class AHAForegroundFixture : Form {
     }
     public class Canvas : Panel {
         public int Doubles, Wheels, Drags;
+        public bool Measure;
+        void Mark() {
+            if (!Measure) return;
+            BackColor = BackColor == Color.Blue ? Color.Red : Color.Blue;
+            Refresh();
+        }
         bool dragging;
         Point start;
         public Canvas() {
             SetStyle(ControlStyles.StandardDoubleClick | ControlStyles.Selectable, true); TabStop = true;
         }
         protected override void OnMouseDown(MouseEventArgs e) {
-            base.OnMouseDown(e); Focus(); dragging = true; start = e.Location;
+            base.OnMouseDown(e); Focus(); Mark(); dragging = true; start = e.Location;
         }
         protected override void OnMouseUp(MouseEventArgs e) {
             base.OnMouseUp(e);
@@ -122,7 +128,7 @@ public class AHAForegroundFixture : Form {
         }
         protected override void OnMouseDoubleClick(MouseEventArgs e) { base.OnMouseDoubleClick(e); Doubles++; }
         protected override void WndProc(ref Message m) {
-            if (m.Msg == 0x020A || m.Msg == 0x020E) Wheels++;
+            if (m.Msg == 0x020A || m.Msg == 0x020E) { Wheels++; Mark(); }
             base.WndProc(ref m);
         }
     }
@@ -181,7 +187,14 @@ public class AHAForegroundFixture : Form {
         try {
             var command = JSON.Deserialize<Dictionary<string, object>>(commandJSON);
             string operation = (string)command["operation"];
-            if (operation == "status") {
+            if (operation == "feedback") {
+                canvas.Measure = true;
+                canvas.BackColor = Color.Blue;
+                canvas.Refresh();
+                R frame;
+                if (!GetWindowRect(Handle, out frame)) throw new InvalidOperationException();
+                Write(new { ok = true, width = frame.Right-frame.Left, height = frame.Bottom-frame.Top, canvas = Position(canvas) });
+            } else if (operation == "status") {
                 Write(new { ok = true, text = edit.Text, clicks = clicks, doubles = canvas.Doubles,
                     wheels = canvas.Wheels, drags = canvas.Drags, minimized = WindowState == FormWindowState.Minimized,
                     foreground = GetForegroundWindow() == Handle, modal = modal != null && !modal.IsDisposed && modal.Visible,

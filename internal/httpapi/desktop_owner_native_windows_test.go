@@ -364,3 +364,43 @@ func TestOwnerNativeTemporaryServiceDesktopPreview(t *testing.T) {
 	}
 	t.Log("temporary service stopped; only test-created desktops/windows cleaned; no Agent handoff or user application input")
 }
+
+// Expose just the new fixture window. Never enumerate or grant another target.
+type ownedFeedbackProvider struct {
+	desktop.ForegroundProvider
+	desktop.PreviewProvider
+	window desktop.Window
+}
+
+func (p ownedFeedbackProvider) Windows(context.Context) ([]desktop.Window, error) {
+	return []desktop.Window{p.window}, nil
+}
+func (ownedFeedbackProvider) Support() (bool, string) { return true, "" }
+func (ownedFeedbackProvider) NewDesktop(context.Context) (desktop.Window, error) {
+	return desktop.Window{}, os.ErrPermission
+}
+
+func TestDesktopFeedbackOwnedWindow(t *testing.T) {
+	if os.Getenv("AHA_DESKTOP_FEEDBACK") != "isolated-windows" {
+		t.Skip("opt-in real input in disposable interactive Windows VM only")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	f := startNativeOwnerFixture(t, ctx)
+	var pos struct {
+		OK            bool
+		Width, Height float64
+		Canvas        struct{ X, Y float64 }
+	}
+	if json.NewEncoder(f.input).Encode(map[string]string{"operation": "feedback"}) != nil || !f.output.Scan() ||
+		json.Unmarshal(f.output.Bytes(), &pos) != nil || !pos.OK || pos.Canvas.X <= 0 || pos.Canvas.Y <= 0 || pos.Canvas.X >= pos.Width || pos.Canvas.Y >= pos.Height {
+		t.Fatal("owned marker unavailable")
+	}
+	native := desktop.NativeProvider()
+	if ok, reason := native.Support(); !ok {
+		t.Fatal(reason)
+	}
+	defer native.(io.Closer).Close()
+	t.Logf("owned test window %.0f x %.0f", pos.Width, pos.Height)
+	runDesktopFeedback(t, ownedFeedbackProvider{native.(desktop.ForegroundProvider), native.(desktop.PreviewProvider), f.window}, f.window, pos.Canvas.X/pos.Width, pos.Canvas.Y/pos.Height)
+}
