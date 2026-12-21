@@ -163,7 +163,19 @@ func TestForegroundNativeOwnedWindow(t *testing.T) {
 		t.Fatalf("multiline input mismatch: text=%q ENTER=%d TAB=%d", s.Text, s.EnterKeys, s.TabKeys)
 	}
 	act(Action{Kind: "click", X: s.Button.X, Y: s.Button.Y})
-	act(Action{Kind: "double_click", X: s.Canvas.X, Y: s.Canvas.Y})
+	// The viewer sends one physical pair per release, both can reference the
+	// displayed receipt. Confirm Windows recognizes exactly one double-click.
+	receipt := observe()
+	for range 2 {
+		if err := p.ActForeground(ctx, fixture.window, Action{Kind: "click", ElementID: "$surface", X: s.Canvas.X, Y: s.Canvas.Y}, receipt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := fixture.command("status", nil).Doubles; got != s.Doubles+1 {
+		t.Fatalf("two native releases produced %d double clicks", got-s.Doubles)
+	}
+	act(Action{Kind: "double_click", X: s.Canvas.X - 40, Y: s.Canvas.Y})
 	act(Action{Kind: "drag", X: s.Canvas.X - 50, Y: s.Canvas.Y, EndX: s.Canvas.X + 50, EndY: s.Canvas.Y + 15})
 	act(Action{Kind: "scroll", X: s.Canvas.X, Y: s.Canvas.Y, DeltaY: 120})
 	s = fixture.command("status", nil)

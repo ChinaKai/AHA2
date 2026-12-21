@@ -118,12 +118,15 @@ interface BrowserPanelHandle {
   granted: () => boolean;
   fullscreen: () => boolean;
 }
+interface PendingInput {
+  kind: InputKind; payload: Record<string, unknown>; target: string; until: number;
+}
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
   read: AbortController | null; write: AbortController | null; epoch: number;
   removeVisibility: () => void;
   changingTarget?: boolean;
-  chooserActive: boolean; clickTimer: number; click: Gesture | null; gesture: Gesture | null;
+  chooserActive: boolean; inputKind: InputKind | null; inputs: PendingInput[]; gesture: Gesture | null;
   touchPointers: Map<number, {x: number; y: number}>; touchGesture: TouchGesture | null;
   wheelQueue: WheelQueue; scrollSpeedIndex: number;
   mouseOpen: boolean; mouseDrag: MouseControlDrag | null; mouseSuppressClick: boolean;
@@ -132,7 +135,7 @@ interface Binding {
   refreshWindows: boolean;
   viewID: string; socket: WebSocket | null; socketKey: string; socketGeneration: number;
   socketReady: boolean; socketTimer: number; retries: number; retryAt: number; retryKey: string;
-  decoding: boolean; decoder: HTMLImageElement | null; decodeTimer: number; blobURLs: Set<string>; imageURL: string;
+  sequence: number; displayed: number; decoders: Map<HTMLImageElement, number>; blobURLs: Set<string>; imageURL: string;
   lastFrameAt: number; lastStatusAt: number; decodePending: number;
   pendingText: string | null;
   removeLayout: () => void;
@@ -370,11 +373,11 @@ function canAssist(state: PanelState): boolean {
     && state.status?.session?.controller === "shared" && !expired(state.status?.session);
 }
 
-function actionable(state: PanelState): boolean {
+function actionable(state: PanelState, duringInput = false): boolean {
   const session = state.status?.session;
   const observation = state.observation;
-  return !state.appMode && canAssist(state) && !state.busy && !session?.switching && Boolean(observation
-    && !observation.control_error
+  return !state.appMode && !state.browserMode && canAssist(state) && (!state.busy || duringInput) && !session?.switching && Boolean(observation
+    && observation.window?.id === session?.window.id && !observation.control_error
     && observation.session_id === session?.id && observation.revision === session.revision
     && state.observedAt > 0 && Date.now() - state.observedAt < 25000);
 }
@@ -616,10 +619,7 @@ function flushPointerMove(binding: Binding): void {
   const {state, pointerQueue} = binding;
   if (!current(binding) || !pointerQueue.dirty || !state.observation || !state.pointerVisible ||
     !inputAllowed(state, "move")) return;
-  if (binding.write || state.busy || !actionable(state)) {
-    schedulePointerMove(binding);
-    return;
-  }
+  if (!pointerReady(binding)) { pointerQueue.dirty = false; return; }
   pointerQueue.dirty = false;
   performInput(binding, "move", {x: pointerQueue.x, y: pointerQueue.y}, state.observation.id);
 }
@@ -858,7 +858,7 @@ function updateDOM(binding: Binding): void {
   const preview = root.querySelector<HTMLElement>("#desktop-preview")!;
   preview.hidden = !hasImage;
   const scrollReady = hasImage && actionable(state) && inputAllowed(state, "scroll");
-  const clickReady = hasImage && actionable(state) && inputAllowed(state, "click");
+  const clickReady = hasImage && pointerReady(binding) && inputAllowed(state, "click");
   const moveReady = hasImage && inputAllowed(state, "move") &&
     (Boolean(binding.pointerDrag || binding.mousePadGesture) || actionable(state));
   root.querySelector<HTMLElement>("#desktop-mouse")!.hidden = !hasImage;
@@ -965,7 +965,7 @@ function layoutPreview(binding: Binding): void {
     if (size.width && size.height) {
       const width = `${size.width}px`, height = `${size.height}px`;
       if (Math.abs(binding.previewWidth - size.width) > .1 || Math.abs(binding.previewHeight - size.height) > .1) {
-        if (binding.gesture || binding.click) {
+        if (binding.gesture) {
           cancelGesture(binding);
           binding.epoch++;
           schedule(binding);
@@ -1035,7 +1035,7 @@ function setDesktopStageFullscreen(binding: Binding, next: boolean): void {
     syncDesktopStageFullscreenUI(binding);
     return;
   }
-  cancelGesture(binding);
+  cancelPendingInput(binding);
   binding.stageFullscreen = allowed;
   if (allowed) setPopover(binding, "");
   syncDesktopStageFullscreenUI(binding);
@@ -1066,10 +1066,12 @@ function clearImage(binding: Binding): void {
 function closeStream(binding: Binding): void {
   binding.socketGeneration++;
   window.clearTimeout(binding.socketTimer);
-  window.clearTimeout(binding.decodeTimer);
-  if (binding.decoder) binding.decoder.src = "";
-  binding.decoder = null;
-  binding.decoding = false;
+  for (const [decoder, timer] of binding.decoders) {
+    window.clearTimeout(timer);
+    decoder.src = "";
+  }
+  binding.decoders.clear();
+  cancelPendingInput(binding);
   binding.decodePending = 0;
   const socket = binding.socket;
   binding.socket = null;
@@ -1101,6 +1103,9 @@ function setStatus(binding: Binding, status: Status): void {
     binding.root.querySelector<HTMLDetailsElement>(".desktop-inspector")!.open = false;
     binding.state.zoom = 1;
   }
+  if (old?.id !== status.session?.id || old?.revision !== status.session?.revision ||
+    old?.controller !== status.session?.controller || old?.window.id !== status.session?.window.id ||
+    status.session?.switching || expired(status.session)) cancelPendingInput(binding);
   if (old?.id !== status.session?.id || old?.revision !== status.session?.revision
     || old?.controller !== status.session?.controller || !status.stream_supported || expired(status.session)) {
     if (binding.socket) closeStream(binding);
@@ -1156,6 +1161,8 @@ function reselectAfterRefresh(state: PanelState, previous: SharedElement | undef
 function acceptObservation(binding: Binding, observation: Observation): void {
   const state = binding.state;
   const previous = selected(state);
+  if (state.observation && (inputTarget(state.observation) !== inputTarget(observation)
+    || observation.control_error || observation.capture_error)) cancelPendingInput(binding);
   state.observation = observation;
   state.observedAt = Date.now();
   state.error = state.actionError || (observation.control_error
@@ -1180,7 +1187,10 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
     return;
   }
   let ownedURL = "";
-  let ownsDecoder = false;
+  // Order by socket delivery, even when Blob conversion/decode finish out of order.
+  const sequence = ++binding.sequence;
+  const epoch = binding.epoch;
+  let decoder: HTMLImageElement | null = null;
   try {
     if (data instanceof Blob && data.size > 4 + 65536 + 8 * 1024 * 1024) throw new Error("视频帧大小无效");
     const buffer = data instanceof Blob ? await data.arrayBuffer() : data;
@@ -1188,35 +1198,37 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
     const frame = parseDesktopFrame(buffer);
     const session = binding.state.status?.session;
     if (!binding.socketReady || !session || frame.observation.session_id !== session.id
-      || frame.observation.revision !== session.revision || expired(session)) {
+      || frame.observation.revision !== session.revision || frame.observation.window?.id !== session.window.id || expired(session)) {
       streamFailure(binding, "视频会话已变化，正在刷新");
       return;
+    }
+    const shown = binding.state.observation;
+    if (sequence > binding.displayed && shown && (inputTarget(shown) !== inputTarget(frame.observation)
+      || frame.observation.control_error || frame.observation.capture_error)) {
+      // A replacement surface invalidates even a gesture which pinned the old image.
+      cancelPendingInput(binding);
+      binding.state.observedAt = 0;
     }
     const ack = () => {
       if (valid() && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({
         type: "ack", frame_id: frame.observation.id, ...frameOptions(binding),
       }));
     };
-    // Frozen gestures and in-flight input keep the displayed frame; dropped frames
-    // are acknowledged immediately, preventing a video backlog from blocking input.
-    if (binding.gesture || binding.click || binding.write || binding.decoding) { ack(); return; }
+    // A pointer-down pins the receipt until release. HTTP input runs on
+    // its own lane and must never freeze the video while awaiting its reply.
+    const dropped = () => sequence <= binding.displayed || epoch !== binding.epoch || binding.gesture
+      || binding.touchGesture?.mode === "pending" || expired(binding.state.status?.session);
+    if (dropped()) { ack(); return; }
     const start = performance.now();
-    const arrived = Date.now();
-    const cycle = binding.lastFrameAt ? arrived - binding.lastFrameAt : frame.capture_ms + frame.interval_ms;
-    binding.lastFrameAt = arrived;
-    const epoch = binding.epoch;
     if (frame.bytes.length) {
-      binding.decoding = true;
-      ownsDecoder = true;
       ownedURL = URL.createObjectURL(new Blob([frame.bytes as BlobPart], {type: frame.observation.mime}));
       binding.blobURLs.add(ownedURL);
-      const decoder = new Image();
-      binding.decoder = decoder;
+      decoder = new Image();
       decoder.src = ownedURL;
       await Promise.race([
         decoder.decode(),
         new Promise<never>((_, reject) => {
-          binding.decodeTimer = window.setTimeout(() => reject(new Error("视频帧解码超时")), 5000);
+          binding.decoders.set(decoder!, window.setTimeout(() => reject(new Error("视频帧解码超时")), 5000));
         }),
       ]);
       if (!valid()) return;
@@ -1225,7 +1237,11 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
       }
     }
     if (!valid()) return;
-    if (epoch !== binding.epoch || binding.gesture || binding.click || binding.write) { ack(); return; }
+    if (dropped()) { ack(); return; }
+    binding.displayed = sequence;
+    const now = performance.now();
+    const cycle = binding.lastFrameAt ? now - binding.lastFrameAt : frame.interval_ms;
+    binding.lastFrameAt = now;
     const oldURL = binding.imageURL;
     binding.imageURL = ownedURL;
     ownedURL = "";
@@ -1241,10 +1257,9 @@ async function receiveFrame(binding: Binding, socket: WebSocket, data: ArrayBuff
     if (ownedURL && binding.blobURLs.delete(ownedURL)) URL.revokeObjectURL(ownedURL);
     if (generation === binding.socketGeneration) {
       binding.decodePending--;
-      if (ownsDecoder) {
-        window.clearTimeout(binding.decodeTimer);
-        binding.decoding = false;
-        binding.decoder = null;
+      if (decoder) {
+        window.clearTimeout(binding.decoders.get(decoder));
+        binding.decoders.delete(decoder);
       }
     }
   }
@@ -1355,6 +1370,8 @@ function applyStatus(state: PanelState, status: Status): void {
 function fail(binding: Binding, error: unknown, announce = false): void {
   if (!current(binding)) return;
   const {state} = binding;
+  cancelPendingInput(binding);
+  if (announce) binding.epoch++;
   const typed = error as Error & {status?: number; code?: string; body?: {occupied_by?: {task_code?: string; task_title?: string}}};
   state.error = error instanceof Error ? error.message : String(error);
   if (typed.code && errorMessages[typed.code]) state.error = errorMessages[typed.code];
@@ -1456,7 +1473,7 @@ async function poll(binding: Binding, windows = false): Promise<void> {
     }
     const session = state.status?.session;
     const streaming = ensureStream(binding);
-    if (!streaming && (state.status?.supported || state.status?.foreground_supported) && session && !session.switching && !expired(session) && !binding.gesture && !binding.click) {
+    if (!streaming && (state.status?.supported || state.status?.foreground_supported) && session && !session.switching && !expired(session) && !binding.gesture) {
       const options = frameOptions(binding);
       const query = new URLSearchParams({session_id: session.id, view_id: binding.viewID,
         max_width: String(options.max_width), max_height: String(options.max_height), quality: String(options.quality)});
@@ -1470,7 +1487,7 @@ async function poll(binding: Binding, windows = false): Promise<void> {
       } else {
         clearImage(binding);
         acceptObservation(binding, observation);
-        const now = Date.now();
+        const now = performance.now();
         recordFrame(binding, Math.round((observation.image?.length || 0) * .75), 0,
           binding.lastFrameAt ? now - binding.lastFrameAt : performance.now() - started);
         binding.lastFrameAt = now;
@@ -1504,13 +1521,14 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   if (!current(binding) || binding.state.remote || (binding.write && !urgent)) return;
   const {state} = binding;
   window.clearTimeout(binding.timer);
-  binding.epoch++;
-  cancelGesture(binding);
+  if (suffix !== "/actions") binding.epoch++;
   binding.read?.abort();
   binding.read = null;
   binding.write?.abort();
   const controller = new AbortController();
   binding.write = controller;
+  binding.inputKind = suffix === "/actions" ? (payload as {kind: InputKind}).kind : null;
+  let confirmed = false;
   const valid = () => current(binding) && binding.write === controller && !controller.signal.aborted;
   state.loading = false;
   state.busy = busy;
@@ -1527,11 +1545,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   const draftSubmitted = sentText !== null && state.inputDraft === sentText;
   binding.pendingText = draftSubmitted ? sentText : null;
   if (draftSubmitted) state.inputDraft = "";
-  if (suffix === "/actions") {
-    // An element action in background still leaves the frame valid; a
-    // coordinate action in foreground has moved the page and needs a new one.
-    if (foreground(state)) state.observedAt = 0;
-  } else {
+  if (suffix !== "/actions") {
     closeStream(binding);
     state.observation = null;
   }
@@ -1539,6 +1553,18 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   try {
     const response = await request<{status: Status}>(binding, suffix, controller.signal, payload);
     if (!valid()) return;
+    if (suffix === "/actions") {
+      const session = state.status?.session;
+      const reply = response.status.session;
+      if (!session || !reply || session.id !== reply.id || session.revision !== reply.revision ||
+        session.controller !== reply.controller || session.window.id !== reply.window.id || session.switching ||
+        reply.switching || expired(reply) || state.denied) {
+        binding.lastStatusAt = 0;
+        cancelPendingInput(binding);
+        return;
+      }
+      confirmed = true;
+    }
     setStatus(binding, response.status);
     binding.lastStatusAt = Date.now();
     if (suffix === "/session") state.sessionNote = "";
@@ -1563,13 +1589,16 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
     if (valid()) {
       binding.pendingText = null;
       binding.write = null;
+      binding.inputKind = null;
       state.busy = "";
+      if (confirmed && flushNextInput(binding)) return;
       updateDOM(binding);
       if (binding.wheelQueue.pendingX || binding.wheelQueue.pendingY) scheduleWheelFlush(binding);
       if (binding.pointerDrag && binding.pointerQueue.dirty) schedulePointerMove(binding);
       // Retain operation errors until the next scheduled status refresh.
       if (suffix === "/switch" && state.error) void poll(binding);
       else if (state.error) schedule(binding);
+      else if (confirmed && binding.socketReady && !binding.refreshWindows) schedule(binding);
       else void poll(binding);
     }
   }
@@ -1601,10 +1630,43 @@ function chooseElement(binding: Binding, id: string): void {
 }
 
 function cancelGesture(binding: Binding): void {
-  window.clearTimeout(binding.clickTimer);
-  binding.clickTimer = 0;
-  binding.click = null;
   binding.gesture = null;
+}
+
+function cancelPendingInput(binding: Binding): void {
+  binding.inputs.length = 0;
+  cancelGesture(binding);
+  cancelTouchGesture(binding);
+  cancelMousePadGesture(binding);
+  window.clearTimeout(binding.wheelQueue.timer);
+  binding.wheelQueue = {pendingX: 0, pendingY: 0, clientX: 0, clientY: 0, timer: 0};
+  window.clearTimeout(binding.pointerQueue.timer);
+  binding.pointerQueue = {x: 0, y: 0, timer: 0, dirty: false};
+}
+
+function inputTarget(o: Observation): string {
+  return JSON.stringify([o.session_id, o.revision, o.window.id, o.surface, o.width, o.height]);
+}
+
+function pointerReady(binding: Binding): boolean {
+  return actionable(binding.state, Boolean(binding.write && binding.inputKind &&
+    ["click", "move", "scroll"].includes(binding.inputKind)));
+}
+
+// Only unsent physical events may wait, never a failed/uncertain request.
+// Keep the exact displayed receipt, even if newer frames have arrived.
+function flushNextInput(binding: Binding): boolean {
+  const next = binding.inputs.shift();
+  if (!next) return false;
+  const {state} = binding;
+  if (document.hidden || !actionable(state) || Date.now() >= next.until ||
+      !inputAllowed(state, next.kind) || inputTarget(state.observation!) !== next.target) {
+    cancelPendingInput(binding);
+    state.error = state.actionError = "画面或控制状态已变化，本次输入未发送";
+    return false;
+  }
+  void mutate(binding, "/actions", next.payload, "正在操作目标软件...");
+  return true;
 }
 
 function pauseObservation(binding: Binding): void {
@@ -1624,12 +1686,13 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     schedule(binding);
     return;
   }
-  if ((binding.click || binding.gesture) && !["click", "double_click", "drag"].includes(kind)) {
+  if (binding.gesture && !["click", "double_click", "drag"].includes(kind)) {
     state.error = "点击或拖动尚未完成，本次输入未发送";
     updateDOM(binding);
     return;
   }
-  if (!actionable(state) || (observationID && state.observation?.id !== observationID)) {
+  const canWait = ["click", "scroll", "move"].includes(kind) && pointerReady(binding);
+  if (document.hidden || (!actionable(state) && !canWait) || (observationID && state.observation?.id !== observationID)) {
     state.error = state.busy ? "上一项操作尚未完成，本次输入未发送" : "画面或控制状态已变化，本次输入未发送";
     updateDOM(binding);
     if (!binding.write) schedule(binding);
@@ -1644,10 +1707,31 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     }
   }
   const session = state.status!.session!;
-  void mutate(binding, "/actions", {
-    ...fields, session_id: session.id, revision: session.revision, observation_id: state.observation!.id,
-    kind, element_id: "$surface",
-  }, "正在操作目标软件...");
+  const frame = state.observation!;
+  const payload: Record<string, unknown> = {...fields, session_id: session.id, revision: session.revision,
+    observation_id: frame.id, kind, element_id: "$surface"};
+  if (!binding.write) {
+    void mutate(binding, "/actions", payload, "正在操作目标软件...");
+    return;
+  }
+  const target = inputTarget(frame);
+  const tail = binding.inputs.at(-1);
+  if (kind === "scroll" && tail?.kind === kind && tail.target === target &&
+    tail.payload.x === fields.x && tail.payload.y === fields.y) {
+    const dx = Number(fields.delta_x) + Number(tail.payload.delta_x);
+    const dy = Number(fields.delta_y) + Number(tail.payload.delta_y);
+    if (Math.abs(dx) <= 2400 && Math.abs(dy) <= 2400) {
+      if (!dx && !dy) binding.inputs.pop();
+      else Object.assign(tail.payload, {delta_x: dx, delta_y: dy});
+      return;
+    }
+  }
+  if (binding.inputs.length >= 4 || !frame.surface) {
+    state.error = state.actionError = "上一项操作尚未完成，本次输入未发送";
+    updateDOM(binding);
+    return;
+  }
+  binding.inputs.push({kind, payload, target, until: Math.min(Date.now() + 400, state.observedAt + 25000)});
 }
 
 function imagePointAt(binding: Binding, clientX: number, clientY: number): {x: number; y: number} | null {
@@ -1684,13 +1768,10 @@ function flushWheel(binding: Binding, force = false): void {
     wheel.pendingY = 0;
     return;
   }
-  if (binding.write || state.busy || !actionable(state)) {
-    scheduleWheelFlush(binding);
-    return;
-  }
+  if (!pointerReady(binding)) { wheel.pendingX = wheel.pendingY = 0; return; }
   const point = imagePointAt(binding, wheel.clientX, wheel.clientY);
   if (!point) {
-    scheduleWheelFlush(binding);
+    wheel.pendingX = wheel.pendingY = 0;
     return;
   }
   const deltaX = clampScrollDelta(wheel.pendingX);
@@ -1708,8 +1789,9 @@ function flushWheel(binding: Binding, force = false): void {
 function queueWheel(binding: Binding, deltaX: number, deltaY: number,
   clientX: number, clientY: number, force = false): void {
   const wheel = binding.wheelQueue;
-  wheel.pendingX += Number.isFinite(deltaX) ? deltaX : 0;
-  wheel.pendingY += Number.isFinite(deltaY) ? deltaY : 0;
+  if (!pointerReady(binding)) return;
+  wheel.pendingX = Math.max(-2400, Math.min(2400, wheel.pendingX + (Number.isFinite(deltaX) ? deltaX : 0)));
+  wheel.pendingY = Math.max(-2400, Math.min(2400, wheel.pendingY + (Number.isFinite(deltaY) ? deltaY : 0)));
   wheel.clientX = clientX;
   wheel.clientY = clientY;
   if (force || Math.max(Math.abs(wheel.pendingX), Math.abs(wheel.pendingY)) >= wheelQueueStep) {
@@ -1747,8 +1829,7 @@ function cancelTouchGesture(binding: Binding): void {
 }
 
 function setZoom(binding: Binding, zoom: number, anchor?: {clientX: number; clientY: number}): void {
-  cancelGesture(binding);
-  cancelTouchGesture(binding);
+  cancelPendingInput(binding);
   pauseObservation(binding);
   applyZoomAt(binding, zoom, anchor);
   schedule(binding);
@@ -1840,6 +1921,7 @@ function bindInput(binding: Binding): void {
   const {root, state} = binding;
   const image = root.querySelector<HTMLImageElement>("#desktop-image")!;
   listen(binding, image, "pointerdown", event => {
+    if (document.hidden) return;
     if (event.pointerType === "touch") {
       binding.touchPointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
       if (binding.touchPointers.size >= 2) {
@@ -1872,7 +1954,7 @@ function bindInput(binding: Binding): void {
     }
     if (binding.gesture || binding.touchGesture) return;
     if (!foreground(state)) return; // background pointer handling lives on click
-    if (!actionable(state) || !["click", "double_click", "drag"].some(kind => inputAllowed(state, kind as InputKind))) return;
+    if (!pointerReady(binding) || !["click", "drag"].some(kind => inputAllowed(state, kind as InputKind))) return;
     const point = imagePoint(binding, event);
     if (!point || ![0, 1, 2].includes(event.button)) return;
     setVirtualPointer(binding, point.x, point.y);
@@ -1953,36 +2035,20 @@ function bindInput(binding: Binding): void {
       performInput(binding, "drag", {x: gesture.x, y: gesture.y, end_x: point.x, end_y: point.y, button: gesture.button}, gesture.observationID);
       return;
     }
-    if (binding.click && binding.click.button === gesture.button
-      && binding.click.observationID === gesture.observationID
-      && Math.hypot(binding.click.x - point.x, binding.click.y - point.y) < 8) {
-      cancelGesture(binding);
-      performInput(binding, "double_click", {...point, button: gesture.button}, gesture.observationID);
-      return;
-    }
-    // One bounded click discriminator, never a queue of inputs to replay.
-    if (binding.click) return;
-    binding.click = gesture;
-    binding.clickTimer = window.setTimeout(() => {
-      binding.clickTimer = 0;
-      binding.click = null;
-      performInput(binding, "click", {...point, button: gesture.button}, gesture.observationID);
-    }, inputAllowed(state, "double_click") || touchGesture ? 300 : 0);
+    // Each physical up contributes exactly one down/up pair. Windows
+    // recognizes the second pair using its own double-click settings.
+    performInput(binding, "click", {...point, button: gesture.button}, gesture.observationID);
   });
-  listen(binding, image, "pointercancel", event => {
-    if (event.pointerType === "touch") {
-      cancelTouchGesture(binding);
-      flushWheel(binding, true);
-    }
-    cancelGesture(binding);
+  const cancel = () => {
+    cancelPendingInput(binding);
     schedule(binding);
+  };
+  listen(binding, image, "pointercancel", cancel);
+  listen(binding, image, "lostpointercapture", event => {
+    if (binding.gesture?.pointerID === event.pointerId || binding.touchPointers.has(event.pointerId)) cancel();
   });
-  listen(binding, image, "blur", () => {
-    // A completed click may still be waiting for the double-click discriminator.
-    // Moving into the text editor must not silently discard that target click.
-    if (binding.gesture) cancelGesture(binding);
-    schedule(binding);
-  });
+  listen(binding, image, "blur", cancel);
+  listen(binding, window, "blur", cancel);
   listen(binding, image, "contextmenu", event => {
     if (foreground(state) && inputAllowed(state, "click")) event.preventDefault();
   });
@@ -1997,7 +2063,7 @@ function bindInput(binding: Binding): void {
     if (document.activeElement !== image || !inputAllowed(state, "scroll")) return;
     event.preventDefault();
     const point = imagePoint(binding, event);
-    if (!point || !actionable(state) || (!event.deltaX && !event.deltaY)) return;
+    if (!point || !pointerReady(binding) || (!event.deltaX && !event.deltaY)) return;
     setVirtualPointer(binding, point.x, point.y);
     const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? image.clientHeight : 1;
     const clamp = (value: number) => Math.max(-2400, Math.min(2400, value * scale));
@@ -2038,7 +2104,7 @@ function bindInput(binding: Binding): void {
 }
 
 export function desktopPanelInteracting(): boolean {
-  return Boolean(active && current(active) && (active.state.popover || active.stageFullscreen || Boolean(active.browserHandle?.fullscreen?.()) || active.chooserActive || active.gesture || active.click
+  return Boolean(active && current(active) && (active.state.popover || active.stageFullscreen || Boolean(active.browserHandle?.fullscreen?.()) || active.chooserActive || active.gesture
     || active.touchGesture
     || (document.activeElement instanceof HTMLElement && active.root.contains(document.activeElement))));
 }
@@ -2214,12 +2280,7 @@ function setSurface(binding: Binding, surface: string, manual = true): void {
   if (state.appMode || state.browserMode) {
     if (binding.stageFullscreen) setDesktopStageFullscreen(binding, false);
     pauseObservation(binding);
-    window.clearTimeout(binding.wheelQueue.timer);
-    binding.wheelQueue = {pendingX:0, pendingY:0, clientX:0, clientY:0, timer:0};
-    window.clearTimeout(binding.pointerQueue.timer);
-    binding.pointerQueue = {x:0, y:0, timer:0, dirty:false};
-    cancelGesture(binding);
-    cancelTouchGesture(binding);
+    cancelPendingInput(binding);
     if (binding.socket) closeStream(binding);
     if (state.appMode) {
       binding.browserHandle?.pause();
@@ -2360,14 +2421,14 @@ export function bindDesktopPanel(
   const state = stateFor(detail);
   state.remote = Boolean(detail.task.read_only);
   const binding: Binding = {root, state, taskCode: detail.task.code, notify, timer: 0, read: null, write: null, epoch: 0,
-    removeVisibility: () => {}, chooserActive: false, clickTimer: 0, click: null, gesture: null, refreshWindows: false,
+    removeVisibility: () => {}, chooserActive: false, inputKind: null, inputs: [], gesture: null, refreshWindows: false,
     touchPointers: new Map(), touchGesture: null,
     wheelQueue: {pendingX: 0, pendingY: 0, clientX: 0, clientY: 0, timer: 0}, scrollSpeedIndex: 1,
     mouseOpen: false, mouseDrag: null, mouseSuppressClick: false,
     pointerQueue: {x: 0, y: 0, timer: 0, dirty: false}, pointerDrag: null, pointerLocalAt: 0,
     mousePadPointers: new Map(), mousePadGesture: null,
     viewID: randomID(), socket: null, socketKey: "", socketGeneration: 0, socketReady: false, socketTimer: 0,
-    retries: 0, retryAt: 0, retryKey: "", decoding: false, decoder: null, decodeTimer: 0, blobURLs: new Set(),
+    retries: 0, retryAt: 0, retryKey: "", sequence: 0, displayed: 0, decoders: new Map(), blobURLs: new Set(),
     imageURL: "", lastFrameAt: 0, lastStatusAt: 0, decodePending: 0, pendingText: null, removeLayout: () => {},
     previewWidth: 0, previewHeight: 0, stageFullscreen: false, removePopover: () => {}, browserHandle: null, browserProbe: null,
     onSharedControlChange, listeners: []};
@@ -2478,7 +2539,7 @@ export function bindDesktopPanel(
   const pointerPad = root.querySelector<HTMLElement>("#desktop-pointer-pad");
   const clickPointer = (button: "left" | "right") => {
     ensurePointer(binding);
-    if (actionable(state) && inputAllowed(state, "click")) {
+    if (pointerReady(binding) && inputAllowed(state, "click")) {
       performInput(binding, "click", {x: state.pointerX, y: state.pointerY, button}, state.observation?.id);
     }
   };
@@ -2707,6 +2768,7 @@ export function bindDesktopPanel(
         if (binding.pendingText !== null) state.inputDraft = binding.pendingText + state.inputDraft;
       }
       binding.pendingText = null;
+      binding.inputKind = null;
       binding.write?.abort();
       binding.write = null;
       state.busy = "";

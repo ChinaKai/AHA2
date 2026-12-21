@@ -329,8 +329,7 @@ try {
     await imageNode.dblclick({position: {x: 25, y: 25}});
     await page.waitForTimeout(500);
     await ready();
-    assert.equal(sentActions.at(-1).kind, "double_click");
-    assert.equal(sentActions.length, actionCount + 1, "double click must not also send a single click");
+    assert.deepEqual(sentActions.slice(actionCount).map(a => a.kind), ["click", "click"], "exactly two native pairs");
     const bounds = await imageNode.boundingBox();
     await page.mouse.move(bounds.x + 20, bounds.y + 20);
     await page.mouse.down();

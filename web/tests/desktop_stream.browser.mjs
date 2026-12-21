@@ -382,8 +382,8 @@ try {
     type: "touchStart", touchPoints: [{x: touchTarget.x, y: touchTarget.y, id: 2}],
   });
   await touchClient.send("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
-  await waitUntil(() => actions.length > actionsBeforeDoubleTap, "mobile single-finger double click");
-  assert.equal(actions.at(-1).kind, "double_click");
+  await waitUntil(() => actions.length === actionsBeforeDoubleTap + 2, "mobile single-finger double click");
+  assert.deepEqual(actions.slice(actionsBeforeDoubleTap).map(a => a.kind), ["click", "click"]);
   await delay(120);
   const actionsBeforeRightTap = actions.length;
   await touchClient.send("Input.dispatchTouchEvent", {

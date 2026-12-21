@@ -715,10 +715,12 @@ test("foreground gestures map image pixels and serialize without replaying busy 
     pointer("pointerup", 20, 30);
     await flush();
     const writes = () => h.calls.filter(call => call.url.endsWith("/actions"));
-    assert.equal(writes().length, 1);
+    assert.equal(writes().length, 2);
+    assert.deepEqual(actionPayload(writes()[1]), actionPayload(writes()[0]));
+    assert.notEqual(writes()[0].payload.action_id, writes()[1].payload.action_id);
     assert.deepEqual(actionPayload(writes()[0]), {
       session_id: "session-1", revision: 1, observation_id: "observation-1",
-      element_id: "$surface", kind: "double_click", x: 10, y: 15, button: "left",
+      element_id: "$surface", kind: "click", x: 10, y: 15, button: "left",
     });
     pointer("pointerdown", 20, 30);
     pointer("pointerup", 90, 100);
@@ -769,8 +771,8 @@ test("mobile touch gestures distinguish double click, right click, wheel and pin
     tap(1, 40, 50);
     tap(2, 40, 50);
     await flush();
-    assert.equal(writes().length, 1);
-    assert.equal(writes()[0].payload.kind, "double_click");
+    assert.equal(writes().length, 2);
+    assert.deepEqual(writes().map(w => w.payload.kind), ["click", "click"]);
     assert.equal(writes()[0].payload.button, "left");
 
     image.fire("pointerdown", {pointerType: "touch", pointerId: 3, clientX: 90, clientY: 100, button: 0});
@@ -778,27 +780,27 @@ test("mobile touch gestures distinguish double click, right click, wheel and pin
     image.fire("pointerup", {pointerType: "touch", pointerId: 4, clientX: 150, clientY: 100, button: 0});
     image.fire("pointerup", {pointerType: "touch", pointerId: 3, clientX: 90, clientY: 100, button: 0});
     await flush();
-    assert.equal(writes().length, 2);
-    assert.equal(writes()[1].payload.kind, "click");
-    assert.equal(writes()[1].payload.button, "right");
+    assert.equal(writes().length, 3);
+    assert.equal(writes()[2].payload.kind, "click");
+    assert.equal(writes()[2].payload.button, "right");
 
     image.fire("pointerdown", {pointerType: "touch", pointerId: 5, clientX: 90, clientY: 120, button: 0});
     image.fire("pointerdown", {pointerType: "touch", pointerId: 6, clientX: 150, clientY: 120, button: 0});
     image.fire("pointermove", {pointerType: "touch", pointerId: 5, clientX: 90, clientY: 80});
     image.fire("pointermove", {pointerType: "touch", pointerId: 6, clientX: 150, clientY: 80});
     await flush();
-    assert.equal(writes().length, 3);
-    assert.equal(writes()[2].payload.kind, "scroll");
-    assert.equal(writes()[2].payload.delta_y, 100);
+    assert.equal(writes().length, 4);
+    assert.equal(writes()[3].payload.kind, "scroll");
+    assert.equal(writes()[3].payload.delta_y, 100);
     image.fire("pointermove", {pointerType: "touch", pointerId: 5, clientX: 90, clientY: 40});
     image.fire("pointermove", {pointerType: "touch", pointerId: 6, clientX: 150, clientY: 40});
     await flush();
     h.tick();
     await flush();
-    const continuedScroll = writes().slice(3)
+    const continuedScroll = writes().slice(4)
       .filter(call => call.payload.kind === "scroll")
       .reduce((total, call) => total + call.payload.delta_y, 0);
-    assert.ok(writes().length > 3, "parallel movement sends scroll before pointer-up");
+    assert.ok(writes().length > 4, "parallel movement sends scroll before pointer-up");
     assert.equal(continuedScroll, 100);
     image.fire("pointerup", {pointerType: "touch", pointerId: 6, clientX: 150, clientY: 40, button: 0});
     image.fire("pointerup", {pointerType: "touch", pointerId: 5, clientX: 90, clientY: 40, button: 0});
@@ -1192,7 +1194,7 @@ test("HTTP previews carry view and compressed options; independent actions reuse
   } finally { h.close(); }
 });
 
-function socketHarness(id) {
+function socketHarness(id, onAction) {
   const originals = {WebSocket: globalThis.WebSocket, Image: globalThis.Image, location: globalThis.location};
   const sockets = [];
   let decode = () => Promise.resolve();
@@ -1215,6 +1217,7 @@ function socketHarness(id) {
   };
   const currentStatus = {...foregroundStatus(foregroundSession()), stream_supported: true};
   const h = harness(id, ({url}) => {
+    if (url.endsWith("/actions") && onAction) return onAction();
     if (url.endsWith("/windows")) return {windows: []};
     if (url.includes("/observation?")) return {observation: foregroundObservation({id: "http-preview"})};
     return {status: currentStatus};
@@ -2222,5 +2225,77 @@ test("sharing conflicts identify the holder without taking control", async () =>
       assert.deepEqual(h.notices.at(-1), ["error", message]);
       assert.ok(!h.calls.some(call => /\/(stop|control)$/.test(call.url)));
     } finally { h.close(); }
+  }
+});
+
+test("newer decode can overtake a stalled frame without a visual or receipt rollback", async () => {
+  const fixture = socketHarness("reordered");
+  const {h} = fixture;
+  try {
+    h.bind();
+    await flush();
+    const socket = fixture.ready();
+    const held = deferred();
+    fixture.setDecode(() => held.promise);
+    socket.message(framePacket({id: "slow"}));
+    fixture.setDecode(() => Promise.resolve());
+    socket.message(framePacket({id: "fast"}));
+    await flush();
+    const image = h.panel.querySelector("#desktop-image");
+    const fast = image.src;
+    assert.equal(socket.sent.at(-1).frame_id, "fast");
+    held.resolve();
+    await flush();
+    assert.equal(socket.sent.at(-1).frame_id, "slow");
+    assert.equal(image.src, fast);
+    h.panel.querySelector("#desktop-focus").fire("click");
+    await flush();
+    assert.equal(h.calls.find(c => c.payload)?.payload.observation_id, "fast");
+  } finally { fixture.close(); }
+});
+
+test("immediate click, bounded serialized wheel and exact second click survive delayed HTTP only on the original surface", async () => {
+  for (const reason of ["ok", "blur", "failed", "replaced", "resized", "revoked", "lost", "expired", "overflow"]) {
+    const held = deferred();
+    const fixture = socketHarness("held-" + reason, () => held.promise);
+    const {h} = fixture;
+    const now = Date.now;
+    try {
+      h.bind();
+      await flush();
+      const socket = fixture.ready();
+      socket.message(framePacket());
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      const previous = image.src;
+      const point = {clientX: 25, clientY: 50, pointerId: 1, button: 0};
+      const click = () => { image.fire("pointerdown", point); image.fire("pointerup", point); };
+      const writes = () => h.calls.filter(c => c.url.endsWith("/actions")).map(c => c.payload);
+      click();
+      assert.equal(writes().length, 1, "no timer or microtask before dispatch");
+      click();
+      socket.message(framePacket({id: "fresh"}));
+      await flush();
+      assert.notEqual(image.src, previous, "video updates before HTTP confirmation");
+      for (let i = 0; i < 8; i++) image.fire("wheel", {...point, deltaX: 0, deltaY: 120});
+      assert.equal(writes().length, 1);
+      if (reason === "blur") image.fire("blur");
+      if (reason === "failed") held.reject(new Error("uncertain"));
+      if (reason === "lost") socket.close();
+      if (reason === "expired") Date.now = () => now() + 500;
+      if (reason === "replaced") socket.message(framePacket({id: "next", surface: "other"}));
+      if (reason === "resized") socket.message(framePacket({id: "next", width: 2500}));
+      if (reason === "revoked") socket.message(JSON.stringify({type: "status", status: foregroundStatus(null)}));
+      if (reason === "overflow") for (let i = 0; i < 100; i++) click();
+      held.resolve({status: fixture.currentStatus});
+      await flush();
+      if (reason === "ok") {
+        assert.deepEqual(writes().map(a => a.kind), ["click","click","scroll"]);
+        assert.deepEqual(writes().map(a => a.observation_id), ["observation-1","observation-1","fresh"]);
+        assert.equal(writes()[2].delta_y, 960);
+        assert.equal(new Set(writes().map(a => a.action_id)).size, 3);
+      } else if (reason === "overflow") assert.equal(writes().length, 5);
+      else assert.equal(writes().length, 1, reason);
+    } finally { Date.now = now; fixture.close(); }
   }
 });
