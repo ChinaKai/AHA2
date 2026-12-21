@@ -1,4 +1,5 @@
 namespace AHADesktop {
+    using System.Drawing.Drawing2D;
     public static partial class Native {
         static readonly ImageCodecInfo JPEGCodec = FindJPEGCodec();
         static ImageCodecInfo FindJPEGCodec() {
@@ -31,14 +32,32 @@ namespace AHADesktop {
             finally { if (provider != IntPtr.Zero) BCryptCloseAlgorithmProvider(provider, 0); }
             return "";
         }
-        static string EncodePreview(Bitmap scaled, int quality, out string error) {
-            error = "";
-            using (var parameters = new EncoderParameters(1))
-            using (var stream = new MemoryStream()) {
+        static void SavePreviewJPEG(Bitmap scaled, int quality, MemoryStream stream) {
+            using (var parameters = new EncoderParameters(1)) {
                 parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
                 scaled.Save(stream, JPEGCodec, parameters);
+            }
+        }
+        static string EncodePreview(Bitmap scaled, int quality, out string error) {
+            error = "";
+            using (var stream = new MemoryStream()) {
+                SavePreviewJPEG(scaled, quality, stream);
                 if (stream.Length > 6 * 1024 * 1024) { error = "capture_size_limit"; return ""; }
                 return Convert.ToBase64String(stream.GetBuffer(), 0, (int)stream.Length);
+            }
+        }
+        static InterpolationMode PreviewFilter(int width, int height, int previewWidth, int previewHeight, int quality) {
+            // At most 1.5 source pixels per axis for each output pixel.
+            // Keep the prefilter for larger reductions and text-quality tiers.
+            return quality < 80 && previewWidth * 3 >= width * 2 && previewHeight * 3 >= height * 2
+                ? InterpolationMode.Bilinear : InterpolationMode.HighQualityBilinear;
+        }
+        static void DrawPreview(Bitmap original, Bitmap scaled, InterpolationMode filter) {
+            using (Graphics graphics = Graphics.FromImage(scaled)) {
+                graphics.InterpolationMode = filter;
+                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                graphics.DrawImage(original, new Rectangle(0, 0, scaled.Width, scaled.Height),
+                    new Rectangle(0, 0, original.Width, original.Height), GraphicsUnit.Pixel);
             }
         }
         static string ScaleAndEncodePreview(Bitmap original, int previewWidth, int previewHeight, int quality, out string error) {
@@ -46,12 +65,7 @@ namespace AHADesktop {
             if (previewWidth == width && previewHeight == height)
                 return EncodePreview(original, quality, out error);
             using (var scaled = new Bitmap(previewWidth, previewHeight, PixelFormat.Format24bppRgb)) {
-                using (Graphics graphics = Graphics.FromImage(scaled)) {
-                    graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
-                    graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                    graphics.DrawImage(original, new Rectangle(0, 0, previewWidth, previewHeight),
-                        new Rectangle(0, 0, width, height), GraphicsUnit.Pixel);
-                }
+                DrawPreview(original, scaled, PreviewFilter(width, height, previewWidth, previewHeight, quality));
                 return EncodePreview(scaled, quality, out error);
             }
         }

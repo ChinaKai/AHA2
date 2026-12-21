@@ -264,13 +264,114 @@ func TestNativePreviewOffscreen(t *testing.T) {
 	if os.Getenv("AHA_DESKTOP_FEEDBACK") != "offscreen" {
 		t.Skip("opt-in Windows GDI+ memory bitmap only")
 	}
+	data := runOffscreenPreview(t, "measure")
+	var rows []map[string]float64
+	if err := json.Unmarshal(data, &rows); err != nil || len(rows) != 3 {
+		t.Fatal("missing offscreen results", err)
+	}
+	t.Logf("synthetic bitmap resize + JPEG/base64, 20 warm samples per tier: %v", rows)
+}
+
+func TestNativePreviewScaleComparison(t *testing.T) {
+	if os.Getenv("AHA_DESKTOP_FEEDBACK") != "offscreen" {
+		t.Skip("opt-in Windows GDI+ memory bitmap only")
+	}
+	data := runOffscreenPreview(t, "compare")
+	var rows []map[string]any
+	if err := json.Unmarshal(data, &rows); err != nil || len(rows) != 4 {
+		t.Fatal("missing offscreen comparisons", err)
+	}
+	for _, row := range rows {
+		t.Logf("20 warm samples, stage times [p50,p95] ms: %v", row)
+	}
+}
+
+func runOffscreenPreview(t *testing.T, command string) []byte {
+	t.Helper()
 	const fixture = `
 namespace AHADesktop {
+    using System.Drawing.Drawing2D;
     public static partial class Native {
+        // Same reconstruction for both filters. Measure four rows of small
+        // glyphs without the color marker, outside the timed region.
+        static double TextError(Bitmap original, Bitmap decoded) {
+            using (var restored = new Bitmap(original.Width, original.Height, PixelFormat.Format24bppRgb)) {
+                DrawPreview(decoded, restored, InterpolationMode.Bilinear);
+                long error = 0;
+                for (int y = 0; y < 96; y++) for (int x = 0; x < 240; x++) {
+                    Color a = original.GetPixel(x, y), b = restored.GetPixel(x, y);
+                    error += Math.Abs(a.R-b.R) + Math.Abs(a.G-b.G) + Math.Abs(a.B-b.B);
+                }
+                return error / (240.0 * 96 * 3);
+            }
+        }
+        sealed class ScaleSamples {
+            public string JPEG;
+            public readonly List<double> Resize = new List<double>(), Save = new List<double>(),
+                Base64 = new List<double>(), Total = new List<double>();
+            static double[] Percentiles(List<double> samples) {
+                samples.Sort();
+                return new double[] { samples[9], samples[18] };
+            }
+            public void Sample(Bitmap bmp, int w, int h, int quality, InterpolationMode filter, bool warmup) {
+                var watch = Stopwatch.StartNew();
+                double resized, saved;
+                using (var target = new Bitmap(w, h, PixelFormat.Format24bppRgb)) {
+                    DrawPreview(bmp, target, filter);
+                    resized = watch.Elapsed.TotalMilliseconds;
+                    using (var stream = new MemoryStream()) {
+                        SavePreviewJPEG(target, quality, stream);
+                        saved = watch.Elapsed.TotalMilliseconds;
+                        if (stream.Length > 6 * 1024 * 1024) throw new Exception("oversize JPEG");
+                        JPEG = Convert.ToBase64String(stream.GetBuffer(), 0, (int)stream.Length);
+                    }
+                }
+                watch.Stop();
+                if (warmup) return;
+                Resize.Add(resized);
+                Save.Add(saved - resized);
+                Base64.Add(watch.Elapsed.TotalMilliseconds - saved);
+                Total.Add(watch.Elapsed.TotalMilliseconds);
+            }
+            public object Report(Bitmap original, int w, int h, int q, InterpolationMode filter) {
+                byte[] data = Convert.FromBase64String(JPEG);
+                using (var stream = new MemoryStream(data))
+                using (var image = new Bitmap(stream)) {
+                    Color mark = image.GetPixel(image.Width/2, image.Height/2);
+                    if (image.Width != w || image.Height != h || mark.R - mark.B < 150)
+                        throw new Exception("comparison JPEG mismatch");
+                    return Obj("filter", filter.ToString(), "width", w, "height", h, "quality", q,
+                        "bytes", data.Length, "text_mae", TextError(original, image),
+                        "resize", Percentiles(Resize), "jpeg", Percentiles(Save),
+                        "base64_and_dispose", Percentiles(Base64), "total", Percentiles(Total));
+                }
+            }
+        }
+        static void CompareScale(Bitmap bmp, List<object> rows, int w, int h, int q) {
+            var prior = new ScaleSamples();
+            var active = new ScaleSamples();
+            var oldFilter = InterpolationMode.HighQualityBilinear;
+            var filter = PreviewFilter(bmp.Width, bmp.Height, w, h, q);
+            if (filter != InterpolationMode.Bilinear ||
+                PreviewFilter(bmp.Width, bmp.Height, w, h, 80) != oldFilter ||
+                PreviewFilter(bmp.Width, bmp.Height, 960, 540, 55) != oldFilter)
+                throw new Exception("unexpected filter threshold");
+            for (int i = 0; i <= 20; i++) {
+                if (i%2 == 0) prior.Sample(bmp, w, h, q, oldFilter, i == 0);
+                active.Sample(bmp, w, h, q, filter, i == 0);
+                if (i%2 != 0) prior.Sample(bmp, w, h, q, oldFilter, false);
+            }
+            string error;
+            if (ScaleAndEncodePreview(bmp, w, h, q, out error) != active.JPEG || error != "")
+                throw new Exception("stage measurement differs from production JPEG");
+            rows.Add(prior.Report(bmp, w, h, q, oldFilter));
+            rows.Add(active.Report(bmp, w, h, q, filter));
+        }
         public static void Serve(string lane) {
             Console.Out.WriteLine("{\"id\":0,\"result\":{\"ok\":true}}");
             Console.Out.Flush();
-            if (lane != "capture" || Console.ReadLine() != "measure") return;
+            string command = Console.ReadLine();
+            if (lane != "capture" || (command != "measure" && command != "compare")) return;
             using (var bmp = new Bitmap(1920, 1080, PixelFormat.Format32bppArgb)) {
                 using (Graphics g = Graphics.FromImage(bmp))
                 using (var font = new Font(FontFamily.GenericSansSerif, 14, GraphicsUnit.Pixel)) {
@@ -285,7 +386,10 @@ namespace AHADesktop {
                 bmp.SetPixel(1919, 1079, Color.Blue);
                 if (hash == PreviewHash(bmp)) throw new Exception("missed last pixel");
                 var rows = new List<object>();
-                foreach (int[] tier in new int[][] {
+                if (command == "compare") {
+                    CompareScale(bmp, rows, 1280, 720, 65);
+                    CompareScale(bmp, rows, 1440, 810, 76);
+                } else foreach (int[] tier in new int[][] {
                     new int[]{1280,720,65}, new int[]{1440,810,76}, new int[]{1920,1080,85}
                 }) {
                     var elapsed = new List<double>();
@@ -324,13 +428,9 @@ namespace AHADesktop {
 		t.Fatal(err)
 	}
 	defer worker.stop()
-	data, err := worker.exchange(ctx, []byte("measure"), 1)
+	data, err := worker.exchange(ctx, []byte(command), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rows []map[string]float64
-	if err := json.Unmarshal(data, &rows); err != nil || len(rows) != 3 {
-		t.Fatal("missing offscreen results", err)
-	}
-	t.Logf("synthetic bitmap resize + JPEG/base64, 20 warm samples per tier: %v", rows)
+	return data
 }
