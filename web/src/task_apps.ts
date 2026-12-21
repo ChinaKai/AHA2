@@ -37,6 +37,7 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
   const path = `/api/v1/tasks/${encodeURIComponent(taskID)}/apps`;
   let items: Item[] = [];
   let request: AbortController | undefined;
+  let refreshPending = false;
   const selected = () => items.find(item => item.id === select.value);
   const current = () => root.isConnected && root.closest<HTMLElement>("#desktop-tool")?.dataset.taskId === taskID;
   const render = () => {
@@ -86,7 +87,7 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
         try { result = await change; }
         finally { if (changes.get(taskID) === change) changes.delete(taskID); }
       }
-      if (!valid()) return;
+      if (!valid() || refreshPending) return;
       items = result.instances;
       select.replaceChildren(...items.map(app => new Option(
         [app.name, app.location, app.id.slice(0,8), app.grant ? local("已共享","Shared") : ""].filter(Boolean).join(" · "), app.id,
@@ -99,7 +100,17 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
       failed = true;
     } finally {
       if (request === controller) request = undefined;
+      // Closing the panel does not cancel a write. Invalidate instead of
+      // applying a detached response over a newer grant or a different Task.
+      if ((action === "share" || action === "revoke") && !valid()) {
+        window.dispatchEvent(new CustomEvent("aha:task-apps-invalidated", {detail: taskID}));
+      }
       if (valid()) {
+        if (refreshPending) {
+          refreshPending = false;
+          void run("list");
+          return;
+        }
         render();
         if (failed) status.textContent = local("操作未完成，请刷新确认。启动失败时请在资源 → 应用中检查环境。","Refresh to verify the result. If startup failed, check the environment in Resources → Apps.");
       }
@@ -114,12 +125,17 @@ export function mountTaskApps(root: HTMLElement, taskID: string, taskCode: strin
   refresh.onclick = () => void run("list");
   share.onclick = () => void run(selected()?.grant ? "revoke" : "share");
   const pause = () => {
+    refreshPending = false;
     request?.abort();
     request = undefined;
     panel.pause();
   };
   return {
     pause,
+    refresh() {
+      if (request) refreshPending = true;
+      else void run("list");
+    },
     resume() { panel.update(); void run("list"); },
     dispose() { pause(); panel.dispose(); },
   };

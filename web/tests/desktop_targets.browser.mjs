@@ -150,8 +150,9 @@ try {
     return canvas.toDataURL().split(",")[1];
   });
   await page.waitForFunction(() => document.querySelector("#desktop-image").naturalWidth === 800);
-  const open = async name => {
-    if (!await page.locator(`#desktop-${name}-popover`).isVisible()) await page.click(`[data-desktop-popover="${name}"]`);
+  const showDesktopPicker = async () => {
+    if (!await page.locator("#desktop-display-target").isVisible()) await page.click("#desktop-change-target");
+    await page.waitForSelector("#desktop-window");
   };
   const choice = (kind, id) => JSON.stringify({kind, id});
   const assertControlRows = async () => {
@@ -198,8 +199,8 @@ try {
     await page.waitForFunction(() => !document.querySelector("#desktop-focus").disabled);
     assert.equal(await page.locator('[data-desktop-video="quality"]').isEnabled(), true);
     assert.equal(await page.locator("#desktop-text-input").isEditable(), true);
-    await page.click('[data-desktop-popover="targets"]');
-    assert.equal(await page.locator("#desktop-targets-popover").isVisible(), true, `${lifecycle}: one click must open the popup`);
+    await page.click('#desktop-change-target');
+    assert.equal(await page.locator("#desktop-display-target").isVisible(), true, `${lifecycle}: one click expands the inline desktop controls`);
     await page.keyboard.press("Escape");
     const beforeConfirm = confirmations.length;
     const beforeFocus = requests.filter(item => item.path.endsWith("/actions") && item.payload.kind === "focus").length;
@@ -217,15 +218,15 @@ try {
   await page.evaluate(() => desktop.stopDesktopPanel());
   const beforeStoppedConfirm = confirmations.length;
   const beforeStoppedWrites = requests.length;
-  await page.locator('[data-desktop-popover="targets"]').dispatchEvent("click");
+  await page.locator('#desktop-change-target').dispatchEvent("click");
   await page.locator("#desktop-focus").dispatchEvent("click");
   await page.locator("#desktop-new-desktop").dispatchEvent("click");
   assert.equal(confirmations.length, beforeStoppedConfirm, "unmounted handlers must not open confirms");
   assert.equal(requests.length, beforeStoppedWrites, "unmounted handlers must not write");
-  assert.equal(await page.locator("#desktop-targets-popover").isVisible(), false);
+  assert.equal(await page.locator("#desktop-display-target").isVisible(), false);
   await page.evaluate(() => desktop.bindDesktopPanel(detail, () => {}));
   await page.waitForFunction(() => document.querySelector("#desktop-image").naturalWidth === 800);
-  await open("targets");
+  await showDesktopPicker();
   const remoteChoice = choice("window", "opaque-other-desktop");
   const remoteOption = page.locator("#desktop-window option").filter({hasText: "Review Editor"});
   assert.match(await remoteOption.textContent(), /Review & notes（其他桌面）/);
@@ -259,7 +260,7 @@ try {
   assert.equal(requests.at(-1).payload.confirm_foreground, true);
   assert.match(await page.locator("#desktop-mode-status").textContent(), /前台/);
   // Return via the public mock selection path, preserving the rest of the suite.
-  await open("targets");
+  await showDesktopPicker();
   await page.selectOption("#desktop-window", choice("window", "opaque-window-one"));
   await page.click("#desktop-share");
   await page.waitForFunction(() => document.querySelector("#desktop-title").textContent === "Editor One");
@@ -317,15 +318,15 @@ try {
     await page.waitForFunction(() => !document.querySelector("#desktop-focus").disabled);
     assert.equal(requests.filter(item => item.path.endsWith("/actions") && item.payload.kind === "focus").length, focusBefore + 1);
     await page.screenshot({path: resolve(output, `persistent-controls-${viewport.width}.png`)});
-    await open("targets");
-    assert.equal(await page.evaluate(() => document.querySelector("#desktop-targets-popover").getBoundingClientRect().top >=
+    await showDesktopPicker();
+    assert.equal(await page.evaluate(() => document.querySelector("#desktop-display-target").getBoundingClientRect().top >=
       document.querySelector("#desktop-picture-controls").getBoundingClientRect().bottom), true, "target menu must not cover the persistent quality row");
     assert.equal(await page.locator("#desktop-window optgroup").count(), 2);
     assert.equal(await page.locator("#desktop-monitor option").count(), 2);
     await page.locator("#desktop-window").focus();
     await page.keyboard.press("Escape");
-    assert.equal(await page.locator("#desktop-targets-popover").isVisible(), false);
-    assert.equal(await page.locator('[data-desktop-popover="targets"]').evaluate(node => node === document.activeElement), true);
+    assert.equal(await page.locator("#desktop-display-target").isVisible(), false);
+    assert.equal(await page.locator('#desktop-change-target').evaluate(node => node === document.activeElement), true);
     assert.equal(await page.locator("#desktop-picture-controls").isVisible(), true);
     const writesBeforeQuality = requests.filter(item => item.path.endsWith("/actions")).length;
     await page.click('[data-desktop-video="quality"]');
@@ -360,14 +361,14 @@ try {
   }
   await page.locator(".desktop-task-panel").evaluate(panel => { panel.style.width = ""; });
   await page.setViewportSize({width: 390, height: 844});
-  await open("targets");
+  await showDesktopPicker();
   const readsBefore = targetReads;
   await page.locator("#desktop-window").click();
   await page.waitForTimeout(3000);
   assert.equal(targetReads, readsBefore);
   assert.equal(await page.evaluate(() => document.activeElement.id), "desktop-window");
   await page.keyboard.press("Escape");
-  await open("targets");
+  await showDesktopPicker();
   await page.selectOption("#desktop-window", choice("desktop", "desktop-b"));
   await page.selectOption("#desktop-monitor", "left");
   await page.click("#desktop-share");
@@ -377,15 +378,15 @@ try {
   assert.equal(switched.payload.session_id, sessionBeforeDesktopSwitch);
   assert.equal(switched.payload.confirm_foreground, true);
   assert.equal(session.controller, "shared");
-  assert.equal(await page.locator("#desktop-targets-popover").isVisible(), false);
+  assert.equal(await page.locator("#desktop-display-target").isVisible(), false);
   assert.equal(await page.locator("#desktop-text-input").inputValue(), "");
-  await open("targets");
+  await showDesktopPicker();
   await page.selectOption("#desktop-window", choice("window", "opaque-window-two"));
   await page.click("#desktop-share");
   await page.waitForFunction(() => document.querySelector("#desktop-title").textContent === "Editor Two");
   assert.ok(requests.filter(item => item.path.endsWith("/switch")).length >= 2);
   assert.ok(!requests.some(item => item.path.endsWith("/stop")), "switch must not be stop+open");
-  await open("targets");
+  await showDesktopPicker();
   await page.click("#desktop-new-desktop");
   await page.waitForFunction(() => document.querySelector("#desktop-title").textContent === "New desktop");
   assert.equal(requests.filter(item => item.path.endsWith("/switch")).at(-1).payload.target.kind, "new-desktop");
@@ -393,7 +394,7 @@ try {
   await page.waitForFunction(() => document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
   await page.click("#desktop-fullscreen");
   await page.waitForFunction(() => !document.querySelector(".desktop-observation")?.classList.contains("is-stage-fullscreen"));
-  await open("targets");
+  await showDesktopPicker();
   switchDelay = true;
   await page.selectOption("#desktop-window", choice("window", "opaque-window-one"));
   const actionsBeforeSwitch = requests.filter(item => item.path.endsWith("/actions")).length;
@@ -412,7 +413,7 @@ try {
   await page.locator("#desktop-viewport").click({position: {x: 8, y: 8}});
   await page.evaluate(() => { renderAgain(); renderAgain(); renderAgain(); });
   switchDelay = false;
-  await open("targets");
+  await showDesktopPicker();
   await page.selectOption("#desktop-window", choice("window", "opaque-window-one"));
   await page.click("#desktop-share");
   await page.click("#desktop-fullscreen");

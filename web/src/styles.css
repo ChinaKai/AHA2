@@ -932,9 +932,8 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
 .desktop-surface-dot[hidden] { display: none; }
 .desktop-header-controls > button[aria-pressed="true"] { border-color: var(--green); color: var(--green); background: #edf8f0; }
 .desktop-header-controls button[aria-expanded="true"] { border-color: var(--blue); color: var(--blue); background: #edf3ff; }
-#task-tool-panel-body.desktop-body { position: relative; display: flex; flex: 1 1 0; height: auto; overflow: hidden; }
+#task-tool-panel-body.desktop-body { position: relative; display: flex; flex-direction: column; flex: 1 1 0; height: auto; overflow: hidden; }
 .desktop-popover { position: absolute; top: 4px; left: 8px; z-index: 8; display: grid; gap: 10px; width: min(380px, calc(100% - 16px)); max-height: calc(100% - 8px); overflow: auto; overscroll-behavior: contain; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-popover); background: var(--color-surface); box-shadow: var(--shadow-popover); }
-.desktop-popover .desktop-mode-row, .desktop-popover .desktop-toolbar { margin: 0; padding: 0; border: 0; }
 .desktop-popover label { margin-bottom: 0; }
 .desktop-popover .desktop-target { margin: 0; }
 .desktop-popover .desktop-target small { display: block; }
@@ -943,7 +942,7 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
 .desktop-popover .desktop-view-controls { flex-wrap: wrap; margin: 0; }
 .desktop-popover #desktop-video-metrics { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .desktop-target-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.desktop-alert { position: absolute; top: 6px; left: 8px; right: 8px; z-index: 5; padding: 8px; border: 1px solid #efc4bd; border-radius: 4px; background: #fff2ee; }
+.desktop-alert { flex: none; padding: 8px; border: 1px solid #efc4bd; border-radius: 4px; background: #fff2ee; }
 .desktop-empty-stage { position: absolute; inset: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; pointer-events: none; }
 .desktop-empty-stage[hidden] { display: none; }
 .desktop-empty-stage > * { pointer-events: auto; }
@@ -952,7 +951,6 @@ body.task-tool-resizing { cursor: col-resize; user-select: none; }
 .desktop-empty-icon .icon { width: 20px; height: 20px; }
 .desktop-empty-target { position: static; transform: none; white-space: nowrap; }
 .desktop-capture-notice { position: static; max-width: 34ch; margin: 0; color: var(--color-text); font-weight: 600; text-align: center; pointer-events: none; }
-.desktop-empty-hint { max-width: 34ch; margin: -2px 0 2px; color: var(--color-text-muted); font-size: var(--font-size-12); line-height: 1.5; text-align: center; pointer-events: none; }
 .desktop-pointer { position: absolute; z-index: 4; width: 24px; height: 24px; color: #0f172a; filter: drop-shadow(0 1px 2px rgb(255 255 255 / 90%)) drop-shadow(0 2px 3px rgb(15 23 42 / 45%)); pointer-events: none; transform: translate(-3px, -2px); }
 .desktop-pointer .icon { width: 24px; height: 24px; fill: #fff; stroke: currentColor; stroke-width: 2; }
 .desktop-mouse { position: absolute; top: 52px; right: 14px; z-index: 7; width: 44px; height: 44px; touch-action: none; user-select: none; -webkit-user-select: none; }
@@ -1044,7 +1042,6 @@ body.shared-stage-fullscreen .assistant-layer { display: none; }
 .desktop-tools > details { padding: 0 10px; border-bottom: 1px solid var(--line); }
 .desktop-tools > details > summary { min-height: 32px; padding: 7px 0; cursor: pointer; font-weight: 600; line-height: 18px; }
 .desktop-tools > details[open] { padding-bottom: 10px; }
-.desktop-settings .desktop-mode-row { padding: 6px 0 0; }
 .desktop-settings .desktop-toolbar { padding: 8px 0 0; border: 0; }
 .desktop-inspector { min-width: 0; }
 .desktop-inspector > header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
@@ -1062,8 +1059,6 @@ body.shared-stage-fullscreen .assistant-layer { display: none; }
 .desktop-value-form label { margin: 0; }
 .desktop-value-form textarea { min-width: 0; min-height: 64px; }
 .desktop-value-form button { justify-self: end; }
-.desktop-mode-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 12px 0; }
-.desktop-mode-row > span { color: var(--amber); font-size: 11px; overflow-wrap: anywhere; }
 .desktop-input { border-bottom: 1px solid var(--line); }
 .desktop-input-toolbar { display: flex; flex-wrap: wrap; gap: 6px; }
 .desktop-video-toolbar { flex: 0 0 auto; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
@@ -1199,11 +1194,19 @@ body.shared-stage-fullscreen .assistant-layer { display: none; }
 .browser-state.busy { border-color: #bfdbfe; background: #edf4ff; color: #1d4ed8; }
 .browser-profile-dialog { width: min(520px, calc(calc(100 * var(--layout-vw)) - 32px)); }
 .browser-profile-dialog form { display: grid; gap: 12px; }
-.desktop-browser-target { position: relative; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-#desktop-display-target { display: grid; gap: 10px; }
-/* The targets popover keeps one compact row: profile picker, refresh, and
-   exactly one of attach/transfer/switch. The browser surfaces live in the
-   main panel below. */
+.desktop-picker { flex: 0 1 auto; display: grid; gap: 6px; min-width: 0; max-height: 55%; overflow: auto; padding: 8px; border-bottom: 1px solid var(--line); }
+.desktop-picker label { min-width: 0; margin: 0; font-size: 12px; }
+.desktop-picker select { min-width: 0; height: 32px; text-overflow: ellipsis; }
+.desktop-picker .desktop-toolbar { padding: 0; border: 0; }
+.desktop-picker :is(#desktop-target-reason,#desktop-mode-status):empty { display: none; }
+#desktop-mode-status { color: var(--amber); font-size: 11px; }
+#desktop-change-target[aria-expanded="true"] { color: var(--blue); border-color: currentColor; }
+@container shared-desktop (max-width: 720px) {
+  #desktop-change-target span { display: none; }
+  #desktop-change-target { width: 26px; padding: 0; }
+}
+.desktop-browser-target { display: flex; flex-direction: column; }
+.desktop-browser-target .browser-profile-scope { margin: 0; color: var(--muted); font-size: 11px; }
 .desktop-browser-toolbar { display: flex; flex: 0 0 auto; flex-wrap: nowrap; align-items: center; gap: 6px; min-width: 0; }
 .desktop-browser-profile-label { display: flex; flex: 1 1 0; align-items: center; gap: 6px; min-width: 0; margin: 0; }
 .desktop-browser-profile-label > span { flex: 0 0 auto; color: var(--muted); font-size: 11px; font-weight: 650; }
@@ -1325,7 +1328,6 @@ body.shared-stage-fullscreen .assistant-layer { display: none; }
   .desktop-browser-toolbar { flex-wrap: wrap; }
   .desktop-browser-profile-label { flex: 1 1 100%; }
 }
-.desktop-tool.browser-mode #desktop-targets-popover { align-content: start; }
 .desktop-tool.browser-mode #desktop-picture-controls,
 .desktop-tool.browser-mode .desktop-observation,
 .desktop-tool.browser-mode #desktop-input { display: none; }
@@ -2640,7 +2642,8 @@ label.model-add-override { margin-block: 10px 4px; }
   .task-head .task-tool-actions { gap: 0; min-width: 0; overflow: hidden; padding: 0; border-radius: 5px; }
   .task-head .task-tool-actions .task-tool-divider,
   .task-head .task-tool-actions .task-tool-label,
-  .task-head .task-tool-actions .task-tool-status-dot { display: none !important; }
+  .task-head .task-tool-actions :not([data-task-tool="browser"]) > .task-tool-status-dot { display: none !important; }
+  .task-head [data-task-tool="browser"] .task-tool-status-dot { position: absolute; top: 3px; right: 3px; }
   .task-head .task-tool-actions .task-tool-icon { display: inline-flex; }
   .task-head .task-tool-button { width: 30px; height: 34px; min-height: 34px; padding: 0; border-right: 1px solid var(--color-border); border-radius: 0; }
   .task-head .task-tool-button:last-child { border-right: 0; }
@@ -5142,7 +5145,7 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
 }
 
 .desktop-tool.app-mode :is(.desktop-header-controls > button, .desktop-picture-bar, .desktop-observation, #desktop-input, #desktop-error, .desktop-popover) { display: none; }
-.task-apps { display: flex; flex-direction: column; min-width: 0; width: 100%; overflow: auto; }
+.task-apps { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; width: 100%; overflow: auto; }
 .task-app-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 5px 8px; }
 .task-app-controls select { min-width: 0; flex: 1 1 100px; width: 100%; height: 28px; font-size: 12px; padding-block: 0; }
 .task-app-controls button { padding: 0 7px; min-height: 28px; font-size: 12px; }

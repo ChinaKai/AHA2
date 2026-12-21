@@ -3671,6 +3671,7 @@ let taskSharedControlProbeVersion = 0;
 let taskSharedControlLastProbeAt = 0;
 let taskDesktopStateSeq = 0;
 let taskBrowserStateSeq = 0;
+let taskAppStateSeq = 0;
 
 function resetTaskSharedControlState(): void {
   state.taskSharedControlActive = false;
@@ -3680,6 +3681,7 @@ function resetTaskSharedControlState(): void {
   taskSharedControlLastProbeAt = 0;
   taskDesktopStateSeq++;
   taskBrowserStateSeq++;
+  taskAppStateSeq++;
 }
 
 function syncTaskHardwareIndicator(detail: TaskDetail | null = state.selectedTask): void {
@@ -3698,6 +3700,10 @@ function applyTaskSharedControlUpdate(taskID: string, patch: Partial<SharedContr
     syncTaskSharedControlIndicator(false);
     return;
   }
+  if (patch.appShared !== undefined) {
+    taskAppStateSeq++;
+    taskSharedControlProbe.appShared = patch.appShared;
+  }
   if ("desktop" in patch) {
     taskDesktopStateSeq++;
     taskSharedControlProbe = {...taskSharedControlProbe, desktop: patch.desktop ?? null};
@@ -3709,6 +3715,28 @@ function applyTaskSharedControlUpdate(taskID: string, patch: Partial<SharedContr
   const active = hasActiveSharedControlTarget(taskSharedControlProbe);
   state.taskSharedControlActive = active;
   syncTaskSharedControlIndicator(active);
+}
+
+// Independent of host health and desktop reads. Panel snapshots and newer
+// Task opens supersede any older summary still in flight.
+async function probeTaskApps(taskID: string, refreshList = false): Promise<void> {
+  const task = state.selectedTask?.task;
+  if (!task || task.id !== taskID || task.read_only || task.status === "draft") return;
+  const seq = ++taskAppStateSeq;
+  // A list refresh can be cancelled by hiding the panel. Keep the summary
+  // independent so the toolbar still updates if the Owner switches views.
+  if (refreshList) desktopTaskPage.loaded()?.refreshVisibleTaskApps(taskID);
+  try {
+    const result = await api.request<{shared: boolean}>(`/api/v1/tasks/${encodeURIComponent(taskID)}/apps?summary=1`);
+    if (seq !== taskAppStateSeq || state.selectedTask?.task.id !== taskID || typeof result.shared !== "boolean") return;
+    if (!refreshList && taskSharedControlProbe.appShared !== undefined && taskSharedControlProbe.appShared !== result.shared) {
+      desktopTaskPage.loaded()?.refreshVisibleTaskApps(taskID);
+    }
+    applyTaskSharedControlUpdate(taskID, {appShared: result.shared});
+    desktopTaskPage.loaded()?.syncDesktopPanelSharedControl(taskID, {appShared: result.shared});
+  } catch {
+    // A failed metadata read says nothing about the last known authorization.
+  }
 }
 
 async function probeTaskSharedControl(detail: TaskDetail, version: number): Promise<void> {
@@ -3733,6 +3761,7 @@ async function probeTaskSharedControl(detail: TaskDetail, version: number): Prom
   if (version !== taskOpenVersion || probeVersion !== taskSharedControlProbeVersion
     || !state.selectedTask || state.selectedTask.task.id !== taskID) return;
   const nextProbe: SharedControlProbe = {
+    appShared: taskSharedControlProbe.appShared,
     desktop: taskDesktopStateSeq === desktopSeq
       ? (desktopResult.status === "fulfilled" ? (desktopResult.value?.status || null) : null)
       : taskSharedControlProbe.desktop,
@@ -3807,6 +3836,7 @@ async function openTask(taskID: string, preview?: Task): Promise<void> {
     }
     render();
     if (!detail.task.read_only && detail.task.status !== "draft") {
+      void probeTaskApps(taskID);
       void probeTaskSharedControl(detail, version);
     }
     // The band rides on state.tasks; switching Tasks must not leave it showing
@@ -4156,11 +4186,16 @@ async function refreshTaskRuntime(taskID: string): Promise<void> {
   detail.task.needs_decision = needsTaskDecision(detail.task, detail.memory);
   state.selectedTask = detail;
   syncTaskHardwareIndicator(detail);
+  if (detail.task.read_only || detail.task.status === "draft") {
+    resetTaskSharedControlState();
+    syncTaskSharedControlIndicator(false);
+  }
   if (!detail.task.read_only && detail.task.status !== "draft"
     && shouldRefreshSharedControlOnFallback({
       realtimeState: state.taskRealtimeState,
       lastProbeAt: taskSharedControlLastProbeAt,
     })) {
+    void probeTaskApps(taskID);
     void probeTaskSharedControl(detail, version);
   }
   // The band reads state.tasks, so a status/title change seen through the
@@ -7820,7 +7855,7 @@ function updateTaskLiveRegions(): void {
       detail,
       setMessage,
       update => applyTaskSharedControlUpdate(detail.task.id, update),
-      taskSharedControlProbed ? taskSharedControlProbe : undefined,
+      taskSharedControlProbed ? taskSharedControlProbe : {appShared: taskSharedControlProbe.appShared ?? false},
     );
   } else if (toolBody && state.taskTool) {
     replaceRegionHTML(toolBody, renderTaskToolContent(state.taskTool, detail, taskCtxHtml(), taskChannelPanelHTML(), taskMailPanelHTML(detail), state.selectedTaskAgent));
@@ -9573,7 +9608,7 @@ function bindTaskToolsAndPanels(): void {
       state.selectedTask,
       setMessage,
       update => applyTaskSharedControlUpdate(taskID, update),
-      taskSharedControlProbed ? taskSharedControlProbe : undefined,
+      taskSharedControlProbed ? taskSharedControlProbe : {appShared: taskSharedControlProbe.appShared ?? false},
     );
   }
   if (state.taskTool === "channel" && state.selectedTask) bindTaskChannelPanel();
@@ -10063,7 +10098,10 @@ function openEvents(taskID: string, after = 0): void {
   events.addEventListener("open", () => {
     if (events !== source) return;
     noteTaskStreamSignal(taskID);
-    if (reconnecting) scheduleTaskRefresh(taskID);
+    if (reconnecting) {
+      void probeTaskApps(taskID, true);
+      scheduleTaskRefresh(taskID);
+    }
     reconnecting = false;
   });
   events.addEventListener("heartbeat", () => {
@@ -10082,6 +10120,7 @@ function openEvents(taskID: string, after = 0): void {
       const payload = JSON.parse((event as MessageEvent).data) as {sequence?: number; type?: string};
       const sequence = Number(payload.sequence || 0);
       const eventType = String(payload.type || "");
+      if (eventType === "app_grant_changed" && !(sequence && sequence <= state.taskEventCursor)) void probeTaskApps(taskID, true);
       if (eventType.startsWith("mail_")) mailRefreshRequested = true;
       if (eventType === "channel_routes_changed" && !(sequence && sequence <= state.taskEventCursor)) refreshTaskChannelRoutes(taskID);
       if ((eventType.startsWith("desktop_") || eventType.startsWith("browser_")) && !(sequence && sequence <= state.taskEventCursor) && state.selectedTask) {
@@ -10450,6 +10489,9 @@ window.addEventListener("aha:pet-reset", event => {
     setMessage("error", error instanceof Error ? error.message : String(error));
     render();
   });
+});
+window.addEventListener("aha:task-apps-invalidated", event => {
+  void probeTaskApps((event as CustomEvent<string>).detail, true);
 });
 window.addEventListener("aha:assistant-open-task", event => {
   const taskID = (event as CustomEvent<string>).detail;

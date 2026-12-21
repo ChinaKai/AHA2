@@ -1,4 +1,5 @@
 export interface SharedControlProbe {
+  appShared?: boolean;
   desktop?: {session?: {id?: string; expires_at?: string} | null} | null;
   browser?: {
     grants?: Array<{status?: string; expires_at?: string; session?: {state?: string} | null}>;
@@ -40,7 +41,7 @@ export function hasActiveBrowserTarget(
 }
 
 export function hasActiveSharedControlTarget(probe?: SharedControlProbe | null, now = Date.now()): boolean {
-  return hasActiveDesktopTarget(probe?.desktop, now) || hasActiveBrowserTarget(probe?.browser, now);
+  return probe?.appShared === true || hasActiveDesktopTarget(probe?.desktop, now) || hasActiveBrowserTarget(probe?.browser, now);
 }
 
 export function resolveInitialSharedControlMode(

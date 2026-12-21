@@ -68,6 +68,10 @@ export function isTaskMailActive(options?: Pick<TaskMailOptions, "accounts"> | n
 
 export function syncTaskToolConnectedButton(button: Element, connected: boolean): void {
   button.classList.toggle("connected", connected);
+  if (button.getAttribute?.("data-task-tool") === "browser") {
+    if (connected) button.setAttribute("aria-description", tr("已共享"));
+    else button.removeAttribute("aria-description");
+  }
   button.closest?.(".task-tool-pill")?.classList.toggle("connected", connected);
   const dots = button.querySelectorAll(".task-tool-status-dot");
   if (connected) {
@@ -134,7 +138,7 @@ export function renderTaskToolButtons(
     const dot = connected ? `<span class="task-tool-status-dot" aria-hidden="true"></span>` : "";
     const isActive = active === tool.id;
     const classes = `icon-button task-tool-button${isActive ? " active" : ""}${connected ? " connected" : ""}${pending > 0 ? " has-pending" : ""}`;
-    const mainButton = `<button type="button" data-task-tool="${tool.id}" class="${classes}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}" aria-expanded="${isActive}"><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
+    const mainButton = `<button type="button" data-task-tool="${tool.id}" class="${classes}" title="${escapeHTML(labelWithPending)}" aria-label="${escapeHTML(label)}" aria-expanded="${isActive}"${tool.id === "browser" && connected ? ` aria-description="${tr("已共享")}"` : ""}><span class="task-tool-icon" aria-hidden="true">${icon(tool.iconName)}</span>${dot}<span class="task-tool-label">${escapeHTML(shortLabel)}</span>${badge}</button>`;
     if (!isActive) return mainButton;
     const pinned = Boolean(options.pinned);
     const pinLabel = tr(pinned ? "取消固定" : "固定面板");

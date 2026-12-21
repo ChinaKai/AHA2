@@ -58,7 +58,7 @@ test("new-tab, handled and unmarked clicks are left to the browser", () => {
 
 test("the browser panel's create-profile entry is a data-view-link to the browser tab", async () => {
   const source = await readFile(resolve(src, "browser_task_panel.ts"), "utf8");
-  assert.match(source, /<a class="desktop-browser-cta" data-view-link href="#resources\?tab=browser">前往资源页创建 Profile<\/a>/);
+  assert.match(source, /<a class="desktop-browser-cta" data-view-link href="#resources\?tab=browser">\$\{windowText\("前往资源页创建 Profile", "Create profile in Resources"\)\}<\/a>/);
 });
 
 const hardwareDetail = (id, overrides = {}) => ({

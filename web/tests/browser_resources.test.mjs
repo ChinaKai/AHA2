@@ -91,8 +91,8 @@ test("deleting from the resource sheet asks for explicit confirmation", async ()
 test("shared control switches to the built-in browser and hides the display picker", async () => {
   const {readFile} = await import("node:fs/promises");
   const panel = await readFile(resolve(root, "src/desktop_panel.ts"), "utf8");
-  assert.match(panel, /id="desktop-control-mode"/);
-  assert.match(panel, /<option value="browser">内置浏览器<\/option>/);
+  assert.doesNotMatch(panel, /desktop-control-mode|desktop-targets-popover/);
+  assert.match(panel, /data-desktop-surface="browser"/);
   // Browser mode hides the whole display target block, including the monitor
   // dropdown, because a browser instance is not bound to a physical display.
   assert.match(panel, /const displayTarget = root\.querySelector<HTMLElement>\("#desktop-display-target"\)/);

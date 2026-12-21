@@ -180,7 +180,7 @@ func (s *Server) agentBrowserOpen(writer http.ResponseWriter, request *http.Requ
 		}
 	}
 	if !reused {
-		s.publishTaskBrowserEvent(request.Context(), call.Task.ID, "browser_grant_changed")
+		s.publishTaskSharingEvent(request.Context(), call.Task.ID, "browser_grant_changed")
 	}
 	tabs := make([]agentBrowserMCPTab, 0, len(grant.Tabs))
 	for _, tab := range grant.Tabs {

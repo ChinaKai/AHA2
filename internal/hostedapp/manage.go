@@ -98,6 +98,12 @@ func (m *Manager) closeViews(s *slot) { m.closeMatching(s, "") }
 // delete. A failed delete remains retryable and cannot be raced by Start.
 // Permanent removal requires a separate request against an archived record.
 func (m *Manager) Manage(ctx context.Context, owner, id, action, value string) error {
+	return m.ManageWithRevocation(ctx, owner, id, action, value, nil)
+}
+
+// ManageWithRevocation reports each affected Task as soon as deletion has
+// durably revoked access, even if container cleanup subsequently fails.
+func (m *Manager) ManageWithRevocation(ctx context.Context, owner, id, action, value string, revoked func(string)) error {
 	r, s, err := m.lockRecord(ctx, owner, id, lifecycleChange)
 	if err != nil {
 		return err
@@ -175,6 +181,11 @@ func (m *Manager) Manage(ctx context.Context, owner, id, action, value string) e
 	}
 	if err = m.save(r); err != nil {
 		return err
+	}
+	if action == "delete" && revoked != nil {
+		for task := range check.Grants {
+			revoked(task)
+		}
 	}
 	m.closeViews(s)
 	if err = cleanup.RemoveInstance(ctx, r.Instance); err != nil {

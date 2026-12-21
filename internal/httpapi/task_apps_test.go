@@ -98,6 +98,8 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 
 	setShare := func(taskID, action, grant string) string {
 		t.Helper()
+		events, unsubscribe := h.service.Hub().Subscribe(taskID)
+		defer unsubscribe()
 		response := requestJSON(t, client, "POST", server.URL+"/api/v1/tasks/"+taskID+"/apps", map[string]string{"action": action, "id": a.ID, "grant": grant}, proof)
 		var result struct {
 			Instances []hostedapp.Shared `json:"instances"`
@@ -105,6 +107,14 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 		decodeResponse(t, response, &result)
 		if response.StatusCode != 200 {
 			t.Fatal("owner share", response.StatusCode)
+		}
+		select {
+		case event := <-events:
+			if event.Type != "app_grant_changed" || event.Sequence <= 0 || event.AggregateID != taskID {
+				t.Fatal("unexpected app sharing event")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing app sharing event")
 		}
 		for _, item := range result.Instances {
 			if item.ID == a.ID {
@@ -126,8 +136,20 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 			t.Fatal("list scope", result.Status)
 		}
 	}
+	summary := func(id string, shared bool) {
+		t.Helper()
+		response := requestJSON(t, client, "GET", server.URL+"/api/v1/tasks/"+id+"/apps?summary=1", nil, proof)
+		var result map[string]bool
+		decodeResponse(t, response, &result)
+		if value, ok := result["shared"]; response.StatusCode != 200 || !ok || value != shared || len(result) != 1 {
+			t.Fatal("unexpected grant summary", response.StatusCode)
+		}
+	}
+	summary(task.ID, false)
 	list(token, 0)
 	grant := share("share", "")
+	summary(task.ID, true)
+	summary(other.ID, false)
 	list(token, 1)
 	list(foreign, 0)
 	q := map[string]any{"id": a.ID, "grant": grant}
@@ -240,6 +262,7 @@ func exerciseSharedApp(t *testing.T, driver hostedapp.Runtime, fixture *appShare
 	}
 	call("app_observe", q)
 	share("revoke", grant)
+	summary(task.ID, false)
 	otherOpen := func() string {
 		t.Helper()
 		r := coreMCPCallTool(t, mcp, foreign, "app_open", otherArgs)

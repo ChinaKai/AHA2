@@ -87,7 +87,9 @@ func (s *Server) changeHostedApp(w http.ResponseWriter, r *http.Request) {
 	case "rename", "restore", "rebuild", "delete", "purge":
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 		defer cancel()
-		err = s.hostedApps.Manage(ctx, login.OwnerID, r.PathValue("id"), r.PathValue("action"), req.Value)
+		err = s.hostedApps.ManageWithRevocation(ctx, login.OwnerID, r.PathValue("id"), r.PathValue("action"), req.Value, func(taskID string) {
+			s.publishTaskSharingEvent(ctx, taskID, "app_grant_changed")
+		})
 	case "bind":
 		err = s.hostedApps.Bind(r.Context(), login.OwnerID, r.PathValue("id"), req.Environment)
 	case "start":

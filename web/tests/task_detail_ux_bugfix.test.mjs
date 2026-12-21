@@ -187,7 +187,8 @@ test("desktop and mobile top bar always render all 7 tool entries without More o
   };
   const mobileIconBlock = extractAtBlocks(css, "@container ui-viewport (max-width: 900px)")[0];
   assert.ok(mobileIconBlock, "expected @container ui-viewport (max-width: 900px) block");
-  assert.match(mobileIconBlock.body, /\.task-head \.task-tool-actions \.task-tool-divider,\s*\.task-head \.task-tool-actions \.task-tool-label,\s*\.task-head \.task-tool-actions \.task-tool-status-dot \{ display: none !important; \}/);
+  assert.match(mobileIconBlock.body, /\.task-head \.task-tool-actions \.task-tool-divider,\s*\.task-head \.task-tool-actions \.task-tool-label,\s*\.task-head \.task-tool-actions :not\(\[data-task-tool="browser"\]\) > \.task-tool-status-dot \{ display: none !important; \}/);
+  assert.match(mobileIconBlock.body, /\[data-task-tool="browser"\] \.task-tool-status-dot \{ position: absolute;/);
   assert.match(mobileIconBlock.body, /\.task-head \.task-tool-actions \.task-tool-icon \{ display: inline-flex; \}/);
   assert.match(mobileIconBlock.body, /\.task-head \.task-tool-button \{ width: 30px;/);
   assert.doesNotMatch(mobileIconBlock.body, /\.task-tool-button[^{]*\{[^}]*display:\s*none/);
@@ -275,6 +276,14 @@ test("Turn token usage is isolated from session context metrics and context tota
 test("pinned shared control stays open across task switches and auto-detects active target mode", async () => {
   const now = Date.parse("2026-12-19T10:00:00Z");
   assert.equal(hasActiveSharedControlTarget(null, now), false);
+  const mixed = {appShared: true, desktop: {session: {id: "s1"}}, browser: {grants: [{status: "active"}]}};
+  assert.equal(hasActiveSharedControlTarget(mixed, now), true);
+  mixed.desktop.session = null;
+  assert.equal(hasActiveSharedControlTarget(mixed, now), true);
+  mixed.browser.grants[0].status = "revoked";
+  assert.equal(hasActiveSharedControlTarget(mixed, now), true);
+  mixed.appShared = false;
+  assert.equal(hasActiveSharedControlTarget(mixed, now), false);
   assert.equal(hasActiveDesktopTarget({session: null}, now), false);
   assert.equal(hasActiveDesktopTarget({session: {id: "s1", expires_at: "2026-12-19T09:00:00Z"}}, now), false);
   assert.equal(hasActiveDesktopTarget({session: {id: "s1", expires_at: "2026-12-19T11:00:00Z"}}, now), true);
@@ -310,14 +319,16 @@ test("pinned shared control stays open across task switches and auto-detects act
   // Empty-state and read-only panels stay intact without outdated auto-collapse copy.
   const desktopEmptyHTML = renderDesktopPanel({task: baseTask, agents: [], turns: [], memory: {}});
   assert.doesNotMatch(desktopEmptyHTML, /切换到未共享的任务时会自动收起本面板/);
-  assert.match(desktopEmptyHTML, /仅在需要让 Agent 观察或操作浏览器\/桌面时开启。/);
+  assert.doesNotMatch(desktopEmptyHTML, /desktop-control-mode|desktop-targets-popover|id="desktop-empty-target"|data-desktop-popover="targets"/);
+  assert.match(desktopEmptyHTML, /id="desktop-display-target"[\s\S]*id="desktop-window"[\s\S]*id="desktop-monitor"[\s\S]*id="desktop-share"/);
+  assert.match(desktopEmptyHTML, /data-desktop-surface="apps"/);
   assert.match(desktopEmptyHTML, /data-desktop-surface="display"/);
   assert.match(desktopEmptyHTML, /data-desktop-surface="browser"/);
 
   const readOnlyHTML = renderDesktopPanel({task: {...baseTask, read_only: true}, agents: [], turns: [], memory: {}});
   assert.match(readOnlyHTML, /data-read-only="true"[\s\S]*?只读/);
   const draftHTML = renderDesktopPanel({task: {...baseTask, status: "draft"}, agents: [], turns: [], memory: {}});
-  assert.match(draftHTML, /id="desktop-empty-stage"[\s\S]*?当前任务尚无共享目标/);
+  assert.match(draftHTML, /id="desktop-empty-stage"[\s\S]*?尚未共享桌面或窗口/);
 
   const i18nSource = await readFile(resolve(root, "src", "i18n.ts"), "utf8");
   assert.doesNotMatch(i18nSource, /切换到未共享的任务时会自动收起本面板/);
@@ -432,7 +443,7 @@ test("proactive outreach card preserves line breaks, watchdog updates fold clean
   assert.match(longGoalHTML, /data-memory-goal-toggle[^>]*>展开完整目标<\/button>/);
 
   const desktopEmptyHTML = renderDesktopPanel({task: baseTask, agents: [], turns: [], memory: {}});
-  assert.match(desktopEmptyHTML, /id="desktop-empty-stage"[\s\S]*?当前任务尚无共享目标[\s\S]*?选择共享目标/);
+  assert.match(desktopEmptyHTML, /id="desktop-empty-stage"[\s\S]*?尚未共享桌面或窗口/);
 
   const css = await readFile(resolve(root, "src", "styles.css"), "utf8");
   assert.doesNotMatch(css, /\.memory-goal p \{ max-height: 120px; overflow: auto; \}/);
@@ -618,7 +629,7 @@ test("top-bar hardware, mail, and shared-control status indicators use consisten
   const mainSource = await readFile(resolve(root, "src", "main.ts"), "utf8");
   assert.doesNotMatch(mainSource, /hardwareActive:\s*Boolean\(detail\.hardware\?\.length \|\| detail\.hardware_resources\?\.length\)/);
   assert.match(mainSource, /hardwareActive:\s*isTaskHardwareActive\(detail\.hardware\),\s*mailActive:\s*isTaskMailActive\(state\.taskMailOptions\),\s*browserActive:\s*state\.taskSharedControlActive/);
-  assert.match(mainSource, /if \(!detail\.task\.read_only && detail\.task\.status !== "draft"\) \{\s*void probeTaskSharedControl\(detail, version\);/);
+  assert.match(mainSource, /if \(!detail\.task\.read_only && detail\.task\.status !== "draft"\) \{\s*void probeTaskApps\(taskID\);\s*void probeTaskSharedControl\(detail, version\);/);
   assert.match(mainSource, /syncTaskHardwareIndicator\(detail\);/);
   assert.match(mainSource, /syncTaskSharedControlIndicator\(\);/);
 

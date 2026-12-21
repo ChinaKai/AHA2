@@ -36,9 +36,10 @@ func TestManageRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var removed []string
 	act := func(action, value string, want error) {
 		t.Helper()
-		if err := m.Manage(ctx, "owner", a.ID, action, value); err != want {
+		if err := m.ManageWithRevocation(ctx, "owner", a.ID, action, value, func(task string) { removed = append(removed, task) }); err != want {
 			t.Fatal(action, err)
 		}
 	}
@@ -56,8 +57,14 @@ func TestManageRecovery(t *testing.T) {
 		t.Fatal("rebuild state")
 	}
 	act("purge", a.ID, ErrInvalid)
+	if err := m.SetShare("owner", "task", a.ID, true, ""); err != nil {
+		t.Fatal(err)
+	}
 	driver.failRemove = true
 	act("delete", "", ErrCleanup)
+	if len(removed) != 1 || removed[0] != "task" {
+		t.Fatal("missing revocation on failed cleanup")
+	}
 	m.Shutdown()
 	m = New(dir, driver)
 	defer m.Shutdown()
@@ -66,6 +73,9 @@ func TestManageRecovery(t *testing.T) {
 	}
 	driver.failRemove = false
 	act("delete", "", nil)
+	if len(removed) != 1 {
+		t.Fatal("cleanup retry duplicated revocation")
+	}
 	act("purge", b.ID, ErrInvalid)
 	act("restore", "", nil)
 	if err = m.Start(ctx, "owner", a.ID); err != nil {

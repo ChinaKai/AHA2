@@ -71,8 +71,9 @@ const timers = new Set();
 try {
   browser = await chromium.launch({...launchOptions, headless: true});
   const page = await browser.newPage({viewport: {width: 1440, height: 1000}});
-  const openPopover = async name => {
-    if (!await page.locator(`#desktop-${name}-popover`).isVisible()) await page.click(`[data-desktop-popover="${name}"]`);
+  const showDesktopPicker = async () => {
+    if (!await page.locator("#desktop-display-target").isVisible()) await page.click("#desktop-change-target");
+    await page.waitForSelector("#desktop-window");
   };
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -669,7 +670,7 @@ try {
   captureError = "";
   await page.waitForFunction(() => document.querySelector("#desktop-image").src.startsWith("blob:") && !document.querySelector("#desktop-image").hidden);
   // Active native menus must survive ongoing binary frames and chat live refreshes.
-  await openPopover("targets");
+  await showDesktopPicker();
   await page.evaluate(() => {
     window.menu = document.querySelector("#desktop-window");
     window.menuChanges = [];
@@ -685,8 +686,8 @@ try {
   assert.equal(await page.evaluate(() => document.activeElement === menu), true);
   assert.deepEqual(await page.evaluate(() => menuChanges), []);
   await page.keyboard.press("Escape");
-  if (await page.locator("#desktop-targets-popover").isVisible()) await page.keyboard.press("Escape");
-  await page.waitForFunction(() => document.querySelector("#desktop-targets-popover")?.hidden === true);
+  if (await page.locator("#desktop-display-target").isVisible()) await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelector("#desktop-display-target")?.hidden === true);
   await page.evaluate(() => { observer.disconnect(); clearInterval(chatTimer); menu.blur(); });
   const oldView = latestStream().viewID;
   rejectSockets = true;

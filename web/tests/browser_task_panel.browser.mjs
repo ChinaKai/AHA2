@@ -4,7 +4,7 @@ import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
-// Verifies the split browser panel without a real Edge: the targets popover
+// Verifies the split browser panel without a real Edge: the inline picker
 // only picks a profile, while the main panel owns the Edge-style tab strip,
 // address bar, horizontal bookmark bar and read-only preview. A profile with no
 // http(s) page gets AHA's own /browser-newtab start page, never about:blank.
@@ -79,8 +79,6 @@ window.__openedTabs = [];
 window.__activates = [];
 window.__deletes = [];
 window.__opens = [];
-window.__granted = 0;
-window.__openTargets = 0;
 window.__openDelay = 0;
 window.__grantDeletes = 0;
 // Owner actions performed in the real browser window, outside the panel.
@@ -407,8 +405,6 @@ const mount = async page => {
       taskID: "task-1",
       notify: (type, message) => { window.__notices.push({type, message}); },
       onChange: () => {},
-      onOpenTargets: () => { window.__openTargets++; },
-      onGranted: () => { window.__granted++; },
     });
   });
 };
@@ -423,7 +419,7 @@ try {
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(base, {waitUntil: "networkidle"});
 
-  // 1. The target popover only contains the profile picker and one button.
+  // 1. The profile row only contains the profile picker and one button.
   await mount(page);
   await page.waitForSelector("#desktop-browser-frame:not([hidden])", {timeout: 5000});
   await waitFor(page, () => window.__frames >= 2);
@@ -435,7 +431,7 @@ try {
   assert.equal(await selector.locator("#desktop-browser-refresh").count(), 1);
   assert.equal(await selector.locator("#desktop-browser-release").innerText(), "关闭共享浏览器");
   for (const forbidden of ["#desktop-browser-frame", "[data-browser-tab]", "#desktop-browser-url", "#desktop-browser-bookmarks", "#desktop-browser-open-form"]) {
-    assert.equal(await selector.locator(forbidden).count(), 0, `target popover must not render ${forbidden}`);
+    assert.equal(await selector.locator(forbidden).count(), 0, `profile row must not render ${forbidden}`);
   }
   assert.match(await selector.locator("#desktop-browser-status").innerText(), /浏览器共享已开启/);
 
@@ -935,22 +931,22 @@ try {
   assert.equal(await page.evaluate(() => window.__opens.some(url => url.startsWith("about:"))), false);
   await waitFor(page, () => document.querySelector("#desktop-browser-url").value.endsWith("/browser-newtab"));
 
-  // The header stop calls this release path; the popover marker stays open.
-  const grantedBefore = await page.evaluate(() => window.__granted);
+  // The header stop calls this release path; the picker stays visible.
+  const beforeRelease = await page.evaluate(() => window.__grantDeletes);
   await page.evaluate(() => window.__panel.release());
   await waitFor(page, () => document.querySelector("#desktop-browser-attach") !== null);
-  assert.match(await page.locator("#desktop-browser-status").innerText(), /共享开关/);
-  assert.equal(await page.evaluate(() => window.__granted), grantedBefore, "release must not fire the close-popover callback");
+  assert.match(await page.locator("#desktop-browser-status").innerText(), /开启共享/);
+  assert.equal(await page.evaluate(() => window.__grantDeletes), beforeRelease + 1);
   assert.equal(await page.locator("#desktop-browser-control .desktop-browser-empty-state").count(), 1);
   await page.evaluate(() => window.__panel.dispose());
 
-  // 5. Attaching from the popover closes it (onGranted) and shows the controls.
-  await reset(page, {__mode: "detached", __attached: false, __released: false, __granted: 0, __openTargets: 0});
+  // 5. Attaching keeps the picker visible and shows the controls.
+  await reset(page, {__mode: "detached", __attached: false, __released: false});
   await page.waitForSelector("#desktop-browser-attach", {timeout: 5000});
   assert.doesNotMatch(await page.locator("#desktop-browser-control").innerText(), /浏览器标签页/);
   const deletesBeforeAttach = await page.evaluate(() => window.__deletes.length);
   await page.click("#desktop-browser-attach");
-  await waitFor(page, () => window.__granted === 1);
+  await page.waitForSelector("#desktop-browser-release");
   await page.waitForSelector("#desktop-browser-tabs");
   assert.match(await page.locator("#desktop-browser-status").innerText(), /浏览器共享已开启/);
   assert.equal(await page.evaluate(() => window.__deletes.length), deletesBeforeAttach, "acquiring must not close Owner pages");
@@ -978,11 +974,17 @@ try {
   await page.evaluate(() => window.__panel.dispose());
 
   // 6. Wait for a successful read before bootstrapping a genuinely empty profile.
-  await reset(page, {__mode: "empty", __released: false, __opened: 0, __openedTabs: [], __opens: [], __granted: 0});
+  await reset(page, {__mode: "empty", __released: false, __opened: 0, __openedTabs: [], __opens: []});
   await waitFor(page, message => document.querySelector("#desktop-browser-frame-status")?.textContent === message,
     {arg: tabSyncError});
   assert.deepEqual(await page.evaluate(() => window.__opens), []);
   await page.evaluate(() => { window.__tabsError = ""; });
+  await page.click("#desktop-browser-refresh");
+  await waitFor(page, () => document.querySelector("#desktop-browser-refresh")?.disabled === false);
+  assert.deepEqual(await page.evaluate(() => window.__opens), [], "viewing an existing empty grant must not open a page");
+  await page.click("#desktop-browser-release");
+  await page.waitForSelector("#desktop-browser-attach:enabled");
+  await page.click("#desktop-browser-attach");
   await waitFor(page, () => window.__opens.length > 0);
   assert.equal(await page.evaluate(() => window.__opens[0]), "https://aha2.invalid/browser-newtab");
   await page.waitForSelector("[data-browser-tab]");
@@ -993,7 +995,7 @@ try {
 
   // 7. A profile held by another Task has no transfer control: the single
   // switch is disabled and the status says who must close it.
-  await reset(page, {__mode: "tabs", __released: false, __inUse: true, __transferred: false, __opens: [], __opened: 0, __openedTabs: [], __granted: 0});
+  await reset(page, {__mode: "tabs", __released: false, __inUse: true, __transferred: false, __opens: [], __opened: 0, __openedTabs: []});
   await page.waitForSelector("#desktop-browser-attach", {timeout: 5000});
   assert.equal(await page.locator("#desktop-browser-attach").isDisabled(), true);
   assert.equal(await page.locator("#desktop-browser-transfer").count(), 0, "transfer control must not be shown");
@@ -1002,7 +1004,7 @@ try {
 
   // 8. Missing host: explicit status, no frame traffic, no console errors.
   const framesBeforeHostDown = await page.evaluate(() => window.__frames);
-  await reset(page, {__mode: "tabs", __hostAvailable: false, __inUse: false, __transferred: false, __granted: 0});
+  await reset(page, {__mode: "tabs", __hostAvailable: false, __inUse: false, __transferred: false});
   await page.waitForSelector("#desktop-browser-status");
   await page.waitForTimeout(400);
   assert.match(await page.locator("#desktop-browser-status").innerText(), /浏览器宿主不可用/);
@@ -1011,7 +1013,7 @@ try {
   await page.evaluate(() => window.__panel.dispose());
 
   // 9. A late 404 from the previous tab must not hide or stop the new tab.
-  await reset(page, {__mode: "tabs", __hostAvailable: true, __staleError: true, __frames: 0, __granted: 0});
+  await reset(page, {__mode: "tabs", __hostAvailable: true, __staleError: true, __frames: 0});
   await page.waitForSelector("[data-browser-tab='browser_tab_2']", {timeout: 5000});
   await page.evaluate(() => {
     document.querySelector("[data-browser-tab='browser_tab_2']")
@@ -1035,7 +1037,7 @@ try {
   // header stop to release, then dispose (mode switch) before the open settles.
   await reset(page, {__mode: "tabs", __hostAvailable: true, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __opens: [], __openDelay: 1200,
-    __grantDeletes: 0, __granted: 0, __frames: 0});
+    __grantDeletes: 0, __frames: 0});
   await page.waitForSelector("#desktop-browser-newtab", {timeout: 5000});
   await page.click("#desktop-browser-newtab");
   await waitFor(page, () => window.__opens.length === 1);
@@ -1051,7 +1053,7 @@ try {
   // pulled in by the tab-sync timer: new page, switched page and navigation.
   await reset(page, {__mode: "tabs", __hostAvailable: true, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: [],
-    __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __syncRequests: 0, __frames: 0, __granted: 0});
+    __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __syncRequests: 0, __frames: 0});
   await page.waitForSelector("[data-browser-tab='browser_tab_1']", {timeout: 5000});
   const syncBefore = await page.evaluate(() => window.__syncRequests);
   await page.evaluate(() => window.__ownerTabs.push({id: "browser_tab_owner_3", session_id: "browser_session_1",
@@ -1094,7 +1096,7 @@ try {
   // an explicit empty state instead of a frozen preview.
   await reset(page, {__mode: "tabs", __hostAvailable: true, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: ["browser_tab_1", "browser_tab_2"],
-    __ownerNav: {}, __ownerActive: "", __frameErrorTab: "browser_tab_", __frameErrorStatus: 404, __frameClosed: [], __syncRequests: 0, __frames: 0, __granted: 0});
+    __ownerNav: {}, __ownerActive: "", __frameErrorTab: "browser_tab_", __frameErrorStatus: 404, __frameClosed: [], __syncRequests: 0, __frames: 0});
   await waitFor(page, () => !document.querySelector("[data-browser-tab]"), {timeout: 8000});
   assert.equal(await page.evaluate(() => document.querySelector("#desktop-browser-frame").hidden), true);
   assert.equal(await page.evaluate(() => document.querySelector("#desktop-browser-frame").getAttribute("src")), null);
@@ -1105,7 +1107,7 @@ try {
   // visible again immediately re-syncs tabs and restarts the preview.
   await reset(page, {__mode: "tabs", __hostAvailable: true, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: [],
-    __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __syncRequests: 0, __frames: 0, __granted: 0});
+    __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __syncRequests: 0, __frames: 0});
   await page.waitForSelector("#desktop-browser-frame:not([hidden])", {timeout: 5000});
   await page.evaluate(() => {
     window.__vis = "visible";
@@ -1141,7 +1143,7 @@ try {
   await reset(page, {__mode: "tabs", __hostAvailable: true, __hostOnlyDown: false, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: [],
     __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __syncRequests: 0,
-    __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0, __granted: 0});
+    __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0});
   await page.waitForSelector("#desktop-browser-release", {timeout: 5000});
   await page.waitForSelector("#desktop-browser-frame:not([hidden])", {timeout: 5000});
   await page.evaluate(() => {
@@ -1174,7 +1176,7 @@ try {
   await reset(page, {__mode: "tabs", __hostAvailable: true, __hostOnlyDown: false, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: [],
     __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __syncRequests: 0,
-    __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0, __granted: 0});
+    __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0});
   await page.waitForSelector("#desktop-browser-release", {timeout: 5000});
   await page.waitForSelector("#desktop-browser-frame:not([hidden])", {timeout: 5000});
   // Wait until a tab sync has just run, so the next read is the refresh click;
@@ -1207,7 +1209,7 @@ try {
   await reset(page, {__mode: "tabs", __hostAvailable: true, __hostOnlyDown: false, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: [],
     __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __syncRequests: 0,
-    __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0, __granted: 0});
+    __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0});
   await page.waitForSelector("#desktop-browser-frame:not([hidden])", {timeout: 5000});
   const syncsBeforeNormalRefresh = await page.evaluate(() => window.__syncRequests);
   await page.click("#desktop-browser-refresh");
@@ -1225,7 +1227,7 @@ try {
   await reset(page, {__mode: "tabs", __hostAvailable: true, __hostOnlyDown: false, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: [],
     __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __syncRequests: 0,
-    __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0, __granted: 0});
+    __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0});
   await page.waitForSelector("#desktop-browser-release", {timeout: 5000});
   await page.waitForSelector("#desktop-browser-frame:not([hidden])", {timeout: 5000});
   await page.evaluate(() => {
@@ -1281,7 +1283,7 @@ try {
       __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: [],
       __ownerNav: {}, __ownerActive: "", __frameErrorTab: "browser_tab_1", __frameErrorStatus: terminalStatus,
       __frameClosed: [], __frameRequests: 0, __frameUnavailable: false, __frame503: 0,
-      __syncRequests: 0, __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0, __granted: 0});
+      __syncRequests: 0, __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0});
     await waitFor(page, () => /画面暂不可用/.test(document.querySelector("#desktop-browser-frame-status")?.textContent || ""),
       {timeout: 8000});
     const requestsAfterTerminal = await page.evaluate(() => window.__frameRequests);
@@ -1314,7 +1316,7 @@ try {
   await reset(page, {__mode: "tabs", __hostAvailable: true, __hostOnlyDown: false, __staleError: false, __released: false,
     __inUse: false, __transferred: false, __attached: true, __ownerTabs: [], __ownerClosed: [],
     __ownerNav: {}, __ownerActive: "", __frameErrorTab: "", __frameClosed: [], __frameRequests: 0,
-    __frameUnavailable: false, __frame503: 0, __syncRequests: 0, __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0, __granted: 0});
+    __frameUnavailable: false, __frame503: 0, __syncRequests: 0, __syncHold: null, __syncHoldTaken: false, __syncHoldDone: false, __frames: 0});
   await page.waitForSelector("#desktop-browser-frame:not([hidden])", {timeout: 5000});
   await waitFor(page, () => window.__frames >= 2);
   await page.evaluate(() => { window.__frameUnavailable = true; });

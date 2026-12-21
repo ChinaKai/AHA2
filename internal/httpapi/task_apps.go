@@ -45,11 +45,19 @@ func (s *Server) taskApps(w http.ResponseWriter, r *http.Request) {
 			appError(w, err)
 			return
 		}
+		s.publishTaskSharingEvent(r.Context(), task.ID, "app_grant_changed")
 		s.audit(r, "task.app."+q.Action, "task", task.ID, map[string]any{"app_id": q.ID})
 	}
-	items, err := s.hostedApps.SharedApps(login.OwnerID, task.ID, true)
+	// The collapsed toolbar needs only a bit. SharedApps reads local grant
+	// records without querying the runtime or enumerating environments.
+	summary := r.Method == http.MethodGet && r.URL.Query().Get("summary") == "1"
+	items, err := s.hostedApps.SharedApps(login.OwnerID, task.ID, !summary)
 	if err != nil {
 		appError(w, err)
+		return
+	}
+	if summary {
+		writeJSON(w, 200, map[string]bool{"shared": len(items) != 0})
 		return
 	}
 	writeJSON(w, 200, map[string]any{"instances": items})

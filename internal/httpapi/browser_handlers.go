@@ -308,7 +308,7 @@ func (s *Server) taskBrowser(writer http.ResponseWriter, request *http.Request) 
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "browser": state})
 }
 
-func (s *Server) publishTaskBrowserEvent(ctx context.Context, taskID, eventType string) {
+func (s *Server) publishTaskSharingEvent(ctx context.Context, taskID, eventType string) {
 	if s == nil || s.app == nil || s.store == nil || strings.TrimSpace(taskID) == "" {
 		return
 	}
@@ -420,7 +420,7 @@ func (s *Server) createTaskBrowserGrant(writer http.ResponseWriter, request *htt
 		writeBrowserFailure(writer, err)
 		return
 	}
-	s.publishTaskBrowserEvent(request.Context(), grant.TaskID, "browser_grant_changed")
+	s.publishTaskSharingEvent(request.Context(), grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusCreated, map[string]any{
 		"ok": true, "grant": grant, "session": grant.Session,
 	})
@@ -449,7 +449,7 @@ func (s *Server) revokeBrowserGrant(writer http.ResponseWriter, request *http.Re
 		writeBrowserFailure(writer, err)
 		return
 	}
-	s.publishTaskBrowserEvent(request.Context(), grant.TaskID, "browser_grant_changed")
+	s.publishTaskSharingEvent(request.Context(), grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "grant": grant})
 }
 
@@ -813,7 +813,7 @@ func (s *Server) agentBrowserRelease(writer http.ResponseWriter, request *http.R
 		writeBrowserFailure(writer, err)
 		return
 	}
-	s.publishTaskBrowserEvent(request.Context(), grant.TaskID, "browser_grant_changed")
+	s.publishTaskSharingEvent(request.Context(), grant.TaskID, "browser_grant_changed")
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "grant": released})
 }
 

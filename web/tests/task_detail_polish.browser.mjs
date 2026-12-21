@@ -408,7 +408,7 @@ async function testPanels(page, viewport) {
       const empty = mail.locator(".task-mail-empty");
       await empty.waitFor();
       assert.ok(await mail.evaluate(node => parseFloat(getComputedStyle(node).paddingLeft) > 0));
-      assert.match(await empty.innerText(), /没有可用的邮箱账号。/);
+      assert.match(await empty.innerText(), /系统尚未配置邮箱账号。/);
       assert.match(await mail.innerText(), /每封邮件都需审批/);
       assert.doesNotMatch(await mail.innerText(), /一期固定/);
     } else if (tool === "channel") {
@@ -416,7 +416,9 @@ async function testPanels(page, viewport) {
       await form.waitFor();
       const submit = form.locator('button[type="submit"]');
       // The bound group is listed above the form and is not offered again.
-      assert.deepEqual(await form.locator("select option").evaluateAll(nodes => nodes.map(node => node.value)), ["other"]);
+      assert.deepEqual(await form.locator("select option:enabled").evaluateAll(nodes => nodes.map(node => node.value)), ["other"]);
+      assert.equal(await submit.isDisabled(), true);
+      await form.locator("select").selectOption("other");
       assert.equal(await submit.isEnabled(), true);
       assert.equal(await panel.locator(".task-channel-route-item").count(), 1);
       assert.equal(await panel.locator('[data-task-channel-unbind="route"]').innerText(), "解绑");
@@ -431,7 +433,8 @@ async function testPanels(page, viewport) {
       await panel.locator("#desktop-tool").waitFor();
       assert.equal(await panel.locator("#desktop-picture-controls").isVisible(), false);
       assert.equal(await panel.locator("#desktop-fullscreen").getAttribute("aria-label"), "画面全屏");
-      await panel.locator('[data-desktop-popover="targets"]').click();
+      assert.ok(await panel.locator("#desktop-window").isVisible());
+      assert.ok(await panel.locator("#desktop-monitor").isVisible());
       await page.waitForFunction(() => document.querySelector('#desktop-monitor option')?.textContent.includes("显示器 1"));
       assert.equal(await panel.locator("#desktop-monitor option").innerText(), "显示器 1 (主) · 2240 × 1400");
       await page.keyboard.press("Escape");

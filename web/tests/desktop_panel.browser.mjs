@@ -60,6 +60,11 @@ try {
   });
   const page = await browser.newPage();
   const choice = id => JSON.stringify({kind: "window", id});
+  const showDesktopPicker = async () => {
+    if (await page.locator("#desktop-operations-popover").isVisible()) await page.keyboard.press("Escape");
+    if (!await page.locator("#desktop-display-target").isVisible()) await page.click("#desktop-change-target");
+    await page.waitForSelector("#desktop-window");
+  };
   const openPopover = async name => {
     if (!await page.locator(`#desktop-${name}-popover`).isVisible()) await page.click(`[data-desktop-popover="${name}"]`);
   };
@@ -123,7 +128,7 @@ try {
   let minimized = false;
   let actionDelay = 0;
   const stopAndReselect = async mode => {
-    await openPopover("targets");
+    await showDesktopPicker();
     const chooser = page.locator("#desktop-window");
     assert.equal(await chooser.isDisabled(), false);
     await chooser.scrollIntoViewIfNeeded();
@@ -138,7 +143,7 @@ try {
     await page.click("#desktop-stop");
     await page.waitForFunction(() => document.querySelector("#desktop-status").textContent.includes("已停止"));
     await page.waitForFunction(() => !document.querySelector("#desktop-window").disabled);
-    await openPopover("targets");
+    await showDesktopPicker();
     await chooser.click();
     await page.keyboard.press("End");
     await page.keyboard.press("Enter");
@@ -196,7 +201,7 @@ try {
     return canvas.toDataURL("image/png").split(",")[1];
   });
   await page.waitForFunction(() => !document.querySelector("#desktop-window").disabled);
-  await openPopover("targets");
+  await showDesktopPicker();
   await page.selectOption("#desktop-window", choice("win-1"));
   await page.click("#desktop-share");
   await page.waitForFunction(() => document.querySelector("#desktop-image").naturalWidth === 800);
@@ -247,8 +252,8 @@ try {
   assert.equal(await page.locator("[data-desktop-mode]").count(), 0, "a control-mode toggle is still offered");
   assert.equal(await page.locator("[data-desktop-action]").count(), 0, "element action buttons are still offered");
   assert.equal(await page.locator("#desktop-value-form").count(), 0, "the element value form still renders");
+  await showDesktopPicker();
   assert.match(await page.locator("#desktop-mode-status").innerText(), /前台 · /);
-  await openPopover("targets");
   session.claimed = true;
   await page.click("#desktop-refresh");
   await page.waitForFunction(() => document.querySelector("#desktop-status").textContent.includes("Agent 已接入"));
@@ -262,7 +267,7 @@ try {
   await page.evaluate(() => window.mount("foreground-task"));
   await page.waitForFunction(() => !document.querySelector("#desktop-window").disabled);
   assert.equal(await page.locator("#desktop-window").inputValue(), "");
-  await openPopover("targets");
+  await showDesktopPicker();
   const readsBeforeMenu = windowReads;
   await page.evaluate(() => {
     window.chooser = document.querySelector("#desktop-window");
@@ -374,7 +379,7 @@ try {
   await ready();
   assert.deepEqual(sentActions.at(-1).keys, ["WIN", "R"]);
   minimized = true;
-  await openPopover("targets");
+  await showDesktopPicker();
   await page.click("#desktop-refresh");
   await page.waitForFunction(() => document.querySelector("#desktop-preview").hidden);
   assert.equal(await page.locator("#desktop-focus").isEnabled(), true);
@@ -383,7 +388,7 @@ try {
   await ready();
   assert.equal(sentActions.at(-1).kind, "focus");
   minimized = false;
-  await openPopover("targets");
+  await showDesktopPicker();
   await page.click("#desktop-refresh");
   await page.waitForFunction(() => document.querySelector("#desktop-image").naturalWidth === 800);
   await stopAndReselect("foreground");

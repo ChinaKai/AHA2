@@ -4,9 +4,7 @@ import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
-// Integration hook for the shared-control panel: the "共享目标" popover is a
-// picker only. Attaching a browser profile closes it, the main panel shows the
-// tab strip/address/bookmarks/preview, and the header stop releases the lease.
+// Real surface switching, inline profile choice and lease release.
 const root = resolve(import.meta.dirname, "../..");
 const tools = resolve(root, ".tools/web-validation");
 const playwrightModule = process.env.AHA_PLAYWRIGHT_MODULE || resolve(tools, "node_modules/playwright/index.mjs");
@@ -45,6 +43,7 @@ const HOST = ${JSON.stringify(host)};
 const profiles = [{id: "browser_profile_1", name: "工作浏览器", browser_kind: "edge", host_id: "local",
   state: "ready", host_available: true, created_at: ${JSON.stringify(now)}, updated_at: ${JSON.stringify(now)},
   session: GRANT.session}];
+profiles.push({...profiles[0], id:"browser_profile_2",name:"测试浏览器"});
 const browserState = () => ({task_id: "task-1", supports_windows: window.__supportsWindows, profiles, grants: window.__granted ? [window.__granted] : [],
   tabs: window.__granted ? [TAB] : [], host: HOST});
 window.fetch = async (input, init = {}) => {
@@ -61,7 +60,7 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/tasks/task-1/browser") return json({ok: true, browser: browserState()});
   if (path === "/api/v1/tasks/task-1/browser-sessions" && method === "POST") {
     window.__request = JSON.parse(init.body);
-    window.__granted = {...GRANT, shared_window: window.__request.shared_window};
+    window.__granted = {...GRANT, profile_id:window.__request.profile_id, shared_window: window.__request.shared_window};
     return json({ok: true, grant: window.__granted, session: GRANT.session});
   }
   if (path === "/api/v1/browser-grants/browser_grant_1" && method === "DELETE") {
@@ -137,27 +136,25 @@ try {
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(base, {waitUntil: "networkidle"});
 
-  // The mode picker lives inside the targets popover, so open it first.
-  await page.click('[data-desktop-popover="targets"]');
-  assert.equal(await page.locator("#desktop-targets-popover").isVisible(), true);
-  await page.selectOption("#desktop-control-mode", "browser");
+  assert.equal(await page.locator('#desktop-control-mode,#desktop-targets-popover,[data-desktop-popover="targets"],#desktop-empty-target').count(),0);
+  assert.equal(await page.locator("#desktop-window").isVisible(),true);
+  await page.press('[data-desktop-surface="browser"]', "Enter");
   await page.waitForSelector("#desktop-browser-attach", {timeout: 5000});
-
-  // The popover is a picker, not a browser surface.
-  const popover = page.locator("#desktop-targets-popover");
-  assert.equal(await popover.locator("#desktop-browser-profile").count(), 1);
-  assert.equal(await popover.locator("#desktop-browser-attach").count(), 1);
+  assert.equal(await page.locator("#desktop-display-target").isVisible(),false);
+  assert.equal(await page.locator("#desktop-browser-open-targets").count(),0);
+  assert.deepEqual(await page.evaluate(()=>[window.__request,window.__opens.length,window.__grantDeletes]),[undefined,0,0]);
+  const picker = page.locator("#desktop-browser-target");
+  assert.equal(await picker.locator("#desktop-browser-profile").count(), 1);
+  assert.equal(await picker.locator("#desktop-browser-attach").count(), 1);
   for (const forbidden of ["#desktop-browser-frame", "[data-browser-tab]", "#desktop-browser-url", "#desktop-browser-bookmarks", ".desktop-browser-preview"]) {
-    assert.equal(await popover.locator(forbidden).count(), 0, `popover must not contain ${forbidden}`);
+    assert.equal(await picker.locator(forbidden).count(), 0, `picker must not contain ${forbidden}`);
   }
 
   // Window sharing is default when supported and is not exposed as a manual checkbox.
   assert.equal(await page.locator("#desktop-browser-window").count(), 0);
-  // Attach closes the popover, requests shared_window: true with cookies, and shows bookmarks.
+  // Attach requests shared_window: true with cookies, and shows bookmarks.
   await page.click("#desktop-browser-attach");
-  await waitFor(page, () => document.querySelector("#desktop-targets-popover").hidden);
   await page.waitForSelector("#desktop-browser-tabs");
-  assert.equal(await page.locator("#desktop-targets-popover").isVisible(), false);
   assert.equal(await page.locator("#desktop-browser-control").isVisible(), true);
   assert.equal(await page.locator("#desktop-browser-tabs [data-browser-tab]").count(), 1);
   assert.equal(await page.locator("#desktop-browser-bookmarkbar").isVisible(), true);
@@ -166,15 +163,24 @@ try {
   assert.equal(await page.locator(".desktop-browser-preview").isVisible(), true);
   assert.equal(await page.locator("#desktop-stop").isEnabled(), true);
 
-  // The target button reopens the picker; with sharing on its only control is
-  // the switch in the off position and no preview/tab/url/bookmarks.
-  await page.click('[data-desktop-popover="targets"]');
-  assert.equal(await page.locator("#desktop-targets-popover").isVisible(), true);
+  // Viewing the other surfaces must preserve the grant.
+  await page.click('[data-desktop-surface="display"]');
+  assert.equal(await picker.isVisible(),false);
+  await page.click('[data-desktop-surface="browser"]');
+  assert.equal(await picker.isVisible(),true);
+  assert.equal(await page.evaluate(()=>window.__grantDeletes),0);
   assert.equal(await page.locator("#desktop-browser-release").innerText(), "关闭共享浏览器");
-  assert.equal(await popover.locator(".desktop-browser-preview").count(), 0);
-  assert.equal(await popover.locator("#desktop-browser-tabs").count(), 0);
-  await page.click('[data-desktop-popover="targets"]');
-  assert.equal(await page.locator("#desktop-targets-popover").isVisible(), false);
+  assert.equal(await picker.locator(".desktop-browser-preview").count(), 0);
+  assert.equal(await picker.locator("#desktop-browser-tabs").count(), 0);
+
+  await page.selectOption("#desktop-browser-profile","browser_profile_2");
+  assert.equal(await page.evaluate(()=>window.__granted.profile_id),"browser_profile_1");
+  assert.equal(await page.evaluate(()=>window.__grantDeletes),0);
+  await page.click("#desktop-browser-release");
+  await page.waitForSelector("#desktop-browser-attach:enabled");
+  assert.equal(await page.inputValue("#desktop-browser-profile"),"browser_profile_2");
+  await page.click("#desktop-browser-attach");
+  await waitFor(page,()=>window.__granted?.profile_id==="browser_profile_2");
 
   // Header stop closes the browser sharing switch instead of stopping a desktop share.
   const writesBefore = await page.evaluate(() => window.__opens.length);
@@ -184,12 +190,11 @@ try {
   assert.equal(await page.locator("#desktop-browser-control .desktop-browser-empty-state").count(), 1);
   assert.equal(await page.evaluate(() => window.__opens.length), writesBefore, "stop must not open pages");
 
-  // Reopening the picker still shows only the compact form.
-  await page.click('[data-desktop-popover="targets"]');
+  // Stopping restores the inline share action.
   assert.equal(await page.locator("#desktop-browser-attach").count(), 1);
   assert.equal(await page.locator("#desktop-browser-window").count(), 0);
-  assert.equal(await popover.locator("#desktop-browser-frame").count(), 0);
-  assert.equal(await popover.locator("#desktop-browser-bookmarks").count(), 0);
+  assert.equal(await picker.locator("#desktop-browser-frame").count(), 0);
+  assert.equal(await picker.locator("#desktop-browser-bookmarks").count(), 0);
 
   // When host does not support shared windows, attach falls back to exclusive mode cleanly.
   await page.evaluate(() => { window.__supportsWindows = false; });
@@ -204,7 +209,6 @@ try {
   await page.click("#desktop-stop");
   await waitFor(page, () => window.__granted === null);
   await page.evaluate(() => { window.__supportsWindows = true; });
-  await page.click('[data-desktop-popover="targets"]');
   await page.click("#desktop-browser-refresh");
   await waitFor(page, () => /独立窗口/.test(document.querySelector("#desktop-browser-status")?.textContent || ""));
 
@@ -219,14 +223,13 @@ try {
   await page.click("#desktop-browser-newtab");
   await waitFor(page, () => window.__opens.length === 1);
   await page.click("#desktop-stop");
-  await page.click('[data-desktop-popover="targets"]');
-  await page.selectOption("#desktop-control-mode", "display");
+  await page.click('[data-desktop-surface="display"]');
   await waitFor(page, () => window.__granted === null, {timeout: 5000});
   assert.ok(await page.evaluate(() => window.__grantDeletes >= 1), "the accepted stop must close sharing after dispose");
   assert.equal(await page.locator("#desktop-browser-control").isVisible(), false);
   await page.evaluate(() => window.unmountPanel());
   assert.deepEqual(errors, []);
-  console.log("shared-targets popover split and header release verified");
+  console.log("inline profile switching and header release verified");
 } finally {
   await browser?.close();
   server.close();

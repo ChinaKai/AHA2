@@ -116,7 +116,7 @@ async function buildModules() {
     "hardware_resources.js": ["api", "icons", "i18n"],
     "browser_resources.js": ["api", "icons", "browser_kinds", "browser_login"],
     "browser_login.js": ["api", "browser_task_panel"],
-    "browser_task_panel.js": ["api", "icons", "browser_kinds", "ui_helpers"],
+    "browser_task_panel.js": ["api", "i18n", "icons", "browser_kinds", "ui_helpers"],
     "mail_cards.js": ["icons"],
     "mail_resources.js": ["api", "icons", "mail_cards"],
     "mail_task.js": ["api", "i18n", "icons", "mail_cards"],

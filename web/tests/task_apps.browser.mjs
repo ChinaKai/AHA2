@@ -242,7 +242,7 @@ async function checkEditorSwitch(page, chat, inputs) {
   await page.keyboard.press("Backspace");
 }
 
-async function check(base, target, width, language, petOn) {
+async function check(base, target, width, language, petOn, sharing = false) {
   const zh = language === "zh-CN";
   const context = await browser.newContext({viewport:{width,height:width<500?844:920},locale:language,hasTouch:true});
   const page = await context.newPage();
@@ -250,6 +250,12 @@ async function check(base, target, width, language, petOn) {
   const errors = [], starts = [], inputs = [], changes = [], sockets = [];
   let pending, release, empty = true;
   const grants = new Map();
+  const summaries = [], writes = [];
+  let holdSummary, holdWrite, lists = 0, desktop = false, browserShared = false;
+  if (sharing) {
+    grants.set("A/notes",randomUUID());
+    empty = false;
+  }
   page.setDefaultTimeout(5500);
   page.on("pageerror",e=>errors.push(e.message));
   const capture = async name => {
@@ -260,6 +266,7 @@ async function check(base, target, width, language, petOn) {
     const url = new URL(req.url());
     const path = url.pathname.slice("/api/v1/".length);
     const send = json => route.fulfill({json});
+    if (req.method() !== "GET" && path !== "system/update/check") writes.push(path);
     if (path==="auth/status") return send({authenticated:true,owner_id:"test",username:"tester",csrf_token:csrf});
     if (path==="settings/general") return send({general:{language}});
     if (path==="assistant") return send({assistant:{enabled:false,...(petOn?{}:{pet_enabled:false})},messages:[],models:[],tools:[]});
@@ -283,22 +290,42 @@ async function check(base, target, width, language, petOn) {
     ],latest_sequence:1}});
     if (path.endsWith("/channel-routes")) return send({destinations:[],contacts:[],members:[]});
     if (path.endsWith("/mail")) return send({accounts:[],messages:[],templates:[]});
-    if (path.endsWith("/desktop")) return send({status:{supported:true,foreground_supported:true,shared_control_supported:true,session:null}});
+    if (path.endsWith("/desktop")) return send({status:{supported:true,foreground_supported:true,shared_control_supported:true,targets_supported:sharing,session:desktop?{id:"session",controller:"shared",window:{title:"Notes"}}:null}});
     if (path.endsWith("/desktop/windows")) return send({windows:[]});
+    if (path.endsWith("/desktop/targets")) return send({targets:{
+      desktops:[{id:"work",name:"Work",current:true}],desktop_switch_supported:true,
+      monitors:[{id:"primary",name:"DISPLAY1",width:1920,height:1080,primary:true}],
+      windows:[{id:"window",title:"Project notes",process:"Editor"}],
+    }});
+    if (path.endsWith("/browser")) return send({browser:{profiles:[{id:"lab",name:"Lab",state:"idle",browser_kind:"edge"}],
+      supports_windows:true,host:{available:true,edge_available:true},grants:browserShared?[{status:"active",profile_id:"lab"}]:[],tabs:[]}});
     if (path.endsWith("/apps")) {
       if (req.method()==="POST") {
         const body = req.postDataJSON();
-        assert.ok(req.headers()["x-csrf-token"]===csrf && task.id==="A" && body.id==="notes");
+        if (holdWrite) await holdWrite;
+        assert.ok(req.headers()["x-csrf-token"]===csrf && task.id==="A" && apps.some(a=>a.id===body.id));
+        const key = task.id+"/"+body.id;
         changes.push(body.action);
-        if (body.action==="share") grants.set(task.id,randomUUID());
-        else {assert.ok(body.grant===grants.get(task.id)); grants.delete(task.id);}
-      }
-      return send({instances:empty?[]:apps.map(app=>({...app,grant:app.id==="notes"?grants.get(task.id):undefined}))});
+        if (body.action==="share") grants.set(key,randomUUID());
+        else {assert.ok(body.grant===grants.get(key)); grants.delete(key);}
+      } else if (url.searchParams.get("summary")==="1") {
+        const shared = apps.some(app=>grants.has(task.id+"/"+app.id));
+        summaries.push(task.id);
+        if (holdSummary) await holdSummary;
+        return send({shared});
+      } else lists++;
+      return send({instances:empty?[]:apps.map(app=>({...app,state:sharing?"stopped":"running",grant:grants.get(task.id+"/"+app.id)}))});
     }
     return send({});
   });
   await page.addInitScript(task=>{
-    window.EventSource = class extends EventTarget {close(){}};
+    window.EventSource = class extends EventTarget {
+      constructor(url) {
+        super();
+        if (url.includes("/tasks/")) window.taskEvents = this;
+      }
+      close(){}
+    };
     sessionStorage.setItem("aha2.navigation",JSON.stringify({view:"tasks",taskID:task.id,task,agentID:"main"}));
   },tasks[0]);
   const frame = Buffer.from(await page.evaluate(()=>{
@@ -342,6 +369,131 @@ async function check(base, target, width, language, petOn) {
     await page.goto(base);
     await chat.waitFor();
     await page.waitForSelector('[data-message-id="chat"]');
+    const indicator = async active => {
+      const dot = page.locator(tab+" .task-tool-status-dot");
+      await dot.waitFor({state:active?"visible":"detached"});
+      assert.equal(await dot.count(),active?1:0);
+      assert.equal(await page.locator(tab).getAttribute("aria-description"),active?(zh?"已共享":"Shared"):null);
+      assert.equal(await page.locator(tab).evaluate(b=>b.classList.contains("connected")),active);
+    };
+    if (sharing) {
+      const changed = (type="app_grant_changed") => page.evaluate(type=>window.taskEvents.dispatchEvent(new MessageEvent("update",{
+        data:JSON.stringify({type,sequence:window.seq=(window.seq||0)+1}),
+      })),type);
+      await indicator(true);
+      assert.equal(await page.locator("#desktop-tool").count(),0);
+      assert.deepEqual(summaries,["A"]);
+      assert.equal(lists,0);
+      await capture("collapsed");
+      await page.reload();
+      await indicator(true);
+      assert.equal(lists,0);
+      await click(tab);
+      await page.waitForSelector('[data-task-apps].active-target .desktop-surface-dot:visible');
+      assert.equal(await page.locator("#desktop-control-mode,#desktop-targets-popover,[data-desktop-popover=targets]").count(),0);
+      await page.waitForSelector("#desktop-monitor:enabled");
+      await page.selectOption("#desktop-window",JSON.stringify({kind:"desktop",id:"work"}));
+      assert.ok(await page.locator("#desktop-share").isEnabled());
+      await fits("#desktop-display-target");
+      await capture("display");
+      await surface("browser");
+      await page.waitForSelector("#desktop-browser-attach:enabled");
+      await fits("#desktop-browser-target");
+      assert.match(await page.locator("#desktop-browser-control").innerText(),zh?/允许 Agent 按需打开/:/Allow Agent to open on demand/);
+      await capture("browser");
+      await surface("apps");
+      await page.waitForSelector('[data-task-app-action="revoke"]:enabled');
+      await indicator(true);
+      await capture("only");
+      assert.deepEqual(writes,[]);
+      await page.selectOption(".task-app-controls select","extra");
+      await indicator(true);
+      await action("share");
+      await page.waitForSelector('[data-task-app-action="revoke"]:enabled');
+      await action("revoke");
+      await page.waitForSelector('[data-task-app-action="share"]:enabled');
+      await indicator(true);
+      // Other entries can grant or revoke while the Apps tab remains visible.
+      desktop = browserShared = true;
+      await changed("browser_grant_changed");
+      const active = page.locator("[data-desktop-surface].active-target");
+      await active.nth(2).waitFor();
+      await indicator(true);
+      grants.clear();
+      await changed();
+      await page.waitForSelector('[data-task-apps]:not(.active-target)');
+      await indicator(true);
+      desktop = false;
+      await changed("desktop_session_changed");
+      await page.waitForSelector('[data-desktop-surface="display"]:not(.active-target)');
+      assert.equal(await active.count(),1);
+      await indicator(true);
+      browserShared = false;
+      await changed("browser_grant_changed");
+      await indicator(false);
+      assert.equal(await active.count(),0);
+      grants.set("A/extra",randomUUID());
+      await changed();
+      await page.waitForSelector('[data-task-app-action="revoke"]:enabled');
+      await indicator(true);
+      if (width>900) await click("#pin-task-tool");
+      await indicator(true);
+      await click(tab);
+      await indicator(true);
+      // Return a pre-revoke snapshot after the panel has already applied the write.
+      const hold = async () => {
+        holdSummary = new Promise(done=>release=done);
+        const read = page.waitForRequest(r=>r.url().includes("/apps?summary=1"));
+        await changed();
+        await read;
+        await delay(50);
+        holdSummary = null;
+      };
+      await hold();
+      await click(tab);
+      await surface("apps");
+      await page.selectOption(".task-app-controls select","extra");
+      await action("revoke");
+      await indicator(false);
+      release();
+      await delay(150);
+      await indicator(false);
+      // A late write still changes the server even when the pane is gone.
+      holdWrite = new Promise(done=>release=done);
+      const writing = page.waitForRequest(r=>r.url().endsWith("/apps") && r.method()==="POST");
+      await action("share");
+      await writing;
+      await click(tab);
+      await page.waitForSelector("#desktop-tool",{state:"detached"});
+      await indicator(false);
+      release();
+      await indicator(true);
+      grants.clear();
+      await changed();
+      await indicator(false);
+      await click(tab);
+      await page.waitForSelector("#desktop-tool");
+      if (width>900) {
+        await click("#pin-task-tool");
+        await surface("display");
+        grants.set("A/notes",randomUUID());
+        await hold();
+        await click('[data-task-band-open="B"]');
+        await page.waitForSelector('#desktop-tool[data-task-id="B"]');
+        release();
+        await delay(150);
+        await indicator(false);
+        assert.equal(await page.locator("[data-task-apps].active-target").count(),0);
+        await click('[data-task-band-open="A"]');
+        await indicator(true);
+        await page.waitForSelector('#desktop-tool[data-task-id="A"] [data-task-apps].active-target');
+      }
+      assert.deepEqual(starts,[]);
+      assert.deepEqual(sockets,[]);
+      assert.deepEqual(errors,[]);
+      console.log(target,width,language,"sharing indicators and direct surfaces passed");
+      return;
+    }
     await click(tab);
     await surface("apps");
     await page.getByText(zh?/请先在资源/:/Create an app in Resources/).waitFor();
@@ -350,6 +502,7 @@ async function check(base, target, width, language, petOn) {
     await click(".task-apps [data-refresh]");
     await action("share");
     await page.waitForSelector('[data-task-app-action="revoke"]:enabled');
+    await indicator(true);
     assert.deepEqual(starts,[]);
     assert.deepEqual(await page.locator("[data-desktop-surface]").evaluateAll(els=>els.map(el=>el.ariaPressed)),["false","false","true"]);
     assert.equal(await page.locator("[data-task-apps]").innerText(),zh?"应用":"Apps");
@@ -495,6 +648,7 @@ async function check(base, target, width, language, petOn) {
     assert.equal(starts.length,1);
     await action("revoke");
     await page.waitForSelector('[data-task-app-action="share"]:enabled');
+    await indicator(false);
     assert.deepEqual(changes,["share","revoke"]);
     assert.equal(sockets.length,1);
     if (width>=1200) {
@@ -594,6 +748,9 @@ try {
     });
     await new Promise(ok=>server.listen(0,"127.0.0.1",ok));
     try {
+      for (const width of [1440,320]) for (const lang of ["zh-CN","en-US"]) {
+        await check("http://127.0.0.1:"+server.address().port,target,width,lang,false,true);
+      }
       for (const width of [1440,1120,390,320]) for (const lang of ["zh-CN","en-US"]) for (const petOn of [true,false]) {
         await check("http://127.0.0.1:"+server.address().port,target,width,lang,petOn);
       }

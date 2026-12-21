@@ -127,7 +127,7 @@ function harness(id, responder) {
     panel.owner = owner;
     panel.agent = agent;
     const keys = ["start", "run", "enter"].map(desktopKey => new Node({desktopKey}));
-    const surfaces = ["display", "browser"].map(desktopSurface => {
+    const surfaces = ["display", "browser", "apps"].map(desktopSurface => {
       const button = new Node({desktopSurface});
       const dot = new Node();
       dot.hidden = true;
@@ -1945,7 +1945,7 @@ test("shared control auto-selects browser mode when only browser is active, keep
       h.bind();
       await flush();
       await flush();
-      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "browser");
+      assert.equal(h.panel.querySelector("#desktop-browser-target").hidden, false);
       assert.equal(h.panel.querySelector("#desktop-browser-control").hidden, false);
       assert.equal(h.panel.surfaces[0].getAttribute("aria-pressed"), "false");
       assert.equal(h.panel.surfaces[0].dot.hidden, true);
@@ -1965,7 +1965,7 @@ test("shared control auto-selects browser mode when only browser is active, keep
     try {
       h.bind();
       await flush();
-      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "display");
+      assert.equal(h.panel.querySelector("#desktop-browser-target").hidden, true);
       assert.equal(h.panel.surfaces[0].getAttribute("aria-pressed"), "true");
       assert.equal(h.panel.surfaces[0].dot.hidden, false);
       assert.equal(h.panel.surfaces[1].getAttribute("aria-pressed"), "false");
@@ -1973,7 +1973,7 @@ test("shared control auto-selects browser mode when only browser is active, keep
     } finally { h.close(); }
   }
 
-  // 3. Both desktop and browser active -> starts on desktop, both dots lit, top switcher toggles cleanly and stays in sync with select.
+  // 3. Both desktop and browser active -> starts on desktop, both dots lit, top switcher toggles cleanly and updates the inline pickers.
   {
     const h = harness("auto-both-active", ({url}) => {
       if (url.endsWith("/browser")) {
@@ -1986,23 +1986,46 @@ test("shared control auto-selects browser mode when only browser is active, keep
     try {
       h.bind();
       await flush();
-      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "display");
+      assert.equal(h.panel.querySelector("#desktop-browser-target").hidden, true);
       assert.equal(h.panel.surfaces[0].dot.hidden, false);
       assert.equal(h.panel.surfaces[1].dot.hidden, false);
 
       h.panel.surfaces[1].fire("click");
       await flush();
-      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "browser");
+      assert.equal(h.panel.querySelector("#desktop-browser-target").hidden, false);
       assert.equal(h.panel.surfaces[1].getAttribute("aria-pressed"), "true");
       assert.equal(h.panel.surfaces[0].getAttribute("aria-pressed"), "false");
 
       h.panel.surfaces[0].fire("click");
       await flush();
-      assert.equal(h.panel.querySelector("#desktop-control-mode").value, "display");
+      assert.equal(h.panel.querySelector("#desktop-browser-target").hidden, true);
       assert.equal(h.panel.surfaces[0].getAttribute("aria-pressed"), "true");
       assert.equal(h.panel.surfaces[1].getAttribute("aria-pressed"), "false");
     } finally { h.close(); }
   }
+});
+
+test("returning to Desktop retries an interrupted first window list and ignores its late result", async () => {
+  const first = deferred();
+  let reads = 0;
+  const h = harness("interrupted-picker", ({url}) => {
+    if (url.endsWith("/browser")) return {browser: {profiles: [], grants: [], tabs: []}};
+    if (url.endsWith("/windows")) return ++reads === 1 ? first.promise : {windows: [sharedWindow]};
+    return {status: status(null)};
+  });
+  try {
+    h.bind();
+    await flush();
+    assert.equal(reads, 1);
+    h.panel.surfaces[1].fire("click");
+    h.panel.surfaces[0].fire("click");
+    await flush();
+    assert.equal(reads, 2);
+    first.resolve({windows: []});
+    await flush();
+    assert.match(h.panel.querySelector("#desktop-window").innerHTML, /editor.exe/);
+    assert.equal(h.calls.some(call => call.options.method === "POST"), false);
+  } finally { h.close(); }
 });
 
 test("switching to browser mode closes desktop WebSocket stream and pauses /observation polling until returning to desktop mode", async () => {

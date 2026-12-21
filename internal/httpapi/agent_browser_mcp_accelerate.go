@@ -523,7 +523,7 @@ func (s *Server) callAgentBrowserMCPOpen(
 		}
 	}
 	if !reused {
-		s.publishTaskBrowserEvent(ctx, call.Task.ID, "browser_grant_changed")
+		s.publishTaskSharingEvent(ctx, call.Task.ID, "browser_grant_changed")
 	}
 	tabs := make([]agentBrowserMCPTab, 0, len(grant.Tabs))
 	for _, tab := range grant.Tabs {
