@@ -135,6 +135,9 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 	if action.editorID != 0 && (!allowOwner || action.Kind != "text" || action.documentEpoch == 0 || action.width <= 0 || action.height <= 0) {
 		return HostAction{}, badRequest("browser_action_invalid", "当前输入框无法确认")
 	}
+	if (action.Kind == "paste" || action.Kind == "paste_chunk") != (action.pasteTarget != 0) {
+		return HostAction{}, badRequest("browser_action_invalid", "无法确认粘贴目标")
+	}
 	if action.Kind == "paste_chunk" {
 		// 16 KiB can span five 4096-byte parts at UTF-8 boundaries.
 		if action.pasteID == 0 || action.parts < 2 || action.parts > 5 || action.part < 1 || action.part > action.parts {

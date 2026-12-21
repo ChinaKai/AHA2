@@ -16,6 +16,7 @@ import (
 )
 
 type browserStreamMessage struct {
+	BindPaste     bool               `json:"bindPaste"`
 	BindEditor    bool               `json:"bindEditor"`
 	BindDocument  bool               `json:"bindDocument"`
 	DocumentEpoch uint64             `json:"documentEpoch"`
@@ -149,7 +150,7 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	stream, err := view.Open(ctx, start.BindDocument, start.BindEditor)
+	stream, err := view.Open(ctx, start.BindDocument, start.BindEditor, start.BindPaste)
 	if err != nil {
 		return
 	}

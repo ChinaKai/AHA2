@@ -285,6 +285,7 @@ export function normalizeAction(input) {
     toX: hasToX ? input.to_x : null, toY: hasToY ? input.to_y : null,
     text: "", keys: [], deltaX: 0, deltaY: 0,
   };
+  if (input.paste_target != null && kind !== "paste" && kind !== "paste_chunk") throw invalid();
   if (kind === "paste_chunk") {
     if (!Number.isInteger(input.paste_id) || input.paste_id < 1 || input.paste_id > 0xffffffff ||
         !Number.isInteger(input.part) || !Number.isInteger(input.parts) ||
@@ -304,7 +305,8 @@ export function normalizeAction(input) {
     const text = String(input.text || "");
     if (!text) throw invalid("text is required");
     if (Buffer.byteLength(text, "utf8") > MAX_ACTION_TEXT_BYTES) throw invalid("text is too long");
-    if (kind !== "text" && (!Number.isSafeInteger(input.document_epoch) || input.document_epoch <= 0 ||
+    if (kind !== "text" && (!Number.isInteger(input.paste_target) || input.paste_target < 1 || input.paste_target > 0xffffffff ||
+        !Number.isSafeInteger(input.document_epoch) || input.document_epoch <= 0 ||
         !Number.isInteger(input.width) || input.width <= 0 || !Number.isInteger(input.height) || input.height <= 0)) {
       throw invalid("paste requires a displayed document");
     }
@@ -384,44 +386,15 @@ export function cancelPaste(tab) {
   if (!paste) return;
   tab.paste = null;
   clearTimeout(paste.timer);
-  void paste.handle.evaluate(target => target.stop()).catch(() => {}).finally(() => paste.handle.dispose().catch(() => {}));
 }
 
-async function pasteTarget(page) {
-  let frame = page.mainFrame();
-  for (let depth = 0; frame && depth < 12; depth++) {
-    const handle = await frame.evaluateHandle(() => {
-      const el = document.activeElement;
-      if (el instanceof HTMLIFrameElement || el instanceof HTMLFrameElement) return el;
-      if (!el || !(el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement || el.isContentEditable)) return null;
-      let ended = false;
-      const blur = () => { ended = true; };
-      el.addEventListener("blur", blur, {once:true,passive:true});
-      return {
-        valid: () => !ended && el.isConnected && el.ownerDocument === document && document.activeElement === el &&
-          !el.disabled && !el.readOnly && document.visibilityState === "visible" &&
-          (window === window.top || document.hasFocus()),
-        stop: () => el.removeEventListener("blur", blur),
-      };
-    });
-    const child = handle.asElement();
-    if (!child) {
-      if (await handle.evaluate(target => !!target)) return handle;
-      await handle.dispose();
-      break;
-    }
-    try { frame = await child.contentFrame(); } finally { await child.dispose(); }
-  }
-  throw invalid("paste target unavailable", "browser_document_changed");
-}
-
-async function pastePart(page, tab, action, checkInput) {
+async function pastePart(tab, action, checkInput) {
   const {pasteId,part,parts,epoch,text} = action;
+  // The frame producer owns the target handle. Never acquire a new one here.
   let paste = tab.paste;
   if (part === 1) {
     cancelPaste(tab);
-    const handle = await pasteTarget(page);
-    paste = tab.paste = {handle,pasteId,parts,epoch,next:1,bytes:0};
+    paste = tab.paste = {editor:tab.editor,pasteId,parts,epoch,next:1,bytes:0};
     paste.timer = setTimeout(()=>{ if (tab.paste === paste) cancelPaste(tab); },20000);
     paste.timer.unref?.();
   }
@@ -431,10 +404,10 @@ async function pastePart(page, tab, action, checkInput) {
   try {
     checkInput();
     const bytes = paste.bytes + Buffer.byteLength(text);
-    if (paste.epoch !== epoch || paste.parts !== parts || paste.next !== part || bytes > 16 * 1024) {
+    if (!paste.editor || paste.editor !== tab.editor || paste.epoch !== epoch || paste.parts !== parts || paste.next !== part || bytes > 16 * 1024) {
       throw invalid("paste sequence changed", "browser_document_changed");
     }
-    const written = await paste.handle.evaluate((target,value) =>
+    const written = await paste.editor.handle.evaluate((target,value) =>
       target.valid() && document.execCommand("insertText",false,value), text).catch(()=>false);
     if (!written) throw invalid("paste target changed", "browser_document_changed");
     paste.bytes = bytes;
@@ -449,24 +422,32 @@ async function pastePart(page, tab, action, checkInput) {
 // focus through an existing run of empty one-character inputs. Keep the
 // handle in the original execution context so a new document cannot take
 // over the suffix. Never move focus, retry a partial edit or dispatch keys.
-async function pasteAtFocus(page, text, checkInput) {
+async function pasteAtFocus(editor, text, checkInput) {
   if (/^[A-Za-z0-9]{2,12}$/.test(text)) {
-    const cells = await page.evaluateHandle(length => {
-      const first = document.activeElement;
+    const cells = await editor.handle.evaluateHandle((probe, length) => {
+      if (!probe.valid()) return null;
+      const first = probe.field;
       if (!(first instanceof HTMLInputElement) || first.maxLength !== 1) return null;
-      const inputs = Array.from(document.querySelectorAll("input"));
+      const inputs = Array.from(first.getRootNode().querySelectorAll("input"));
       const start = inputs.indexOf(first);
       const group = inputs.slice(start, start + length);
       return group.length === length && group.every(el => el.form === first.form &&
-        el.maxLength === 1 && !el.disabled && !el.readOnly && !el.value) ? group : null;
+        el.maxLength === 1 && !el.disabled && !el.readOnly && !el.value) ?
+        {group,form:first.form,root:first.getRootNode(),valid:probe.valid} : null;
     }, text.length);
     try {
       if (await cells.evaluate(group => !!group)) {
         for (let index = 0; index < text.length; index++) {
-          checkInput();
-          const written = await cells.evaluate((group, {index, char}) => {
+          // Only after the first verified write can the page itself
+          // advance focus within this exact, pre-existing set of cells.
+          checkInput(index > 0);
+          const written = await cells.evaluate(({group,form,root,valid}, {index, char}) => {
             const cell = group[index];
-            return cell.isConnected && cell.ownerDocument === document && document.activeElement === cell &&
+            if ((!index && !valid()) || cell.form !== form || cell.getRootNode() !== root ||
+                cell.readOnly || cell.disabled || !cell.checkVisibility()) return false;
+            let focused = document.activeElement;
+            while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+            return cell.isConnected && cell.ownerDocument === document && focused === cell &&
               cell.maxLength === 1 && !cell.value && document.execCommand("insertText", false, char);
           }, {index, char:text[index]});
           if (!written) throw invalid("paste focus changed");
@@ -478,7 +459,9 @@ async function pasteAtFocus(page, text, checkInput) {
     }
   }
   checkInput();
-  await page.keyboard.insertText(text);
+  const written = await editor.handle.evaluate((probe,value) =>
+    probe.valid() && document.execCommand("insertText",false,value), text).catch(()=>false);
+  if (!written) throw invalid("paste target changed", "browser_document_changed");
 }
 
 export async function performAction(page, tab, action, checkInput) {
@@ -520,10 +503,16 @@ export async function performAction(page, tab, action, checkInput) {
       else await page.keyboard.type(action.text);
       break;
     case "paste_chunk":
-      await pastePart(page, tab, action, checkInput);
+      await pastePart(tab, action, checkInput);
       break;
     case "paste":
-      await pasteAtFocus(page, action.text, checkInput);
+      try {
+        await pasteAtFocus(tab.editor, action.text, checkInput);
+      } catch {
+        // Losing the original execution context during auto-advance
+        // cancels the rest, even if the next document also has cells.
+        throw invalid("paste target changed", "browser_document_changed");
+      }
       break;
     case "text":
       // Type into the page's current focus. The Owner clicks the target first

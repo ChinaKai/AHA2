@@ -1005,7 +1005,7 @@ async function unclippedJPEG(tab, slot) {
 // from the CSS viewport (device scale factor, browser window resizing). AHA and
 // the Web UI need the CSS viewport size that belongs to this exact image to map
 // a click on the displayed, letterboxed picture back to page coordinates.
-function sendFrame(response, buffer, cached, viewport, epoch, editorId) {
+function sendFrame(response, buffer, cached, viewport, epoch, editorId, pasteTarget) {
   const headers = {
     "Content-Type": "image/jpeg",
     "Cache-Control": "no-store",
@@ -1013,6 +1013,7 @@ function sendFrame(response, buffer, cached, viewport, epoch, editorId) {
     "X-AHA2-Second-Click": "1",
     "X-AHA2-Document": String(epoch),
     "X-AHA2-Editor": String(editorId || 0),
+    "X-AHA2-Paste-Target": String(pasteTarget || 0),
     "X-AHA2-Frame-Cached": cached ? "1" : "0",
   };
   if (viewport && Number.isInteger(viewport.width) && Number.isInteger(viewport.height) &&
@@ -1643,8 +1644,9 @@ export function createHostServer(options) {
           session.fence === fence && (!session.expiry || session.expiry > Date.now()) &&
           session.tabs.get(tab.id) === tab && isTabPageLive(tab);
         return openView({tab, session, response, id, valid, maxBytes:MAX_FRAME_BYTES,
-          bindDocument: ["epoch32","editor32"].includes(request.headers["x-aha2-view-format"]),
-          bindEditor: request.headers["x-aha2-view-format"] === "editor32"});
+          bindDocument: ["epoch32","editor32","paste32"].includes(request.headers["x-aha2-view-format"]),
+          bindEditor: ["editor32","paste32"].includes(request.headers["x-aha2-view-format"]),
+          bindPaste: request.headers["x-aha2-view-format"] === "paste32"});
       }
       if (parts.length === 6 && parts[5] === "frame" && request.method === "GET") {
         // Read-only preview: one JPEG of the page viewport. Frames are throttled
@@ -1656,7 +1658,7 @@ export function createHostServer(options) {
         }
         const now = Date.now();
         if (tab.frame && now - tab.frame.at < FRAME_MIN_INTERVAL_MS) {
-          return sendFrame(response, tab.frame.buffer, true, tab.frame.viewport, tab.documentEpoch, tab.frame.editorId);
+          return sendFrame(response, tab.frame.buffer, true, tab.frame.viewport, tab.documentEpoch, tab.frame.editorId, tab.frame.pasteTarget);
         }
         try {
           if (!tab.framePending) {
@@ -1714,7 +1716,11 @@ export function createHostServer(options) {
               if (buffer.length > MAX_FRAME_BYTES) {
                 throw new Error("browser screenshot exceeded the frame size limit");
               }
-              return {buffer, viewport, editorId:await confirmEditor(tab, editor, epoch)};
+              const pasteTarget = await confirmEditor(tab, editor, epoch);
+              // Focus moved while the pixels were being read. Discard this
+              // capture instead of publishing a new field with the old ID.
+              if (editor && !pasteTarget) return null;
+              return {buffer, viewport, pasteTarget, editorId:editor?.continuous ? pasteTarget : 0};
             })();
             tab.framePending = capture;
             capture.finally(() => {
@@ -1728,9 +1734,9 @@ export function createHostServer(options) {
           if (!result || epoch !== tab.documentEpoch) {
             return json(response, 409, fail(409, "browser_document_changed", "页面已更新").body);
           }
-          const {buffer, viewport, editorId} = result;
-          tab.frame = {at: Date.now(), buffer, viewport, editorId};
-          return sendFrame(response, buffer, false, viewport, epoch, editorId);
+          const {buffer, viewport, editorId, pasteTarget} = result;
+          tab.frame = {at: Date.now(), buffer, viewport, editorId, pasteTarget};
+          return sendFrame(response, buffer, false, viewport, epoch, editorId, pasteTarget);
         } catch (error) {
           console.error(`tab frame failed profile=${profileID} diagnostic=${diagnostics(error, root, "")}`);
           const timedOut = error && (error.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(String(error.message || "")));
@@ -1803,16 +1809,20 @@ export function createHostServer(options) {
               // A child-only navigation may leave a previously presented
               // top-level editor intact. No pointer/shortcut/paste exception.
               const editor = body.editor_id && tab.editor;
-              const bound = editor && editor.id === body.editor_id && action.kind === "text" &&
+              const bound = editor?.continuous && editor.id === body.editor_id && action.kind === "text" &&
                 body.width && body.height && body.document_epoch && editor.first &&
                 epoch >= editor.first && epoch <= tab.documentEpoch && (!body.view_id || view.bindEditor);
-              if ((body.editor_id && !bound) || (!bound && epoch !== tab.documentEpoch) ||
+              const paste = action.kind === "paste" || action.kind === "paste_chunk";
+              const target = paste && tab.editor;
+              if ((paste && (!target || !target.first || target.id !== body.paste_target ||
+                  target.first > epoch || (body.view_id && !view.bindPaste))) ||
+                  (body.editor_id && !bound) || (!bound && epoch !== tab.documentEpoch) ||
                   (body.view_id && view.bindDocument && !body.document_epoch)) {
                 return json(response, 409, fail(409, "browser_document_changed", "document changed").body);
               }
               const selection = session.activationSeq;
-              const checkInput = body.view_id || body.width ? () => {
-                if ((bound ? tab.editor !== editor : epoch !== tab.documentEpoch) || selection !== session.activationSeq || (body.view_id && !view.active())) {
+              const checkInput = body.view_id || body.width ? (nextCell = false) => {
+                if ((paste && !nextCell && tab.editor !== target) || (bound ? tab.editor !== editor : epoch !== tab.documentEpoch) || selection !== session.activationSeq || (body.view_id && !view.active())) {
                   throw Object.assign(new Error("document changed"), {code:"browser_document_changed"});
                 }
               } : undefined;

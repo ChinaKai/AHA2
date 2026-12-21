@@ -14,7 +14,7 @@ import (
 // View pins both generations and the exact task window. Only the server
 // chooses the host identifiers. Re-check the binding even for an idle view.
 type View struct {
-	bindDocument, bindEditor                               bool
+	bindDocument, bindEditor, bindPaste                    bool
 	service                                                *Service
 	profile, session, grant, tab, hostSession, hostTab, id string
 }
@@ -40,7 +40,7 @@ func (v *View) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	current.id, current.bindDocument, current.bindEditor = v.id, v.bindDocument, v.bindEditor
+	current.id, current.bindDocument, current.bindEditor, current.bindPaste = v.id, v.bindDocument, v.bindEditor, v.bindPaste
 	if *current != *v {
 		return conflict("browser_session_changed", "浏览器会话已更换")
 	}
@@ -51,13 +51,14 @@ type viewHost interface {
 	openView(context.Context, *View) (io.ReadCloser, error)
 }
 
-func (v *View) Open(ctx context.Context, bindDocument, bindEditor bool) (io.ReadCloser, error) {
+func (v *View) Open(ctx context.Context, bindDocument, bindEditor, bindPaste bool) (io.ReadCloser, error) {
 	host, ok := v.service.host.(viewHost)
 	if !ok {
 		return nil, errors.New("browser stream unavailable")
 	}
 	v.id = domain.NewID("view")
 	v.bindDocument, v.bindEditor = bindDocument, bindDocument && bindEditor
+	v.bindPaste = v.bindEditor && bindPaste
 	return host.openView(ctx, v)
 }
 
@@ -79,7 +80,9 @@ func (h *HTTPHost) openView(ctx context.Context, v *View) (io.ReadCloser, error)
 	req.Header.Set("X-AHA2-Session-ID", v.hostSession)
 	req.Header.Set("X-AHA2-Grant", v.grant)
 	req.Header.Set("X-AHA2-View", v.id)
-	if v.bindEditor {
+	if v.bindPaste {
+		req.Header.Set("X-AHA2-View-Format", "paste32")
+	} else if v.bindEditor {
 		req.Header.Set("X-AHA2-View-Format", "editor32")
 	} else if v.bindDocument {
 		req.Header.Set("X-AHA2-View-Format", "epoch32")
@@ -96,12 +99,14 @@ func (h *HTTPHost) openView(ctx context.Context, v *View) (io.ReadCloser, error)
 	return resp.Body, nil
 }
 
-// Length | CSS width | CSS height | optional document epoch | optional editor ID | JPEG/PNG. The socket replaces length
+// Length | CSS width | CSS height | optional document epoch | optional editor and paste IDs | JPEG/PNG. The socket replaces length
 // with a sequence number. Keep the image binary on both legs.
 func (v *View) ReadFrame(r io.Reader) ([]byte, error) {
-	var header [16]byte
+	var header [20]byte
 	offset := 8
-	if v.bindEditor {
+	if v.bindPaste {
+		offset = 20
+	} else if v.bindEditor {
 		offset = 16
 	} else if v.bindDocument {
 		offset = 12
@@ -123,7 +128,7 @@ func (v *View) ReadFrame(r io.Reader) ([]byte, error) {
 }
 
 func (v *View) Input(ctx context.Context, actor string, action HostAction, width, height int) error {
-	if v.id == "" || (action.editorID != 0 && !v.bindEditor) || (v.bindDocument && (action.documentEpoch == 0 || action.documentEpoch > 1<<32-1)) || action.Ref != "" || action.WaitMS != 0 || width < 1 || height < 1 || width > 65535 || height > 65535 {
+	if v.id == "" || (action.pasteTarget != 0 && !v.bindPaste) || (action.editorID != 0 && !v.bindEditor) || (v.bindDocument && (action.documentEpoch == 0 || action.documentEpoch > 1<<32-1)) || action.Ref != "" || action.WaitMS != 0 || width < 1 || height < 1 || width > 65535 || height > 65535 {
 		return badRequest("browser_action_invalid", "画面或操作无效")
 	}
 	if err := v.Check(ctx); err != nil {
@@ -144,6 +149,12 @@ func (a HostAction) WithDocument(epoch uint64) HostAction {
 // It is never a substitute for the grant, view, viewport or document checks.
 func (a HostAction) WithEditor(id uint32) HostAction {
 	a.editorID = id
+	return a
+}
+
+// WithPasteTarget identifies the field in the image displayed at initiation.
+func (a HostAction) WithPasteTarget(target uint32) HostAction {
+	a.pasteTarget = target
 	return a
 }
 

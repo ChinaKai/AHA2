@@ -612,6 +612,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   let observedEpoch = 0;
   let documentEpoch = 0;
   let editorId = 0, observedEditor = 0;
+  let pasteTarget = 0, observedPasteTarget = 0;
   let replacedFrame = false;
   const stableEditor = () => editorId !== 0 && editorId === observedEditor;
   // A grant/tab that has been displayed or suspended must follow the host.
@@ -626,6 +627,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   let inputSent = 0;
   let inputAck = 0;
   let pasteSeq = 0;
+  let pasteGeneration = 0;
   let lastKeyboardSeq = 0;
   let frameTimer = 0;
   let frameAbort: AbortController | null = null;
@@ -664,7 +666,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // Switching target or losing a connection discards unsent input.
   let controlGeneration = 0;
   const controlQueue: {action: BrowserPageAction; documentEpoch: number; width: number; height: number}[] = [];
-  let controlInFlight: {generation: number; keyboard: boolean} | null = null;
+  let controlInFlight: {generation: number; keyboard: boolean; paste: boolean} | null = null;
   let lastClick: {x: number; y: number; at: number} | null = null;
   let wheelFraction: {x: number; y: number; width: number; height: number; dx: number; dy: number} | null = null;
   let controlHover: {x: number; y: number} | null = null;
@@ -851,6 +853,19 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (interrupted && !same && state.controlMode) controlNotice("画面正在切换，部分输入可能未送达，请核对内容");
     else if (state.controlMode) paintControlBar();
   };
+  const observePasteTarget = (next: number): void => {
+    if (observedPasteTarget === next) return;
+    observedPasteTarget = next;
+    // The previous write still owns its receipt slot. Retire its unsent
+    // suffix now so a late rejection cannot cancel a new paste into B.
+    const pending = controlQueue.some(item => isPaste(item.action));
+    if (pending || (pasteSeq && pasteGeneration === controlGeneration) ||
+        (controlInFlight?.paste && controlInFlight.generation === controlGeneration)) {
+      resetControlInput();
+      if (pending) controlNotice("粘贴目标已变化，剩余操作已取消，请核对内容");
+      else controlNotice("输入框已变化，请核对刚才的粘贴结果", "notice");
+    }
+  };
   const observeDocument = (epoch: number, editor: number): boolean => {
     if (epoch < observedEpoch) return false;
     if (epoch !== observedEpoch || editor !== observedEditor) {
@@ -978,7 +993,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (details.code === "browser_document_changed") {
       resetControlInput();
       state.frameLive = false;
-      controlNotice("画面已切换，旧操作已取消");
+      controlNotice(paste ? "粘贴目标已变化，旧粘贴已取消，请核对内容" : "画面已切换，旧操作已取消");
       if (!socketReady && !frameAbort) schedule(0);
       return;
     }
@@ -1028,14 +1043,17 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       while (!pasteSeq && controlQueue.length > (legacyClickTimer ? 1 : 0) && inputSent - inputAck < 4) {
         const item = controlQueue.shift()!;
         socket.send(JSON.stringify({type: "input", seq: ++inputSent, ...item}));
-        if (isPaste(item.action)) pasteSeq = inputSent;
+        if (isPaste(item.action)) {
+          pasteSeq = inputSent;
+          pasteGeneration = controlGeneration;
+        }
         if (isKeyboardInput(item.action)) lastKeyboardSeq = inputSent;
       }
       return;
     }
     const item = controlQueue.shift();
     if (!item) return;
-    const ticket = {generation: controlGeneration, keyboard: isKeyboardInput(item.action)};
+    const ticket = {generation: controlGeneration, keyboard: isKeyboardInput(item.action), paste: isPaste(item.action)};
     controlInFlight = ticket;
     try {
       await api.ownerBrowserAction(grant.id, tab.id, item.action, item.width, item.height, item.documentEpoch);
@@ -1048,8 +1066,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
     } catch (error) {
       if (ticket.generation === controlGeneration) {
-        if (isPaste(item.action)) resetControlInput();
-        handleControlFailure(error, isPaste(item.action));
+        if (ticket.paste) resetControlInput();
+        handleControlFailure(error, ticket.paste);
       }
     } finally {
       if (controlInFlight === ticket) {
@@ -1077,8 +1095,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         controlNotice("粘贴内容包含无效字符，未发送");
         return;
       }
-      if (!documentEpoch || !frameViewportReady()) {
-        controlNotice("无法确认粘贴目标，请更新浏览器宿主或等待画面恢复，本次粘贴未发送");
+      if (!documentEpoch || !frameViewportReady() || !pasteTarget || pasteTarget !== observedPasteTarget) {
+        controlNotice("无法确认粘贴目标，本次粘贴未发送。请先聚焦输入框并等待画面更新");
         return;
       }
       // Reserve the complete paste before sending any part. Adjacent keys
@@ -1089,12 +1107,12 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         return;
       }
       if (chunks.length === 1) {
-        enqueueControl({kind: "paste", text: normalized});
+        enqueueControl({kind: "paste", text: normalized, pasteTarget});
         return;
       }
       const pasteId = crypto.getRandomValues(new Uint32Array(1))[0] || 1;
       for (const [index, text] of chunks.entries()) {
-        if (!enqueueControl({kind: "paste_chunk", text, pasteId, part:index+1, parts:chunks.length})) break;
+        if (!enqueueControl({kind: "paste_chunk", text, pasteTarget, pasteId, part:index+1, parts:chunks.length})) break;
       }
       return;
     }
@@ -2090,7 +2108,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     ws.onclose = ws.onerror = fail;
     ws.onopen = () => {
       if (!active()) return fail();
-      ws.send(JSON.stringify({type: "start", csrf: api.csrfToken(), bindDocument:true, bindEditor:true}));
+      ws.send(JSON.stringify({type: "start", csrf: api.csrfToken(), bindDocument:true, bindEditor:true, bindPaste:true}));
     };
     let last = 0;
     ws.onmessage = async event => {
@@ -2106,11 +2124,12 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           }
           if (reply.type !== "input" || reply.seq !== inputAck + 1 || reply.seq > inputSent) return fail();
           inputAck = reply.seq;
-          if (inputAck === pasteSeq) pasteSeq = 0;
-          if (reply.staleEpoch && reply.staleEpoch === observedEpoch
+          const pasteReceipt = inputAck === pasteSeq;
+          if (pasteReceipt) pasteSeq = 0;
+          if ((!pasteReceipt || pasteGeneration === controlGeneration) && reply.staleEpoch && reply.staleEpoch === observedEpoch
               && (!reply.staleEditor || reply.staleEditor === observedEditor)) {
             resetControlInput();
-            controlNotice("画面已切换，旧操作已取消");
+            controlNotice(pasteReceipt ? "粘贴目标已变化，旧粘贴已取消，请核对内容" : "画面已切换，旧操作已取消");
           }
           void pumpControl();
           return;
@@ -2121,15 +2140,17 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         const nextEpoch = data.getUint32(8), nextEditor = data.getUint32(12);
         if (!nextEpoch || seq <= last || !width || !height) return fail();
         last = seq;
-        if (![137, 255].includes(data.getUint8(16)) || !observeDocument(nextEpoch, nextEditor)) return fail();
-        const type = data.getUint8(16) === 137 ? "image/png" : "image/jpeg";
-        const next = URL.createObjectURL(new Blob([new Uint8Array(event.data, 16)], {type}));
+        const nextTarget = data.getUint32(16);
+        if (![137, 255].includes(data.getUint8(20)) || !observeDocument(nextEpoch, nextEditor)) return fail();
+        observePasteTarget(nextTarget);
+        const type = data.getUint8(20) === 137 ? "image/png" : "image/jpeg";
+        const next = URL.createObjectURL(new Blob([new Uint8Array(event.data, 20)], {type}));
         try {
           const decoded = new Image();
           decoded.src = next;
           await decoded.decode();
           if (!active() || seq !== last) return;
-          if (nextEpoch !== observedEpoch || nextEditor !== observedEditor) return fail();
+          if (nextEpoch !== observedEpoch || nextEditor !== observedEditor || nextTarget !== observedPasteTarget) return fail();
           // A resize can race a compositor callback. Never expose a frame
           // whose aspect ratio disagrees with its advertised CSS viewport.
           if (Math.abs(decoded.naturalWidth * height - decoded.naturalHeight * width) > 2 * Math.max(width, height)) {
@@ -2166,6 +2187,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           if (previous) URL.revokeObjectURL(previous);
           await new Promise(requestAnimationFrame);
           if (active() && seq === last && frameURL === next) {
+            pasteTarget = nextTarget;
             if (documentEpoch !== nextEpoch || editorId !== nextEditor) {
               editorId = nextEditor;
               documentEpoch = nextEpoch;
@@ -2204,6 +2226,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (handoff && state.frameLive && documentEpoch && documentEpoch === observedEpoch && frameURL) return;
     httpSecondClick = false;
     observedEpoch = documentEpoch = editorId = observedEditor = 0;
+    pasteTarget = observedPasteTarget = 0;
     replacedFrame = false;
     state.frameViewportWidth = state.frameViewportHeight = 0;
     if (frameURL) URL.revokeObjectURL(frameURL);
@@ -2295,6 +2318,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
       const nextEpoch = frame.documentEpoch || 0, nextEditor = frame.editorId || 0;
       if (!observeDocument(nextEpoch, nextEditor)) return;
+      const nextTarget = frame.pasteTarget || 0;
+      observePasteTarget(nextTarget);
       const buffer = new Uint8Array(await frame.blob.arrayBuffer());
       if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
       const nextURL = URL.createObjectURL(new Blob([buffer], {type: frame.blob.type || "image/jpeg"}));
@@ -2309,7 +2334,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           URL.revokeObjectURL(nextURL);
           throw error;
         }
-        if (disposed || paused || generation !== streamGeneration || streamKey() !== key || nextEpoch !== observedEpoch || nextEditor !== observedEditor) {
+        if (disposed || paused || generation !== streamGeneration || streamKey() !== key || nextEpoch !== observedEpoch || nextEditor !== observedEditor || nextTarget !== observedPasteTarget) {
           URL.revokeObjectURL(nextURL);
           return;
         }
@@ -2347,9 +2372,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
       if (previousURL) URL.revokeObjectURL(previousURL);
       paintFrameStatus();
-      if (nextEpoch !== documentEpoch || nextEditor !== editorId) {
+      if (nextEpoch !== documentEpoch || nextEditor !== editorId || nextTarget !== pasteTarget) {
         await new Promise(requestAnimationFrame);
-        if (generation === streamGeneration && frameURL === nextURL && nextEpoch === observedEpoch && nextEditor === observedEditor) {
+        if (generation === streamGeneration && frameURL === nextURL && nextEpoch === observedEpoch && nextEditor === observedEditor && nextTarget === observedPasteTarget) {
+          pasteTarget = nextTarget;
           editorId = nextEditor;
           documentEpoch = nextEpoch;
           paintControlBar();

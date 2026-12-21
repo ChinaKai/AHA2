@@ -121,6 +121,7 @@ type HostElement struct {
 // coordinates used only when the ActionEndpoint allows them. Text and Keys are
 // input payloads and must never be persisted or audited.
 type HostAction struct {
+	pasteTarget   uint32
 	pasteID       uint32
 	part, parts   int
 	editorID      uint32
@@ -237,6 +238,7 @@ type HostBookmark struct {
 // report it); the Web panel uses the image/viewport ratio so a device scale
 // factor or letterboxing never has to be guessed.
 type HostFrame struct {
+	PasteTarget         uint32
 	EditorID            uint32
 	DocumentEpoch       uint64
 	SupportsSecondClick bool
@@ -668,6 +670,7 @@ func (h *HTTPHost) CloseTab(ctx context.Context, profileID, sessionID, tabID, fe
 }
 
 type hostActionWire struct {
+	PasteTarget   uint32   `json:"paste_target,omitempty"`
 	PasteID       uint32   `json:"paste_id,omitempty"`
 	Part          int      `json:"part,omitempty"`
 	Parts         int      `json:"parts,omitempty"`
@@ -695,7 +698,7 @@ func (h *HTTPHost) Action(ctx context.Context, profileID, sessionID, tabID strin
 		Action HostActionResult `json:"action"`
 	}
 	body := hostActionWire{
-		PasteID: action.pasteID, Part: action.part, Parts: action.parts,
+		PasteTarget: action.pasteTarget, PasteID: action.pasteID, Part: action.part, Parts: action.parts,
 		EditorID: action.editorID, DocumentEpoch: action.documentEpoch, ViewID: action.viewID, Width: action.width, Height: action.height,
 		SessionID: sessionID, Fence: fence, Kind: action.Kind, Ref: action.Ref,
 		X: action.X, Y: action.Y, ToX: action.ToX, ToY: action.ToY,
@@ -1062,7 +1065,11 @@ func (h *HTTPHost) Frame(ctx context.Context, profileID, sessionID, tabID string
 	if err != nil {
 		editorID = 0
 	}
-	return HostFrame{EditorID: uint32(editorID), DocumentEpoch: epoch, ContentType: contentType, Data: payload, Width: width, Height: height,
+	pasteTarget, err := strconv.ParseUint(response.Header.Get("X-AHA2-Paste-Target"), 10, 32)
+	if err != nil {
+		pasteTarget = 0
+	}
+	return HostFrame{PasteTarget: uint32(pasteTarget), EditorID: uint32(editorID), DocumentEpoch: epoch, ContentType: contentType, Data: payload, Width: width, Height: height,
 		SupportsSecondClick: response.Header.Get("X-AHA2-Second-Click") == "1"}, nil
 }
 

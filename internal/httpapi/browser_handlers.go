@@ -614,6 +614,9 @@ func (s *Server) browserTabFrame(writer http.ResponseWriter, request *http.Reque
 		writeBrowserFailure(writer, err)
 		return
 	}
+	if frame.PasteTarget != 0 {
+		writer.Header().Set("X-AHA2-Paste-Target", strconv.FormatUint(uint64(frame.PasteTarget), 10))
+	}
 	if frame.EditorID != 0 {
 		writer.Header().Set("X-AHA2-Editor", strconv.FormatUint(uint64(frame.EditorID), 10))
 	}
@@ -652,15 +655,16 @@ func (p browserActionPayload) action() browser.HostAction {
 
 // Only the owner can bind ordinary text to a displayed top-level field.
 type ownerActionPayload struct {
-	PasteID uint32 `json:"pasteId,omitempty"`
-	Part    int    `json:"part,omitempty"`
-	Parts   int    `json:"parts,omitempty"`
+	PasteTarget uint32 `json:"pasteTarget,omitempty"`
+	PasteID     uint32 `json:"pasteId,omitempty"`
+	Part        int    `json:"part,omitempty"`
+	Parts       int    `json:"parts,omitempty"`
 	browserActionPayload
 	EditorID uint32 `json:"editorId,omitempty"`
 }
 
 func (p ownerActionPayload) ownerAction() browser.HostAction {
-	return p.action().WithEditor(p.EditorID).WithPastePart(p.PasteID, p.Part, p.Parts)
+	return p.action().WithEditor(p.EditorID).WithPasteTarget(p.PasteTarget).WithPastePart(p.PasteID, p.Part, p.Parts)
 }
 
 func (s *Server) ownerBrowserAction(writer http.ResponseWriter, request *http.Request) {
