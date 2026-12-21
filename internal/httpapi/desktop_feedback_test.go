@@ -28,9 +28,29 @@ import (
 
 // The simulated provider has no native handles. Both variants use the real
 // Manager, authenticated HTTP actions, socket flow control and built Web panel.
-type feedbackFixture struct{ desktopFixture }
+type feedbackFixture struct {
+	desktopFixture
+	scenario string
+}
+
+// Delay only a completed HTTP observation, outside the manager's capture epoch.
+type delayedPreviewWriter struct{ http.ResponseWriter }
+
+func (w delayedPreviewWriter) WriteHeader(status int) {
+	if status == http.StatusOK {
+		time.Sleep(100 * time.Millisecond)
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
 
 func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, o desktop.FrameOptions) (desktop.Observation, error) {
+	if p.scenario == "slow-capture" {
+		select {
+		case <-ctx.Done():
+			return desktop.Observation{}, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 	frame, _ := p.ObserveForeground(ctx, w)
 	frame.Width, frame.Height, frame.Mime = 1920, 1080, "image/jpeg"
 	width := min(o.MaxWidth, o.MaxHeight*16/9)
@@ -59,6 +79,19 @@ func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, 
 		marker = color.RGBA{255, 0, 0, 255}
 	}
 	draw.Draw(img, image.Rect(width*2/5, height*2/5, width*3/5, height*3/5), image.NewUniform(marker), image.Point{}, draw.Src)
+	if p.scenario != "" {
+		// Encode the number of executed actions in eight wide cells. The
+		// inverted second row detects bad reads even at the lowest JPEG tier.
+		for bit := range 8 {
+			top, bottom := image.Black, image.White
+			if seq&(1<<bit) != 0 {
+				top, bottom = bottom, top
+			}
+			left, right := bit*width/8, (bit+1)*width/8
+			draw.Draw(img, image.Rect(left, height*3/4, right, height*7/8), top, image.Point{}, draw.Src)
+			draw.Draw(img, image.Rect(left, height*7/8, right, height), bottom, image.Point{}, draw.Src)
+		}
+	}
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: o.Quality}); err != nil {
 		return frame, err
@@ -70,6 +103,14 @@ func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, 
 func TestDesktopFeedbackLoopback(t *testing.T) {
 	if mode := os.Getenv("AHA_DESKTOP_FEEDBACK"); mode != "synthetic" && mode != "http-fallback" {
 		t.Skip("opt-in synthetic JPEG loopback")
+	}
+	if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-fallback" {
+		for _, scenario := range []string{"normal", "slow-capture", "slow-response"} {
+			t.Run(scenario, func(t *testing.T) {
+				runDesktopFeedback(t, &feedbackFixture{scenario: scenario}, desktop.Window{ID: "fixture"}, .5, .5)
+			})
+		}
+		return
 	}
 	runDesktopFeedback(t, &feedbackFixture{}, desktop.Window{ID: "fixture"}, .5, .5)
 }
@@ -90,10 +131,17 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	}
 	api := New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), App: app.NewService(db, nil, app.StubExecutor{}), Desktop: m})
 	mux := http.NewServeMux()
-	mux.Handle("/api/", api.Handler())
-	fallback := os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-fallback"
+	handler := api.Handler()
+	mux.Handle("/api/", handler)
+	sim, synthetic := p.(*feedbackFixture)
+	fallback := synthetic && sim.scenario != ""
 	var upgrades atomic.Int32
 	if fallback {
+		if sim.scenario == "slow-response" {
+			mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/observation", func(w http.ResponseWriter, r *http.Request) {
+				handler.ServeHTTP(delayedPreviewWriter{w}, r)
+			})
+		}
 		mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/stream", func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Upgrade") == "websocket" {
 				upgrades.Add(1)

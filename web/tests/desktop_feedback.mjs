@@ -52,9 +52,17 @@ async function measure() {
       if (!this.isConnected) stats.decode.push(performance.now() - start);
     };
     const fetch = window.fetch;
-    if (fallback) Object.assign(stats, {reads: 0, receipts: [], inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0, visibleChanges: []});
+    if (fallback) Object.assign(stats, {reads: [], receipts: [], inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0, sequence: -1, visibleChanges: [], parityChanges: []});
     window.fetch = async (...args) => {
-      if (fallback && String(args[0]).includes("/observation?")) stats.reads++;
+      if (fallback && String(args[0]).includes("/observation?")) {
+        const index = stats.reads.push("pending") - 1;
+        const response = await fetch(...args);
+        stats.reads[index] = response.status;
+        if (response.status === 409) {
+          if ((await response.clone().json()).error !== "desktop_frame_superseded") stats.failed = response.status;
+        } else if (!response.ok) stats.failed = response.status;
+        return response;
+      }
       if (!String(args[0]).endsWith("/actions")) return fetch(...args);
       if (fallback) {
         const payload = JSON.parse(args[1].body);
@@ -76,20 +84,50 @@ async function measure() {
       if (fallback && name === "wheel") stats.inputDelta += event.deltaY;
     }, true);
     const ctx = document.createElement("canvas").getContext("2d", {willReadFrequently: true});
+    // Both rows, the parity marker and the dimensions come from one
+    // synchronous read of a ready frame, before the next src assignment.
+    function readSequence(width, height) {
+      // Sample cell centers 1:1. Downsampling the whole band blends
+      // adjacent bits at the boundaries of the JPEG blocks.
+      for (let bit = 0; bit < 8; bit++) {
+        const column = Math.floor((bit + .5) * width / 8);
+        ctx.drawImage(image, column, Math.floor(height * 13/16), 1, 1, bit, 0, 1, 1);
+        ctx.drawImage(image, column, Math.floor(height * 15/16), 1, 1, bit, 1, 1, 1);
+      }
+      const cells = ctx.getImageData(0, 0, 8, 2).data;
+      let sequence = 0;
+      for (let bit = 0; bit < 8; bit++) {
+        const difference = cells[bit*4] - cells[bit*4+32];
+        if (Math.abs(difference) < 160) return -1;
+        if (difference > 0) sequence |= 1 << bit;
+      }
+      return sequence;
+    }
     let previous = "";
     function paint() {
       requestAnimationFrame(paint);
-      if (!image.complete || !image.naturalWidth || !image.src.startsWith(fallback ? "data:image/" : "blob:") || previous === image.currentSrc || !image.getClientRects().length) return;
+      if (!image.complete || !image.naturalWidth || image.currentSrc !== image.src ||
+          !image.src.startsWith(fallback ? "data:image/" : "blob:") || previous === image.currentSrc ||
+          !image.getClientRects().length) return;
       previous = image.currentSrc;
       ctx.drawImage(image, Math.floor(image.naturalWidth*x), Math.floor(image.naturalHeight*y), 1, 1, 0, 0, 1, 1);
       const [red,,blue] = ctx.getImageData(0, 0, 1, 1).data;
       const color = Math.sign(red - blue);
       stats.drawn++;
+      if (fallback) {
+        const sequence = readSequence(image.naturalWidth, image.naturalHeight);
+        if (sequence < 0 || sequence < stats.sequence || sequence > stats.starts.length ||
+            color !== (sequence % 2 ? 1 : -1)) stats.invalidFrame = true;
+        if (sequence > stats.sequence && stats.inputs.length) {
+          stats.visibleChanges.push({sequence, input: stats.inputs.length, ms: Math.round(performance.now() - stats.inputs[0])});
+        }
+        stats.sequence = sequence;
+      }
       if (Math.abs(red - blue) > 120 && color !== stats.color) {
         stats.changes++;
         stats.color = color;
         stats.changedAt = performance.now();
-        if (fallback && stats.inputs.length) stats.visibleChanges.push(stats.inputs.length);
+        if (fallback && stats.inputs.length) stats.parityChanges.push(stats.inputs.length);
       }
     }
     requestAnimationFrame(paint);
@@ -112,16 +150,24 @@ async function measure() {
     const end = await snapshot();
     await page.waitForTimeout(600);
     const settled = await snapshot();
-    const visible = end.visibleChanges.filter(n => n < 32);
+    const visible = end.visibleChanges.filter(v => v.input < 32);
     const distinct = new Set(end.receipts).size;
-    console.log({mode: "http-fallback", seconds: (end.now-start.now)/1000, writes: end.starts.length,
-      reads: end.reads-start.reads, distinct, visible, maxInFlight: settled.maxInFlight,
-      settledReads: settled.reads-end.reads, inputDelta: end.inputDelta, settledDelta: settled.wheelTotal});
+    // Only account for reads begun during the burst. A response can
+    // finish later, but a late paint never counts as live feedback.
+    const reads = settled.reads.slice(start.reads.length, end.reads.length);
+    console.log(JSON.stringify({mode: "http-fallback", ms: Math.round(end.now-start.now), writes: end.starts.length,
+      reads: reads.length, frames: reads.filter(s => s === 200).length, conflicts: reads.filter(s => s === 409).length,
+      pending: reads.filter(s => s === "pending").length, distinct, visible: visible.map(v => v.sequence),
+      last: visible.at(-1), parityChanges: end.parityChanges.filter(n => n < 32).length,
+      maxInFlight: settled.maxInFlight, settledReads: settled.reads.length-end.reads.length,
+      inputDelta: end.inputDelta, settledDelta: settled.wheelTotal}));
     assert.equal(end.inputs.length, 32);
     assert.equal(settled.maxInFlight, 1);
     assert.ok(!settled.failed);
-    assert.ok(visible.length >= 2 && visible.some(n => n >= 16), "marker must keep changing before the last wheel event");
-    assert.ok(end.reads-start.reads >= 2 && distinct >= 2, "expected actions on refreshed receipts");
+    assert.equal(start.sequence, 0);
+    assert.ok(!settled.invalidFrame, "corrupt or regressing sequence on the visible image");
+    assert.ok(visible.length >= 2 && visible.some(v => v.input > 16), "the visible sequence must progress in the second half before the last wheel event");
+    assert.ok(reads.filter(s => s === 200).length >= 2 && distinct >= 2, "expected actions on refreshed receipts");
     assert.ok(end.inputDelta > 0);
     assert.equal(settled.wheelTotal, end.inputDelta, "coalescing must preserve the wheel distance");
     return;
