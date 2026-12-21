@@ -172,6 +172,8 @@ const pointerFlushMS = 50;
 const pendingInputLifetimeMS = 400;
 const initialCaptureBudgetMS = 75;
 const normalCaptureLimitMS = pendingInputLifetimeMS / 2;
+const extendedCaptureLimitMS = pendingInputLifetimeMS * .75;
+const captureMargin = 1.25;
 const pointerMoveScale = 1.6;
 
 export function desktopPreviewSize(width: number, height: number, availableWidth: number, availableHeight: number, zoom = 1): {width: number; height: number} {
@@ -1544,8 +1546,8 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
         const elapsed = performance.now() - previewStarted;
         // A capture that actually took longer than the ordinary allowance
         // can borrow one more quarter of the queue lifetime for scrolling.
-        const limit = elapsed > normalCaptureLimitMS ? pendingInputLifetimeMS * .75 : normalCaptureLimitMS;
-        binding.captureBudgetMS = Math.min(limit, Math.max(binding.captureBudgetMS * 1.5, elapsed * 1.25));
+        const limit = elapsed > normalCaptureLimitMS ? extendedCaptureLimitMS : normalCaptureLimitMS;
+        binding.captureBudgetMS = Math.min(limit, Math.max(binding.captureBudgetMS * 1.5, elapsed * captureMargin));
       }
       if (code === "desktop_busy" || code === "desktop_frame_superseded") {
         // Capture contention is not an input failure. Preserve the displayed
@@ -1585,12 +1587,17 @@ function refreshBetweenInputs(binding: Binding, kind: InputKind | null): boolean
   const remaining = head ? head.until - Date.now() : pendingInputLifetimeMS;
   const canExtend = continuous && (!head || head.kind === "scroll" || head.kind === "move");
   const allowance = canExtend ? binding.captureBudgetMS : Math.min(normalCaptureLimitMS, binding.captureBudgetMS);
-  const budget = Math.min(allowance, remaining - pointerFlushMS);
-  // Space out unusually expensive captures so more writes can proceed
-  // between them. Reserve the last 50 ms of the oldest event's lifetime.
-  const interval = frameOptions(binding).interval_ms;
-  const due = budget > normalCaptureLimitMS ? Math.max(interval, budget) : interval;
-  if (budget <= 0 || Date.now() - state.observedAt < due) return false;
+  const age = Date.now() - state.observedAt;
+  let budget = Math.min(allowance, remaining - pointerFlushMS);
+  if (allowance > normalCaptureLimitMS && age < 2 * pendingInputLifetimeMS) {
+    // Prefer a fresh scroll batch for a long capture. Send an older one
+    // now if a capture would push its total wait past 300 ms. When the
+    // display is overdue, still give it a bounded turn to avoid starvation.
+    const available = remaining - (pendingInputLifetimeMS - extendedCaptureLimitMS);
+    if (available < allowance / captureMargin || age < allowance) return false;
+    budget = Math.min(budget, available);
+  }
+  if (budget <= 0 || age < frameOptions(binding).interval_ms) return false;
   const release = () => {
     if (binding.feedbackTimer !== timer) return;
     clearFeedbackWait(binding);
