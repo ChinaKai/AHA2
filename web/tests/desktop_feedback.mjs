@@ -5,9 +5,9 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import {json} from "node:stream/consumers";
 
-const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus} = await json(process.stdin);
+const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus, upgradeCase} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-const fallback = ["http-fallback", "http-boundary"].includes(process.env.AHA_DESKTOP_FEEDBACK);
+const fallback = ["http-fallback", "http-boundary", "http-upgrade"].includes(process.env.AHA_DESKTOP_FEEDBACK);
 const slowWS = process.env.AHA_DESKTOP_FEEDBACK === "ws-slow";
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
@@ -106,6 +106,7 @@ async function measure() {
       stats.starts.push(performance.now());
       const response = await fetch(...args);
       if (!response.ok) stats.failed = response.status;
+      if (window.holdReply) await window.holdReply;
       if (window.lag) await new Promise(resolve => setTimeout(resolve, window.lag));
       if (fallback || slowWS) {
         stats.inFlight--;
@@ -211,6 +212,66 @@ async function measure() {
     await page.mouse.move(box.x + box.width*x, box.y + box.height*y);
     await page.evaluate(() => window.lag = 110);
     const executed = () => page.evaluate(async () => (await fetch("/api/fixture/executed")).json());
+    if (upgradeCase) {
+      const click = upgradeCase.startsWith("click");
+      const key = upgradeCase.startsWith("key");
+      const during = upgradeCase.endsWith("during");
+      const count = click || key ? 1 : 2;
+      const retry = origin + "/api/fixture/retry";
+      assert.ok((await page.request.get(retry, {timeout: 5000})).ok());
+      const checkImage = (busy = false) => surface.evaluate((el, pendingKey) => document.activeElement === el &&
+        el.complete && el.naturalWidth > 0 && el.getClientRects().length > 0 &&
+        (pendingKey || el.getAttribute("aria-disabled") === "false"), busy);
+      const refuse = async () => {
+        assert.ok((await page.request.post(retry)).ok());
+        await page.waitForFunction(() => stats.closedSockets === 2, null, {timeout: 3000});
+        assert.ok(await checkImage(key && during), "the same HTTP image must remain visible and focused");
+      };
+      assert.ok(await checkImage());
+      if (click) {
+        await page.mouse.down();
+        if (during) {
+          const pinned = await surface.boundingBox();
+          await refuse();
+          assert.deepEqual(await surface.boundingBox(), pinned);
+        }
+        await page.mouse.up();
+      } else {
+        // Keep the first write outstanding until the input sequence lands.
+        // Only the position of the 503 differs between the paired runs.
+        await page.evaluate(() => { window.holdReply = new Promise(resolve => window.releaseReply = resolve); });
+        if (key) await page.keyboard.press("ArrowLeft");
+        else {
+          await page.mouse.wheel(0, 120);
+          await page.mouse.wheel(0, 120);
+        }
+        await page.waitForFunction(isKey => (isKey || stats.inputs.length === 2) &&
+          stats.inFlight === 1, key, {timeout: 3000});
+        if (during) await refuse();
+        await page.evaluate(() => window.releaseReply());
+      }
+      if (!during) {
+        await page.waitForFunction(n => stats.replies.length === n && !stats.inFlight, count, {timeout: 3000});
+        await refuse();
+      }
+      await page.waitForTimeout(600);
+      const end = await snapshot(), applied = await executed();
+      console.log({upgradeCase, inputs: end.inputs.length, delta: end.inputDelta, writes: end.starts.length,
+        sent: end.wheelTotal, peak: end.maxInFlight, applied, shown: end.sequence});
+      assert.ok(await checkImage(), "focus must survive the acknowledgement");
+      if (!key) assert.equal(end.inputs.length, count);
+      assert.equal(end.starts.length, count);
+      assert.deepEqual(end.replies.map(r => r.status), Array(count).fill(200));
+      assert.equal(end.maxInFlight, 1);
+      assert.equal(end.inFlight, 0);
+      assert.ok(!end.failed && !end.invalidFrame);
+      assert.equal(new Set(end.receipts).size, 1);
+      assert.ok(click || key || end.inputDelta > 0);
+      assert.equal(end.wheelTotal, end.inputDelta);
+      assert.deepEqual(applied, {actions: count, delta: end.inputDelta});
+      assert.equal(end.sequence, count);
+      return;
+    }
     if (recoveryKey) {
       await page.mouse.wheel(0, 120);
       await page.mouse.wheel(0, 120);

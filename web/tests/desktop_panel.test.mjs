@@ -2723,3 +2723,84 @@ test("a stalled video stream paces only continuous input and releases on frame o
     } finally { Date.now = now; fixture.close(); }
   }
 });
+
+test("refused upgrade keeps the pinned HTTP gesture but a real resize or blur cancels it", async () => {
+  const now = Date.now;
+  for (const reason of ["live", "resize", "blur", "revoked"]) {
+    const fixture = socketHarness("retry-pointer-" + reason);
+    const {h} = fixture;
+    try {
+      const viewport = h.panel.querySelector("#desktop-viewport");
+      viewport.clientWidth = viewport.clientHeight = 200;
+      h.bind();
+      await flush();
+      fixture.sockets[0].close();
+      await flush();
+      Date.now = () => now() + 1200;
+      h.tick();
+      await flush();
+      const retry = fixture.sockets[1];
+      const image = h.panel.querySelector("#desktop-image");
+      const point = {clientX: 40, clientY: 50, button: 0, pointerId: 1};
+      image.fire("pointerdown", point);
+      if (reason === "resize") viewport.clientHeight = 100;
+      if (reason === "blur") image.fire("blur");
+      if (reason === "revoked") retry.message(JSON.stringify({type: "status", status: foregroundStatus(null)}));
+      else retry.close();
+      await flush();
+      image.fire("pointerup", point);
+      await flush();
+      const actions = h.calls.filter(c => c.url.endsWith("/actions"));
+      assert.equal(actions.length, reason === "live" ? 1 : 0, reason);
+      if (reason === "live") {
+        assert.equal(actions[0].payload.kind, "click");
+        assert.equal(actions[0].payload.observation_id, "http-preview");
+      }
+    } finally { Date.now = now; fixture.close(); }
+  }
+});
+
+test("only unsent valid wheel input survives a refused upgrade, without replaying an uncertain POST", async () => {
+  const now = Date.now;
+  for (const reason of ["live", "blur", "expired", "stop", "lost", "revision", "denied", "uncertain"]) {
+    const held = deferred();
+    const fixture = socketHarness("retry-wheel-" + reason, () => held.promise);
+    const {h} = fixture;
+    try {
+      h.bind();
+      await flush();
+      fixture.sockets[0].close();
+      await flush();
+      let clock = now() + 1200;
+      Date.now = () => clock;
+      h.tick();
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      image.focus();
+      const wheel = () => image.fire("wheel", {clientX: 30, clientY: 50, deltaX: 0, deltaY: 80});
+      const writes = () => h.calls.filter(c => c.url.endsWith("/actions"));
+      wheel();
+      wheel();
+      const retry = fixture.sockets[1];
+      if (reason === "lost") fixture.ready().close();
+      else if (reason === "denied") retry.message(JSON.stringify({type: "error", error: "desktop_stream_unauthorized"}));
+      else retry.close();
+      assert.equal(writes().length, 1, "disconnect must not release an in-flight write");
+      if (reason === "blur") image.fire("blur");
+      if (reason === "expired") clock += 401;
+      if (reason === "stop") h.panel.querySelector("#desktop-stop").fire("click");
+      if (reason === "uncertain") held.reject(new Error("unknown POST outcome"));
+      else held.resolve({status: reason === "revision" ? foregroundStatus(foregroundSession({revision: 2})) : fixture.currentStatus});
+      await flush();
+      h.tick();
+      await flush();
+      assert.equal(writes().length, reason === "live" ? 2 : 1, reason);
+      if (reason === "live") {
+        const [a, b] = writes().map(c => c.payload);
+        assert.equal(a.delta_y + b.delta_y, 160);
+        assert.equal(a.observation_id, b.observation_id);
+        assert.notEqual(a.action_id, b.action_id);
+      }
+    } finally { Date.now = now; fixture.close(); }
+  }
+});

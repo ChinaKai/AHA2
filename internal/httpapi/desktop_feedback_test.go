@@ -141,7 +141,7 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		runDesktopFeedback(t, p, desktop.Window{ID: "fixture"}, .5, .5)
 		return
 	}
-	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" {
+	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" && mode != "http-upgrade" {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
 	if mode != "synthetic" {
@@ -158,15 +158,32 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 				{"retry-focus", 100}, {"capture-250", 250}, {"capture-270", 270}, {"capture-320", 320},
 			}
 		}
+		if mode == "http-upgrade" {
+			scenarios = []testCase{
+				{"click-during", 0}, {"click-after", 0}, {"wheel-during", 0}, {"wheel-after", 0},
+				{"key-during", 0}, {"key-after", 0},
+			}
+		}
 		for _, scenario := range scenarios {
 			t.Run(scenario.name, func(t *testing.T) {
 				p := &feedbackFixture{trace: os.Getenv("AHA_DESKTOP_TRACE") == "1", scenario: scenario.name, captureDelay: time.Duration(scenario.captureMS) * time.Millisecond}
-				if scenario.name == "recovery-key" {
+				var want []string
+				switch scenario.name {
+				case "recovery-key":
+					want = []string{"scroll", "scroll", "key:LEFT"}
+				case "click-during", "click-after":
+					want = []string{"click"}
+				case "key-during", "key-after":
+					want = []string{"key:LEFT"}
+				case "wheel-during", "wheel-after":
+					want = []string{"scroll", "scroll"}
+				}
+				if want != nil {
 					t.Cleanup(func() {
 						p.mu.Lock()
 						defer p.mu.Unlock()
 						t.Logf("actions executed by provider: %v", p.actions)
-						if !slices.Equal(p.actions, []string{"scroll", "scroll", "key:LEFT"}) {
+						if !slices.Equal(p.actions, want) {
 							t.Error("unexpected input order or duplicate")
 						}
 					})
@@ -209,15 +226,39 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 			writeJSON(w, http.StatusOK, map[string]any{"actions": len(sim.actions), "delta": sim.executedDelta})
 		})
 	}
+	var upgradeCase string
 	if fallback {
+		// Hold only the second real upgrade until the page reaches the
+		// intended input boundary. The first refusal establishes HTTP.
+		reached, release := make(chan struct{}), make(chan struct{})
+		if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-upgrade" {
+			upgradeCase = sim.scenario
+			var once sync.Once
+			mux.HandleFunc("GET /api/fixture/retry", func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-reached:
+					w.WriteHeader(http.StatusNoContent)
+				case <-r.Context().Done():
+				}
+			})
+			mux.HandleFunc("POST /api/fixture/retry", func(w http.ResponseWriter, r *http.Request) {
+				once.Do(func() { close(release) })
+				w.WriteHeader(http.StatusNoContent)
+			})
+		}
 		if sim.scenario == "slow-response" {
 			mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/observation", func(w http.ResponseWriter, r *http.Request) {
 				handler.ServeHTTP(delayedPreviewWriter{w}, r)
 			})
 		}
 		mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/stream", func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Upgrade") == "websocket" {
-				upgrades.Add(1)
+			if r.Header.Get("Upgrade") == "websocket" && upgrades.Add(1) == 2 && upgradeCase != "" {
+				close(reached)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
 			}
 			http.Error(w, "no WebSocket in fallback fixture", http.StatusServiceUnavailable)
 		})
@@ -237,7 +278,8 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	}
 	// Only the ephemeral browser context gets the test login, via stdin.
 	data, _ := json.Marshal(map[string]any{
-		"retryFocus": fallback && sim.scenario == "retry-focus", "recoveryKey": fallback && sim.scenario == "recovery-key",
+		"upgradeCase": upgradeCase,
+		"retryFocus":  fallback && sim.scenario == "retry-focus", "recoveryKey": fallback && sim.scenario == "recovery-key",
 		"origin": server.URL, "id": task.ID, "csrf": csrf, "cookies": cookies, "x": x, "y": y,
 	})
 	cmd := exec.CommandContext(ctx, "node", filepath.Join("..", "..", "web", "tests", "desktop_feedback.mjs"))
