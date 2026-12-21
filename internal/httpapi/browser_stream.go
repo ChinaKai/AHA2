@@ -16,14 +16,15 @@ import (
 )
 
 type browserStreamMessage struct {
-	BindDocument  bool                 `json:"bindDocument"`
-	DocumentEpoch uint64               `json:"documentEpoch"`
-	Type          string               `json:"type"`
-	CSRF          string               `json:"csrf"`
-	Seq           uint32               `json:"seq"`
-	Width         int                  `json:"width"`
-	Height        int                  `json:"height"`
-	Action        browserActionPayload `json:"action"`
+	BindEditor    bool               `json:"bindEditor"`
+	BindDocument  bool               `json:"bindDocument"`
+	DocumentEpoch uint64             `json:"documentEpoch"`
+	Type          string             `json:"type"`
+	CSRF          string             `json:"csrf"`
+	Seq           uint32             `json:"seq"`
+	Width         int                `json:"width"`
+	Height        int                `json:"height"`
+	Action        ownerActionPayload `json:"action"`
 }
 
 // Direct connections use the transport seen by Go. TLS-terminating proxies
@@ -148,7 +149,7 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	stream, err := view.Open(ctx, start.BindDocument)
+	stream, err := view.Open(ctx, start.BindDocument, start.BindEditor)
 	if err != nil {
 		return
 	}
@@ -188,7 +189,7 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				inputCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-				err := view.Input(inputCtx, session.OwnerID, msg.Action.action().WithDocument(msg.DocumentEpoch), msg.Width, msg.Height)
+				err := view.Input(inputCtx, session.OwnerID, msg.Action.action().WithDocument(msg.DocumentEpoch).WithEditor(msg.Action.EditorID), msg.Width, msg.Height)
 				stop()
 				reply := map[string]any{"type": "input", "seq": seq}
 				if browser.Code(err) == "browser_document_changed" {

@@ -1239,6 +1239,7 @@ export interface BrowserBookmark {
 // and object-fit letterboxing cancel out.
 export interface BrowserFrame {
   documentEpoch?: number;
+  editorId?: number;
   supportsSecondClick?: boolean;
   blob: Blob;
   viewportWidth: number;
@@ -1252,6 +1253,7 @@ export type BrowserPageActionKind =
   "type" | "text" | "paste" | "key" | "scroll" | "drag";
 
 export interface BrowserPageAction {
+  editorId?: number;
   kind: BrowserPageActionKind;
   ref?: string;
   x?: number;

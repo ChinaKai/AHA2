@@ -611,6 +611,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   // input use that identity until the corresponding bitmap is presented.
   let observedEpoch = 0;
   let documentEpoch = 0;
+  let editorId = 0, observedEditor = 0;
+  let replacedFrame = false;
+  const stableEditor = () => editorId !== 0 && editorId === observedEditor;
   // A grant/tab that has been displayed or suspended must follow the host.
   // Only a first open can recover a background target by auto-activation.
   let passiveKey = "";
@@ -698,8 +701,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const coarsePointer = (): boolean =>
     typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
   const controlCapable = (): boolean => Boolean(state.grant?.capabilities?.includes("interact"));
-  const controlReady = (): boolean => state.controlMode && Boolean(state.grant) && Boolean(selectedTab())
-    && Boolean(frameURL) && state.frameLive && observedEpoch === documentEpoch
+  const controlReady = (text = false): boolean => state.controlMode && Boolean(state.grant) && Boolean(selectedTab())
+    && Boolean(frameURL) && ((state.frameLive && observedEpoch === documentEpoch && editorId === observedEditor)
+      || (text && stableEditor() && (state.frameLive || replacedFrame)))
     && !paused && !disposed && !followHostSwitch && document.visibilityState !== "hidden" && controlCapable()
     && (!socketReady || socket?.readyState === WebSocket.OPEN) && !(state.host && !state.host.available);
   // Coordinate actions need both the frame and the CSS viewport it belongs to.
@@ -713,7 +717,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     if (!controlCapable()) return "当前授权不含页面操作能力；重新开启共享后可控制页面";
     if (state.host && !state.host.available) return "浏览器宿主不可用，输入已停用";
     if (!selectedTab()) return "当前没有可控制的页面";
-    if (state.controlMode && observedEpoch !== documentEpoch) return "画面更新中，输入已暂停，请等新画面显示后再输入";
+    if (state.controlMode && stableEditor() && (observedEpoch !== documentEpoch || replacedFrame)) return "画面更新中，仅可向原输入框输入文字";
+    if (state.controlMode && (observedEpoch !== documentEpoch || observedEditor !== editorId)) return "画面更新中，输入已暂停，请等新画面显示后再输入";
     if (state.controlMode && !frameViewportReady()) return BROWSER_VIEWPORT_WAITING_NOTICE;
     if (state.controlNotice) return state.controlNotice;
     if (state.controlMode) return "控制中 · 点击画面操作页面；Shift+Esc 退出";
@@ -830,16 +835,27 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const isKeyboardInput = (action: BrowserPageAction): boolean =>
     action.kind === "text" || action.kind === "paste" || action.kind === "key";
-  const observeDocument = (epoch: number): boolean => {
+  const resetComposite = (): void => {
+    // Keep only an uninterrupted run of text for the same visible field.
+    // A queued click, paste or shortcut may have changed the intended target.
+    const same = stableEditor() && controlQueue.every(item => item.action.editorId === editorId);
+    const retained = same ? controlQueue.slice() : [];
+    const composing = same && controlComposing;
+    const interrupted = controlComposing || lastKeyboardSeq > inputAck
+      || (controlInFlight?.generation === controlGeneration && controlInFlight.keyboard)
+      || controlQueue.some(item => isKeyboardInput(item.action));
+    resetControlInput();
+    controlQueue.push(...retained);
+    controlComposing = composing;
+    if (interrupted && !same && state.controlMode) controlNotice("画面正在切换，部分输入可能未送达，请核对内容");
+    else if (state.controlMode) paintControlBar();
+  };
+  const observeDocument = (epoch: number, editor: number): boolean => {
     if (epoch < observedEpoch) return false;
-    if (epoch !== observedEpoch) {
-      const interrupted = controlComposing || lastKeyboardSeq > inputAck
-        || (controlInFlight?.generation === controlGeneration && controlInFlight.keyboard)
-        || controlQueue.some(item => isKeyboardInput(item.action));
+    if (epoch !== observedEpoch || editor !== observedEditor) {
       observedEpoch = epoch;
-      resetControlInput();
-      if (interrupted && state.controlMode) controlNotice("画面正在切换，部分输入可能未送达，请核对内容");
-      else if (state.controlMode) paintControlBar();
+      observedEditor = editor;
+      resetComposite();
     }
     return true;
   };
@@ -902,7 +918,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const enqueueControl = (action: BrowserPageAction, deferClick = 0): boolean => {
-    if (!controlReady()) return false;
+    if (!controlReady(action.kind === "text")) return false;
+    if (action.kind === "text" && stableEditor()) action = {...action,editorId};
     if (action.kind !== "scroll") wheelFraction = null;
     if (action.kind !== "hover") {
       window.clearTimeout(controlHoverTimer);
@@ -998,7 +1015,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const pumpControl = async (): Promise<void> => {
-    if (controlInFlight || !controlReady() || !controlQueue.length) return;
+    if (controlInFlight || !controlQueue.length || !controlReady(controlQueue[0].action.kind === "text")) return;
     const grant = state.grant;
     const tab = selectedTab();
     if (!grant || !tab) return;
@@ -1025,7 +1042,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         // The host invalidated its cached frame; fetch the result at the live
         // rate instead of waiting out an unchanged-page backoff.
         frameDelay = BROWSER_FRAME_MIN_DELAY_MS;
-        if (!socketReady && !disposed && !paused && current() && state.grant && selectedTab() && !frameAbort
+        if (!socketReady && !(item.action.editorId && frameTimer) && !disposed && !paused && current() && state.grant && selectedTab() && !frameAbort
           && terminalStreamKey !== streamKey()) schedule(0);
       }
     } catch (error) {
@@ -1043,7 +1060,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const sendControlText = (text: string, paste = false): void => {
     const value = String(text || "");
-    if (!value || !controlReady()) return;
+    if (!value || !controlReady(!paste)) return;
     const bytes = browserTextByteLength(value);
     if (paste && bytes > BROWSER_CONTROL_MAX_PASTE_BYTES) {
       controlNotice("粘贴内容过长，一次最多 16 KB");
@@ -1496,9 +1513,9 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     // A composition can end after the panel has replaced this sink for
     // another tab. Neither the commit nor its trailing input may follow it.
     const target = streamKey();
-    const acceptsInput = () => {
+    const acceptsInput = (text = true) => {
       if (target !== streamKey() || container.querySelector("#desktop-browser-input") !== sink) return false;
-      if (controlReady()) return true;
+      if (controlReady(text)) return true;
       if (state.controlMode && !paused && !disposed) controlNotice("正在切换画面，输入未发送");
       return false;
     };
@@ -1519,7 +1536,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       event.preventDefault();
       event.stopPropagation();
       if (command.kind === "text") sendControlText(command.text);
-      else enqueueControl({kind: "key", keys: command.keys});
+      else if (acceptsInput(false)) enqueueControl({kind: "key", keys: command.keys});
     });
     sink.addEventListener("input", event => {
       if (!acceptsInput()) { sink.value = ""; return; }
@@ -1534,6 +1551,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         sendControlText(data);
         return;
       }
+      if (!acceptsInput(false)) return;
       if (inputType === "deleteContentBackward") enqueueControl({kind: "key", keys: ["Backspace"]});
       else if (inputType === "deleteContentForward") enqueueControl({kind: "key", keys: ["Delete"]});
       else if (inputType === "insertLineBreak" || inputType === "insertParagraph") {
@@ -1554,7 +1572,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     });
     sink.addEventListener("paste", event => {
       event.preventDefault();
-      if (!acceptsInput()) return;
+      if (!acceptsInput(false)) return;
       const text = event.clipboardData?.getData("text/plain") || "";
       sendControlText(text, true);
     });
@@ -2066,7 +2084,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     ws.onclose = ws.onerror = fail;
     ws.onopen = () => {
       if (!active()) return fail();
-      ws.send(JSON.stringify({type: "start", csrf: api.csrfToken(), bindDocument:true}));
+      ws.send(JSON.stringify({type: "start", csrf: api.csrfToken(), bindDocument:true, bindEditor:true}));
     };
     let last = 0;
     ws.onmessage = async event => {
@@ -2093,18 +2111,18 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         const data = new DataView(event.data);
         const seq = data.getUint32(0);
         const width = data.getUint16(4), height = data.getUint16(6);
-        const nextEpoch = data.getUint32(8);
+        const nextEpoch = data.getUint32(8), nextEditor = data.getUint32(12);
         if (!nextEpoch || seq <= last || !width || !height) return fail();
         last = seq;
-        if (![137, 255].includes(data.getUint8(12)) || !observeDocument(nextEpoch)) return fail();
-        const type = data.getUint8(12) === 137 ? "image/png" : "image/jpeg";
-        const next = URL.createObjectURL(new Blob([new Uint8Array(event.data, 12)], {type}));
+        if (![137, 255].includes(data.getUint8(16)) || !observeDocument(nextEpoch, nextEditor)) return fail();
+        const type = data.getUint8(16) === 137 ? "image/png" : "image/jpeg";
+        const next = URL.createObjectURL(new Blob([new Uint8Array(event.data, 16)], {type}));
         try {
           const decoded = new Image();
           decoded.src = next;
           await decoded.decode();
           if (!active() || seq !== last) return;
-          if (nextEpoch !== observedEpoch) return fail();
+          if (nextEpoch !== observedEpoch || nextEditor !== observedEditor) return fail();
           // A resize can race a compositor callback. Never expose a frame
           // whose aspect ratio disagrees with its advertised CSS viewport.
           if (Math.abs(decoded.naturalWidth * height - decoded.naturalHeight * width) > 2 * Math.max(width, height)) {
@@ -2133,6 +2151,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           state.frameViewportHeight = height;
           state.frameError = "";
           state.frameLive = true;
+          replacedFrame = false;
           if (state.controlNotice === BROWSER_VIEWPORT_WAITING_NOTICE) state.controlNotice = "";
           socketReady = true;
           retryDelay = 1500;
@@ -2140,7 +2159,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           if (previous) URL.revokeObjectURL(previous);
           await new Promise(requestAnimationFrame);
           if (active() && seq === last && frameURL === next) {
-            if (documentEpoch !== nextEpoch) {
+            if (documentEpoch !== nextEpoch || editorId !== nextEditor) {
+              editorId = nextEditor;
               documentEpoch = nextEpoch;
               paintControlBar();
             }
@@ -2176,7 +2196,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     // old document. Keep its exact binding until replacement or invalidation.
     if (handoff && state.frameLive && documentEpoch && documentEpoch === observedEpoch && frameURL) return;
     httpSecondClick = false;
-    observedEpoch = documentEpoch = 0;
+    observedEpoch = documentEpoch = editorId = observedEditor = 0;
+    replacedFrame = false;
     state.frameViewportWidth = state.frameViewportHeight = 0;
     if (frameURL) URL.revokeObjectURL(frameURL);
     frameURL = "";
@@ -2265,8 +2286,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       // The owner may have switched tabs or closed the panel while this frame
       // was in flight; a stale tab screenshot must never reach the new view.
       if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
-      const nextEpoch = frame.documentEpoch || 0;
-      if (!observeDocument(nextEpoch)) return;
+      const nextEpoch = frame.documentEpoch || 0, nextEditor = frame.editorId || 0;
+      if (!observeDocument(nextEpoch, nextEditor)) return;
       const buffer = new Uint8Array(await frame.blob.arrayBuffer());
       if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
       const nextURL = URL.createObjectURL(new Blob([buffer], {type: frame.blob.type || "image/jpeg"}));
@@ -2281,7 +2302,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
           URL.revokeObjectURL(nextURL);
           throw error;
         }
-        if (disposed || paused || generation !== streamGeneration || streamKey() !== key || nextEpoch !== observedEpoch) {
+        if (disposed || paused || generation !== streamGeneration || streamKey() !== key || nextEpoch !== observedEpoch || nextEditor !== observedEditor) {
           URL.revokeObjectURL(nextURL);
           return;
         }
@@ -2291,6 +2312,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       frameSignature = nextSignature;
       frameFailureCount = 0;
       state.frameLive = true;
+      replacedFrame = false;
       state.frameError = "";
       // The viewport belongs to this exact image. A frame without headers is
       // not mappable: coordinate input stays paused until a valid pair arrives.
@@ -2318,9 +2340,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
       if (previousURL) URL.revokeObjectURL(previousURL);
       paintFrameStatus();
-      if (nextEpoch !== documentEpoch) {
+      if (nextEpoch !== documentEpoch || nextEditor !== editorId) {
         await new Promise(requestAnimationFrame);
-        if (generation === streamGeneration && frameURL === nextURL && nextEpoch === observedEpoch) {
+        if (generation === streamGeneration && frameURL === nextURL && nextEpoch === observedEpoch && nextEditor === observedEditor) {
+          editorId = nextEditor;
           documentEpoch = nextEpoch;
           paintControlBar();
         }
@@ -2345,7 +2368,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (status === httpStatusConflict && code === "browser_document_changed") {
         // An obsolete HTTP screenshot was retired during navigation.
         // Retry the same selection without ever activating it.
-        resetControlInput();
+        replacedFrame = true;
+        resetComposite();
         passiveKey = key;
         retryAfter = 0;
         frameDelay = BROWSER_FRAME_MIN_DELAY_MS;

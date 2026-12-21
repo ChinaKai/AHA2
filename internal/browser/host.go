@@ -121,6 +121,7 @@ type HostElement struct {
 // coordinates used only when the ActionEndpoint allows them. Text and Keys are
 // input payloads and must never be persisted or audited.
 type HostAction struct {
+	editorID      uint32
 	documentEpoch uint64
 	viewID        string
 	width, height int
@@ -234,6 +235,7 @@ type HostBookmark struct {
 // report it); the Web panel uses the image/viewport ratio so a device scale
 // factor or letterboxing never has to be guessed.
 type HostFrame struct {
+	EditorID            uint32
 	DocumentEpoch       uint64
 	SupportsSecondClick bool
 	ContentType         string
@@ -664,6 +666,7 @@ func (h *HTTPHost) CloseTab(ctx context.Context, profileID, sessionID, tabID, fe
 }
 
 type hostActionWire struct {
+	EditorID      uint32   `json:"editor_id,omitempty"`
 	DocumentEpoch uint64   `json:"document_epoch,omitempty"`
 	ViewID        string   `json:"view_id,omitempty"`
 	Width         int      `json:"width,omitempty"`
@@ -687,7 +690,7 @@ func (h *HTTPHost) Action(ctx context.Context, profileID, sessionID, tabID strin
 		Action HostActionResult `json:"action"`
 	}
 	body := hostActionWire{
-		DocumentEpoch: action.documentEpoch, ViewID: action.viewID, Width: action.width, Height: action.height,
+		EditorID: action.editorID, DocumentEpoch: action.documentEpoch, ViewID: action.viewID, Width: action.width, Height: action.height,
 		SessionID: sessionID, Fence: fence, Kind: action.Kind, Ref: action.Ref,
 		X: action.X, Y: action.Y, ToX: action.ToX, ToY: action.ToY,
 		Text: action.Text, Keys: action.Keys,
@@ -1049,7 +1052,11 @@ func (h *HTTPHost) Frame(ctx context.Context, profileID, sessionID, tabID string
 	width, _ := positiveFrameDimension(response.Header.Get("X-AHA2-Viewport-Width"))
 	height, _ := positiveFrameDimension(response.Header.Get("X-AHA2-Viewport-Height"))
 	epoch, _ := strconv.ParseUint(response.Header.Get("X-AHA2-Document"), 10, 53)
-	return HostFrame{DocumentEpoch: epoch, ContentType: contentType, Data: payload, Width: width, Height: height,
+	editorID, err := strconv.ParseUint(response.Header.Get("X-AHA2-Editor"), 10, 32)
+	if err != nil {
+		editorID = 0
+	}
+	return HostFrame{EditorID: uint32(editorID), DocumentEpoch: epoch, ContentType: contentType, Data: payload, Width: width, Height: height,
 		SupportsSecondClick: response.Header.Get("X-AHA2-Second-Click") == "1"}, nil
 }
 

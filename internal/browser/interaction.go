@@ -132,6 +132,9 @@ func normalizeAction(action HostAction, allowOwner bool) (HostAction, error) {
 	if allowOwner {
 		kinds = ownerActionKinds
 	}
+	if action.editorID != 0 && (!allowOwner || action.Kind != "text" || action.documentEpoch == 0 || action.width <= 0 || action.height <= 0) {
+		return HostAction{}, badRequest("browser_action_invalid", "当前输入框无法确认")
+	}
 	if !kinds[action.Kind] {
 		return HostAction{}, badRequest("browser_action_invalid", "不支持的页面操作")
 	}

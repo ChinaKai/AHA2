@@ -1216,6 +1216,7 @@ class APIClient {
     return {
       blob: await response.blob(),
       documentEpoch: Number(response.headers.get("X-AHA2-Document")) || 0,
+      editorId: Number(response.headers.get("X-AHA2-Editor")) || 0,
       supportsSecondClick: response.headers.get("X-AHA2-Second-Click") === "1",
       viewportWidth: dimension("X-AHA2-Viewport-Width"),
       viewportHeight: dimension("X-AHA2-Viewport-Height"),

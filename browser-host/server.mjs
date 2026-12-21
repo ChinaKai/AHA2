@@ -8,7 +8,7 @@ import {randomBytes, timingSafeEqual} from "node:crypto";
 import {constants as fsConstants, promises as fs} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {createProfileLocks, profileDir, safeProfileID} from "./lock.mjs";
-import {openView, viewport} from "./view.mjs";
+import {openView, viewport, withEmulatedSurface, captureEditor, confirmEditor, forgetEditor, insertBoundText} from "./view.mjs";
 import {createTaskWindow, nativeWindowID} from "./windows.mjs";
 import {navigatePage, openTabPage, START_PAGE_URL} from "./tabs.mjs";
 import {
@@ -394,6 +394,7 @@ function markTabActive(session, tab) {
     // merely because the same document was selected a second time.
     tab.documentEpoch++;
     tab.frame = tab.framePending = null;
+    forgetEditor(tab);
     tab.view?.refresh();
   }
   session.activationSeq = (session.activationSeq || 0) + 1;
@@ -481,6 +482,7 @@ function attachPage(session, page, id = "", options = {}) {
     tab.documentEpoch++;
     tab.frame = tab.framePending = null;
     if (frame === page.mainFrame()) {
+      forgetEditor(tab);
       tab.cancelPreview?.();
       tab.view?.close();
     } else tab.view?.refresh();
@@ -489,6 +491,7 @@ function attachPage(session, page, id = "", options = {}) {
   page.on?.("framedetached", invalidate);
   try {
     page.on("close", () => {
+      forgetEditor(tab);
       void session.uploads.releasePage(page);
       const current = session.tabs.get(tab.id);
       if (current && current.page === page) {
@@ -960,47 +963,53 @@ function tabPayload(tab) {
 // waiting for that result immediately, but keep at most one such capture
 // and one short-lived CDP read until Playwright releases the slot.
 async function previewJPEG(tab) {
-  if (tab.pendingJPEG) {
-    if (tab.recoveryJPEG) return null;
-    let expired = false, client;
-    const read = (async () => {
-      client = await tab.page.context().newCDPSession(tab.page);
-      if (expired) {
-        await client.detach().catch(() => {});
-        return null;
-      }
-      const {data} = await client.send("Page.captureScreenshot", {
-        format:"jpeg", quality:FRAME_QUALITY, fromSurface:true, captureBeyondViewport:false,
-      });
-      return Buffer.from(data,"base64");
-    })();
-    tab.recoveryJPEG = read;
-    read.finally(() => { tab.recoveryJPEG = null; }).catch(() => {});
-    try {
-      return await settleWithin(() => read, 5000, null);
-    } finally {
-      expired = true;
-      if (client) void client.detach().catch(() => {});
-    }
-  }
-  const shot = tab.page.screenshot({type:"jpeg", quality:FRAME_QUALITY, timeout:5000, scale:"css"});
+  const native = tab.page.viewportSize?.() === null && typeof tab.page.context?.().newCDPSession === "function";
+  if (tab.pendingJPEG) return unclippedJPEG(tab, "recoveryJPEG");
+  const shot = native ? unclippedJPEG(tab, "nativeJPEG") :
+    withEmulatedSurface(tab.page, () => tab.page.screenshot({type:"jpeg", quality:FRAME_QUALITY, timeout:5000, scale:"css"}));
   tab.pendingJPEG = shot;
   const changed = new Promise(resolve => { tab.cancelPreview = () => resolve(null); });
   shot.finally(() => { tab.pendingJPEG = tab.cancelPreview = null; }).catch(() => {});
   return Promise.race([shot, changed]);
 }
 
+// Keep recovery independent of a stalled capture on the old document.
+async function unclippedJPEG(tab, slot) {
+  if (tab[slot]) return null;
+  let expired = false, client;
+  const read = (async () => {
+    client = await tab.page.context().newCDPSession(tab.page);
+    if (expired) {
+      await client.detach().catch(() => {});
+      return null;
+    }
+    const {data} = await client.send("Page.captureScreenshot", {
+      format:"jpeg", quality:FRAME_QUALITY, fromSurface:true, captureBeyondViewport:false,
+    });
+    return Buffer.from(data,"base64");
+  })();
+  tab[slot] = read;
+  read.finally(() => { tab[slot] = null; }).catch(() => {});
+  try {
+    return await settleWithin(() => read, 5000, null);
+  } finally {
+    expired = true;
+    if (client) void client.detach().catch(() => {});
+  }
+}
+
 // The frame is a screenshot of the page viewport, but its pixel size can differ
 // from the CSS viewport (device scale factor, browser window resizing). AHA and
 // the Web UI need the CSS viewport size that belongs to this exact image to map
 // a click on the displayed, letterboxed picture back to page coordinates.
-function sendFrame(response, buffer, cached, viewport, epoch) {
+function sendFrame(response, buffer, cached, viewport, epoch, editorId) {
   const headers = {
     "Content-Type": "image/jpeg",
     "Cache-Control": "no-store",
     "Content-Length": buffer.length,
     "X-AHA2-Second-Click": "1",
     "X-AHA2-Document": String(epoch),
+    "X-AHA2-Editor": String(editorId || 0),
     "X-AHA2-Frame-Cached": cached ? "1" : "0",
   };
   if (viewport && Number.isInteger(viewport.width) && Number.isInteger(viewport.height) &&
@@ -1055,7 +1064,7 @@ export function createHostServer(options) {
     clearTimeout(scope.timer);
     scope.retired = true;
     scope.fence = "released:" + scope.grant;
-    for (const tab of scope.tabs.values()) tab.view?.close();
+    for (const tab of scope.tabs.values()) { forgetEditor(tab); tab.view?.close(); }
     scope.closing = withSessionGate(scope, "write", fenceWaitTimeoutMs, async () => {
       await scope.window?.close();
       await scope.downloads.close();
@@ -1383,7 +1392,7 @@ export function createHostServer(options) {
       // readers may still run (and fail if their fence is stale), which lets
       // the next holder take a snapshot while an old operation is paused.
       session.fence = nextFence;
-      for (const tab of session.tabs.values()) tab.view?.close();
+      for (const tab of session.tabs.values()) { forgetEditor(tab); tab.view?.close(); }
       try {
         const release = await session.gate.acquire("write", fenceWaitTimeoutMs);
         session.autoOpen = false; // Owner login or exclusive control took over.
@@ -1631,7 +1640,8 @@ export function createHostServer(options) {
           session.fence === fence && (!session.expiry || session.expiry > Date.now()) &&
           session.tabs.get(tab.id) === tab && isTabPageLive(tab);
         return openView({tab, session, response, id, valid, maxBytes:MAX_FRAME_BYTES,
-          bindDocument: request.headers["x-aha2-view-format"] === "epoch32"});
+          bindDocument: ["epoch32","editor32"].includes(request.headers["x-aha2-view-format"]),
+          bindEditor: request.headers["x-aha2-view-format"] === "editor32"});
       }
       if (parts.length === 6 && parts[5] === "frame" && request.method === "GET") {
         // Read-only preview: one JPEG of the page viewport. Frames are throttled
@@ -1643,7 +1653,7 @@ export function createHostServer(options) {
         }
         const now = Date.now();
         if (tab.frame && now - tab.frame.at < FRAME_MIN_INTERVAL_MS) {
-          return sendFrame(response, tab.frame.buffer, true, tab.frame.viewport, tab.documentEpoch);
+          return sendFrame(response, tab.frame.buffer, true, tab.frame.viewport, tab.documentEpoch, tab.frame.editorId);
         }
         try {
           if (!tab.framePending) {
@@ -1687,6 +1697,7 @@ export function createHostServer(options) {
                 }
                 return {width: 0, height: 0};
               })();
+              const editor = await captureEditor(tab);
               const [buffer, viewport] = await Promise.all([
                 // Recovery images can use device pixels. Always pair
                 // the actual image with its explicit CSS viewport.
@@ -1700,7 +1711,7 @@ export function createHostServer(options) {
               if (buffer.length > MAX_FRAME_BYTES) {
                 throw new Error("browser screenshot exceeded the frame size limit");
               }
-              return {buffer, viewport};
+              return {buffer, viewport, editorId:await confirmEditor(tab, editor, epoch)};
             })();
             tab.framePending = capture;
             capture.finally(() => {
@@ -1714,9 +1725,9 @@ export function createHostServer(options) {
           if (!result || epoch !== tab.documentEpoch) {
             return json(response, 409, fail(409, "browser_document_changed", "页面已更新").body);
           }
-          const {buffer, viewport} = result;
-          tab.frame = {at: Date.now(), buffer, viewport};
-          return sendFrame(response, buffer, false, viewport, epoch);
+          const {buffer, viewport, editorId} = result;
+          tab.frame = {at: Date.now(), buffer, viewport, editorId};
+          return sendFrame(response, buffer, false, viewport, epoch, editorId);
         } catch (error) {
           console.error(`tab frame failed profile=${profileID} diagnostic=${diagnostics(error, root, "")}`);
           const timedOut = error && (error.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(String(error.message || "")));
@@ -1786,16 +1797,27 @@ export function createHostServer(options) {
               const view = tab.view;
               if (body.view_id && (!view || view.id !== body.view_id)) return fenceFailure(response, "browser_fence_stale");
               const epoch = body.document_epoch ?? tab.documentEpoch;
-              if (epoch !== tab.documentEpoch || (body.view_id && view.bindDocument && !body.document_epoch)) {
+              // A child-only navigation may leave a previously presented
+              // top-level editor intact. No pointer/shortcut/paste exception.
+              const editor = body.editor_id && tab.editor;
+              const bound = editor && editor.id === body.editor_id && action.kind === "text" &&
+                body.width && body.height && body.document_epoch && editor.first &&
+                epoch >= editor.first && epoch <= tab.documentEpoch && (!body.view_id || view.bindEditor);
+              if ((body.editor_id && !bound) || (!bound && epoch !== tab.documentEpoch) ||
+                  (body.view_id && view.bindDocument && !body.document_epoch)) {
                 return json(response, 409, fail(409, "browser_document_changed", "document changed").body);
               }
               const selection = session.activationSeq;
               const checkInput = body.view_id || body.width ? () => {
-                if (epoch !== tab.documentEpoch || selection !== session.activationSeq || (body.view_id && !view.active())) {
+                if ((bound ? tab.editor !== editor : epoch !== tab.documentEpoch) || selection !== session.activationSeq || (body.view_id && !view.active())) {
                   throw Object.assign(new Error("document changed"), {code:"browser_document_changed"});
                 }
               } : undefined;
-              const perform = () => performAction(tab.page, tab, action, checkInput);
+              const perform = () => {
+                if (!bound) return performAction(tab.page, tab, action, checkInput);
+                checkInput();
+                return insertBoundText(editor, action.text);
+              };
               const result = body.view_id ? await view.input(action, body.width, body.height, perform) : await perform();
               if (!body.view_id && !body.width) markTabActive(session, tab);
               tab.frame = null;

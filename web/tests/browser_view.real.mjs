@@ -1,5 +1,6 @@
 // Driven by TestBrowserViewReal. No external origins, profiles or services.
 import assert from "node:assert/strict";
+import {withEmulatedSurface} from "../../browser-host/view.mjs";
 import {randomUUID} from "node:crypto";
 import {createServer} from "node:http";
 import {pathToFileURL} from "node:url";
@@ -8,6 +9,8 @@ const {createHostServer} = await import(legacy ? pathToFileURL(legacy) : "../../
 
 const {chromium} = await import(pathToFileURL(process.env.AHA2_PLAYWRIGHT_MODULE));
 const executablePath = process.env.AHA2_CHROMIUM_EXECUTABLE;
+const nativeResize = ["resize-native","resize-native-overlap"].includes(process.env.AHA2_VIEW_CHECKS);
+const overlap = ["resize-overlap","resize-native-overlap"].includes(process.env.AHA2_VIEW_CHECKS);
 const highDPI = process.env.AHA2_VIEW_DPR === "2";
 const headed = process.env.AHA2_CHROMIUM_HEADED === "1";
 const args = ["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
@@ -17,8 +20,8 @@ const host = createHostServer({
   root: process.argv[2], token: secret, hostID: "local",
   chromium: {launchPersistentContext: (dir, opts) => chromium.launchPersistentContext(dir, {
     ...opts, args: [...opts.args, ...args, ...(headed && process.platform === "linux" &&
-      process.env.AHA2_CHROMIUM_OZONE === "1" ? ["--ozone-platform=headless", "--window-size=1280,900"] : [])],
-    ...(highDPI ? {viewport:{width:1280,height:800}, deviceScaleFactor:2} : {}),
+      process.env.AHA2_CHROMIUM_OZONE === "1" ? ["--ozone-platform=headless", "--window-size=1280,900", ...(nativeResize && highDPI ? ["--force-device-scale-factor=2"] : [])] : [])],
+    ...(highDPI && !nativeResize ? {viewport:{width:1280,height:800}, deviceScaleFactor:2} : {}),
   })},
   browserExecutable: kind => kind === "edge" ? executablePath : "",
   displayAvailable: () => headed,
@@ -45,7 +48,7 @@ async function listen(server) {
   return "http://127.0.0.1:" + server.address().port;
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
-let owner, lastWire;
+let owner, lastWire, lastPNG;
 try {
   console.log(JSON.stringify({host:await listen(host.server), target:await listen(target), secret}));
   let input = "";
@@ -64,6 +67,22 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   const scope = process.env.AHA2_VIEW_WINDOW === "1" ? session.windows.get(session.id+"#"+grant) : session;
   const tab = [...scope.tabs.values()].find(t=>t.page.url().includes("127.0.0.1"));
   const remote = tab.page;
+  // The native path takes unclipped CDP captures. Keep fault injection
+  // scoped to this page and include both paths in the same checks.
+  if (["late-frame","late-frame-http","still-timeout","resize-native-overlap"].includes(process.env.AHA2_VIEW_CHECKS) && !remote.viewportSize()) {
+    const context = remote.context();
+    const session = context.newCDPSession.bind(context);
+    context.newCDPSession = async target => {
+      const client = await session(target);
+      if (target !== remote) return client;
+      const send = client.send.bind(client);
+      client.send = async (method, args) => {
+        if (method !== "Page.captureScreenshot" || !remote.captureHook) return send(method,args);
+        return remote.captureHook(args.format, () => send(method,args));
+      };
+      return client;
+    };
+  }
   if (highDPI) assert.equal(await remote.evaluate(() => devicePixelRatio), 2);
   console.log(session.displayMode, await remote.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio]));
   owner = await chromium.launch({executablePath, args:[...args,"--headless=new"], ignoreDefaultArgs:["--headless"]});
@@ -76,9 +95,12 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     socket.on("framereceived", ({payload}) => {
       if (typeof payload === "string") return;
       bytes += payload.length;
-      lastWire = {png:payload[12] === 137, socket:sockets, seq:payload.readUInt32BE(0), width:payload.readUInt16BE(4),
+      lastWire = {editor:payload.readUInt32BE(12), png:payload[16] === 137, socket:sockets, seq:payload.readUInt32BE(0), width:payload.readUInt16BE(4),
         height:payload.readUInt16BE(6), epoch:payload.readUInt32BE(8), at:Date.now()};
-      if (lastWire.png) stills++;
+      if (lastWire.png) {
+        stills++;
+        lastPNG = {width:payload.readUInt32BE(32),height:payload.readUInt32BE(36),at:Date.now()};
+      }
     });
   });
   page.on("response", async r=>{
@@ -153,6 +175,9 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   if (["stale-key","stale-key-http","iframe","iframe-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkUnseen(page,remote,tab,x,y,process.env.AHA2_VIEW_CHECKS);
   if (["paste-targets","paste-targets-http"].includes(checks)) return checkPasteTargets(page,remote,scope,grant);
   if (["cells","cells-http"].includes(checks)) return checkCells(page,remote);
+  if (["parent-click","parent-click-http"].includes(checks)) return checkParentClicks(page,remote,x,y);
+  if (["parent","parent-http","refocus","refocus-http","replace","replace-http"].includes(checks))
+    return checkParent(page,remote,checks.split("-")[0]);
   if (["churn","churn-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkChurn(page,remote);
   if (["multiline","multiline-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkMultiline(page,remote,tab);
   if (["paste","paste-http","paste-long","paste-long-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkPaste(page,remote);
@@ -182,7 +207,7 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     }
     return;
   }
-  if (process.env.AHA2_VIEW_CHECKS === "only") {
+  if (nativeResize || overlap || process.env.AHA2_VIEW_CHECKS === "only") {
     await sleep(500);
     return checkInputs(page, remote, tab, grant, x, y);
   }
@@ -328,10 +353,41 @@ async function checkInputs(page, remote, tab, grant, x, y) {
     });
     console.log(stage,JSON.stringify({viewport,image,view:!!tab.view,lastWire,now:Date.now()}));
   };
-  await remote.setViewportSize({width:970,height:610});
+  if (overlap) {
+    const original = remote.screenshot.bind(remote);
+    let signal;
+    const started = new Promise(resolve=>signal=resolve);
+    remote.captureHook = (format,read)=>{
+      const out=read();
+      if (format === "png") signal();
+      return out;
+    };
+    remote.screenshot = options=>{
+      const out = original(options);
+      if (options.type === "png") signal();
+      return out;
+    };
+    await remote.evaluate(()=>document.body.style.background="cyan");
+    await Promise.race([started, sleep(3000).then(()=>{throw new Error("missing overlapping PNG")})]);
+    await sleep(15);
+  }
+  const requestedAt = Date.now();
+  if (nativeResize) {
+    assert.ok(headed && !remote.viewportSize(),"requires a native headed window");
+    const client = await remote.context().newCDPSession(remote);
+    try {
+      const {windowId,bounds}=await client.send("Browser.getWindowForTarget");
+      const [w,h]=await remote.evaluate(()=>[innerWidth,innerHeight]);
+      await client.send("Browser.setWindowBounds",{windowId,bounds:{
+        width:970+bounds.width-w, height:610+bounds.height-h,
+      }});
+    } finally { await client.detach(); }
+  } else {
+    await withEmulatedSurface(remote,()=>remote.setViewportSize({width:970,height:610}));
+  }
   console.log("resize", await remote.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio]));
   await page.waitForFunction(expected => document.querySelector("#desktop-browser-frame")?.naturalWidth === expected,
-    highDPI ? 1940 : 970, {timeout:5000}).catch(async err => {
+    highDPI ? 1940 : 970, {timeout:Math.max(1,5000-(Date.now()-requestedAt))}).catch(async err => {
       await dimensions("resize mismatch");
       throw err;
     });
@@ -339,6 +395,11 @@ async function checkInputs(page, remote, tab, grant, x, y) {
   const attached = Boolean(tab.view);
   await dimensions("resize +450ms");
   assert.ok(attached, "stream lost on resize");
+  assert.deepEqual(await remote.evaluate(()=>[innerWidth,innerHeight]),[970,610]);
+  assert.deepEqual(await page.evaluate(()=>{
+    const img=document.querySelector("#desktop-browser-frame");
+    return [img.naturalWidth,img.naturalHeight];
+  }),highDPI ? [1940,1220] : [970,610]);
   await page.evaluate(()=>document.querySelector("#desktop-tool").style.zoom="0.85");
   const rect=await page.locator("#desktop-browser-frame").boundingBox();
   x=rect.x+rect.width/2;
@@ -356,6 +417,12 @@ async function checkInputs(page, remote, tab, grant, x, y) {
   await touch.detach();
   await sleep(500);
   console.log("owner zoom .85, touch mapped", px, py);
+  if (overlap || nativeResize) {
+    console.log("resized PNG",JSON.stringify(lastPNG));
+    assert.ok(lastPNG && lastPNG.at >= requestedAt);
+    assert.equal(lastPNG.width,highDPI?1940:970);
+    assert.equal(lastPNG.height,highDPI?1220:610);
+  }
   await page.mouse.move(x,y);
   await remote.evaluate(()=>events.length=0);
   await page.mouse.down();
@@ -415,7 +482,8 @@ async function checkCancel(page, remote, tab, x, y) {
   const results = [];
   for (const embedded of [true, false]) {
     await remote.evaluate(embedded => {
-      const html = '<button style="position:fixed;inset:0">Click</button>';
+      const color = embedded ? "blue" : "lime";
+      const html = '<button style="position:fixed;inset:0;background:'+color+'">Click</button>';
       document.body.innerHTML = embedded ? '<iframe style="position:fixed;inset:0;width:100%;height:100%;border:0"></iframe>' : html;
       if (embedded) document.querySelector("iframe").srcdoc = html;
     }, embedded);
@@ -435,6 +503,9 @@ async function checkCancel(page, remote, tab, x, y) {
       button.onpointerup = () => {trace.up++; trace.held = false;};
       button.onclick = () => trace.click++;
     });
+    // A remote selector can be ready before the panel has displayed
+    // the button. Never start this gesture against the preceding document.
+    await page.waitForFunction(marker => stats.last === marker, embedded ? "scroll0" : "green", {timeout:5000});
     await page.mouse.move(x, y);
     await page.mouse.down();
     assert.ok(await page.evaluate(() => document.querySelector("#desktop-browser-stage").hasPointerCapture(1)));
@@ -1690,15 +1761,16 @@ async function checkLateFrame(page, remote, tab) {
   const capture = remote.screenshot.bind(remote);
   let release, held = false, returned = false;
   const gate = new Promise(resolve => release = resolve);
-  remote.screenshot = async options => {
-    const data = await capture(options);
-    if (options.type === "jpeg" && !held) {
+  remote.captureHook = async (format,read) => {
+    const data = await read();
+    if (format === "jpeg" && !held) {
       held = true;
       await gate;
       returned = true;
     }
     return data;
   };
+  remote.screenshot = options => remote.captureHook(options.type,()=>capture(options));
   try {
     old?.close();
     await waitUntil(() => held, "HTTP screenshot in flight");
@@ -1782,13 +1854,14 @@ async function checkStillTimeout(page, remote, tab) {
   assert.ok(view);
   const capture = remote.screenshot.bind(remote);
   let failed = false;
-  remote.screenshot = async options => {
-    if (options.type === "png" && !failed) {
+  remote.captureHook = async (format,read) => {
+    if (format === "png" && !failed) {
       failed = true;
       throw Object.assign(new Error("synthetic still timeout"),{name:"TimeoutError"});
     }
-    return capture(options);
+    return read();
   };
+  remote.screenshot = options => remote.captureHook(options.type,()=>capture(options));
   await remote.evaluate(()=>flag.style.background="blue");
   await waitUntil(()=>failed,"one failed still");
   await remote.evaluate(()=>flag.style.background="lime");
@@ -1796,4 +1869,118 @@ async function checkStillTimeout(page, remote, tab) {
   await waitUntil(()=>lastWire.png,"next PNG");
   assert.ok(tab.view === view && view.active());
   console.log("optional PNG failed, live frame and next PNG on original stream");
+}
+
+// Hold the first replacement image. The old image still identifies the
+// parent field, but never a replacement node or a newly focused child.
+async function checkParent(page, remote, mode) {
+  await remote.evaluate(()=>{
+    document.body.innerHTML = '<input id="field" style="position:fixed;top:120px;left:8px"><iframe style="position:fixed;left:40%;top:140px" src="/?child"></iframe><div id="flag" style="background:blue"></div>';
+    window.clicks = 0;
+    document.onclick = ()=>clicks++;
+    window.changes = 0;
+    const child = document.querySelector("iframe");
+    child.onload=()=>changes++;
+    field.focus();
+  });
+  await remote.waitForFunction(()=>changes>0 && document.activeElement===field);
+  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  if (mode==="parent") {
+    await remote.evaluate(()=>{
+      const frame=document.querySelector("iframe");
+      window.timer=setInterval(()=>frame.src="/?child",100);
+    });
+    await remote.waitForFunction(()=>changes>=3);
+    const text = "abcdefghijklmnopqrstuvwxyz0123456789abcd";
+    const start = performance.now();
+    for (const [i,key] of [...text].entries()) {
+      await page.keyboard.press(key);
+      await sleep(Math.max(0,start+(i+1)*50-performance.now()));
+    }
+    const sample = await remote.evaluate(()=>{
+      clearInterval(timer);
+      flag.style.background="lime";
+      return {changes,focused:document.activeElement===field,received:field.value.length};
+    });
+    await drained(page);
+    const value=await remote.inputValue("#field");
+    console.log("target proof",mode,JSON.stringify({...sample,final:value.length,exact:value===text}));
+    assert.ok(sample.focused && sample.changes>=18);
+    assert.equal(value,text);
+    await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+    await page.keyboard.press("z");
+    await drained(page);
+    assert.equal(await remote.inputValue("#field"),text+"z");
+    return;
+  }
+  await page.evaluate(()=>{
+    const decode=Image.prototype.decode;
+    const gate=new Promise(resolve=>window.releaseImage=resolve);
+    Image.prototype.decode=async function(){await decode.call(this);await gate;};
+  });
+  await remote.evaluate(mode=>{
+    if(mode==="replace") {
+      const next=field.cloneNode();
+      field.replaceWith(next);
+      next.focus();
+    } else {
+      const doc=document.querySelector("iframe").contentDocument;
+      doc.body.innerHTML='<input id="replacement">';
+      doc.querySelector("input").focus();
+    }
+    flag.style.background="lime";
+  },mode);
+  await page.keyboard.press("q");
+  await drained(page);
+  const values=()=>remote.evaluate(()=>[field.value,document.querySelector("iframe").contentDocument.querySelector("input")?.value || ""]);
+  const old=await values();
+  console.log("target proof",mode,"unseen",JSON.stringify(old));
+  assert.deepEqual(old,["",""]);
+  await page.evaluate(()=>releaseImage());
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await page.keyboard.press("w");
+  await drained(page);
+  assert.deepEqual(await values(),mode==="replace"?["w",""]:["","w"]);
+  console.log("target proof",mode,"fresh key once");
+}
+
+// The editor binding is valid only for characters. Reload the child while
+// the held pointer is over it, with the parent input remaining focused.
+async function checkParentClicks(page, remote, x, y) {
+  await remote.evaluate(()=>{
+    document.body.innerHTML='<div id="flag" style="background:blue"></div><input id="field" style="position:fixed;left:20px;top:110px"><iframe style="position:fixed;inset:25%;width:50%;height:50%" src="/?child"></iframe>';
+    window.parentClicks=0;
+    document.onclick=()=>parentClicks++;
+    field.focus();
+  });
+  await remote.waitForFunction(()=>document.querySelector("iframe").contentDocument?.querySelector("#flag"));
+  const child=remote.frames().find(f=>f.parentFrame());
+  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  await page.mouse.move(x,y);
+  await page.mouse.down();
+  assert.ok(await page.evaluate(()=>document.querySelector("#desktop-browser-stage").hasPointerCapture(1)));
+  await page.evaluate(()=>{
+    const decode=Image.prototype.decode;
+    const gate=new Promise(resolve=>window.releaseChild=resolve);
+    Image.prototype.decode=async function(){await decode.call(this);await gate;};
+  });
+  await child.evaluate(()=>location.reload());
+  await child.waitForSelector("#flag");
+  await child.evaluate(()=>{
+    document.body.innerHTML='<button style="position:fixed;inset:0">New</button>';
+    window.childClicks=0;
+    document.onclick=()=>childClicks++;
+  });
+  await remote.evaluate(()=>flag.style.background="lime");
+  assert.ok(await remote.evaluate(()=>document.activeElement===field));
+  await page.mouse.up();
+  await drained(page);
+  const hits=async()=>[await remote.evaluate(()=>parentClicks),await child.evaluate(()=>childClicks)];
+  assert.deepEqual(await hits(),[0,0]);
+  await page.evaluate(()=>releaseChild());
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await page.mouse.click(x,y);
+  await drained(page);
+  assert.deepEqual(await hits(),[0,1]);
+  console.log("target proof clicks parent/child 0/0 before, 0/1 after");
 }

@@ -66,3 +66,35 @@ func TestBrowserViewRejectsInvalidPaste(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserViewEditorHeaderAndScope(t *testing.T) {
+	v := View{bindDocument: true, bindEditor: true}
+	frame := []byte{0, 0, 0, 2, 5, 0, 3, 32, 0, 0, 0, 42, 0, 0, 0, 3, 255, 216}
+	stream := bytes.NewReader(append(append([]byte(nil), frame...), frame...))
+	for i := 0; i < 2; i++ {
+		got, err := v.ReadFrame(stream)
+		if err != nil || !bytes.Equal(got, frame) {
+			t.Fatalf("frame %d: %x %v", i, got, err)
+		}
+	}
+	if _, err := v.ReadFrame(bytes.NewReader(frame[:14])); err == nil {
+		t.Fatal("incomplete editor header")
+	}
+	a := HostAction{Kind: "text", Text: "q"}.WithDocument(42).WithEditor(3).WithViewport(1280, 800)
+	if got, err := normalizeAction(a, true); err != nil || got.editorID != 3 {
+		t.Fatalf("lost editor binding: %v", err)
+	}
+	if _, err := normalizeAction(a, false); Code(err) != "browser_action_invalid" {
+		t.Fatal("agent received editor access")
+	}
+	x := 1
+	for _, bad := range []HostAction{a.WithViewport(0, 0), a.WithDocument(0),
+		{Kind: "click", X: &x, Y: &x, editorID: 3, documentEpoch: 42, width: 1280, height: 800},
+		{Kind: "paste", Text: "q", editorID: 3, documentEpoch: 42, width: 1280, height: 800},
+		{Kind: "key", Keys: []string{"Enter"}, editorID: 3, documentEpoch: 42, width: 1280, height: 800},
+	} {
+		if _, err := normalizeAction(bad, true); Code(err) != "browser_action_invalid" {
+			t.Fatalf("unexpected editor binding on %s", bad.Kind)
+		}
+	}
+}

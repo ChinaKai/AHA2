@@ -614,6 +614,9 @@ func (s *Server) browserTabFrame(writer http.ResponseWriter, request *http.Reque
 		writeBrowserFailure(writer, err)
 		return
 	}
+	if frame.EditorID != 0 {
+		writer.Header().Set("X-AHA2-Editor", strconv.FormatUint(uint64(frame.EditorID), 10))
+	}
 	if frame.DocumentEpoch != 0 {
 		writer.Header().Set("X-AHA2-Document", strconv.FormatUint(frame.DocumentEpoch, 10))
 	}
@@ -647,17 +650,23 @@ func (p browserActionPayload) action() browser.HostAction {
 	}
 }
 
+// Only the owner can bind ordinary text to a displayed top-level field.
+type ownerActionPayload struct {
+	browserActionPayload
+	EditorID uint32 `json:"editorId,omitempty"`
+}
+
 func (s *Server) ownerBrowserAction(writer http.ResponseWriter, request *http.Request) {
 	service := s.browserServiceOrError(writer)
 	if service == nil {
 		return
 	}
-	var payload browserActionPayload
+	var payload ownerActionPayload
 	if err := decodeJSON(request, &payload); err != nil {
 		writeErrorDetail(writer, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	action := payload.action()
+	action := payload.action().WithEditor(payload.EditorID)
 	if raw := request.Header.Get("X-AHA2-Document"); raw != "" {
 		epoch, err := strconv.ParseUint(raw, 10, 53)
 		if err != nil || epoch == 0 {

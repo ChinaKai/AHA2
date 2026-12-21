@@ -14,7 +14,7 @@ import (
 // View pins both generations and the exact task window. Only the server
 // chooses the host identifiers. Re-check the binding even for an idle view.
 type View struct {
-	bindDocument                                           bool
+	bindDocument, bindEditor                               bool
 	service                                                *Service
 	profile, session, grant, tab, hostSession, hostTab, id string
 }
@@ -40,7 +40,7 @@ func (v *View) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	current.id, current.bindDocument = v.id, v.bindDocument
+	current.id, current.bindDocument, current.bindEditor = v.id, v.bindDocument, v.bindEditor
 	if *current != *v {
 		return conflict("browser_session_changed", "浏览器会话已更换")
 	}
@@ -51,13 +51,13 @@ type viewHost interface {
 	openView(context.Context, *View) (io.ReadCloser, error)
 }
 
-func (v *View) Open(ctx context.Context, bindDocument bool) (io.ReadCloser, error) {
+func (v *View) Open(ctx context.Context, bindDocument, bindEditor bool) (io.ReadCloser, error) {
 	host, ok := v.service.host.(viewHost)
 	if !ok {
 		return nil, errors.New("browser stream unavailable")
 	}
 	v.id = domain.NewID("view")
-	v.bindDocument = bindDocument
+	v.bindDocument, v.bindEditor = bindDocument, bindDocument && bindEditor
 	return host.openView(ctx, v)
 }
 
@@ -79,7 +79,9 @@ func (h *HTTPHost) openView(ctx context.Context, v *View) (io.ReadCloser, error)
 	req.Header.Set("X-AHA2-Session-ID", v.hostSession)
 	req.Header.Set("X-AHA2-Grant", v.grant)
 	req.Header.Set("X-AHA2-View", v.id)
-	if v.bindDocument {
+	if v.bindEditor {
+		req.Header.Set("X-AHA2-View-Format", "editor32")
+	} else if v.bindDocument {
 		req.Header.Set("X-AHA2-View-Format", "epoch32")
 	}
 	resp, err := h.streamClient.Do(req)
@@ -87,19 +89,21 @@ func (h *HTTPHost) openView(ctx context.Context, v *View) (io.ReadCloser, error)
 		return nil, err
 	}
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/octet-stream" ||
-		(v.bindDocument && resp.Header.Get("X-AHA2-View-Format") != "epoch32") {
+		(v.bindDocument && resp.Header.Get("X-AHA2-View-Format") != req.Header.Get("X-AHA2-View-Format")) {
 		resp.Body.Close()
 		return nil, errors.New("browser stream unavailable")
 	}
 	return resp.Body, nil
 }
 
-// Length | CSS width | CSS height | optional document epoch | JPEG/PNG. The socket replaces length
+// Length | CSS width | CSS height | optional document epoch | optional editor ID | JPEG/PNG. The socket replaces length
 // with a sequence number. Keep the image binary on both legs.
 func (v *View) ReadFrame(r io.Reader) ([]byte, error) {
-	var header [12]byte
+	var header [16]byte
 	offset := 8
-	if v.bindDocument {
+	if v.bindEditor {
+		offset = 16
+	} else if v.bindDocument {
 		offset = 12
 	}
 	if _, err := io.ReadFull(r, header[:offset]); err != nil {
@@ -119,7 +123,7 @@ func (v *View) ReadFrame(r io.Reader) ([]byte, error) {
 }
 
 func (v *View) Input(ctx context.Context, actor string, action HostAction, width, height int) error {
-	if v.id == "" || (v.bindDocument && (action.documentEpoch == 0 || action.documentEpoch > 1<<32-1)) || action.Ref != "" || action.WaitMS != 0 || width < 1 || height < 1 || width > 65535 || height > 65535 {
+	if v.id == "" || (action.editorID != 0 && !v.bindEditor) || (v.bindDocument && (action.documentEpoch == 0 || action.documentEpoch > 1<<32-1)) || action.Ref != "" || action.WaitMS != 0 || width < 1 || height < 1 || width > 65535 || height > 65535 {
 		return badRequest("browser_action_invalid", "画面或操作无效")
 	}
 	if err := v.Check(ctx); err != nil {
@@ -133,6 +137,13 @@ func (v *View) Input(ctx context.Context, actor string, action HostAction, width
 // WithDocument binds fallback input to the document in the displayed frame.
 func (a HostAction) WithDocument(epoch uint64) HostAction {
 	a.documentEpoch = epoch
+	return a
+}
+
+// WithEditor preserves the focused control associated with a displayed frame.
+// It is never a substitute for the grant, view, viewport or document checks.
+func (a HostAction) WithEditor(id uint32) HostAction {
+	a.editorID = id
 	return a
 }
 
