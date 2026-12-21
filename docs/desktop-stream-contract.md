@@ -530,3 +530,63 @@ $env:AHA_DESKTOP_FEEDBACK = 'http-upgrade'
 ```
 
 本轮的 TMPDIR 和 GOTMPDIR 均为 `/srv/build/users/kaikai/tmp-for-build/task-1281.1u6xru`。Web 构建、83 项单测及 3 套 Chromium 回归通过。沿用原 `http-fallback` 和 `http-boundary` 各三轮，全部通过，恢复按键仍为两次滚动加一次左方向键。标准 WS 正常和慢回执显示 9.99 / 8.70 FPS。合成采集加 100 ms 的 WS 为 2.38 / 3.38 FPS，停手前 12 / 17 次可见更新，仍低于流畅目标。未改动采集与调度，未复测原有 400 ms 压力点。Windows 新版合成回环、真实桌面及局域网效果尚未验证。
+
+### 按住期间图像等尺寸平移与慢采集诊断（基线 67167b65）
+
+Linux 隔离 Chromium 159.0.8154.6，1440×900，DPR 1.5，合成 1920×1080。用同一版回环夹具分别加载三个提交的 Web 构建。沿用上节的 `http-upgrade`，第二次 503 在抬起前返回，或暂缓到操作完成后。按下与抬起均在 (720.5, 466.5)。扩大视口到 1600×900 时，图像从 (44.0625, 86) 移到 (124.0625, 86)，宽高仍为 1352.875×761 CSS px。原指针位置映射到的远端横坐标从 960 变成 846.46。
+
+| 场景 | 8f198a79 | 67167b65 | 9652a3d0 修订后 |
+| --- | --- | --- | --- |
+| 平移，抬起前收到 503 | 取消原按压 | 误发 drag | 取消原按压 |
+| 平移，抬起时第二次握手仍未返回 | 误发 drag | 误发 drag | 取消原按压 |
+| 改为 1440×760，实际尺寸改变 | 取消原按压 | 取消原按压 | 取消原按压 |
+| 稳定布局，按住期间收到 503 | 漏点、漏拖 | 点击或拖动各一次 | 点击或拖动各一次 |
+
+早期版本会在 503 时清除手势，掩盖了平移问题。其缩高且同时收到 503 的对照还发生了提示条布局变化，随后中心点击的纵坐标为 574.78，未通过坐标断言。修订后，单指和鼠标按压、双指轻触右键在抬起时都检查图像矩形的四个值。即使没收到 resize 通知，也会取消映射变化的手势。下一次中心点击必须单独执行一次，模拟提供方核对 (960, 540)，有意拖动终点为 (1440, 540)，容差为一个远端像素。原帧、授权、失焦、撤销、400 ms 输入有效期和写串行规则保持不变。
+
+候选 `d269b658` 的 `http-upgrade` 共 12 项，各三轮均通过。原 `http-fallback` 7/7，`http-boundary` 4/4。未开启诊断时，额外采集 250、270、320 ms 的停手前序号分别为 4/8/13/16、4/8/12/16、4/10，最长输入等待为 302、320、356 ms。标准 WS 在回执额外 0/110 ms 两段显示 9.58/8.69 FPS，慢 WS 为 2.25/3.39 FPS。慢档各 50 个事件、执行 4000、写峰值 1，停手前有 12/17 次序号变化。慢档未达到 10–15 FPS。
+
+#### 识别成功响应晚到与采集跨写
+
+旧诊断脚本在 `waitForPreview` 内访问另一个函数的局部变量 `remaining`，可能中断输入。新脚本用当前队首的原截止时刻计算剩余时间，同时检查插入位置及页面异常。只在隔离的合成回环中开启，先跑原样，再单独跑追踪。
+
+```sh
+AHA_DESKTOP_TRACE=1 AHA_DESKTOP_FEEDBACK=http-boundary go test -p 8 -parallel 8 -v -count=1 ./internal/httpapi -run '^TestDesktopFeedbackLoopback$/^capture-(250|270|320)$'
+```
+
+Windows 在上节同版程序、Web 和测试脚本所在的隔离环境执行。
+
+```powershell
+$env:AHA_DESKTOP_FEEDBACK = 'http-boundary'
+$env:AHA_DESKTOP_TRACE = '1'
+try {
+  .\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$/^capture-(250|270|320)$' -test.count=1 -test.parallel=8
+} finally {
+  Remove-Item Env:AHA_DESKTOP_TRACE
+}
+```
+
+- 按 `read` 的取帧编号对照 `headers`、`body` 和 `accepted`。提前读取时，`body` 行末依次表示读仍有效、服务端动作凭据匹配、客户端最新动作仍匹配。`budget` 依次记录时刻、等待预算、队首剩余时间及是否提前取帧。没有队首时显示完整有效期。
+- `load` 记录图像加载事件，`paint` 记录浏览器动画帧回调实际读到的像素序号和输入次数。HTTP 预览由浏览器自行解码，无法从这两个事件分离出解码耗时。Linux 追踪中 270 ms 档一次提前读取从发起到正文到达并接受为 299 ms，310 ms 时读到序号 4，311 ms 时收到 load。三档实际执行均 2560，写峰值 1。
+- 临时 Go overlay 给合成提供方的采集额外增加 60 ms，仅对 270 ms 档用已有 delayedPreviewWriter 延后成功响应 100 ms。两档原可见性断言均失败，退出 1。270 档 3 次成功、3 次 409。一次采集 364 ms 内动作代次保持 4，下一笔写在采集结束 13 ms 后发出，正文在结束 108 ms 后到达。提前读的三项检查为 true、true、false，三个晚到的成功响应均未被接受，因而没有进入图像解码。320 档 6 次全 409，其中一次采集 418 ms，代次从 13 变到 14，服务端直接拒绝。两档均完整执行 2560，最长输入等待均为 354 ms，停手前零更新。此压力对照没有改变产品调度或放宽断言。
+- 1284 的 Windows Edge 160.0.4443.27 合成数据另计。8f198a79 的 270 ms 三轮均有成功响应但无可见更新，320 ms 三轮全冲突。67167b65 在原 7 个升级场景三轮 21/21、回退 7/7、边界 3/4，270 ms 本轮通过，320 ms 仍为 0 成功、6 次 409。其标准与慢 WS 绘制率分别为 3.48/3.94、2.02/2.39 FPS。Linux 压力对照只能说明可能的失败路径，Windows 仍需用修订后的脚本确认。未在日用桌面运行真实读屏或系统输入。
+
+本轮在 `/srv/build/users/kaikai/tmp-for-build/task-1281.RmnVOp` 内的副本执行。以下候选命令均退出 0。普通 Go 组默认跳过需显式开启的合成回环，五个模式另跑。对照旧版时用 `AHA_DESKTOP_BUILD` 指向各自构建，筛选 `^TestDesktopFeedbackLoopback$/^(click-|drag-)`，8f198a79 和 67167b65 分别失败 4/7 和 2/7，均退出 1。测量限合成回环。
+
+```sh
+npm --prefix web run build
+node --test --test-concurrency=8 web/tests/*desktop*.test.mjs
+node --test --test-concurrency=8 web/tests/desktop*.browser.mjs
+go test -p 8 -parallel 8 -count=1 -v ./internal/desktop
+go test -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run Desktop
+go test -race -p 8 -parallel 8 -count=1 -v ./internal/desktop
+go test -race -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run Desktop
+go vet -p 8 ./internal/desktop ./internal/httpapi
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -p 8 -parallel 8 -o "$TMPDIR/httpapi.test.exe" ./internal/httpapi
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet -p 8 ./internal/httpapi ./internal/desktop
+AHA_DESKTOP_FEEDBACK=http-upgrade go test -p 8 -parallel 8 -race -v -count=1 ./internal/httpapi -run '^TestDesktopFeedbackLoopback$/^(click-shift-|drag-)'
+AHA_DESKTOP_FEEDBACK=http-upgrade go test -p 8 -parallel 8 -count=3 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+for mode in http-fallback http-boundary synthetic ws-slow; do
+  AHA_DESKTOP_FEEDBACK=$mode go test -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+done
+```
