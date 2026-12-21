@@ -62,7 +62,7 @@ $env:AHA2_VIEW_LEGACY_HOST = $null
 $env:AHA2_VIEW_DPR = "0"
 $env:AHA2_VIEW_WHEEL_DELAY_MS = "0"
 $env:AHA2_VIEW_WINDOW = "1"
-foreach ($check in @("1", "cancel", "handoff", "wheel")) {
+foreach ($check in @("cancel", "regions", "handoff", "handoff-late", "wheel", "1")) {
     $env:AHA2_VIEW_CHECKS = $check
     go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
     Write-Output "check=$check exit=$LASTEXITCODE"
@@ -73,8 +73,10 @@ go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=
 ```
 
 - `1` 测 20 次点击与滚动，单列 scroll、socket、PNG、input 结果。停手后 1 秒只取一次 scrollY，同时用于日志和 4800 px 断言。之后最多观察到停手后 15 秒，要求距离达标、队列清空且最后一次 scroll 已过去至少 500 ms。即使最终到达，错过 1 秒目标仍然失败。静止 PNG 只数连续滚动之前收到的帧。滚动断言失败也会执行输入检查。独占对照只需把 `AHA2_VIEW_WINDOW` 改为 `0`。
-- `cancel` 对 iframe 和顶层捕获指针的按钮分别按下并让面板失焦，在本地抬起前检查释放和零点击，再验证正常点击一次。
-- `handoff` 延迟 WS 首条握手消息，让 HTTP 的 b 在首帧后才返回，核对 a、b、中文合成提交、c 顺序。再吞掉 z 的回执并断线，确认重连后 z 仅一次，d 可继续输入。
+- `cancel` 对 iframe 和顶层捕获指针的按钮分别按下并让面板失焦。在本地抬起前检查按钮收到一次释放、捕获与 :active 均清除，普通 onclick 和预注册的 window 捕获阶段点击处理均为零。下一次正常点击两个计数均应为一。宿主另有 `release captured presses` 用例检查断线、换页和撤销。
+- `regions` 从两个独立区域各 4000 px 开始，连续向左区发 6 × +1000，紧接着向右区发 3 × −800。分别核对目标、方向、增量、顺序和终点，再测 4 个在途、64 个待发及溢出后清空。
+- `handoff` 延迟 WS 首条握手消息，让 HTTP 的 b 在首帧后才返回。只截住发送 z 的那个连接上对应序号的确认。核对页面已出现 ab中文cz、待发为零且仅 z 未确认，然后断线。重连时立即按 d，HTTP 和 WS 均可投递。最终文本和页面 input 事件拼接结果应同为 ab中文czd。
+- `handoff-late` 另将 c 的确认扣到 z 发出并执行后才交给面板。检查 beforeRelease 中有两个未确认输入，交回 c 后 cut 中只有一个。日志 synthetic handoff 中 WS 项依次为测试连接编号、输入序号、合成文本，HTTP 单独标识。sent 和 confirmed 记录发送和放行的确认，held 记录暂扣项，executed 记录目标页实际输入。
 - `wheel` 暂扣四个真实输入回执，正向、反向、再正向滚动，随后切换标签再放出旧回执，检查旧滚动和按键不串页。`only` 只做原有输入、缩放与恢复检查，不能代替滚动和静止 PNG 检查。
 - 复测旧宿主时，在独立临时目录用 `git archive --format=tar -o "$work/old.tar" b131e8cd979c2200abf9f04fe536778762b201b8 browser-host` 和 `tar -xf "$work/old.tar" -C $work` 提取旧代码。设置 `$env:AHA2_VIEW_LEGACY_HOST = Join-Path $work "browser-host/server.mjs"`，独占、默认 DPR 运行同一 Go 测试。夹具断言只发一个 double_click，页面收到两个 click 和一个 dblclick。复测后清空该变量。
 
@@ -123,7 +125,69 @@ git archive b131e8cd979c2200abf9f04fe536778762b201b8 browser-host | tar -xf - -C
 AHA2_VIEW_LEGACY_HOST="$TMPDIR/browser-host/server.mjs" AHA2_VIEW_WINDOW=0 go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -v -count=1
 ```
 
-取消按下时，宿主在每个文档内临时拦截释放导致的 click 和 dblclick，完成释放后清除拦截。实测覆盖可响应的顶层页和同源 iframe。渲染进程失去响应、页面在取消过程中跳转、网站自身在 pointerdown 就执行操作，均不能保证撤销已发生的页面副作用。Windows Edge 160 的有界面、无头及真实网络表现仍需另测。
+以上为上一轮候选记录。后续取消按下的实现与验收见下一节。
+
+## 从 f44bfe2c 开始的定向复验
+
+旧版在取消时才安装点击拦截，页面预先注册的 window 捕获监听已经先执行了一次。此次在 Chromium 上通过 CDP 在最后位置和视口外各报告一次无按键移动，让浏览器清除鼠标捕获和按压状态，不生成会导致 click 的原生 mouseReleased。随后只向原来捕获鼠标的控件补发 pointerup 和 mouseup。没有替换页面 API、拦截点击或保留定时过滤器。补发事件的 isTrusted 为 false。只接受可信事件的控件、封闭 Shadow DOM、渲染器无响应或文档被替换时，无法保证网页自身的拖动状态也会清除。已经由 pointerdown 触发的业务行为无法撤销。
+
+旧版换区时只把左区前 4000 px 放入队列，剩余 2000 px 被记到右区。面板现在把整像素按原坐标和顺序立即分段入队，每轴每段最多 4000 px。只有相邻、位置与视口相同、方向一致的待发段才能合并。换区和反向时不转移前段的小数余量。
+
+Windows 请先执行上方环境准备及复验循环，分别使用隔离桌面的 headed 和 headless，记录实际模式、视口、DPR 和每次退出码。保留首次结果。用下面的额外延迟对照检查原来的 1 秒门槛。
+
+```powershell
+$env:AHA2_VIEW_WINDOW = "1"
+$env:AHA2_VIEW_DPR = "0"
+$env:AHA2_VIEW_CHECKS = "1"
+$env:AHA2_PLAYWRIGHT_MODULE = $pw
+foreach ($delay in @("70", "300")) {
+    $env:AHA2_VIEW_WHEEL_DELAY_MS = $delay
+    go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+    Write-Output "wheel delay=$delay exit=$LASTEXITCODE"
+}
+$env:AHA2_VIEW_WHEEL_DELAY_MS = "0"
+$env:AHA2_PLAYWRIGHT_MODULE = ([uri]$pw).AbsoluteUri
+node --test --test-concurrency=8 --test-name-pattern="captured presses" browser-host/real-chromium.test.mjs
+```
+
+1284 在旧版 Windows Edge 160 私有桌面上复现过先截住 c 的确认，提前断开时 z 还没有执行。旧版另有一次冷启动 launchPersistentContext 超过 45 秒，授权返回 502，尚未进入页面。请把启动失败单列，保留原超时。本次 Builder 未复现冷启动问题，不能据此确定其成因。
+
+### 本轮 Builder 结果
+
+Linux Edge 158.0.4370.45，Playwright 1.49.0，独立临时 Profile，回环，实际 headless 分窗 1280×800 DPR 1。旧生产代码 `f44bfe2c` 上先加断言，`cancel` 和 `regions` 各退出 1。取消时两个文档内的普通点击计数为 0，预注册委托计数都为 1，后续正常点击时委托累计 2。左右区原终点为 8000 和 3600，右区收到了错误的 +1200。修订后两项均退出 0，取消后两类计数均为 0，下一次各 1。左右区各自只收到 +6000 和 −2400，终点 10000、1600。第 69 条不可合并输入触发过载保护，未突破 64 待发和 4 在途，断开后队列清空。
+
+`handoff`、`handoff-late` 均记录连接 1 的中文、c、z 分别为序号 1、2、3。迟到对照先扣住 2、3，放行 2 后再断开。两次断开前均为 0 待发、0 在途 HTTP、1 个未确认 WS 输入。两次目标页均执行 a、b、中、文、c、z、d 各一次，d 分别走 HTTP 和第二个 WS。测试没有观察到重放或漏投。不能据此推断未经记录的那次 Windows 失败拦到了哪条回执。
+
+| 额外滚轮延迟 | 停手 1 秒 / 最终 px | 最后滚动相对循环结束 | 点击 P50/P95 ms，20 次 | FPS | 静止 4 秒 / 活动 5 秒图片 B | 退出码 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 4800 / 4800 | +28 ms | 49 / 50 | 12.2 | 0 / 9,235,252 | 0 |
+| 70 ms | 4800 / 4800 | +379 ms | 49 / 50 | 11.6 | 0 / 9,079,208 | 0 |
+| 300 ms | 4272 / 4800 | +1361 ms | 49 / 65 | 3.0 | 0 / 3,765,907 | 1 |
+
+300 ms 是刻意保留的反例，1 秒仍有 528 px 在途。三组均收到 20 张滚动前无损帧，socket、PNG、input 检查均通过。慢回执反向用例 50 次输入合成 7 次分发，正向 1824、反向 576，终点 1248，切页未串入旧输入。
+
+以下命令在仓库根目录执行，先按前文准备浏览器和依赖。除上表的 300 ms 反例外均退出 0。Web 单测 29 项通过。宿主 103 项通过，跳过 Windows 专属原生进程锁测试 1 项。
+
+```sh
+npm --prefix web run build
+node --test --test-concurrency=8 web/tests/browser*.test.mjs
+node web/tests/browser_task_panel.browser.mjs
+AHA_BROWSER_EXECUTABLE="$AHA2_CHROMIUM_EXECUTABLE" node web/tests/browser_targets_split.browser.mjs
+node --test --test-concurrency=8 browser-host/*.test.mjs
+go vet -p 8 ./internal/browser/... ./internal/httpapi
+checks='BrowserStream|BrowserTabFrame|HTTPHostFrame|OwnerActions|TabFrame|BrowserWindow|BrowserShared|OwnerBrowser'
+go test -p 8 -parallel 8 ./internal/browser ./internal/httpapi -run "$checks"
+go test -race -p 8 -parallel 8 ./internal/browser ./internal/httpapi -run "$checks"
+export AHA2_BROWSER_VIEW_TEST=1 AHA2_VIEW_WINDOW=1
+for check in cancel regions handoff handoff-late wheel; do
+  AHA2_VIEW_CHECKS=$check go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+done
+AHA2_VIEW_CHECKS=only AHA2_VIEW_DPR=2 go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+AHA2_VIEW_CHECKS=handoff-late go test -race -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+for delay in 0 70 300; do
+  AHA2_VIEW_CHECKS=1 AHA2_VIEW_WHEEL_DELAY_MS=$delay go test -p 8 -parallel 8 ./internal/httpapi -run '^TestBrowserViewReal$' -count=1 -v
+done
+```
 
 ## 首轮 Builder 实测记录
 
