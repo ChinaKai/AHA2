@@ -672,3 +672,35 @@ AHA_DESKTOP_TRACE=1 AHA_DESKTOP_FEEDBACK=http-delivery go test -p 8 -parallel 8 
 候选两条均退出 0。新增模拟时钟单测在基线退出 1，候选通过。沿用前文的 Web 构建、86 项单测、3 套浏览器、Go 定向、race、vet、Windows amd64 HTTP 测试程序交叉编译及 vet，均退出 0。普通 Go 和 race 默认跳过的合成回环另测。原有 http-upgrade 21/21、http-fallback 7/7、http-boundary 4/4、synthetic 与 ws-slow 各一轮均退出 0。
 
 Windows 请用同版 Web、脚本、httpapi.test.exe，先按原样跑 `http-boundary` 各三轮，之后单开追踪看正文代次和像素序号。再用 `http-delivery` 核交付余量。两种模式要分报，后者不能代替前者。没有运行候选 Windows 二进制、读取日常桌面或发送系统输入。
+
+### 停手后最后一笔滚动应自动显示（3b511e93 → 8ee10ca7）
+
+在独立 Linux Chromium 合成页面上，首次取帧后让第二次 GET 跨过第一笔滚动。服务端已执行并返回 200，夹具暂缓把回执交给面板。等跨写 GET 返回 409，且随后安排的轮询在写仍在途时返回，再滚一次并放行回执。这里由事件控制回执时机，不再叠加连续滚动测试的 110 ms。两次输入各 80 px。两组都确认进入 100 ms 合并等待，仅迟到组用真实页面长任务阻塞回调约 490 ms。最后一次输入后不刷新、不再操作，按画面内的动作序号计时。
+
+| Web 版本与回调 | 执行 | 从停手到最终已执行序号首次可见，三轮 ms |
+| --- | --- | --- |
+| 3b511e93 准时 | 2 笔，160 px | 528、525、528 |
+| 3b511e93 迟到 | 1 笔，80 px | 三轮均在回调后再等 2400 ms 仍为 0，只收到初始 200 和跨写 409 |
+| 8ee10ca7 准时 | 2 笔，160 px | 525、527、527 |
+| 8ee10ca7 迟到 | 1 笔，80 px | 1040、1042、1041 |
+
+迟到组的第二笔在回调时已等待 494–496 ms，两版都没有发送，写峰值均为 1。原来的合并等待没有启动 GET，队首过期后也没有新写负责刷新。现在仅当这一等待结束且未发出后继写，当前共享仍有效、面板仍在桌面且没有读取或视频连接时，才通过原调度器恢复一次轮询。保留 400 ms 有效期和所有帧校验。模拟时钟回归同时覆盖已有 GET、移焦、控制权撤销及关闭面板。
+
+两版共用新夹具。基线设置 `AHA_DESKTOP_BUILD` 指向 3b511e93 的 web/build，候选使用同版默认构建。
+
+```sh
+AHA_DESKTOP_FEEDBACK=http-expiry go test -p 8 -parallel 8 -count=3 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_FEEDBACK=http-expiry go test -race -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_TRACE=1 AHA_DESKTOP_FEEDBACK=http-expiry go test -p 8 -parallel 8 -count=1 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+```
+
+首条基线退出 1，候选三条均退出 0。Windows 隔离环境在 internal/httpapi 下用同版 Web、脚本和测试程序执行。
+
+```powershell
+$env:AHA_DESKTOP_FEEDBACK = 'http-expiry'
+.\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$' -test.count=3 -test.parallel=8
+```
+
+本轮独立目录为 `/srv/build/users/kaikai/tmp-for-build/task-1281.dYmZRF`。沿用上文命令，Linux 的 http-delivery 两版各 6/6，387 ms 档每轮停手前均 4 次更新，437 ms 档基线 2/3/3 次，候选 2/2/3 次。各轮后半段均有更新，位移均为 2560 px，写峰值 1。两版 http-fallback 各 7/7，普通滚动均更新 19 次。按上节方式另测 HTTP 点击各 40 次，P50/P95 为 80.8/98.4 → 79.4/95.5 ms。标准 WS 点击、滚轮各 20 次，分别为 62.2/78.9 → 62.4/77.7、58.8/75.7 → 57.6/58.7 ms。候选 http-boundary 4/4、http-upgrade 21/21。Web 构建、86 项单测、3 套浏览器、Go 定向及 race、vet、Windows amd64 测试交叉编译与 vet 均通过。普通 Go 组的可选合成回环另跑。
+
+1284 的 Windows Edge 160 数据来自 3b511e93。原样 http-boundary 11/12，第二轮 320 ms 收到 4 个 200 和 2 个 409，最后可见更新不晚于第 14 次输入，最长输入等待 382 ms。独立追踪的 320 ms 有一个正文在下一写发出 2 ms 后才收到，另五次跨写。原样 http-delivery 的 387 ms 通过 2/3，437 ms 通过 0/3。两档都完整执行了 2560 px。这些是连续操作期间的反馈缺口。本次只修复过期输入丢弃后失去后继轮询的路径。新版 Windows、实际桌面和局域网均未实测。
