@@ -108,10 +108,28 @@ public class AHAForegroundFixture : Form {
     public class Canvas : Panel {
         public int Doubles, Wheels, Drags;
         public bool Measure;
+        int sequence;
+        public void BeginMeasurement() {
+            DoubleBuffered = true;
+            Measure = true;
+            BackColor = Color.White;
+            Refresh();
+        }
         void Mark() {
             if (!Measure) return;
-            BackColor = BackColor == Color.Blue ? Color.Red : Color.Blue;
+            sequence++;
             Refresh();
+        }
+        protected override void OnPaint(PaintEventArgs e) {
+            base.OnPaint(e);
+            if (!Measure) return;
+            int step = Font.Height + 6;
+            for (int y = -(sequence * 7 % step); y < Height; y += step)
+                for (int x = 10; x < Width; x += 320)
+                    e.Graphics.DrawString("AHA2 0123456789  " + (sequence + y / step) +
+                        "  \u5171\u4eab\u7a97\u53e3 ", Font, Brushes.MidnightBlue, x, y);
+            e.Graphics.FillRectangle(sequence % 2 == 0 ? Brushes.Blue : Brushes.Red,
+                Width * 2 / 5, Height * 2 / 5, Width / 5, Height / 5);
         }
         bool dragging;
         Point start;
@@ -188,9 +206,13 @@ public class AHAForegroundFixture : Form {
             var command = JSON.Deserialize<Dictionary<string, object>>(commandJSON);
             string operation = (string)command["operation"];
             if (operation == "feedback") {
-                canvas.Measure = true;
-                canvas.BackColor = Color.Blue;
-                canvas.Refresh();
+                other.Hide();
+                Rectangle area = Screen.FromHandle(Handle).WorkingArea;
+                Bounds = new Rectangle(area.Left + 8, area.Top + 8, Math.Min(1920, area.Width - 16), Math.Min(1080, area.Height - 16));
+                canvas.Dock = DockStyle.Fill;
+                canvas.BringToFront();
+                canvas.Focus();
+                canvas.BeginMeasurement();
                 R frame;
                 if (!GetWindowRect(Handle, out frame)) throw new InvalidOperationException();
                 Write(new { ok = true, width = frame.Right-frame.Left, height = frame.Bottom-frame.Top, canvas = Position(canvas) });

@@ -96,7 +96,20 @@ func TestNativeResidentPreviewPerformance(t *testing.T) {
 	}
 	pid := residentPID(&pool.capture)
 	t.Logf("cold resident preview=%s; logical=%dx%d", cold.Round(time.Microsecond), first.Width, first.Height)
+	tracked := FrameOptions{track: true, MaxWidth: 1600, MaxHeight: 900, Quality: 80}
+	baseline, err := p.ObservePreview(ctx, window, tracked)
+	if err != nil || baseline.pixelHash == "" || baseline.Image == "" {
+		t.Fatal("missing native preview fingerprint", err)
+	}
+	tracked.compare, tracked.previousSurface, tracked.previousHash = true, baseline.Surface, baseline.pixelHash
+	start = time.Now()
+	same, err := p.ObservePreview(ctx, window, tracked)
+	if err != nil || !same.unchanged || same.Image != "" {
+		t.Fatal("static native fixture re-encoded", err)
+	}
+	t.Logf("unchanged native probe=%s", time.Since(start))
 	for _, options := range []FrameOptions{
+		{MaxWidth: 1440, MaxHeight: 810, Quality: 76},
 		{MaxWidth: 1280, MaxHeight: 720, Quality: 65},
 		{MaxWidth: 640, MaxHeight: 360, Quality: 45},
 		{MaxWidth: 320, MaxHeight: 180, Quality: 35},
@@ -242,4 +255,82 @@ func TestNativeResidentRejectsMalformedReplies(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A separate test entry point. No worker request dispatcher, HWND lookup,
+// screen capture, focus change or SendInput. This also works in session zero
+// when Windows PowerShell and the desktop .NET Framework assemblies exist.
+func TestNativePreviewOffscreen(t *testing.T) {
+	if os.Getenv("AHA_DESKTOP_FEEDBACK") != "offscreen" {
+		t.Skip("opt-in Windows GDI+ memory bitmap only")
+	}
+	const fixture = `
+namespace AHADesktop {
+    public static partial class Native {
+        public static void Serve(string lane) {
+            Console.Out.WriteLine("{\"id\":0,\"result\":{\"ok\":true}}");
+            Console.Out.Flush();
+            if (lane != "capture" || Console.ReadLine() != "measure") return;
+            using (var bmp = new Bitmap(1920, 1080, PixelFormat.Format32bppArgb)) {
+                using (Graphics g = Graphics.FromImage(bmp))
+                using (var font = new Font(FontFamily.GenericSansSerif, 14, GraphicsUnit.Pixel)) {
+                    g.Clear(Color.White);
+                    for (int y = 0; y < 1080; y += 24)
+                        for (int x = 0; x < 1920; x += 240)
+                            g.DrawString("AHA2 0123456789", font, Brushes.MidnightBlue, x, y);
+                    g.FillRectangle(Brushes.Red, 900, 480, 120, 120);
+                }
+                string hash = PreviewHash(bmp);
+                if (hash == "" || hash != PreviewHash(bmp)) throw new Exception("unstable digest");
+                bmp.SetPixel(1919, 1079, Color.Blue);
+                if (hash == PreviewHash(bmp)) throw new Exception("missed last pixel");
+                var rows = new List<object>();
+                foreach (int[] tier in new int[][] {
+                    new int[]{1280,720,65}, new int[]{1440,810,76}, new int[]{1920,1080,85}
+                }) {
+                    var elapsed = new List<double>();
+                    byte[] bytes = null;
+                    for (int n = 0; n <= 20; n++) {
+                        string error;
+                        var timer = Stopwatch.StartNew();
+                        string jpeg = ScaleAndEncodePreview(bmp, tier[0], tier[1], tier[2], out error);
+                        timer.Stop();
+                        if (error != "") throw new Exception(error);
+                        if (n > 0) elapsed.Add(timer.Elapsed.TotalMilliseconds);
+                        if (n == 20) bytes = Convert.FromBase64String(jpeg);
+                    }
+                    using (var stream = new MemoryStream(bytes))
+                    using (var decoded = new Bitmap(stream)) {
+                        Color mark = decoded.GetPixel(decoded.Width / 2, decoded.Height / 2);
+                        if (decoded.Width != tier[0] || decoded.Height != tier[1] || mark.R - mark.B < 150)
+                            throw new Exception("offscreen JPEG mismatch");
+                    }
+                    elapsed.Sort();
+                    rows.Add(Obj("width", tier[0], "height", tier[1], "quality", tier[2], "bytes", bytes.Length,
+                        "p50_ms", elapsed[9], "p95_ms", elapsed[18]));
+                }
+                Console.Out.WriteLine(JSON.Serialize(Obj("id", 1, "result", rows)));
+                Console.Out.Flush();
+                Console.ReadLine();
+            }
+        }
+    }
+}`
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, pool := nativeTestPool(t, nativeWorkerIdle)
+	worker, err := pool.start(ctx, nativeSource+"\n"+foregroundNativeSource+"\n"+nativePreviewSource+"\n"+fixture, "capture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.stop()
+	data, err := worker.exchange(ctx, []byte("measure"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []map[string]float64
+	if err := json.Unmarshal(data, &rows); err != nil || len(rows) != 3 {
+		t.Fatal("missing offscreen results", err)
+	}
+	t.Logf("synthetic bitmap resize + JPEG/base64, 20 warm samples per tier: %v", rows)
 }

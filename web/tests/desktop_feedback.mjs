@@ -49,7 +49,7 @@ try {
     Image.prototype.decode = async function() {
       const start = performance.now();
       await decode.call(this);
-      stats.decode.push(performance.now() - start);
+      if (!this.isConnected) stats.decode.push(performance.now() - start);
     };
     const fetch = window.fetch;
     window.fetch = async (...args) => {
@@ -87,6 +87,27 @@ try {
   const before = await snapshot();
   await page.waitForTimeout(4000);
   const idle = await snapshot();
+  // Sample only the synthetic text band, above the changing marker.
+  // Restore logical size for a 1:1 comparison against the known glyphs.
+  const textMAE = process.env.AHA_DESKTOP_FEEDBACK === "synthetic" ? await page.evaluate(async () => {
+    const image = document.querySelector("#desktop-image");
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = 1920;
+    canvas.height = 360;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0, 1920, 1080);
+    const pixels = ctx.getImageData(0, 0, 1920, 360).data;
+    const glyphs = [[14,17,17,31,17,17,17], [17,17,17,31,17,17,17], [14,17,19,21,25,17,14], [14,17,1,2,4,8,31]];
+    let error = 0;
+    for (let y = 0; y < 360; y++) for (let x = 0; x < 1920; x++) {
+      const index = 4 * (1920*y+x);
+      const ink = x%96 < 56 && y%24 < 14 && (glyphs[Math.floor(x/14)%4][Math.floor(y%24/2)] & (16 >> Math.floor(x%14/2)));
+      error += Math.abs(pixels[index] - (ink ? 24 : 255)) + Math.abs(pixels[index+1] - (ink ? 43 : 255))
+        + Math.abs(pixels[index+2] - (ink ? 76 : 255));
+    }
+    return +(error / (1920*360*3)).toFixed(2);
+  }) : undefined;
   const bounds = await page.locator("#desktop-image").boundingBox();
   const px = bounds.x + bounds.width*x, py = bounds.y + bounds.height*y;
   const feedback = {click: [], wheel: []}, waits = [];
@@ -122,7 +143,7 @@ try {
     return [values.length, ...[.5,.95].map(q => +sorted[Math.ceil(q*sorted.length)-1].toFixed(1))];
   };
   const rate = (a,b,key) => +((b[key]-a[key])*1000/(b.now-a.now)).toFixed(2);
-  console.log({browser: browser.version(), mode: process.env.AHA_DESKTOP_FEEDBACK, idleWidth: idle.sizes.at(-1),
+  console.log({browser: browser.version(), mode: process.env.AHA_DESKTOP_FEEDBACK, idleWidth: idle.sizes.at(-1), textMAE,
     idleBytesSec: rate(before,idle,"bytes"), click: distribution(feedback.click), wheel: distribution(feedback.wheel),
     dispatch: distribution(waits), capture: distribution(end.capture), decode: distribution(end.decode),
     bursts: bursts.map(({lag, start, end}) => [lag, +((end.now-start.now)/1000).toFixed(2), rate(start,end,"bytes"),
