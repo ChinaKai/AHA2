@@ -115,8 +115,9 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
       if (!data) {
         // Device pixels preserve small glyphs at high DPI. A change during
         // capture supersedes this still, even if it finishes much later.
-        if (size.dpr > 1 && size.width * size.height * size.dpr ** 2 <= 9000000) {
-          // The auxiliary CDP session may omit the page's device scale.
+        if (size.width * size.height * size.dpr ** 2 <= 9000000) {
+          // A separate CDP session can retain the old emulated viewport or
+          // omit its device scale. Use the page session for the final PNG.
           data = await page.screenshot({type:"png", scale:"device", timeout:3000});
         } else {
           data = (await bounded(client.send("Page.captureScreenshot", {format:"png", fromSurface:true}))).data;
@@ -152,9 +153,19 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
       schedule();
     }, settle);
   }
+  let dimensions;
   async function verify() {
     await check();
-    await viewport(page);
+    const size = await viewport(page);
+    // Some renderers stop signaling on a resize until the next interaction.
+    if (!closed && dimensions && (dimensions.width !== size.width || dimensions.height !== size.height ||
+        dimensions.dpr !== size.dpr)) {
+      lastNative = null;
+      serial++;
+      pending = null;
+      settleSoon();
+    }
+    dimensions = size;
     if (!closed) guard = setTimeout(() => void verify().catch(close),1000);
   }
   try {

@@ -241,7 +241,10 @@ async function checkInputs(page, remote, tab, grant, x, y) {
   await remote.setViewportSize({width:970,height:610});
   console.log("resize", await remote.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio]));
   await page.waitForFunction(expected => document.querySelector("#desktop-browser-frame")?.naturalWidth === expected,
-    highDPI ? 1940 : 970, {timeout:5000});
+    highDPI ? 1940 : 970, {timeout:5000}).catch(async err => {
+      console.log("resize mismatch",Boolean(tab.view),await page.evaluate(()=>{const img=document.querySelector("#desktop-browser-frame");return [img?.naturalWidth,img?.naturalHeight,stats.last]}));
+      throw err;
+    });
   await sleep(450);
   assert.ok(tab.view, "stream lost on resize");
   await page.evaluate(()=>document.querySelector("#desktop-tool").style.zoom="0.85");

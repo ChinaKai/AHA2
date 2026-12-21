@@ -2101,6 +2101,23 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
       const buffer = new Uint8Array(await frame.blob.arrayBuffer());
       if (disposed || paused || generation !== streamGeneration || streamKey() !== key) return;
+      const nextURL = URL.createObjectURL(new Blob([buffer], {type: frame.blob.type || "image/jpeg"}));
+      // Decode before swapping src. A second press can arrive immediately
+      // after the first HTTP action triggered a refresh.
+      if (typeof Image !== "undefined") {
+        const decoded = new Image();
+        decoded.src = nextURL;
+        try {
+          await decoded.decode();
+        } catch (error) {
+          URL.revokeObjectURL(nextURL);
+          throw error;
+        }
+        if (disposed || paused || generation !== streamGeneration || streamKey() !== key) {
+          URL.revokeObjectURL(nextURL);
+          return;
+        }
+      }
       const nextSignature = browserFrameSignature(buffer);
       frameDelay = nextBrowserFrameDelay(frameSignature, nextSignature, frameDelay);
       frameSignature = nextSignature;
@@ -2115,7 +2132,6 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         && state.controlNotice === BROWSER_VIEWPORT_WAITING_NOTICE) {
         state.controlNotice = "";
       }
-      const nextURL = URL.createObjectURL(new Blob([buffer], {type: frame.blob.type || "image/jpeg"}));
       const previousURL = frameURL;
       frameURL = nextURL;
       const image = container.querySelector<HTMLImageElement>("#desktop-browser-frame");
