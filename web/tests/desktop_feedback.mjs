@@ -52,7 +52,15 @@ async function measure() {
       if (!this.isConnected) stats.decode.push(performance.now() - start);
     };
     const fetch = window.fetch;
-    if (fallback) Object.assign(stats, {reads: [], replies: [], receipts: [], inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0, sequence: -1, visibleChanges: [], parityChanges: []});
+    if (fallback) {
+      Object.assign(stats, {reads: [], replies: [], receipts: [], wheelEnds: [], sentEnds: [],
+        pageEvents: 0, pageDelta: 0, inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0,
+        sequence: -1, visibleChanges: [], parityChanges: []});
+      document.addEventListener("wheel", event => {
+        stats.pageEvents++;
+        stats.pageDelta += event.deltaY;
+      }, true);
+    }
     window.fetch = async (...args) => {
       if (fallback && String(args[0]).includes("/observation?")) {
         const index = stats.reads.push("pending") - 1;
@@ -69,6 +77,7 @@ async function measure() {
         const payload = JSON.parse(args[1].body);
         stats.receipts.push(payload.observation_id);
         stats.wheelTotal += payload.delta_y || 0;
+        stats.sentEnds.push(stats.wheelTotal);
         stats.maxInFlight = Math.max(stats.maxInFlight, ++stats.inFlight);
       }
       stats.starts.push(performance.now());
@@ -91,7 +100,10 @@ async function measure() {
     for (const name of ["pointerup", "wheel"]) image.addEventListener(name, event => {
       stats.inputs.push(performance.now());
       // Chromium converts wheel injection to CSS pixels at the current DPR.
-      if (fallback && name === "wheel") stats.inputDelta += event.deltaY;
+      if (fallback && name === "wheel") {
+        stats.inputDelta += event.deltaY;
+        stats.wheelEnds.push(stats.inputDelta);
+      }
     }, true);
     const ctx = document.createElement("canvas").getContext("2d", {willReadFrequently: true});
     // Both rows, the parity marker and the dimensions come from one
@@ -152,6 +164,7 @@ async function measure() {
     const box = await surface.boundingBox();
     await page.mouse.move(box.x + box.width*x, box.y + box.height*y);
     await page.evaluate(() => window.lag = 110);
+    const executed = () => page.evaluate(async () => (await fetch("/api/fixture/executed")).json());
     if (recoveryKey) {
       await page.mouse.wheel(0, 120);
       await page.mouse.wheel(0, 120);
@@ -168,11 +181,17 @@ async function measure() {
       console.log({key, afterAckMS: delay, dispatchMS: dispatch, writes: keyState.starts.length,
         error: await page.locator("#desktop-error").textContent()});
       assert.ok(key.trusted && key.focused && key.pending && key.inFlight === 0);
+      assert.ok(!keyState.failed && delay >= 22);
+      assert.equal(keyState.inputs.length, 2);
       assert.equal(keyState.starts.length, 3, "key must dispatch before the recovery image arrives");
       assert.ok(dispatch >= 0 && dispatch < 50);
       await page.waitForFunction(() => stats.sequence === 3 && stats.inFlight === 0, null, {timeout: 3000});
       const end = await snapshot();
-      console.log({shown: end.sequence, peak: end.maxInFlight, replies: end.replies.map(reply => reply.status)});
+      const applied = await executed();
+      console.log({shown: end.sequence, peak: end.maxInFlight, replies: end.replies.map(reply => reply.status),
+        panelEvents: end.inputs.length, inputDelta: end.inputDelta, sentDelta: end.wheelTotal, applied});
+      assert.deepEqual(applied, {actions: 3, delta: end.inputDelta});
+      assert.equal(end.wheelTotal, end.inputDelta);
       assert.deepEqual(end.replies.map(reply => reply.status), [200, 200, 200]);
       assert.equal(end.maxInFlight, 1);
       assert.ok(!end.failed && !end.invalidFrame);
@@ -186,18 +205,36 @@ async function measure() {
     const end = await snapshot();
     await page.waitForTimeout(600);
     const settled = await snapshot();
+    const applied = await executed();
     const visible = end.visibleChanges.filter(v => v.input < 32);
     const distinct = new Set(end.receipts).size;
     // Only account for reads begun during the burst. A response can
     // finish later, but a late paint never counts as live feedback.
     const reads = settled.reads.slice(start.reads.length, end.reads.length);
-    console.log(JSON.stringify({mode: "http-fallback", ms: Math.round(end.now-start.now), writes: end.starts.length,
+    // All wheel events have the same direction. Match cumulative distance
+    // so merged events are timed against the POST that actually carries them.
+    const waits = end.wheelEnds.map((delta, i) =>
+      settled.starts[settled.sentEnds.findIndex(sent => sent >= delta)] - end.inputs[i]);
+    const sorted = [...waits].sort((a,b) => a-b);
+    const waitMS = [.5, .95, 1].map(q => Math.round(sorted[Math.ceil(q * sorted.length) - 1]));
+    // Every input is positive. After 600 ms even the final event is past
+    // its 400 ms lifetime. Unsent distance and unacknowledged POSTs differ.
+    console.log(JSON.stringify({mode: "http-fallback", waitMS, ms: Math.round(end.now-start.now),
+      injected: 32, pageEvents: end.pageEvents, pageDelta: end.pageDelta, panelEvents: end.inputs.length,
+      inputDelta: end.inputDelta, writes: end.starts.length, sentDelta: end.wheelTotal, inFlight: end.inFlight,
+      settledEvents: settled.inputs.length, settledInput: settled.inputDelta, settledWrites: settled.starts.length,
+      settledInFlight: settled.inFlight, applied, expiredOrDroppedDelta: settled.inputDelta-settled.wheelTotal,
       reads: reads.length, frames: reads.filter(s => s === 200).length, conflicts: reads.filter(s => s === 409).length,
       pending: reads.filter(s => s === "pending").length, distinct, visible: visible.map(v => v.sequence),
       last: visible.at(-1), parityChanges: end.parityChanges.filter(n => n < 32).length,
       maxInFlight: settled.maxInFlight, settledReads: settled.reads.length-end.reads.length,
-      inputDelta: end.inputDelta, settledDelta: settled.wheelTotal}));
+      settledDelta: settled.wheelTotal}));
+    assert.equal(end.pageEvents, 32, "expected 32 browser wheel events before the cutoff");
     assert.equal(end.inputs.length, 32);
+    assert.equal(end.inputDelta, end.pageDelta);
+    assert.equal(settled.inputs.length, end.inputs.length);
+    assert.equal(settled.inFlight, 0, "writes still in progress after settling");
+    assert.deepEqual(applied, {actions: settled.starts.length, delta: settled.wheelTotal});
     assert.equal(settled.maxInFlight, 1);
     assert.ok(!settled.failed);
     assert.equal(start.sequence, 0);
@@ -205,6 +242,7 @@ async function measure() {
     assert.ok(visible.length >= 2 && visible.some(v => v.input > 16), "the visible sequence must progress in the second half before the last wheel event");
     assert.ok(reads.filter(s => s === 200).length >= 2 && distinct >= 2, "expected actions on refreshed receipts");
     assert.ok(end.inputDelta > 0);
+    assert.ok(waits.every(ms => ms >= 0 && ms < 400), "no wheel may outlive the original input deadline");
     assert.equal(settled.wheelTotal, end.inputDelta, "coalescing must preserve the wheel distance");
     return;
   }

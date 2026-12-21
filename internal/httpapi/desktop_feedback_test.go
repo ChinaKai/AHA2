@@ -32,16 +32,20 @@ import (
 // Manager, authenticated HTTP actions, socket flow control and built Web panel.
 type feedbackFixture struct {
 	desktopFixture
-	scenario     string
-	captureDelay time.Duration
-	mu           sync.Mutex
-	actions      []string
+	scenario      string
+	captureDelay  time.Duration
+	mu            sync.Mutex
+	actions       []string
+	executedDelta float64
 }
 
 func (p *feedbackFixture) ActForeground(ctx context.Context, w desktop.Window, a desktop.Action, o desktop.Observation) error {
-	if p.scenario == "recovery-key" {
+	if p.scenario != "" {
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		if a.Kind == "scroll" {
+			p.executedDelta += a.DeltaY
+		}
 		event := a.Kind
 		if a.Kind == "key" && slices.Equal(a.Keys, []string{"LEFT"}) {
 			event = "key:LEFT"
@@ -172,6 +176,13 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	fallback := synthetic && sim.scenario != ""
 	var upgrades atomic.Int32
 	if fallback {
+		// Only aggregate synthetic input in the loopback fixture. Read after
+		// the burst so this measurement does not change request scheduling.
+		mux.HandleFunc("GET /api/fixture/executed", func(w http.ResponseWriter, _ *http.Request) {
+			sim.mu.Lock()
+			defer sim.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"actions": len(sim.actions), "delta": sim.executedDelta})
+		})
 		if sim.scenario == "slow-response" {
 			mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/observation", func(w http.ResponseWriter, r *http.Request) {
 				handler.ServeHTTP(delayedPreviewWriter{w}, r)
