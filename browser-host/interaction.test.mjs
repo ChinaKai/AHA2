@@ -1226,9 +1226,9 @@ test("path upload rejects linked staging directories without sweeping the link t
 });
 
 test("only a document-bound owner paste accepts literal line feeds", () => {
-  const input = {kind:"paste", text:"a\nb", width:900, height:600, document_epoch:3};
+  const input = {kind:"paste", text:"a\nb", width:900, height:600, document_epoch:3, paste_target:2};
   assert.equal(normalizeAction(input).text,input.text);
-  for (const change of [{kind:"text"},{kind:"type",x:1,y:1},{width:0},{document_epoch:0},
+  for (const change of [{paste_target:0},{paste_target:undefined},{kind:"text"},{kind:"type",x:1,y:1},{width:0},{document_epoch:0},
     {text:"a\r"},{text:"a\x00"},{text:"a\x7f"},{text:"a".repeat(4097)},{keys:["Enter"]},{x:1,y:1}]) {
     assert.throws(()=>normalizeAction({...input,...change}),{code:"browser_action_invalid"});
   }
@@ -1237,20 +1237,21 @@ test("only a document-bound owner paste accepts literal line feeds", () => {
 test("a paste suffix cannot start a fresh edit or reuse another group", async () => {
   const {performAction} = await import("./interact.mjs");
   const wire = {kind:"paste_chunk", paste_id:17, part:2, parts:2,
-    width:970, height:610, document_epoch:3, text:"ABCDEF"};
+    width:970, height:610, document_epoch:3, paste_target:2, text:"ABCDEF"};
   const suffix = normalizeAction(wire);
   const changed = {code:"browser_document_changed"};
   await assert.rejects(performAction({}, {}, suffix, ()=>{}), changed);
   let writes = 0;
   const handle = {evaluate:async(fn, value)=>{if (value) writes++; return true;}, dispose:async()=>{}};
-  const tab = {paste:{handle,pasteId:18,epoch:3,parts:2,next:2,bytes:4096}};
+  const editor = {handle,id:2};
+  const tab = {editor,paste:{editor,pasteId:18,epoch:3,parts:2,next:2,bytes:4096}};
   await assert.rejects(performAction({}, tab, suffix, ()=>{}), changed);
   assert.equal(writes,0);
   assert.equal(tab.paste.pasteId,18);
   await performAction({},tab,normalizeAction({...wire,paste_id:18}),()=>{});
   assert.equal(writes,1);
   assert.equal(tab.paste,null);
-  for (const change of [{kind:"paste"},{paste_id:0},{part:3},{part:0},{parts:1},{parts:6},{document_epoch:0}]) {
+  for (const change of [{paste_target:0},{kind:"paste"},{paste_id:0},{part:3},{part:0},{parts:1},{parts:6},{document_epoch:0}]) {
     assert.throws(()=>normalizeAction({...wire,...change}),{code:"browser_action_invalid"});
   }
 });

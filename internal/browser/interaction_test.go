@@ -173,7 +173,7 @@ func TestOwnerActionsUseOwnerSetAndKeepPayloadsOutOfAudit(t *testing.T) {
 		t.Fatalf("owner drag result=%#v", result)
 	}
 
-	paste := browser.HostAction{Kind: "paste", Text: "one\nowner-only-2FA-654321"}.WithDocument(3).WithViewport(900, 600)
+	paste := browser.HostAction{Kind: "paste", Text: "one\nowner-only-2FA-654321"}.WithDocument(3).WithViewport(900, 600).WithPasteTarget(2)
 	if _, err := f.service.Act(ctx, "agent:a@turn", grant.ID, tab.ID, paste); browser.Code(err) != "browser_action_invalid" {
 		t.Fatalf("agent paste allowed: %v", err)
 	}

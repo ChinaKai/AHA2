@@ -95,11 +95,11 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     socket.on("framereceived", ({payload}) => {
       if (typeof payload === "string") return;
       bytes += payload.length;
-      lastWire = {editor:payload.readUInt32BE(12), png:payload[16] === 137, socket:sockets, seq:payload.readUInt32BE(0), width:payload.readUInt16BE(4),
+      lastWire = {editor:payload.readUInt32BE(12), pasteTarget:payload.readUInt32BE(16), png:payload[20] === 137, socket:sockets, seq:payload.readUInt32BE(0), width:payload.readUInt16BE(4),
         height:payload.readUInt16BE(6), epoch:payload.readUInt32BE(8), at:Date.now()};
       if (lastWire.png) {
         stills++;
-        lastPNG = {width:payload.readUInt32BE(32),height:payload.readUInt32BE(36),at:Date.now()};
+        lastPNG = {width:payload.readUInt32BE(36),height:payload.readUInt32BE(40),at:Date.now()};
       }
     });
   });
@@ -174,6 +174,12 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   if (["queued-key","queued-key-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkQueuedKey(page,remote,scope);
   if (["stale-key","stale-key-http","iframe","iframe-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkUnseen(page,remote,tab,x,y,process.env.AHA2_VIEW_CHECKS);
   if (["paste-targets","paste-targets-http"].includes(checks)) return checkPasteTargets(page,remote,scope,grant);
+  if (["queued-paste","delayed-paste","queued-short","queued-roundtrip","queued-clone","queued-bound","queued-child","queued-next"].includes(checks.replace(/-http$/,"")))
+    return checkQueuedPaste(page,remote,scope,checks);
+  if (["shadow-paste","shadow-nested"].includes(checks.replace(/-http$/,"")))
+    return checkShadowPaste(page,remote,checks.includes("nested"));
+  if (["paste-unknown","paste-unknown-http"].includes(checks)) return checkUnknownPaste(page,remote);
+  if (["shadow-focus","shadow-focus-http"].includes(checks)) return checkShadowFocus(page,remote);
   if (["paste-focus","paste-focus-http"].includes(checks)) return checkPasteFocus(page,remote);
   if (["cells","cells-http"].includes(checks)) return checkCells(page,remote);
   if (["parent-click","parent-click-http"].includes(checks)) return checkParentClicks(page,remote,x,y);
@@ -1422,6 +1428,16 @@ async function checkUnseen(page, remote, tab, x, y, mode) {
   if (http) assert.ok(!tab.view);
 }
 
+// Fixture setup can change focus without any user input. Require the
+// actual image of the newly focused field before starting a legal paste.
+async function showPasteField(page,remote,marker="scroll0") {
+  await remote.evaluate(marker=>{
+    document.body.style.paddingTop="115px";
+    document.body.style.background=marker==="scroll0"?"blue":"red";
+  },marker);
+  await page.waitForFunction(marker=>stats.last===marker,marker,{timeout:5000});
+}
+
 async function pasteText(page, text) {
   await page.evaluate(text => {
     const data = new DataTransfer();
@@ -1459,6 +1475,7 @@ async function checkPasteTargets(page, remote, scope, grant) {
       document.body.innerHTML = '<textarea id="editor"></textarea>';
       editor.focus();
     });
+    await showPasteField(page,target);
     await page.evaluate(()=>window.releaseChunk=null);
     await pasteText(page,"x".repeat(4095)+"\n"+"y".repeat(1024));
     await page.waitForFunction(()=>!!window.releaseChunk,null,{timeout:3000});
@@ -1517,15 +1534,20 @@ async function checkCells(page, remote) {
     cells[0].focus();
   },navigate);
   await setup(false);
+  await showPasteField(page,remote);
   await pasteText(page,"ABCDEF");
   await drained(page);
   const actual = await remote.evaluate(()=>[...Array.from(document.querySelectorAll("input"), el=>el.value),edits]);
   console.log("cells", JSON.stringify(actual));
   assert.deepEqual(actual,["A","B","C","D","E","F",6]);
   await setup(true);
+  await showPasteField(page,remote,"red");
   const nav = remote.waitForURL("**/?paste-destination");
   await pasteText(page,"ABCDEF");
-  await nav;
+  await nav.catch(async error=>{
+    console.log("cell notices",await page.evaluate(()=>notices.length));
+    throw error;
+  });
   console.log("cells destination before paint", (await remote.inputValue("#b")).length);
   assert.equal(await remote.inputValue("#b"),"");
   await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
@@ -1586,6 +1608,7 @@ async function checkMultiline(page, remote, tab) {
     editor.onkeydown = event => { if (event.key === "Enter") enters++; };
     editor.focus();
   });
+  await showPasteField(page,remote);
   const lines = Array.from({length:40}, (_,i)=>String(i).padStart(5,"0")).join("\n");
   assert.equal(Buffer.byteLength(lines),239);
   for (const text of [lines, "汉字🌊".repeat(821)+"abcdefg", "标题\r\n\r\n" + "汉字🌊".repeat(821) + "a\n", "\n"]) {
@@ -1619,6 +1642,7 @@ async function checkPaste(page, remote) {
       location.href = "/?paste-destination";
     };
   });
+  await showPasteField(page,remote);
   const navigated = remote.waitForURL("**/?paste-destination");
   const length = process.env.AHA2_VIEW_CHECKS.startsWith("paste-long") ? 8192 : 160;
   await send("x".repeat(length));
@@ -1997,6 +2021,7 @@ async function checkPasteFocus(page, remote) {
     a.oninput=()=>cells[0].focus();
     a.focus();
   });
+  await showPasteField(page,remote);
   await pasteText(page,"x".repeat(4096)+"ABCDEF");
   await drained(page);
   const counts=()=>remote.evaluate(()=>[a.value.length,...Array.from(document.querySelectorAll("input"),e=>e.value.length)]);
@@ -2009,4 +2034,265 @@ async function checkPasteFocus(page, remote) {
   await drained(page);
   assert.deepEqual(await counts(),[4096,1,1,1,1,1,1]);
   console.log("fresh code paste once");
+}
+
+// Hold the image of form A. Change focus either in transit or while
+// the first request is waiting for the host input slot.
+async function checkQueuedPaste(page, remote, scope, mode) {
+  const http = mode.endsWith("-http");
+  const delayed = mode.startsWith("delayed");
+  const short = mode.startsWith("queued-short");
+  const next = mode.startsWith("queued-next");
+  const bound=mode.startsWith("queued-bound") || mode.startsWith("queued-child");
+  const child=mode.startsWith("queued-child");
+  let advertised=0;
+  page.on("response",response=>{
+    if (response.url().endsWith("/frame") && response.ok()) advertised=Number(response.headers()["x-aha2-editor"]) || 0;
+  });
+  await remote.evaluate(bound=>{
+    document.body.innerHTML='<div id="flag" style="background:blue"></div><form style="margin-top:115px"><textarea id="a"></textarea></form><form><textarea id="b"></textarea></form>';
+    window.edits=[0,0];
+    if (bound) {
+      const frame=document.createElement("iframe");
+      document.body.append(frame);
+      frame.contentDocument.body.innerHTML='<textarea id="inner"></textarea>';
+      frame.contentDocument.querySelector("#inner").oninput=()=>edits[1]++;
+    }
+    a.oninput=()=>edits[0]++;
+    b.oninput=()=>edits[1]++;
+    a.focus();
+  },bound);
+  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  if (bound) {
+    await waitUntil(()=>http ? advertised>0 : lastWire?.editor>0,"frame with editor binding");
+    console.log("focus check advertised editor",http ? advertised : lastWire.editor);
+  }
+  assert.equal(await remote.evaluate(()=>document.activeElement.id),"a");
+  await page.evaluate(()=>{
+    const decode = Image.prototype.decode;
+    const hold = new Promise(resolve=>window.releasePicture=resolve);
+    Image.prototype.decode = async function() { await decode.call(this); await hold; };
+  });
+  await page.evaluate(({http,delayed})=>{
+    window.pasteWire=[];
+    const track=(action,epoch)=>{
+      if (!["paste","paste_chunk"].includes(action?.kind)) return false;
+      pasteWire.push({kind:action.kind,part:action.part||1,epoch,target:action.pasteTarget||0});
+      return delayed && action.part===1;
+    };
+    if (http) {
+      const send=client.ownerBrowserAction.bind(client);
+      client.ownerBrowserAction=async (...args)=>{
+        if(track(args[2],args[5])) await new Promise(resolve=>window.dispatchPaste=resolve);
+        return send(...args);
+      };
+    } else {
+      const send=WebSocket.prototype.send;
+      WebSocket.prototype.send=function(raw){
+        const msg=JSON.parse(raw);
+        if (msg.type==="input" && track(msg.action,msg.documentEpoch)) {
+          window.dispatchPaste=()=>send.call(this,raw);
+          return;
+        }
+        return send.call(this,raw);
+      };
+    }
+  },{http,delayed});
+  const states=()=>remote.evaluate(child=>{
+    const inner=document.querySelector("iframe")?.contentDocument.querySelector("#inner");
+    const focus=document.activeElement.tagName==="IFRAME" ? "inner" : document.activeElement.id;
+    return {focus,lengths:[a.value.length,(child ? inner : b).value.length],edits:edits.slice()};
+  },child);
+  const slot=scope.inputSlot;
+  const run=slot.run;
+  let release,waiting=false,executing;
+  const gate=new Promise(resolve=>release=resolve);
+  const blocked=slot.run(()=>gate);
+  slot.run=function(fn) {
+    waiting=true;
+    return run.call(this,async()=>{
+      executing ||= await states();
+      return fn();
+    });
+  };
+  try {
+    await pasteText(page,short ? "short" : "x".repeat(4096)+"ABCDEF");
+    if (delayed) await page.waitForFunction(()=>!!window.dispatchPaste,null,{timeout:3000});
+    else await waitUntil(()=>waiting,"first paste part at host");
+    const backlog=await page.evaluate(()=>panelHandle.inputBacklog());
+    const before=await states();
+    console.log("focus check queued",JSON.stringify({mode,before,backlog,wire:await page.evaluate(()=>pasteWire)}));
+    assert.deepEqual(before,{focus:"a",lengths:[0,0],edits:[0,0]});
+    assert.deepEqual(backlog,{queued:short?0:1,http:http?1:0,unconfirmed:http?0:1});
+    await remote.evaluate(mode=>{
+      if (mode.startsWith("queued-child")) {
+        document.querySelector("iframe").contentDocument.querySelector("#inner").focus();
+      } else if (mode.startsWith("queued-clone")) {
+        const old=document.querySelector("#a");
+        const next=old.cloneNode();
+        old.replaceWith(next);
+        next.oninput=()=>edits[0]++;
+        next.focus();
+      } else {
+        b.focus();
+        if (mode.startsWith("queued-roundtrip")) a.focus();
+      }
+      flag.style.background="lime";
+    },mode);
+    const visible=await page.evaluate(()=>{
+      const img=document.querySelector("#desktop-browser-frame");
+      return [stats.last,!!img?.naturalWidth && !img.hidden && img.src===stats.src];
+    });
+    assert.deepEqual(visible,["scroll0",true]);
+    if (next) {
+      await page.evaluate(()=>releasePicture());
+      await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+      await pasteText(page,"中文恢复");
+      assert.deepEqual((await states()).lengths,[0,0]);
+    }
+    if (delayed) {
+      assert.equal(waiting,false);
+      await page.evaluate(()=>dispatchPaste());
+      await waitUntil(()=>waiting,"delayed first paste part at host");
+    }
+  } finally {
+    slot.run=run;
+    release();
+    await blocked;
+  }
+  await drained(page);
+  const after=await states();
+  const sameID = mode.startsWith("queued-clone") || mode.startsWith("queued-roundtrip");
+  const focus = child ? "inner" : sameID ? "a" : "b";
+  console.log("focus check dispatched",JSON.stringify({executing,after,wire:await page.evaluate(()=>pasteWire)}));
+  if (!next) {
+    await page.evaluate(()=>releasePicture());
+    await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+    await pasteText(page,"中文恢复");
+  }
+  await drained(page);
+  const fresh=await states();
+  console.log("focus check fresh",JSON.stringify(fresh));
+  assert.deepEqual(executing,{focus,lengths:[0,0],edits:[0,0]});
+  if (!next) assert.deepEqual(after,{focus,lengths:[0,0],edits:[0,0]});
+  const wire=await page.evaluate(()=>pasteWire);
+  assert.equal(wire.length,2,"only the rejected first request and the fresh paste may be sent");
+  assert.ok(wire[0].target && wire[1].target && wire[0].target!==wire[1].target);
+  const destination=child ? remote.frames().find(f=>f.parentFrame()) : remote;
+  assert.equal(await destination.inputValue("#"+focus),"中文恢复");
+  assert.deepEqual(fresh.edits,focus==="a"?[1,0]:[0,1]);
+}
+
+async function checkShadowPaste(page, remote, nested) {
+  await remote.evaluate(nested=>{
+    document.body.innerHTML='<div id="flag" style="background:blue"></div><div id="host" style="margin-top:115px"></div>';
+    let root=document.querySelector("#host").attachShadow({mode:"open"});
+    if (nested) {
+      const group=document.createElement("div");
+      root.append(group);
+      root=group.attachShadow({mode:"open"});
+    }
+    root.innerHTML='<textarea></textarea>';
+    window.innerField=root.querySelector("textarea");
+    innerField.focus();
+  },nested);
+  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  for (const value of ["x".repeat(4096),"x".repeat(4097),"x".repeat(4094)+"中文\n"+"a".repeat(4120)]) {
+    const focused=await remote.evaluate(()=>{
+      innerField.value="";
+      return [document.activeElement.id,innerField.getRootNode().activeElement===innerField];
+    });
+    assert.deepEqual(focused,["host",true]);
+    await pasteText(page,value);
+    await drained(page);
+    const received=await remote.evaluate(()=>innerField.value);
+    console.log("shadow edit",JSON.stringify({focused,bytes:Buffer.byteLength(value),actual:Buffer.byteLength(received),same:value===received}));
+    if (received!==value) {
+      await remote.evaluate(()=>{flag.style.background="lime";innerField.value="";});
+      await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+      await pasteText(page,"恢复");
+      await drained(page);
+      console.log("shadow edit after failure",await remote.evaluate(()=>innerField.value==="恢复"));
+    }
+    assert.ok(value===received,"shadow textarea paste incomplete");
+  }
+  await page.keyboard.press("z");
+  await drained(page);
+  assert.ok(await remote.evaluate(()=>innerField.value.endsWith("az")));
+  // document.activeElement remains the shadow host during this transfer.
+  await remote.evaluate(()=>{
+    innerField.value="";
+    window.other=document.createElement("textarea");
+    innerField.after(other);
+    innerField.oninput=()=>other.focus();
+  });
+  await pasteText(page,"x".repeat(4096)+"ABCDEF");
+  await drained(page);
+  const result=await remote.evaluate(()=>[innerField.value.length,other.value.length,document.activeElement.id]);
+  console.log("shadow edit after inner focus transfer",JSON.stringify(result));
+  assert.deepEqual(result,[4096,0,"host"]);
+}
+
+// The outer host can itself be editable. The browser still retargets
+// document.activeElement to it when focus moves between two inner forms.
+async function checkShadowFocus(page, remote) {
+  await remote.evaluate(()=>{
+    document.body.innerHTML='<div id="flag" style="background:blue"></div><div id="host" contenteditable="true" style="margin-top:115px"></div>';
+    const root=document.querySelector("#host").attachShadow({mode:"open"});
+    root.innerHTML='<form><textarea id="a"></textarea></form><form><textarea id="b"></textarea></form>';
+    window.first=root.querySelector("#a");
+    window.second=root.querySelector("#b");
+    window.edits=[0,0];
+    first.oninput=()=>{edits[0]++;second.focus();};
+    second.oninput=()=>edits[1]++;
+    first.focus();
+  });
+  const read=()=>remote.evaluate(()=>({
+    host:document.activeElement.id,inner:first.getRootNode().activeElement?.id,
+    lengths:[first.value.length,second.value.length],edits:edits.slice(),
+  }));
+  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  assert.deepEqual(await read(),{host:"host",inner:"a",lengths:[0,0],edits:[0,0]});
+  await pasteText(page,"x".repeat(4096)+"ABCDEF");
+  await drained(page);
+  const after=await read();
+  console.log("shadow edit inner transfer",JSON.stringify(after));
+  await remote.evaluate(()=>flag.style.background="lime");
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await pasteText(page,"新粘贴");
+  await drained(page);
+  const fresh=await read();
+  console.log("shadow edit fresh",JSON.stringify(fresh));
+  assert.deepEqual(after,{host:"host",inner:"b",lengths:[4096,0],edits:[1,0]});
+  assert.deepEqual(fresh,{host:"host",inner:"b",lengths:[4096,3],edits:[1,1]});
+  assert.equal(await remote.evaluate(()=>second.value),"新粘贴");
+}
+
+// The host of a closed shadow root cannot attest to its editable leaf.
+// An unknown target must not cause a retry into a later selection.
+async function checkUnknownPaste(page, remote) {
+  await remote.evaluate(()=>{
+    document.body.innerHTML='<div id="flag" style="background:blue"></div><div id="host" style="margin-top:115px"></div>';
+    const root=document.querySelector("#host").attachShadow({mode:"closed"});
+    window.unknown=document.createElement("textarea");
+    root.append(unknown);
+    unknown.focus();
+  });
+  await page.waitForFunction(()=>stats.last==="scroll0",null,{timeout:5000});
+  await pasteText(page,"x".repeat(4097));
+  await drained(page);
+  assert.equal(await remote.evaluate(()=>unknown.value.length),0);
+  assert.match(await page.locator("#desktop-browser-control-hint").innerText(),/粘贴未发送/);
+  await remote.evaluate(()=>{
+    const next=document.createElement("textarea");
+    next.id="verified";
+    document.body.append(next);
+    next.focus();
+    flag.style.background="lime";
+  });
+  await page.waitForFunction(()=>stats.last==="green",null,{timeout:5000});
+  await pasteText(page,"收到");
+  await drained(page);
+  assert.equal(await remote.inputValue("#verified"),"收到");
+  console.log("unverified paste rejected, next target exactly once");
 }
