@@ -137,6 +137,8 @@ func TestOwnerActionsUseOwnerSetAndKeepPayloadsOutOfAudit(t *testing.T) {
 	// The Agent set is closed: Owner-only kinds must not become Agent powers.
 	for name, action := range map[string]browser.HostAction{
 		"context click": {Kind: "context_click", X: intPtr(10), Y: intPtr(20)},
+		"stream press":  {Kind: "down", X: intPtr(1), Y: intPtr(1)},
+		"second click":  {Kind: "second_click", X: intPtr(1), Y: intPtr(1)},
 		"text":          {Kind: "text", Text: "owner-only-2FA-654321"},
 		"drag":          {Kind: "drag", X: intPtr(1), Y: intPtr(2), ToX: intPtr(3), ToY: intPtr(4)},
 	} {
@@ -171,8 +173,19 @@ func TestOwnerActionsUseOwnerSetAndKeepPayloadsOutOfAudit(t *testing.T) {
 		t.Fatalf("owner drag result=%#v", result)
 	}
 
+	paste := browser.HostAction{Kind: "paste", Text: "one\nowner-only-2FA-654321"}.WithDocument(3).WithViewport(900, 600).WithPasteTarget(2)
+	if _, err := f.service.Act(ctx, "agent:a@turn", grant.ID, tab.ID, paste); browser.Code(err) != "browser_action_invalid" {
+		t.Fatalf("agent paste allowed: %v", err)
+	}
+	if _, err := f.service.ActOwner(ctx, "owner", grant.ID, tab.ID, paste); err != nil {
+		t.Fatalf("owner paste: %v", err)
+	}
+	if len(f.host.ActionCalls) != 4 || f.host.ActionCalls[3].Text != paste.Text {
+		t.Fatal("multiline paste was not delivered in one action")
+	}
+
 	events, err := f.store.BrowserAuditEvents(ctx, "browser_tab.action", 10)
-	if err != nil || len(events) != 3 {
+	if err != nil || len(events) != 4 {
 		t.Fatalf("owner action audit=%#v err=%v", events, err)
 	}
 	for _, event := range events {

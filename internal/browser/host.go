@@ -121,17 +121,24 @@ type HostElement struct {
 // coordinates used only when the ActionEndpoint allows them. Text and Keys are
 // input payloads and must never be persisted or audited.
 type HostAction struct {
-	Kind   string   `json:"kind"`
-	Ref    string   `json:"ref,omitempty"`
-	X      *int     `json:"x,omitempty"`
-	Y      *int     `json:"y,omitempty"`
-	ToX    *int     `json:"to_x,omitempty"`
-	ToY    *int     `json:"to_y,omitempty"`
-	Text   string   `json:"text,omitempty"`
-	Keys   []string `json:"keys,omitempty"`
-	DeltaX int      `json:"delta_x,omitempty"`
-	DeltaY int      `json:"delta_y,omitempty"`
-	WaitMS int      `json:"wait_ms,omitempty"`
+	pasteTarget   uint32
+	pasteID       uint32
+	part, parts   int
+	editorID      uint32
+	documentEpoch uint64
+	viewID        string
+	width, height int
+	Kind          string   `json:"kind"`
+	Ref           string   `json:"ref,omitempty"`
+	X             *int     `json:"x,omitempty"`
+	Y             *int     `json:"y,omitempty"`
+	ToX           *int     `json:"to_x,omitempty"`
+	ToY           *int     `json:"to_y,omitempty"`
+	Text          string   `json:"text,omitempty"`
+	Keys          []string `json:"keys,omitempty"`
+	DeltaX        int      `json:"delta_x,omitempty"`
+	DeltaY        int      `json:"delta_y,omitempty"`
+	WaitMS        int      `json:"wait_ms,omitempty"`
 }
 
 // HostActionResult echoes only non-sensitive addressing metadata. Page text,
@@ -231,10 +238,14 @@ type HostBookmark struct {
 // report it); the Web panel uses the image/viewport ratio so a device scale
 // factor or letterboxing never has to be guessed.
 type HostFrame struct {
-	ContentType string
-	Data        []byte
-	Width       int
-	Height      int
+	PasteTarget         uint32
+	EditorID            uint32
+	DocumentEpoch       uint64
+	SupportsSecondClick bool
+	ContentType         string
+	Data                []byte
+	Width               int
+	Height              int
 }
 
 const (
@@ -369,6 +380,8 @@ func hostErrorMessage(code string) string {
 		return "页面元素引用已过期，请重新获取页面快照后再操作"
 	case "browser_element_not_actionable":
 		return "该页面元素不支持此操作"
+	case "browser_document_changed":
+		return "画面已切换，旧操作已取消"
 	case "browser_action_invalid":
 		return "页面操作参数无效"
 	case "browser_action_failed":
@@ -399,6 +412,7 @@ func hostErrorMessage(code string) string {
 // hostCodes are the errors whose text comes from the host process. Their AHA
 // text is always the static message above, never the host's diagnostic string.
 var hostCodes = map[string]bool{
+	"browser_document_changed":   true,
 	"browser_window_unsupported": true,
 	"browser_host_unavailable":   true, "browser_host_timeout": true,
 	"browser_host_unauthorized": true, "browser_host_bad_response": true,
@@ -656,18 +670,27 @@ func (h *HTTPHost) CloseTab(ctx context.Context, profileID, sessionID, tabID, fe
 }
 
 type hostActionWire struct {
-	SessionID string   `json:"session_id"`
-	Fence     string   `json:"fence"`
-	Kind      string   `json:"kind"`
-	Ref       string   `json:"ref,omitempty"`
-	X         *int     `json:"x,omitempty"`
-	Y         *int     `json:"y,omitempty"`
-	ToX       *int     `json:"to_x,omitempty"`
-	ToY       *int     `json:"to_y,omitempty"`
-	Text      string   `json:"text,omitempty"`
-	Keys      []string `json:"keys,omitempty"`
-	DeltaX    int      `json:"delta_x,omitempty"`
-	DeltaY    int      `json:"delta_y,omitempty"`
+	PasteTarget   uint32   `json:"paste_target,omitempty"`
+	PasteID       uint32   `json:"paste_id,omitempty"`
+	Part          int      `json:"part,omitempty"`
+	Parts         int      `json:"parts,omitempty"`
+	EditorID      uint32   `json:"editor_id,omitempty"`
+	DocumentEpoch uint64   `json:"document_epoch,omitempty"`
+	ViewID        string   `json:"view_id,omitempty"`
+	Width         int      `json:"width,omitempty"`
+	Height        int      `json:"height,omitempty"`
+	SessionID     string   `json:"session_id"`
+	Fence         string   `json:"fence"`
+	Kind          string   `json:"kind"`
+	Ref           string   `json:"ref,omitempty"`
+	X             *int     `json:"x,omitempty"`
+	Y             *int     `json:"y,omitempty"`
+	ToX           *int     `json:"to_x,omitempty"`
+	ToY           *int     `json:"to_y,omitempty"`
+	Text          string   `json:"text,omitempty"`
+	Keys          []string `json:"keys,omitempty"`
+	DeltaX        int      `json:"delta_x,omitempty"`
+	DeltaY        int      `json:"delta_y,omitempty"`
 }
 
 func (h *HTTPHost) Action(ctx context.Context, profileID, sessionID, tabID string, action HostAction, fence string) (HostActionResult, error) {
@@ -675,6 +698,8 @@ func (h *HTTPHost) Action(ctx context.Context, profileID, sessionID, tabID strin
 		Action HostActionResult `json:"action"`
 	}
 	body := hostActionWire{
+		PasteTarget: action.pasteTarget, PasteID: action.pasteID, Part: action.part, Parts: action.parts,
+		EditorID: action.editorID, DocumentEpoch: action.documentEpoch, ViewID: action.viewID, Width: action.width, Height: action.height,
 		SessionID: sessionID, Fence: fence, Kind: action.Kind, Ref: action.Ref,
 		X: action.X, Y: action.Y, ToX: action.ToX, ToY: action.ToY,
 		Text: action.Text, Keys: action.Keys,
@@ -1035,7 +1060,17 @@ func (h *HTTPHost) Frame(ctx context.Context, profileID, sessionID, tabID string
 	// frame failure: the Web panel falls back to the image's own pixel size.
 	width, _ := positiveFrameDimension(response.Header.Get("X-AHA2-Viewport-Width"))
 	height, _ := positiveFrameDimension(response.Header.Get("X-AHA2-Viewport-Height"))
-	return HostFrame{ContentType: contentType, Data: payload, Width: width, Height: height}, nil
+	epoch, _ := strconv.ParseUint(response.Header.Get("X-AHA2-Document"), 10, 53)
+	editorID, err := strconv.ParseUint(response.Header.Get("X-AHA2-Editor"), 10, 32)
+	if err != nil {
+		editorID = 0
+	}
+	pasteTarget, err := strconv.ParseUint(response.Header.Get("X-AHA2-Paste-Target"), 10, 32)
+	if err != nil {
+		pasteTarget = 0
+	}
+	return HostFrame{PasteTarget: uint32(pasteTarget), EditorID: uint32(editorID), DocumentEpoch: epoch, ContentType: contentType, Data: payload, Width: width, Height: height,
+		SupportsSecondClick: response.Header.Get("X-AHA2-Second-Click") == "1"}, nil
 }
 
 // positiveFrameDimension parses a viewport dimension header. Values are used

@@ -5,7 +5,7 @@ import {tmpdir} from "node:os";
 import {dirname, join} from "node:path";
 import {createHostServer} from "./server.mjs";
 import {createDownloadStore} from "./downloads.mjs";
-import {MAX_ACTION_TEXT_BYTES, captureElements} from "./interact.mjs";
+import {MAX_ACTION_TEXT_BYTES, captureElements, normalizeAction} from "./interact.mjs";
 
 const futureFence = id => `${id}@${Date.now() + 60_000}`;
 
@@ -83,6 +83,7 @@ async function startHost({root: existingRoot, elements = [], cookieList = [], do
       wheel: async (deltaX, deltaY) => { calls.actions.push({kind: "wheel", deltaX, deltaY}); },
     },
     keyboard: {
+      insertText: async text => { calls.actions.push({kind: "insert", text}); },
       type: async text => { calls.actions.push({kind: "type", text}); },
       press: async keys => { calls.actions.push({kind: "press", keys}); },
     },
@@ -226,7 +227,7 @@ test("owner action kinds type at the current focus, right-click and drag", async
     assert.equal(result.status, 200);
     assert.equal(result.body.action.kind, "text");
     assert.equal(host.calls.actions.length, beforeText + 1);
-    assert.equal(host.calls.actions[beforeText].kind, "type");
+    assert.equal(host.calls.actions[beforeText].kind, "insert");
     assert.equal(host.calls.actions[beforeText].text, "你好, owner");
 
     result = await host.call("POST", url, {fence, kind: "context_click", x: 120, y: 80});
@@ -269,6 +270,7 @@ test("frame carries the CSS viewport that belongs to the image", async () => {
     assert.equal(first.status, 200);
     assert.equal(first.headers.get("x-aha2-viewport-width"), "1280");
     assert.equal(first.headers.get("x-aha2-viewport-height"), "800");
+    assert.equal(first.headers.get("x-aha2-second-click"), "1");
     assert.equal(first.headers.get("x-aha2-frame-cached"), "0");
     // CSS-scale screenshots keep image pixels equal to CSS pixels on a DPR≠1
     // display; the viewport headers still drive the Web mapping.
@@ -276,6 +278,7 @@ test("frame carries the CSS viewport that belongs to the image", async () => {
     // A throttled cached frame must describe the same viewport as its image.
     const cached = await host.raw(`/v1/profiles/browser_profile_1/tabs/${tabID}/frame`);
     assert.equal(cached.status, 200);
+    assert.equal(cached.headers.get("x-aha2-second-click"), "1");
     assert.equal(cached.headers.get("x-aha2-frame-cached"), "1");
     assert.equal(cached.headers.get("x-aha2-viewport-width"), "1280");
     assert.equal(cached.headers.get("x-aha2-viewport-height"), "800");
@@ -1220,4 +1223,35 @@ test("path upload rejects linked staging directories without sweeping the link t
   const {upload} = await streamFixture(t, root);
   assert.equal((await upload()).status, 502);
   assert.equal(await readFile(keep, "utf8"), "user");
+});
+
+test("only a document-bound owner paste accepts literal line feeds", () => {
+  const input = {kind:"paste", text:"a\nb", width:900, height:600, document_epoch:3, paste_target:2};
+  assert.equal(normalizeAction(input).text,input.text);
+  for (const change of [{paste_target:0},{paste_target:undefined},{kind:"text"},{kind:"type",x:1,y:1},{width:0},{document_epoch:0},
+    {text:"a\r"},{text:"a\x00"},{text:"a\x7f"},{text:"a".repeat(4097)},{keys:["Enter"]},{x:1,y:1}]) {
+    assert.throws(()=>normalizeAction({...input,...change}),{code:"browser_action_invalid"});
+  }
+});
+
+test("a paste suffix cannot start a fresh edit or reuse another group", async () => {
+  const {performAction} = await import("./interact.mjs");
+  const wire = {kind:"paste_chunk", paste_id:17, part:2, parts:2,
+    width:970, height:610, document_epoch:3, paste_target:2, text:"ABCDEF"};
+  const suffix = normalizeAction(wire);
+  const changed = {code:"browser_document_changed"};
+  await assert.rejects(performAction({}, {}, suffix, ()=>{}), changed);
+  let writes = 0;
+  const handle = {evaluate:async(fn, value)=>{if (value) writes++; return true;}, dispose:async()=>{}};
+  const editor = {handle,id:2,visible:async()=>true};
+  const tab = {editor,paste:{editor,pasteId:18,epoch:3,parts:2,next:2,bytes:4096}};
+  await assert.rejects(performAction({}, tab, suffix, ()=>{}), changed);
+  assert.equal(writes,0);
+  assert.equal(tab.paste.pasteId,18);
+  await performAction({},tab,normalizeAction({...wire,paste_id:18}),()=>{});
+  assert.equal(writes,1);
+  assert.equal(tab.paste,null);
+  for (const change of [{paste_target:0},{kind:"paste"},{paste_id:0},{part:3},{part:0},{parts:1},{parts:6},{document_epoch:0}]) {
+    assert.throws(()=>normalizeAction({...wire,...change}),{code:"browser_action_invalid"});
+  }
 });

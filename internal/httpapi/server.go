@@ -58,6 +58,9 @@ type Config struct {
 	CodexAccounts     *codexaccount.Manager
 	AgentCapabilities *agentapi.Capabilities
 
+	// BrowserExternalOrigin pins the owner stream behind a TLS proxy.
+	BrowserExternalOrigin string
+
 	ScratchAttachmentLimit int64
 
 	ManagedProcesses *managedprocess.Manager
@@ -129,6 +132,7 @@ type Server struct {
 	hostedApps               *hostedapp.Manager
 	hardware                 *hardware.Manager
 	browser                  *browser.Service
+	browserExternalOrigin    string
 	desktop                  *desktop.Manager
 	agyAccounts              *agyaccount.Manager
 	claudeAccounts           *claudeaccount.Manager
@@ -289,6 +293,7 @@ func New(config Config) *Server {
 		secrets:                  config.Secrets,
 		hardware:                 config.Hardware,
 		browser:                  config.Browser,
+		browserExternalOrigin:    config.BrowserExternalOrigin,
 		desktop:                  config.Desktop,
 		agyAccounts:              config.AgyAccounts,
 		claudeAccounts:           config.ClaudeAccounts,

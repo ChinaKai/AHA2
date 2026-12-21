@@ -48,6 +48,7 @@ func (s *Server) registerBrowserRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/browser-grants/{id}/tabs/{tab}/navigate", s.withAuth(http.HandlerFunc(s.navigateBrowserTab)))
 	mux.Handle("GET /api/v1/browser-grants/{id}/tabs/{tab}/snapshot", s.withAuth(http.HandlerFunc(s.snapshotBrowserTab)))
 	mux.Handle("GET /api/v1/browser-grants/{id}/tabs/{tab}/frame", s.withAuth(http.HandlerFunc(s.browserTabFrame)))
+	mux.Handle("GET /api/v1/browser-grants/{id}/tabs/{tab}/stream", s.withAuth(http.HandlerFunc(s.browserStream)))
 	// Owner Web input: clicks, typing, keys, scrolling, right-click and drag.
 	// It shares the Agent action endpoint's grant/lease/fence/input-slot path
 	// and adds an explicit owner actor/source in the audit trail.
@@ -613,6 +614,18 @@ func (s *Server) browserTabFrame(writer http.ResponseWriter, request *http.Reque
 		writeBrowserFailure(writer, err)
 		return
 	}
+	if frame.PasteTarget != 0 {
+		writer.Header().Set("X-AHA2-Paste-Target", strconv.FormatUint(uint64(frame.PasteTarget), 10))
+	}
+	if frame.EditorID != 0 {
+		writer.Header().Set("X-AHA2-Editor", strconv.FormatUint(uint64(frame.EditorID), 10))
+	}
+	if frame.DocumentEpoch != 0 {
+		writer.Header().Set("X-AHA2-Document", strconv.FormatUint(frame.DocumentEpoch, 10))
+	}
+	if frame.SupportsSecondClick {
+		writer.Header().Set("X-AHA2-Second-Click", "1")
+	}
 	writeBrowserFrame(writer, frame)
 }
 
@@ -640,18 +653,50 @@ func (p browserActionPayload) action() browser.HostAction {
 	}
 }
 
+// Only the owner can bind ordinary text to a displayed top-level field.
+type ownerActionPayload struct {
+	PasteTarget uint32 `json:"pasteTarget,omitempty"`
+	PasteID     uint32 `json:"pasteId,omitempty"`
+	Part        int    `json:"part,omitempty"`
+	Parts       int    `json:"parts,omitempty"`
+	browserActionPayload
+	EditorID uint32 `json:"editorId,omitempty"`
+}
+
+func (p ownerActionPayload) ownerAction() browser.HostAction {
+	return p.action().WithEditor(p.EditorID).WithPasteTarget(p.PasteTarget).WithPastePart(p.PasteID, p.Part, p.Parts)
+}
+
 func (s *Server) ownerBrowserAction(writer http.ResponseWriter, request *http.Request) {
 	service := s.browserServiceOrError(writer)
 	if service == nil {
 		return
 	}
-	var payload browserActionPayload
+	var payload ownerActionPayload
 	if err := decodeJSON(request, &payload); err != nil {
 		writeErrorDetail(writer, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	action := payload.ownerAction()
+	if raw := request.Header.Get("X-AHA2-Document"); raw != "" {
+		epoch, err := strconv.ParseUint(raw, 10, 53)
+		if err != nil || epoch == 0 {
+			writeError(writer, http.StatusBadRequest, "browser_action_invalid")
+			return
+		}
+		action = action.WithDocument(epoch)
+	}
+	if request.Header.Get("X-AHA2-Viewport-Width") != "" || request.Header.Get("X-AHA2-Viewport-Height") != "" {
+		width, _ := strconv.Atoi(request.Header.Get("X-AHA2-Viewport-Width"))
+		height, _ := strconv.Atoi(request.Header.Get("X-AHA2-Viewport-Height"))
+		if width < 1 || height < 1 || width > 65535 || height > 65535 {
+			writeError(writer, http.StatusBadRequest, "browser_action_invalid")
+			return
+		}
+		action = action.WithViewport(width, height)
+	}
 	result, err := service.ActOwner(request.Context(), browserActor(request),
-		request.PathValue("id"), request.PathValue("tab"), payload.action())
+		request.PathValue("id"), request.PathValue("tab"), action)
 	if err != nil {
 		writeBrowserFailure(writer, err)
 		return

@@ -161,6 +161,7 @@ host 当前时间 + 5 分钟 + 30 秒偏差；裸 ID、NaN/Infinity、多分隔�
 | POST | `/v1/profiles/{id}/tabs/{tab}/uploads` | 把请求体中的 base64 文件交给 file input 或文件选择框；不读宿主路径 |
 | POST | `/v1/profiles/{id}/tabs/{tab}/uploads/stream` | 接收 AHA 发送的二进制文件流，按页面管理暂存副本 |
 | GET | `/v1/profiles/{id}/tabs/{tab}/frame?session_id=` | 返回只读 JPEG 画面；200ms 内复用上一帧 |
+| GET | `/v1/profiles/{id}/tabs/{tab}/view` | Owner 活动标签的二进制流，需宿主鉴权、会话、授权和连接标识。详见[推流与隔离验收](../docs/shared-browser-stream.md) |
 | DELETE | `/v1/profiles/{id}/tabs/{tab}?session_id=` | 关闭标签页 |
 | GET | `/v1/profiles/{id}/bookmarks?session_id=` | 读取 Profile 收藏夹，只返回 title/url/folder，不含路径 |
 | GET | `/v1/profiles/{id}/downloads?session_id=` | 列出本会话已捕获的下载（id/filename/size/created_at） |
@@ -226,7 +227,7 @@ lease hold 与底层 close/navigate/open 调用窗口；真实 Edge 仍需手工
 7. 在支持分窗的宿主上，用同一 Profile 给第二个 Task 建立授权。确认两个 Task
    各有独立窗口，不能查看或操作对方的标签页。
 8. 在面板中打开或选择标签页，确认只读画面出现且 URL 和标题正确。切回「桌面/窗口」或
-   关闭面板后，Network 面板应无新的 frame 请求，已有共享仍然有效。
+   关闭面板后，Network 面板中的 stream 连接应关闭，回退模式应停止 frame 请求，已有共享仍然有效。
 9. 在资源页关闭整个 Profile 的会话，确认两个 Task 的授权都已撤销，操作返回
    `browser_session_closed` 或 `browser_grant_revoked`。
 10. 区分两种模式验证宿主不可用/重启：

@@ -8,10 +8,11 @@ import {randomBytes, timingSafeEqual} from "node:crypto";
 import {constants as fsConstants, promises as fs} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {createProfileLocks, profileDir, safeProfileID} from "./lock.mjs";
-import {createTaskWindow} from "./windows.mjs";
+import {openView, viewport, withEmulatedSurface, captureEditor, confirmEditor, forgetEditor, insertBoundText} from "./view.mjs";
+import {createTaskWindow, nativeWindowID} from "./windows.mjs";
 import {navigatePage, openTabPage, START_PAGE_URL} from "./tabs.mjs";
 import {
-  captureElements, performAction, performUpload, performUploadFiles, normalizeAction,
+  cancelPaste, captureElements, performAction, performUpload, performUploadFiles, normalizeAction,
   validateUploadFilename, MAX_UPLOAD_BODY_BYTES, MAX_UPLOAD_FILES, MAX_STREAM_UPLOAD_TOTAL_BYTES,
 } from "./interact.mjs";
 import {createDownloadStore} from "./downloads.mjs";
@@ -359,12 +360,56 @@ function newTabID() {
   return `host-tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// A task window is a single scope. An exclusive headed session can contain
+// several native windows, each with its own foreground tab.
+async function previewGroup(session, tab, refresh = false) {
+  if (session.window || session.displayMode === "headless") return 0;
+  // Grouping is a selection hint, not authorization. Refresh it on tab
+  // discovery and activation, not once per frame in another native window.
+  if (refresh || !tab.previewGroup) {
+    tab.previewGroup = settleWithin(() => nativeWindowID(tab.page), PAGE_METADATA_TIMEOUT_MS, null);
+  }
+  return tab.previewGroup;
+}
+
+async function previewSelected(session, tab) {
+  if (!session.activeTabId || session.activeTabId === tab.id) return true;
+  if (session.window || session.displayMode === "headless") {
+    return !isTabPageLive(session.tabs.get(session.activeTabId));
+  }
+  const group = await previewGroup(session, tab);
+  if (group === null) return false;
+  for (const other of session.tabs.values()) {
+    if (other.activationSeq <= tab.activationSeq || !isTabPageLive(other)) continue;
+    const otherGroup = await previewGroup(session, other);
+    if (otherGroup === null || otherGroup === group) return false;
+  }
+  return true;
+}
+
 function markTabActive(session, tab) {
   if (!session || !tab) return;
+  if (session.activeTabId !== tab.id) {
+    // A delayed HTTP input from an earlier visit cannot become valid again
+    // merely because the same document was selected a second time.
+    cancelPaste(tab);
+    tab.documentEpoch++;
+    tab.frame = tab.framePending = null;
+    forgetEditor(tab);
+    tab.view?.refresh();
+  }
   session.activationSeq = (session.activationSeq || 0) + 1;
   tab.lastActivatedAt = Date.now();
   tab.activationSeq = session.activationSeq;
   session.activeTabId = tab.id;
+  for (const other of session.tabs.values()) {
+    if (other === tab || !other.view) continue;
+    const view = other.view;
+    if (session.window || session.displayMode === "headless") view.close();
+    else void Promise.all([previewGroup(session, tab, true), previewGroup(session, other, true)]).then(([a,b]) => {
+      if (a === null || b === null || a === b) view.close();
+    });
+  }
 }
 
 function refreshActiveTabAfterClose(session, closedTabID) {
@@ -373,7 +418,8 @@ function refreshActiveTabAfterClose(session, closedTabID) {
   for (const candidate of session.tabs.values()) {
     if ((candidate.activationSeq || 0) > (best?.activationSeq || 0)) best = candidate;
   }
-  session.activeTabId = best ? best.id : "";
+  if (best) markTabActive(session, best);
+  else session.activeTabId = "";
 }
 
 function isTabPageLive(tab) {
@@ -418,7 +464,7 @@ function attachPage(session, page, id = "", options = {}) {
     }
   }
   const tab = {
-    id: id || newTabID(), page, url: "", title: "", frame: null, framePending: null,
+    id: id || newTabID(), page, url: "", title: "", frame: null, framePending: null, documentEpoch: 1,
     lastActivatedAt: 0, activationSeq: 0,
     // Structured-snapshot refs carry this generation; navigation and a newer
     // snapshot invalidate every earlier ref.
@@ -431,8 +477,24 @@ function attachPage(session, page, id = "", options = {}) {
   }
   session.tabs.set(tab.id, tab);
   if (options.activate) markTabActive(session, tab);
+  // The bitmap covers the frame tree, not just the main document. Never
+  // let a replacement child inherit input from the previous document.
+  const invalidate = frame => {
+    cancelPaste(tab);
+    tab.documentEpoch++;
+    tab.frame = tab.framePending = null;
+    if (frame === page.mainFrame()) {
+      forgetEditor(tab);
+      tab.cancelPreview?.();
+      tab.view?.close();
+    } else tab.view?.refresh();
+  };
+  page.on?.("framenavigated", invalidate);
+  page.on?.("framedetached", invalidate);
   try {
     page.on("close", () => {
+      cancelPaste(tab);
+      forgetEditor(tab);
       void session.uploads.releasePage(page);
       const current = session.tabs.get(tab.id);
       if (current && current.page === page) {
@@ -485,11 +547,12 @@ async function describePage(tab) {
   // budget: a wedged page costs one timeout instead of three serialized ones.
   const startedAt = Date.now();
   const titleProbe = settleWithin(() => page.title(), PAGE_METADATA_TIMEOUT_MS, "");
-  const active = (await settleWithin(
+  const visibility = await settleWithin(
     () => page.evaluate(() => document.visibilityState),
     PAGE_METADATA_TIMEOUT_MS,
     "",
-  )) === "visible";
+  );
+  const active = visibility === "visible";
   // visibilityState is per page and cannot tell two browser windows apart: a
   // Profile with several windows has one visible tab in each. document.hasFocus
   // is per top-level browsing context, so only the foreground window's current
@@ -506,7 +569,7 @@ async function describePage(tab) {
     );
   }
   const [title, focusedValue] = await Promise.all([titleProbe, focusProbe]);
-  return {id: tab.id, url, title, active, focused: focusedValue === true};
+  return {id: tab.id, url, title, active, focused: focusedValue === true, hidden: visibility === "hidden"};
 }
 
 async function listSessionPages(session) {
@@ -519,6 +582,7 @@ async function listSessionPages(session) {
     }
   }
   const tabs = [...session.tabs.values()];
+  const selection = session.activationSeq;
   const result = new Array(tabs.length);
   let next = 0;
   const worker = async () => {
@@ -527,13 +591,37 @@ async function listSessionPages(session) {
       if (index >= tabs.length) return;
       if (!session.window || await session.window.owns(tabs[index].page)) {
         const info = await describePage(tabs[index]);
-        if (info) result[index] = {tab: tabs[index], info};
+        if (info) result[index] = {tab: tabs[index], info, group: await previewGroup(session, tabs[index], true)};
       }
     }
   };
   const workers = Math.min(8, Math.max(1, tabs.length));
   await Promise.all(Array.from({length: workers}, worker));
   const entries = result.filter(Boolean);
+  // On an offscreen desktop more than one page in the SAME window can
+  // report visible. Even hasFocus() may select the old start page after an
+  // iframe loses focus. Prefer the host's explicit selection in that case.
+  if (session.displayMode === "headed") {
+    const groups = new Map();
+    for (const entry of entries) {
+      if (entry.group == null) continue;
+      if (!groups.has(entry.group)) groups.set(entry.group, []);
+      groups.get(entry.group).push(entry);
+    }
+    for (const group of groups.values()) {
+      const visible = group.filter(entry => entry.info.active);
+      const tracked = pickPreferredEntry(session, group);
+      if (!tracked.tab.activationSeq) continue;
+      if (visible.length === 1 && tracked.info.hidden && session.activationSeq === selection) {
+        // A native switch can happen outside AHA.
+        markTabActive(session, visible[0].tab);
+      } else if (visible.length > 1 && tracked.info.active) {
+        for (const entry of visible) {
+          if (entry !== tracked) entry.info.active = entry.info.focused = false;
+        }
+      }
+    }
+  }
   // In headless/background Chromium, every tab can simultaneously report
   // visible/focused. Narrow ambiguous multi-focused (and headless multi-active)
   // results to the tracked foreground tab so clients do not fall back to a
@@ -554,7 +642,7 @@ async function listSessionPages(session) {
       }
     }
   }
-  return entries.map(entry => entry.info);
+  return entries.map(({info: {hidden, ...info}}) => info);
 }
 
 const FENCE_WAIT_TIMEOUT_MS = 5000;
@@ -873,15 +961,59 @@ function tabPayload(tab) {
   return {tab: {id: tab.id, url: tab.url, title: tab.title}};
 }
 
+// Playwright serializes screenshots. A capture already waiting on a
+// replaced document can occupy its queue for the full five seconds. Stop
+// waiting for that result immediately, but keep at most one such capture
+// and one short-lived CDP read until Playwright releases the slot.
+async function previewJPEG(tab) {
+  const native = tab.page.viewportSize?.() === null && typeof tab.page.context?.().newCDPSession === "function";
+  if (tab.pendingJPEG) return unclippedJPEG(tab, "recoveryJPEG");
+  const shot = native ? unclippedJPEG(tab, "nativeJPEG") :
+    withEmulatedSurface(tab.page, () => tab.page.screenshot({type:"jpeg", quality:FRAME_QUALITY, timeout:5000, scale:"css"}));
+  tab.pendingJPEG = shot;
+  const changed = new Promise(resolve => { tab.cancelPreview = () => resolve(null); });
+  shot.finally(() => { tab.pendingJPEG = tab.cancelPreview = null; }).catch(() => {});
+  return Promise.race([shot, changed]);
+}
+
+// Keep recovery independent of a stalled capture on the old document.
+async function unclippedJPEG(tab, slot) {
+  if (tab[slot]) return null;
+  let expired = false, client;
+  const read = (async () => {
+    client = await tab.page.context().newCDPSession(tab.page);
+    if (expired) {
+      await client.detach().catch(() => {});
+      return null;
+    }
+    const {data} = await client.send("Page.captureScreenshot", {
+      format:"jpeg", quality:FRAME_QUALITY, fromSurface:true, captureBeyondViewport:false,
+    });
+    return Buffer.from(data,"base64");
+  })();
+  tab[slot] = read;
+  read.finally(() => { tab[slot] = null; }).catch(() => {});
+  try {
+    return await settleWithin(() => read, 5000, null);
+  } finally {
+    expired = true;
+    if (client) void client.detach().catch(() => {});
+  }
+}
+
 // The frame is a screenshot of the page viewport, but its pixel size can differ
 // from the CSS viewport (device scale factor, browser window resizing). AHA and
 // the Web UI need the CSS viewport size that belongs to this exact image to map
 // a click on the displayed, letterboxed picture back to page coordinates.
-function sendFrame(response, buffer, cached, viewport) {
+function sendFrame(response, buffer, cached, viewport, epoch, editorId, pasteTarget) {
   const headers = {
     "Content-Type": "image/jpeg",
     "Cache-Control": "no-store",
     "Content-Length": buffer.length,
+    "X-AHA2-Second-Click": "1",
+    "X-AHA2-Document": String(epoch),
+    "X-AHA2-Editor": String(editorId || 0),
+    "X-AHA2-Paste-Target": String(pasteTarget || 0),
     "X-AHA2-Frame-Cached": cached ? "1" : "0",
   };
   if (viewport && Number.isInteger(viewport.width) && Number.isInteger(viewport.height) &&
@@ -936,6 +1068,7 @@ export function createHostServer(options) {
     clearTimeout(scope.timer);
     scope.retired = true;
     scope.fence = "released:" + scope.grant;
+    for (const tab of scope.tabs.values()) { cancelPaste(tab); forgetEditor(tab); tab.view?.close(); }
     scope.closing = withSessionGate(scope, "write", fenceWaitTimeoutMs, async () => {
       await scope.window?.close();
       await scope.downloads.close();
@@ -1263,6 +1396,7 @@ export function createHostServer(options) {
       // readers may still run (and fail if their fence is stale), which lets
       // the next holder take a snapshot while an old operation is paused.
       session.fence = nextFence;
+      for (const tab of session.tabs.values()) { cancelPaste(tab); forgetEditor(tab); tab.view?.close(); }
       try {
         const release = await session.gate.acquire("write", fenceWaitTimeoutMs);
         session.autoOpen = false; // Owner login or exclusive control took over.
@@ -1441,12 +1575,14 @@ export function createHostServer(options) {
         });
       }
       const tab = parts[4] ? session.tabs.get(parts[4]) : null;
-      if (!tab || (session.window && !await session.window.owns(tab.page)) ||
+      const owns = () => tab.view && tab.view.id === body.view_id
+        ? tab.view.owns() : session.window.owns(tab.page);
+      if (!tab || (session.window && !await owns()) ||
           ((session.window || session.fence.startsWith("browser_login_")) && !validateURL(tab.page.url()))) {
         return json(response, 404, fail(404, "browser_tab_not_found", "tab not found").body);
       }
       // A page may have moved while this request waited behind the gate.
-      const stillOwned = async () => await session.window.owns(tab.page) && !session.retired && validateURL(tab.page.url());
+      const stillOwned = async () => await owns() && !session.retired && validateURL(tab.page.url());
       if (parts.length === 5 && request.method === "DELETE") {
         const closed = await runMutation(response, session, url.searchParams.get("fence") || "", beforeMutation, failLeaseHold, async () => {
           if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
@@ -1496,23 +1632,36 @@ export function createHostServer(options) {
           }
         });
       }
+      if (parts.length === 6 && parts[5] === "view" && request.method === "GET") {
+        const id = request.headers["x-aha2-view"];
+        const fence = request.headers["x-aha2-grant"];
+        if (!id || !fence || fence !== session.fence || suppliedSession !== session.id || tab.view) {
+          return fenceFailure(response, "browser_fence_stale");
+        }
+        const valid = async client => await previewSelected(session, tab) && (!session.window ||
+          (await session.window.owns(tab.page, client) && validateURL(tab.page.url()))) &&
+          state.get(profileID) === parent && !session.retired && !session.switching &&
+          session.fence === fence && (!session.expiry || session.expiry > Date.now()) &&
+          session.tabs.get(tab.id) === tab && isTabPageLive(tab);
+        return openView({tab, session, response, id, valid, maxBytes:MAX_FRAME_BYTES,
+          bindDocument: ["epoch32","editor32","paste32"].includes(request.headers["x-aha2-view-format"]),
+          bindEditor: ["editor32","paste32"].includes(request.headers["x-aha2-view-format"]),
+          bindPaste: request.headers["x-aha2-view-format"] === "paste32"});
+      }
       if (parts.length === 6 && parts[5] === "frame" && request.method === "GET") {
         // Read-only preview: one JPEG of the page viewport. Frames are throttled
         // to FRAME_MIN_INTERVAL_MS and reused while the tab is unchanged, so a
         // fast client cannot turn into an unbounded screenshot loop.
+        const epoch = tab.documentEpoch;
+        if (!await previewSelected(session, tab)) {
+          return json(response, 409, fail(409, "browser_tab_not_active", "页面在后台，请切换到该标签页后重试").body);
+        }
         const now = Date.now();
         if (tab.frame && now - tab.frame.at < FRAME_MIN_INTERVAL_MS) {
-          return sendFrame(response, tab.frame.buffer, true, tab.frame.viewport);
+          return sendFrame(response, tab.frame.buffer, true, tab.frame.viewport, tab.documentEpoch, tab.frame.editorId, tab.frame.pasteTarget);
         }
         try {
           if (!tab.framePending) {
-            if (session.displayMode === "headless" && session.activeTabId && session.activeTabId !== tab.id) {
-              const activeTab = session.tabs.get(session.activeTabId);
-              if (isTabPageLive(activeTab)) {
-                return json(response, 409, fail(409, "browser_tab_not_active",
-                  "页面在后台，请切换到该标签页后重试").body);
-              }
-            }
             const visibility = await settleWithin(
               () => tab.page.evaluate(() => document.visibilityState), PAGE_METADATA_TIMEOUT_MS, "",
             );
@@ -1553,29 +1702,41 @@ export function createHostServer(options) {
                 }
                 return {width: 0, height: 0};
               })();
+              const editor = await captureEditor(tab);
               const [buffer, viewport] = await Promise.all([
-                // "css" makes the image pixels match the CSS viewport even on
-                // a device-scale-factor display; the Web UI still requires the
-                // explicit viewport headers to map input.
-                tab.page.screenshot({type: "jpeg", quality: FRAME_QUALITY, timeout: 5000, scale: "css"}),
+                // Recovery images can use device pixels. Always pair
+                // the actual image with its explicit CSS viewport.
+                previewJPEG(tab),
                 viewportProbe,
               ]);
+              if (epoch !== tab.documentEpoch) return null;
               if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
                 throw new Error("browser screenshot returned no data");
               }
               if (buffer.length > MAX_FRAME_BYTES) {
                 throw new Error("browser screenshot exceeded the frame size limit");
               }
-              return {buffer, viewport};
+              const pasteTarget = await confirmEditor(tab, editor, epoch);
+              // Focus moved while the pixels were being read. Discard this
+              // capture instead of publishing a new field with the old ID.
+              if (editor ? !pasteTarget : await captureEditor(tab)) return null;
+              return {buffer, viewport, pasteTarget, editorId:editor?.continuous ? pasteTarget : 0};
             })();
             tab.framePending = capture;
             capture.finally(() => {
               if (tab.framePending === capture) tab.framePending = null;
             }).catch(() => {});
           }
-          const {buffer, viewport} = await tab.framePending;
-          tab.frame = {at: Date.now(), buffer, viewport};
-          return sendFrame(response, buffer, false, viewport);
+          const result = await tab.framePending;
+          if (!await previewSelected(session, tab) || (session.window && !await stillOwned())) {
+            return json(response, 409, fail(409, "browser_tab_not_active", "页面已切换").body);
+          }
+          if (!result || epoch !== tab.documentEpoch) {
+            return json(response, 409, fail(409, "browser_document_changed", "页面已更新").body);
+          }
+          const {buffer, viewport, editorId, pasteTarget} = result;
+          tab.frame = {at: Date.now(), buffer, viewport, editorId, pasteTarget};
+          return sendFrame(response, buffer, false, viewport, epoch, editorId, pasteTarget);
         } catch (error) {
           console.error(`tab frame failed profile=${profileID} diagnostic=${diagnostics(error, root, "")}`);
           const timedOut = error && (error.name === "TimeoutError" || /Timeout \d+ms exceeded/i.test(String(error.message || "")));
@@ -1632,14 +1793,53 @@ export function createHostServer(options) {
             const fenceCode = fenceStatus(session, body.fence, hold);
             if (fenceCode) return fenceFailure(response, fenceCode);
             try {
-              const result = await performAction(tab.page, tab, action);
-              markTabActive(session, tab);
+              if (!body.view_id && (body.width || body.height)) {
+                const size = await viewport(tab.page);
+                if (size.width !== body.width || size.height !== body.height ||
+                    !await previewSelected(session, tab)) {
+                  return json(response, 400, fail(400, "browser_action_invalid", "viewport changed").body);
+                }
+                if ((session.window && !await stillOwned()) || fenceStatus(session, body.fence, hold)) {
+                  return fenceFailure(response, "browser_fence_stale");
+                }
+              }
+              const view = tab.view;
+              if (body.view_id && (!view || view.id !== body.view_id)) return fenceFailure(response, "browser_fence_stale");
+              const epoch = body.document_epoch ?? tab.documentEpoch;
+              // A child-only navigation may leave a previously presented
+              // top-level editor intact. No pointer/shortcut/paste exception.
+              const editor = body.editor_id && tab.editor;
+              const bound = editor?.continuous && editor.id === body.editor_id && action.kind === "text" &&
+                body.width && body.height && body.document_epoch && editor.first &&
+                epoch >= editor.first && epoch <= tab.documentEpoch && (!body.view_id || view.bindEditor);
+              const paste = action.kind === "paste" || action.kind === "paste_chunk";
+              const target = paste && tab.editor;
+              if ((paste && (!target || !target.first || target.id !== body.paste_target ||
+                  target.first > epoch || (body.view_id && !view.bindPaste))) ||
+                  (body.editor_id && !bound) || (!bound && epoch !== tab.documentEpoch) ||
+                  (body.view_id && view.bindDocument && !body.document_epoch)) {
+                return json(response, 409, fail(409, "browser_document_changed", "document changed").body);
+              }
+              const selection = session.activationSeq;
+              const checkInput = body.view_id || body.width ? (nextCell = false) => {
+                if ((paste && !nextCell && tab.editor !== target) || (bound ? tab.editor !== editor : epoch !== tab.documentEpoch) || selection !== session.activationSeq || (body.view_id && !view.active())) {
+                  throw Object.assign(new Error("document changed"), {code:"browser_document_changed"});
+                }
+              } : undefined;
+              const perform = () => {
+                if (action.kind !== "paste_chunk") cancelPaste(tab);
+                if (!bound) return performAction(tab.page, tab, action, checkInput);
+                checkInput();
+                return insertBoundText(editor, action.text);
+              };
+              const result = body.view_id ? await view.input(action, body.width, body.height, perform) : await perform();
+              if (!body.view_id && !body.width) markTabActive(session, tab);
               tab.frame = null;
               return json(response, 200, {action: result});
             } catch (error) {
               const code = error && error.code ? error.code : "browser_action_failed";
               const status = code === "browser_element_not_found" ? 404
-                : code === "browser_element_stale" ? 409
+                : code === "browser_element_stale" || code === "browser_document_changed" ? 409
                   : code === "browser_action_invalid" ? 400 : 502;
               // Never echo Playwright's diagnostic: it can contain typed text
               // or page-derived selectors.

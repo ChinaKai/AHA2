@@ -145,6 +145,8 @@ async function startRealHost({downloadOptions = null} = {}) {
     root, token: TOKEN, hostID: "real",
     chromium: {launchPersistentContext: (dir, options) => chromium.launchPersistentContext(dir, {
       ...options, args: [...options.args, "--disable-background-networking",
+        ...(headed && process.platform === "linux" && process.env.AHA2_CHROMIUM_OZONE === "1"
+          ? ["--ozone-platform=headless", "--window-size=1280,900"] : []),
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=127.0.0.1"],
     })},
@@ -171,7 +173,12 @@ async function startRealHost({downloadOptions = null} = {}) {
     await new Promise(resolve => host.server.close(resolve));
     await new Promise(resolve => server.close(resolve));
   };
-  return {host, root, origin, call, close};
+  const stream = (scope, tab, id) => fetch(base + `/v1/profiles/${PROFILE}/tabs/${tab}/view`, {
+    headers: {Authorization: `Bearer ${TOKEN}`, "X-AHA2-Session-ID": scope.id,
+      "X-AHA2-Grant": scope.grant, "X-AHA2-View": id},
+    signal: AbortSignal.timeout(15000),
+  });
+  return {host, root, origin, call, close, stream};
 }
 
 async function openTab(host, url, fence = "") {
@@ -855,12 +862,57 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     }
     assert.equal(await owner.inputValue("#alpha"), "owner");
     for (const foreign of [right, ownerID]) {
+      assert.equal((await host.stream(a.scope, foreign, "wrong-window")).status, 404);
       for (const suffix of ["/snapshot", "/frame"]) assert.equal((await a.call("GET", "/tabs/" + foreign + suffix)).status, 404);
       for (const suffix of ["/activate", "/navigate", "/uploads", "/actions"]) {
         assert.equal((await a.call("POST", "/tabs/" + foreign + suffix, {})).status, 404);
       }
       assert.equal((await a.call("DELETE", "/tabs/" + foreign)).status, 404);
     }
+    await pageA.bringToFront();
+    const live = await host.stream(a.scope, left, "left-view");
+    assert.equal(live.status, 200);
+    const reader = live.body.getReader();
+    assert.equal((await reader.read()).done, false);
+    const size = await pageA.evaluate(() => ({width: innerWidth, height: innerHeight}));
+    const action = {kind:"click", view_id:"left-view", x:30, y:15, ...size};
+    assert.equal((await b.call("POST", "/tabs/" + right + "/actions", action)).status, 409);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", {...action, width:size.width+1})).status, 400);
+    await owner.bringToFront();
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", action)).status, 200);
+    // Keep two grant-bound live views. Opening another tab in A must
+    // invalidate only A's old stream, even if both tabs report visible.
+    const sibling = await host.stream(b.scope, right, "right-view");
+    assert.equal(sibling.status, 200);
+    const siblingReader = sibling.body.getReader();
+    assert.equal((await siblingReader.read()).done, false);
+    const next = await open(a);
+    const nextPage = a.scope.tabs.get(next).page;
+    await waitFor(() => !a.scope.tabs.get(left).view, 5000, "old A view detached");
+    assert.equal(a.scope.activeTabId, next);
+    assert.equal((await a.call("GET", "/tabs/" + left + "/frame")).status, 409);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", action)).status, 409);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", {...action,view_id:""})).status, 400);
+    const current = await host.stream(a.scope, next, "next-view");
+    assert.equal(current.status, 200);
+    const currentReader = current.body.getReader();
+    assert.equal((await currentReader.read()).done, false);
+    for (const [client, target, page, view_id] of [
+      [a, next, nextPage, "next-view"], [b, right, pageB, "right-view"],
+    ]) {
+      const dimensions = await page.evaluate(() => {
+        window.presses = 0;
+        document.addEventListener("click", () => window.presses++);
+        return {width:innerWidth,height:innerHeight};
+      });
+      assert.equal((await client.call("POST", "/tabs/" + target + "/actions", {
+        ...action, ...dimensions, view_id,
+      })).status, 200);
+      assert.equal(await page.evaluate(() => window.presses), 1);
+    }
+    await Promise.all([reader.cancel(), siblingReader.cancel(), currentReader.cancel()]);
+    assert.equal((await a.call("DELETE", "/tabs/" + next)).status, 200);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/activate", {})).status, 200);
     await pageA.bringToFront();
     const frame = await a.call("GET", "/tabs/" + left + "/frame");
     assert.equal(frame.status, 200);
@@ -915,6 +967,64 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     assert.equal(session.windows.size, 0);
     assert.equal(owner.isClosed(), false);
     assert.deepEqual(new Set(session.context.pages()), new Set([original, native, owner]));
+  } finally {
+    await host.close();
+  }
+});
+
+test("real chromium: reject partial mouse gestures and detach on disconnect, tab switch and revocation", {
+  skip: !enabled, timeout: 45_000,
+}, async () => {
+  const host = await startRealHost();
+  const prefix = `/v1/profiles/${PROFILE}`;
+  try {
+    const id = await openTab(host, host.origin + "/blank");
+    const session = host.host.state.get(PROFILE);
+    assert.equal(session.displayMode, headed ? "headed" : "headless");
+    const tab = session.tabs.get(id);
+    const page = tab.page;
+    const grant = "browser_grant_cancel";
+    const fence = grant + "|" + (Date.now() + 60000);
+    assert.equal((await host.call("POST", prefix + "/fence", {expected_fence:"", fence:grant})).status, 200);
+    const path = prefix + "/tabs/" + id;
+    for (const reason of ["disconnect", "switch", "revoke"]) {
+      await page.evaluate(() => {
+        document.body.innerHTML = '<button style="position:fixed;inset:0">Test</button>';
+        const b = document.querySelector("button");
+        window.events = [];
+        b.onpointerdown = e => { b.setPointerCapture(e.pointerId); events.push("down"); };
+        b.onpointerup = () => events.push("up");
+        b.onclick = () => events.push("click");
+        b.onauxclick = () => events.push("auxclick");
+      });
+      const stream = await host.stream({id:session.id, grant}, id, reason);
+      assert.equal(stream.status, 200);
+      const reader = stream.body.getReader();
+      assert.equal((await reader.read()).done, false);
+      const size = await page.evaluate(() => ({width: innerWidth, height: innerHeight}));
+      const action = {view_id:reason, fence, ...size, x:70, y:70, kind:"down"};
+      for (const kind of ["down", "down2", "move", "up"]) {
+        assert.equal((await host.call("POST", path + "/actions", {...action, kind})).status, 400);
+      }
+      assert.deepEqual(await page.evaluate(() => events), []);
+      if (reason === "disconnect") {
+        await reader.cancel();
+      } else if (reason === "switch") {
+        assert.equal((await host.call("POST", prefix + "/tabs", {url:host.origin + "/blank?other", fence})).status, 201);
+      } else {
+        assert.equal((await host.call("POST", prefix + "/fence", {expected_fence:grant, fence:""})).status, 200);
+      }
+      await waitFor(() => !tab.view, 5000, "cancelled view detached");
+      if (reason === "switch") {
+        assert.equal((await host.call("POST", path + "/activate", {fence})).status, 200);
+      }
+      assert.deepEqual(await page.evaluate(() => {
+        const button = document.querySelector("button");
+        return [events, button.hasPointerCapture(1), button.matches(":active")];
+      }), [[],false,false], reason);
+      await page.mouse.click(70,70);
+      assert.deepEqual(await page.evaluate(() => events), ["down","up","click"], reason);
+    }
   } finally {
     await host.close();
   }

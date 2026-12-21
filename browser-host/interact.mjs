@@ -251,12 +251,12 @@ function normalizeKeyToken(token) {
 }
 
 // The host accepts a closed action set. The first six kinds are the Agent set;
-// context_click, text and drag are Owner-only additions (AHA enforces the
+// context_click, text, paste and drag are Owner-only additions (AHA enforces the
 // boundary before the host call; the host still validates every field).
 export function normalizeAction(input) {
   const kind = String(input && input.kind || "").trim();
   if (!["click", "double_click", "hover", "type", "key", "scroll",
-    "context_click", "text", "drag"].includes(kind)) {
+    "context_click", "text", "paste", "paste_chunk", "drag", "second_click"].includes(kind)) {
     throw invalid("unsupported action");
   }
   const hasRef = typeof input.ref === "string" && input.ref.trim() !== "";
@@ -285,19 +285,32 @@ export function normalizeAction(input) {
     toX: hasToX ? input.to_x : null, toY: hasToY ? input.to_y : null,
     text: "", keys: [], deltaX: 0, deltaY: 0,
   };
+  if (input.paste_target != null && kind !== "paste" && kind !== "paste_chunk") throw invalid();
+  if (kind === "paste_chunk") {
+    if (!Number.isInteger(input.paste_id) || input.paste_id < 1 || input.paste_id > 0xffffffff ||
+        !Number.isInteger(input.part) || !Number.isInteger(input.parts) ||
+        input.parts < 2 || input.parts > 5 || input.part < 1 || input.part > input.parts) throw invalid();
+    Object.assign(action,{pasteId:input.paste_id, part:input.part, parts:input.parts, epoch:input.document_epoch});
+  } else if (input.paste_id || input.part || input.parts) throw invalid();
   const hasExtraPayload = () => String(input.text || "") !== "" ||
     (Array.isArray(input.keys) && input.keys.length > 0) ||
     (Number.isInteger(input.delta_x) && input.delta_x !== 0) ||
     (Number.isInteger(input.delta_y) && input.delta_y !== 0);
-  if (kind === "click" || kind === "double_click" || kind === "hover" || kind === "context_click") {
+  if (kind === "second_click" && !hasCoords) throw invalid("coordinates required");
+  if (kind === "click" || kind === "second_click" || kind === "double_click" || kind === "hover" || kind === "context_click") {
     if (!hasRef && !hasCoords) throw invalid("element ref or coordinates are required");
     if (hasExtraPayload()) throw invalid("this action does not accept input content");
-  } else if (kind === "text") {
+  } else if (kind === "text" || kind === "paste" || kind === "paste_chunk") {
     if (hasRef || hasCoords) throw invalid("text action does not accept a target");
     const text = String(input.text || "");
     if (!text) throw invalid("text is required");
     if (Buffer.byteLength(text, "utf8") > MAX_ACTION_TEXT_BYTES) throw invalid("text is too long");
-    if (/[\u0000\r\n\u007f]/.test(text)) throw invalid("text contains control characters");
+    if (kind !== "text" && (!Number.isInteger(input.paste_target) || input.paste_target < 1 || input.paste_target > 0xffffffff ||
+        !Number.isSafeInteger(input.document_epoch) || input.document_epoch <= 0 ||
+        !Number.isInteger(input.width) || input.width <= 0 || !Number.isInteger(input.height) || input.height <= 0)) {
+      throw invalid("paste requires a displayed document");
+    }
+    if (/[\u0000\r\u007f]/.test(text) || (kind === "text" && text.includes("\n"))) throw invalid("text contains control characters");
     if ((Array.isArray(input.keys) && input.keys.length > 0) ||
         (Number.isInteger(input.delta_x) && input.delta_x !== 0) ||
         (Number.isInteger(input.delta_y) && input.delta_y !== 0)) {
@@ -366,13 +379,124 @@ async function checkViewport(page, x, y) {
   if (x > size.width || y > size.height) throw invalid("coordinates are outside the viewport");
 }
 
-export async function performAction(page, tab, action) {
+// A multipart paste owns one focus binding, not one per chunk. Store no
+// clipboard text. Any intervening action or loss of focus ends this edit.
+export function cancelPaste(tab) {
+  const paste = tab.paste;
+  if (!paste) return;
+  tab.paste = null;
+  clearTimeout(paste.timer);
+}
+
+async function pastePart(tab, action, checkInput) {
+  const {pasteId,part,parts,epoch,text} = action;
+  // The frame producer owns the target handle. Never acquire a new one here.
+  let paste = tab.paste;
+  if (part === 1) {
+    cancelPaste(tab);
+    paste = tab.paste = {editor:tab.editor,pasteId,parts,epoch,next:1,bytes:0};
+    paste.timer = setTimeout(()=>{ if (tab.paste === paste) cancelPaste(tab); },20000);
+    paste.timer.unref?.();
+  }
+  // A late suffix for another group cannot cancel the current one.
+  if (!paste || paste.pasteId !== pasteId) throw invalid("paste changed", "browser_document_changed");
+  let keep = false;
+  try {
+    checkInput();
+    const bytes = paste.bytes + Buffer.byteLength(text);
+    if (!paste.editor || paste.editor !== tab.editor || paste.epoch !== epoch || paste.parts !== parts || paste.next !== part || bytes > 16 * 1024) {
+      throw invalid("paste sequence changed", "browser_document_changed");
+    }
+    if (!await paste.editor.visible()) throw invalid("paste target covered", "browser_document_changed");
+    checkInput();
+    const written = await paste.editor.handle.evaluate((target,value) =>
+      target.valid() && document.execCommand("insertText",false,value), text).catch(()=>false);
+    if (!written) throw invalid("paste target changed", "browser_document_changed");
+    paste.bytes = bytes;
+    paste.next++;
+    keep = part < parts;
+  } finally {
+    if (!keep && tab.paste === paste) cancelPaste(tab);
+  }
+}
+
+// A native insert into maxlength=1 truncates a whole code. Only follow
+// focus through an existing run of empty one-character inputs. Keep the
+// handle in the original execution context so a new document cannot take
+// over the suffix. Never move focus, retry a partial edit or dispatch keys.
+async function pasteAtFocus(editor, text, checkInput) {
+  if (/^[A-Za-z0-9]{2,12}$/.test(text)) {
+    const cells = await editor.handle.evaluateHandle((probe, length) => {
+      if (!probe.valid()) return null;
+      const first = probe.field;
+      if (!(first instanceof HTMLInputElement) || first.maxLength !== 1) return null;
+      const inputs = Array.from(first.getRootNode().querySelectorAll("input"));
+      const start = inputs.indexOf(first);
+      const group = inputs.slice(start, start + length);
+      return group.length === length && group.every(el => el.form === first.form &&
+        el.maxLength === 1 && !el.disabled && !el.readOnly && !el.value) ?
+        {group,form:first.form,root:first.getRootNode(),valid:probe.valid} : null;
+    }, text.length);
+    try {
+      if (await cells.evaluate(group => !!group)) {
+        for (let index = 0; index < text.length; index++) {
+          // Only after the first verified write can the page itself
+          // advance focus within this exact, pre-existing set of cells.
+          const center = await cells.evaluate(({group}, i) => {
+            const rect = group[i].getBoundingClientRect();
+            return {x:rect.x+rect.width/2, y:rect.y+rect.height/2};
+          },index);
+          if (!await editor.visible(center)) throw invalid("paste target covered");
+          checkInput(index > 0);
+          const written = await cells.evaluate(({group,form,root,valid}, {index, char, center}) => {
+            const cell = group[index];
+            if ((!index && !valid()) || cell.form !== form || cell.getRootNode() !== root ||
+                cell.readOnly || cell.disabled || !cell.checkVisibility()) return false;
+            const rect = cell.getBoundingClientRect();
+            const x = rect.x+rect.width/2, y = rect.y+rect.height/2;
+            if (x !== center.x || y !== center.y) return false;
+            let hit = document.elementFromPoint(x,y);
+            while (hit?.shadowRoot) {
+              const child = hit.shadowRoot.elementFromPoint(x,y);
+              if (!child || child === hit) break;
+              hit = child;
+            }
+            let focused = document.activeElement;
+            while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+            return hit === cell && cell.isConnected && cell.ownerDocument === document && focused === cell &&
+              cell.maxLength === 1 && !cell.value && document.execCommand("insertText", false, char);
+          }, {index, char:text[index], center});
+          if (!written) throw invalid("paste focus changed");
+        }
+        return;
+      }
+    } finally {
+      await cells.dispose();
+    }
+  }
+  if (!await editor.visible()) throw invalid("paste target covered");
+  checkInput();
+  const written = await editor.handle.evaluate((probe,value) =>
+    probe.valid() && document.execCommand("insertText",false,value), text).catch(()=>false);
+  if (!written) throw invalid("paste target changed", "browser_document_changed");
+}
+
+export async function performAction(page, tab, action, checkInput) {
   const target = action.ref ? await elementLocator(page, tab, action.ref) : null;
   if (!target && action.x !== null) await checkViewport(page, action.x, action.y);
+  // Navigation can commit while a viewport/locator or an initial hover
+  // is awaited. Check the displayed document at the dispatch boundary.
+  checkInput?.();
   switch (action.kind) {
     case "click":
       if (target) await target.click({timeout: 5000});
       else await page.mouse.click(action.x, action.y);
+      break;
+    case "second_click":
+      await page.mouse.move(action.x, action.y);
+      checkInput?.();
+      await page.mouse.down({clickCount: 2});
+      await page.mouse.up({clickCount: 2});
       break;
     case "double_click":
       if (target) await target.dblclick({timeout: 5000});
@@ -391,23 +515,43 @@ export async function performAction(page, tab, action) {
     case "type":
       if (target) await target.click({timeout: 5000});
       else await page.mouse.click(action.x, action.y);
-      await page.keyboard.type(action.text);
+      checkInput?.();
+      if (checkInput && action.text.length > 1) await page.keyboard.insertText(action.text);
+      else await page.keyboard.type(action.text);
+      break;
+    case "paste_chunk":
+      await pastePart(tab, action, checkInput);
+      break;
+    case "paste":
+      try {
+        await pasteAtFocus(tab.editor, action.text, checkInput);
+      } catch {
+        // Losing the original execution context during auto-advance
+        // cancels the rest, even if the next document also has cells.
+        throw invalid("paste target changed", "browser_document_changed");
+      }
       break;
     case "text":
       // Type into the page's current focus. The Owner clicks the target first
       // (a click action), so continuous typing does not re-click or move focus.
-      await page.keyboard.type(action.text);
+      // One browser edit per owner text chunk. Typing a paste character by
+      // character lets a navigation redirect its suffix to another document.
+      if (action.text.length > 1) await page.keyboard.insertText(action.text);
+      else await page.keyboard.type(action.text);
       break;
     case "key":
       await page.keyboard.press(action.keys.join("+"));
       break;
     case "scroll":
       if (action.x !== null) await page.mouse.move(action.x, action.y);
+      checkInput?.();
       await page.mouse.wheel(action.deltaX, action.deltaY);
       break;
     case "drag":
       await checkViewport(page, action.toX, action.toY);
+      checkInput?.();
       await page.mouse.move(action.x, action.y);
+      checkInput?.();
       await page.mouse.down();
       try {
         await page.mouse.move(action.toX, action.toY, {steps: DRAG_STEPS});

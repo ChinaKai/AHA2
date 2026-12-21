@@ -13,13 +13,22 @@ async function withCDP(context, page, fn) {
   }
 }
 
-async function identity(context, page) {
-  return withCDP(context, page, async client => {
+async function identity(context, page, liveClient) {
+  // A live viewer already has a CDP session bound to this exact page.
+  // Reuse the transport only. Always re-read target and native window IDs.
+  const read = async client => {
     const {targetInfo} = await client.send("Target.getTargetInfo");
     const {windowId} = await client.send("Browser.getWindowForTarget");
     if (!targetInfo.targetId || !Number.isInteger(windowId)) throw new Error("unknown target");
     return {target: targetInfo.targetId, windowId};
-  });
+  };
+  return liveClient ? read(liveClient) : withCDP(context, page, read);
+}
+
+// Used for grouping tabs of an exclusive profile, never as proof of
+// ownership of a shared window (which still checks both IDs on every use).
+export async function nativeWindowID(page) {
+  return (await identity(page.context(), page)).windowId;
 }
 
 async function newWindow(context, autoOpen) {
@@ -63,10 +72,10 @@ export async function createTaskWindow(context, attach, onEmpty, autoOpen = fals
   const forget = page => {
     if (pages.delete(page) && !pages.size && !closed) onEmpty();
   };
-  const owns = async page => {
+  const owns = async (page, liveClient) => {
     const target = pages.get(page);
     if (closed || !target) return false;
-    const info = await identity(context, page).catch(() => null);
+    const info = await identity(context, page, liveClient).catch(() => null);
     if (!info) return false;
     if (info.target !== target || info.windowId !== first.windowId) {
       forget(page); // A tab moved out of this window is no longer ours.

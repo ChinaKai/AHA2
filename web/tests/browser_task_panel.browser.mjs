@@ -306,7 +306,7 @@ window.fetch = async (input, init = {}) => {
     window.__frames++;
     const png = tabID === "browser_tab_2" ? FRAME_PNG.green : FRAME_PNG.red;
     const body = Uint8Array.from(atob(png), char => char.charCodeAt(0));
-    const headers = {"Content-Type": "image/png"};
+    const headers = {"Content-Type": "image/png", "X-AHA2-Second-Click": "1"};
     if (!window.__omitFrameViewport) {
       const viewport = window.__frameViewport || {width: 1280, height: 800};
       headers["X-AHA2-Viewport-Width"] = String(viewport.width);
@@ -1396,12 +1396,12 @@ try {
     "letterbox clicks must not reach the page");
 
   await page.mouse.dblclick(center.x, center.y);
-  await waitFor(page, () => window.__actions.some(action => action.kind === "double_click"));
+  await waitFor(page, () => window.__actions.some(action => action.kind === "second_click"));
   await page.waitForTimeout(450);
   actions = await page.evaluate(() => window.__actions);
-  assert.equal(actions.filter(action => action.kind === "click").length, 1,
-    "the first click of a double click must not be sent separately");
-  assert.equal(actions.filter(action => action.kind === "double_click").length, 1);
+  assert.equal(actions.filter(action => action.kind === "click").length, 2,
+    "the first press of a double click is immediate");
+  assert.equal(actions.filter(action => action.kind === "second_click").length, 1);
 
   const beforeRight = actions.length;
   await page.mouse.click(center.x, center.y, {button: "right"});
@@ -1471,17 +1471,13 @@ try {
   assert.equal(ordered.filter(action => action.kind === "click").length, 1,
     "the flushed click must not be sent again by the 300ms timer");
 
-  // A double click still sends exactly one double_click and no plain click,
-  // even though explicit input now flushes a pending click first.
+  // HTTP fallback must send two presses in order, never a third click.
   await page.evaluate(() => { window.__actions = []; });
   await page.mouse.dblclick(center.x, center.y);
-  await waitFor(page, () => window.__actions.some(action => action.kind === "double_click"));
+  await waitFor(page, () => window.__actions.some(action => action.kind === "second_click"));
   await page.waitForTimeout(400);
   const doubled = await page.evaluate(() => window.__actions.filter(action => action.kind !== "hover"));
-  assert.equal(doubled.filter(action => action.kind === "double_click").length, 1,
-    "a double click must produce exactly one double_click");
-  assert.equal(doubled.filter(action => action.kind === "click").length, 0,
-    "a double click must not also send a plain click");
+  assert.deepEqual(doubled.map(action => action.kind), ["click", "second_click"]);
 
   // Scroll and drag created inside the same click window also follow the click.
   const orderedKinds = actionsList => actionsList.filter(action => action.kind !== "hover").map(action => action.kind);
@@ -1517,6 +1513,24 @@ try {
   await waitFor(page, count => window.__actions.slice(count).some(action => action.kind === "scroll"), {arg: beforeWheel});
   const scrollAction = await page.evaluate(start => window.__actions.slice(start).find(action => action.kind === "scroll"), beforeWheel);
   assert.ok(scrollAction.delta_y > 0);
+
+  // HTTP can have only one action in flight. A segment crossing the
+  // per-call limit must keep its original x until every chunk is sent.
+  await page.evaluate(({x,y}) => {
+    window.__actions = [];
+    const stage = document.querySelector("#desktop-browser-stage");
+    const wheel = (at, deltaY) => stage.dispatchEvent(new WheelEvent("wheel", {
+      clientX:at, clientY:y, deltaY, bubbles:true, cancelable:true,
+    }));
+    wheel(x - 30, 9200);
+    wheel(x + 30, -2400);
+    wheel(x + 30, 300);
+  }, center);
+  await waitFor(page, () => window.__actions.filter(a => a.kind === "scroll").length >= 5);
+  const chunks = await page.evaluate(() => window.__actions.filter(a => a.kind === "scroll"));
+  assert.deepEqual(chunks.map(a => a.delta_y), [4000, 4000, 1200, -2400, 300]);
+  assert.ok(chunks.slice(0,3).every(a => a.x === chunks[0].x));
+  assert.ok(chunks[3].x > chunks[0].x && chunks[3].x === chunks[4].x);
 
   // A frame without the CSS viewport must not send coordinate input: image
   // pixels are not a safe fallback when a device scale factor is unknown.

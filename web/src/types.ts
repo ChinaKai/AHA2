@@ -1238,18 +1238,27 @@ export interface BrowserBookmark {
 // maps a displayed click by the image/viewport ratio, so a device scale factor
 // and object-fit letterboxing cancel out.
 export interface BrowserFrame {
+  documentEpoch?: number;
+  pasteTarget?: number;
+  editorId?: number;
+  supportsSecondClick?: boolean;
   blob: Blob;
   viewportWidth: number;
   viewportHeight: number;
 }
 
 // Owner Web page input. The browser-host accepts this closed set; the Agent
-// action set is narrower (no context_click/text/drag).
+// action set is narrower (no context_click/text/paste/drag).
 export type BrowserPageActionKind =
-  "click" | "double_click" | "context_click" | "hover" |
-  "type" | "text" | "key" | "scroll" | "drag";
+  "click" | "second_click" | "double_click" | "context_click" | "hover" |
+  "type" | "text" | "paste" | "paste_chunk" | "key" | "scroll" | "drag";
 
 export interface BrowserPageAction {
+  pasteId?: number;
+  part?: number;
+  parts?: number;
+  pasteTarget?: number;
+  editorId?: number;
   kind: BrowserPageActionKind;
   ref?: string;
   x?: number;

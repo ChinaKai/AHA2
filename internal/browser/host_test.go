@@ -240,3 +240,31 @@ func TestHTTPHostLaunchIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHTTPHostFrameDocumentRoundTrip(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("X-AHA2-Document", "42")
+			_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0xd9})
+			return
+		}
+		var payload struct {
+			Epoch uint64 `json:"document_epoch"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Epoch != 42 {
+			t.Errorf("owner action lost document identity: epoch=%d err=%v", payload.Epoch, err)
+		}
+		_, _ = w.Write([]byte(`{"action":{"kind":"click"}}`))
+	}))
+	defer server.Close()
+	host := browser.NewHTTPHost(server.URL, "")
+	frame, err := host.Frame(t.Context(), "p", "s", "t")
+	if err != nil || frame.DocumentEpoch != 42 {
+		t.Fatalf("frame epoch=%d err=%v", frame.DocumentEpoch, err)
+	}
+	action := browser.HostAction{Kind: "click", X: intPtr(2), Y: intPtr(3)}
+	if _, err := host.Action(t.Context(), "p", "s", "t", action.WithDocument(frame.DocumentEpoch), ""); err != nil {
+		t.Fatal(err)
+	}
+}
