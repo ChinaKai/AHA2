@@ -269,6 +269,7 @@ test("frame carries the CSS viewport that belongs to the image", async () => {
     assert.equal(first.status, 200);
     assert.equal(first.headers.get("x-aha2-viewport-width"), "1280");
     assert.equal(first.headers.get("x-aha2-viewport-height"), "800");
+    assert.equal(first.headers.get("x-aha2-second-click"), "1");
     assert.equal(first.headers.get("x-aha2-frame-cached"), "0");
     // CSS-scale screenshots keep image pixels equal to CSS pixels on a DPR≠1
     // display; the viewport headers still drive the Web mapping.
@@ -276,6 +277,7 @@ test("frame carries the CSS viewport that belongs to the image", async () => {
     // A throttled cached frame must describe the same viewport as its image.
     const cached = await host.raw(`/v1/profiles/browser_profile_1/tabs/${tabID}/frame`);
     assert.equal(cached.status, 200);
+    assert.equal(cached.headers.get("x-aha2-second-click"), "1");
     assert.equal(cached.headers.get("x-aha2-frame-cached"), "1");
     assert.equal(cached.headers.get("x-aha2-viewport-width"), "1280");
     assert.equal(cached.headers.get("x-aha2-viewport-height"), "800");

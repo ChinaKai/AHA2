@@ -233,10 +233,11 @@ type HostBookmark struct {
 // report it); the Web panel uses the image/viewport ratio so a device scale
 // factor or letterboxing never has to be guessed.
 type HostFrame struct {
-	ContentType string
-	Data        []byte
-	Width       int
-	Height      int
+	SupportsSecondClick bool
+	ContentType         string
+	Data                []byte
+	Width               int
+	Height              int
 }
 
 const (
@@ -1041,7 +1042,8 @@ func (h *HTTPHost) Frame(ctx context.Context, profileID, sessionID, tabID string
 	// frame failure: the Web panel falls back to the image's own pixel size.
 	width, _ := positiveFrameDimension(response.Header.Get("X-AHA2-Viewport-Width"))
 	height, _ := positiveFrameDimension(response.Header.Get("X-AHA2-Viewport-Height"))
-	return HostFrame{ContentType: contentType, Data: payload, Width: width, Height: height}, nil
+	return HostFrame{ContentType: contentType, Data: payload, Width: width, Height: height,
+		SupportsSecondClick: response.Header.Get("X-AHA2-Second-Click") == "1"}, nil
 }
 
 // positiveFrameDimension parses a viewport dimension header. Values are used

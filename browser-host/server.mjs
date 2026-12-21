@@ -883,6 +883,7 @@ function sendFrame(response, buffer, cached, viewport) {
     "Content-Type": "image/jpeg",
     "Cache-Control": "no-store",
     "Content-Length": buffer.length,
+    "X-AHA2-Second-Click": "1",
     "X-AHA2-Frame-Cached": cached ? "1" : "0",
   };
   if (viewport && Number.isInteger(viewport.width) && Number.isInteger(viewport.height) &&

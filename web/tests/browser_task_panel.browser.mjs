@@ -306,7 +306,7 @@ window.fetch = async (input, init = {}) => {
     window.__frames++;
     const png = tabID === "browser_tab_2" ? FRAME_PNG.green : FRAME_PNG.red;
     const body = Uint8Array.from(atob(png), char => char.charCodeAt(0));
-    const headers = {"Content-Type": "image/png"};
+    const headers = {"Content-Type": "image/png", "X-AHA2-Second-Click": "1"};
     if (!window.__omitFrameViewport) {
       const viewport = window.__frameViewport || {width: 1280, height: 800};
       headers["X-AHA2-Viewport-Width"] = String(viewport.width);

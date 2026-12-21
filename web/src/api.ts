@@ -1215,6 +1215,7 @@ class APIClient {
     };
     return {
       blob: await response.blob(),
+      supportsSecondClick: response.headers.get("X-AHA2-Second-Click") === "1",
       viewportWidth: dimension("X-AHA2-Viewport-Width"),
       viewportHeight: dimension("X-AHA2-Viewport-Height"),
     };

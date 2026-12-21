@@ -614,6 +614,9 @@ func (s *Server) browserTabFrame(writer http.ResponseWriter, request *http.Reque
 		writeBrowserFailure(writer, err)
 		return
 	}
+	if frame.SupportsSecondClick {
+		writer.Header().Set("X-AHA2-Second-Click", "1")
+	}
 	writeBrowserFrame(writer, frame)
 }
 

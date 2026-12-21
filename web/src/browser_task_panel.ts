@@ -602,7 +602,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     bookmarkHoverTimer = 0;
   };
   let socket: WebSocket | null = null;
+  // Until a valid socket frame is decoded, keep HTTP as the input path.
   let socketReady = false;
+  let httpSecondClick = false;
+  let legacyClickTimer = 0;
   let socketTimer = 0;
   let retryAfter = 0;
   let retryDelay = 1500;
@@ -684,7 +687,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const controlCapable = (): boolean => Boolean(state.grant?.capabilities?.includes("interact"));
   const controlReady = (): boolean => state.controlMode && Boolean(state.grant) && Boolean(selectedTab())
     && !paused && !disposed && document.visibilityState !== "hidden" && controlCapable()
-    && (!socket || (socketReady && socket.readyState === WebSocket.OPEN)) && !(state.host && !state.host.available);
+    && (!socketReady || socket?.readyState === WebSocket.OPEN) && !(state.host && !state.host.available);
   // Coordinate actions need both the frame and the CSS viewport it belongs to.
   // Without that pair a click cannot be mapped safely (DPR is unknowable), so
   // the panel refuses the action instead of guessing from image pixels.
@@ -795,6 +798,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     // longer touch the new tab/mode.
     controlGeneration++;
     controlQueue.length = 0;
+    window.clearTimeout(legacyClickTimer);
+    legacyClickTimer = 0;
     controlInFlight = null;
     lastClick = null;
     window.clearTimeout(controlWheelTimer);
@@ -866,7 +871,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     focusControlInput(false);
   };
 
-  const enqueueControl = (action: Input): boolean => {
+  const enqueueControl = (action: Input, deferClick = 0): boolean => {
     if (!controlReady()) return false;
     if (action.kind !== "scroll" && controlWheel) flushControlWheel();
     if (action.kind !== "hover") {
@@ -879,6 +884,14 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       controlQueue[controlQueue.length - 1] = item;
       return true;
     }
+    if (legacyClickTimer) {
+      // Only the tail may be deferred. Any subsequent intent commits it
+      // first, except for a matching second press on a legacy host.
+      window.clearTimeout(legacyClickTimer);
+      legacyClickTimer = 0;
+      if (action.kind === "double_click") controlQueue.pop();
+      if (!deferClick) lastClick = null;
+    }
     if (controlQueue.length >= BROWSER_CONTROL_MAX_QUEUE) {
       if (socket) socket.close();
       controlNotice("操作太频繁，请稍后再试");
@@ -886,6 +899,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     }
     state.controlNotice = "";
     controlQueue.push(item);
+    if (deferClick) {
+      legacyClickTimer = window.setTimeout(() => {
+        legacyClickTimer = 0;
+        lastClick = null;
+        void pumpControl();
+      }, deferClick);
+    }
     paintControlBar();
     void pumpControl();
     return true;
@@ -928,9 +948,10 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const grant = state.grant;
     const tab = selectedTab();
     if (!grant || !tab) return;
-    if (socket) {
-      if (!socketReady || socket.readyState !== WebSocket.OPEN) return;
-      while (controlQueue.length && inputSent - inputAck < 4) {
+    if (legacyClickTimer && controlQueue.length === 1) return;
+    if (socketReady && socket) {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      while (controlQueue.length > (legacyClickTimer ? 1 : 0) && inputSent - inputAck < 4) {
         const item = controlQueue.shift()!;
         socket.send(JSON.stringify({type: "input", seq: ++inputSent, ...item}));
       }
@@ -946,7 +967,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
         // The host invalidated its cached frame; fetch the result at the live
         // rate instead of waiting out an unchanged-page backoff.
         frameDelay = BROWSER_FRAME_MIN_DELAY_MS;
-        if (!disposed && !paused && current() && state.grant && selectedTab() && !frameAbort
+        if (!socketReady && !disposed && !paused && current() && state.grant && selectedTab() && !frameAbort
           && terminalStreamKey !== streamKey()) schedule(0);
       }
     } catch (error) {
@@ -983,8 +1004,19 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   };
 
   const queueControlClick = (point: BrowserPoint, kind: "click" | "context_click", pointerType: string): void => {
+    if (controlWheel) flushControlWheel();
+    const touch = pointerType === "touch";
     if (kind === "context_click") lastClick = null;
-    enqueueControl({kind: kind === "click" && secondClick(point, pointerType === "touch") ? "second_click" : kind, ...point});
+    const second = kind === "click" && secondClick(point, touch);
+    // Before second_click existed the only safe double click was a single
+    // double_click command. Never retry an already dispatched first press.
+    if (kind === "click" && (legacyClickTimer || (!socketReady && !httpSecondClick))) {
+      const double = second && Boolean(legacyClickTimer);
+      enqueueControl({kind: double ? "double_click" : "click", ...point},
+        double ? 0 : BROWSER_CONTROL_CLICK_DELAY_MS + (touch ? 60 : 0));
+      return;
+    }
+    enqueueControl({kind: second ? "second_click" : kind, ...point});
   };
 
   const flushControlWheel = (): void => {
@@ -1399,8 +1431,13 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       queueControlScroll(point, event.deltaX * scale, event.deltaY * scale);
     }, {passive: false});
 
+    // A composition can end after the panel has replaced this sink for
+    // another tab. Neither the commit nor its trailing input may follow it.
+    const target = streamKey();
+    const acceptsInput = () => controlReady() && target === streamKey()
+      && container.querySelector("#desktop-browser-input") === sink;
     sink.addEventListener("keydown", event => {
-      if (!controlReady()) return;
+      if (!acceptsInput()) return;
       if (event.key === "Escape" && event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
@@ -1416,7 +1453,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       else enqueueControl({kind: "key", keys: command.keys});
     });
     sink.addEventListener("input", event => {
-      if (!controlReady()) return;
+      if (!acceptsInput()) return;
       if (controlComposing) return;
       const input = event as InputEvent;
       const data = String(input.data || "");
@@ -1435,17 +1472,19 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       }
     });
     sink.addEventListener("compositionstart", () => {
-      controlComposing = true;
+      if (acceptsInput()) controlComposing = true;
     });
     sink.addEventListener("compositionend", event => {
+      if (!acceptsInput()) return;
+      const commit = controlComposing;
       controlComposing = false;
       const text = String(event.data || sink.value || "");
       sink.value = "";
       controlCompositionDone = {text, at: Date.now()};
-      if (text) sendControlText(text);
+      if (commit && text) sendControlText(text);
     });
     sink.addEventListener("paste", event => {
-      if (!controlReady()) return;
+      if (!acceptsInput()) return;
       event.preventDefault();
       const text = event.clipboardData?.getData("text/plain") || "";
       sendControlText(text, true);
@@ -1929,12 +1968,20 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       && document.visibilityState !== "hidden" && streamKey() === key;
     const fail = () => {
       if (socket !== ws) return;
-      const interrupted = inputSent !== inputAck || controlQueue.length || controlGesture?.live;
-      stopStream();
-      if (interrupted) controlNotice("连接中断，未确认的操作不会重发，请核对页面");
+      if (!socketReady) {
+        // A failed upgrade owns no input. In particular it must not clear
+        // a composing IME, an outstanding HTTP request or its followers.
+        window.clearTimeout(socketTimer);
+        socket = null;
+        ws.close();
+      } else {
+        const interrupted = inputSent !== inputAck || controlQueue.length || controlGesture?.live;
+        stopStream();
+        if (interrupted) controlNotice("连接中断，未确认的操作不会重发，请核对页面");
+      }
       retryAfter = Date.now() + retryDelay;
       retryDelay = Math.min(30000, retryDelay * 2);
-      if (!disposed && !paused && current() && document.visibilityState !== "hidden") schedule(0);
+      if (!frameAbort && !disposed && !paused && current() && document.visibilityState !== "hidden") schedule(0);
     };
     socketTimer = window.setTimeout(fail, 3000);
     ws.onclose = ws.onerror = fail;
@@ -1978,6 +2025,15 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
             return;
           }
           if (controlGesture?.live && (state.frameViewportWidth !== width || state.frameViewportHeight !== height)) return fail();
+          if (!socketReady) {
+            // Retire only the HTTP preview. An outstanding HTTP action
+            // retains the input slot until its response settles.
+            streamGeneration++;
+            window.clearTimeout(frameTimer);
+            frameTimer = 0;
+            frameAbort?.abort();
+            frameAbort = null;
+          }
           const previous = frameURL;
           frameURL = next;
           state.frameViewportWidth = width;
@@ -2004,6 +2060,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
     const previous = socket;
     socket = null;
     socketReady = false;
+    httpSecondClick = false;
     inputSent = inputAck = 0;
     window.clearTimeout(socketTimer);
     previous?.close();
@@ -2028,7 +2085,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
   const schedule = (delay: number): void => {
     window.clearTimeout(frameTimer);
     frameTimer = 0;
-    if (disposed || paused || socket) return;
+    if (disposed || paused || socketReady) return;
     // Clear the id when the timer fires: `frameTimer` then means "a frame is
     // pending", which lets the sync timer restart a loop that the host-down
     // early return left unscheduled.
@@ -2088,7 +2145,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       paintFrameStatus();
       return;
     }
-    if (socket || connectView(grant.id, tab.id)) return;
+    if (socketReady) return;
+    if (!socket && connectView(grant.id, tab.id) && !state.frameLive) return;
     const controller = new AbortController();
     frameAbort = controller;
     const generation = streamGeneration;
@@ -2126,6 +2184,7 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       state.frameError = "";
       // The viewport belongs to this exact image. A frame without headers is
       // not mappable: coordinate input stays paused until a valid pair arrives.
+      httpSecondClick = Boolean(frame.supportsSecondClick);
       state.frameViewportWidth = frame.viewportWidth;
       state.frameViewportHeight = frame.viewportHeight;
       if (frame.viewportWidth > 0 && frame.viewportHeight > 0

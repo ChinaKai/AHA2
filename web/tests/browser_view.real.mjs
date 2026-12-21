@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {createServer} from "node:http";
 import {pathToFileURL} from "node:url";
-import {createHostServer} from "../../browser-host/server.mjs";
+const legacy = process.env.AHA2_VIEW_LEGACY_HOST;
+const {createHostServer} = await import(legacy ? pathToFileURL(legacy) : "../../browser-host/server.mjs");
 
 const {chromium} = await import(pathToFileURL(process.env.AHA2_PLAYWRIGHT_MODULE));
 const executablePath = process.env.AHA2_CHROMIUM_EXECUTABLE;
@@ -113,6 +114,9 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   await page.locator("#desktop-browser-control-toggle").click();
   const box=await page.locator("#desktop-browser-frame").boundingBox();
   const x=box.x+box.width/2, y=box.y+box.height/2;
+  if (legacy) return checkLegacy(page, remote, x, y);
+  if (process.env.AHA2_VIEW_CHECKS === "cancel") return checkCancel(page, remote, tab, x, y);
+  if (process.env.AHA2_VIEW_CHECKS === "handoff") return checkHandoff(page, remote, tab);
   if (process.env.AHA2_VIEW_CHECKS === "only") {
     await sleep(500);
     return checkInputs(page, remote, tab, grant, x, y);
@@ -142,10 +146,20 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   }
   const elapsed=(performance.now()-start)/1000;
   console.log("active bytes",bytes-active,"node cpu ms",cpuMillis(activeCPU),"seconds",elapsed.toFixed(2),"fps",((await page.evaluate(()=>stats.frames)-frames)/elapsed).toFixed(1));
-  await sleep(1000);
-  console.log("scrollY",await remote.evaluate(()=>scrollY));
+  const first = await remote.evaluate(() => scrollY);
+  let end = first, stableSince = Date.now();
+  const deadline = stableSince + 15000;
+  do {
+    await sleep(100);
+    const current = await remote.evaluate(() => scrollY);
+    if (current !== end) stableSince = Date.now();
+    end = current;
+    if (Date.now() >= deadline) break;
+  } while (end !== 4800 || Date.now() - stableSince < 500);
+  console.log("scrollY first", first, "end", end, "unchanged ms", Date.now() - stableSince);
   if (process.env.AHA2_VIEW_CHECKS === "1") {
-    assert.equal(await remote.evaluate(()=>scrollY),4800);
+    assert.equal(end, 4800);
+    assert.ok(Date.now() - stableSince >= 500, "scroll endpoint still moving");
     assert.equal(sockets,1);
     assert.ok(stills>0);
     console.log("lossless stills", stills);
@@ -308,4 +322,141 @@ async function checkInputs(page, remote, tab, grant, x, y) {
   await page.evaluate(grant=>client.releaseTaskBrowserGrant(grant),grant);
   await page.waitForFunction(()=>!document.querySelector("#desktop-browser-frame")?.naturalWidth);
   console.log("pause/resume, late decode, tab selection, revoke passed");
+}
+
+async function waitUntil(check, label) {
+  const deadline = Date.now() + 10000;
+  do {
+    if (await check()) return;
+    await sleep(50);
+  } while (Date.now() < deadline);
+  throw new Error("timeout: " + label);
+}
+
+async function checkCancel(page, remote, tab, x, y) {
+  for (const embedded of [true, false]) {
+    await remote.evaluate(embedded => {
+      const html = '<button style="position:fixed;inset:0">Click</button>';
+      document.body.innerHTML = embedded ? '<iframe style="position:fixed;inset:0;width:100%;height:100%;border:0"></iframe>' : html;
+      if (embedded) document.querySelector("iframe").srcdoc = html;
+    }, embedded);
+    const frame = embedded ? remote.frames().find(f => f.parentFrame()) : remote.mainFrame();
+    await frame.waitForSelector("button");
+    await frame.evaluate(() => {
+      const button = document.querySelector("button");
+      window.trace = {down:0, up:0, click:0, held:false};
+      button.onpointerdown = e => {
+        button.setPointerCapture(e.pointerId);
+        trace.down++;
+        trace.held = true;
+      };
+      button.onpointerup = () => {trace.up++; trace.held = false;};
+      button.onclick = () => trace.click++;
+    });
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await frame.waitForFunction(() => trace.held, null, {timeout:3000});
+    await page.mouse.move(x+1, y+1);
+    const before = tab.view;
+    assert.ok(before);
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await waitUntil(() => tab.view !== before, "release host input slot");
+    assert.deepEqual(await frame.evaluate(() => trace), {down:1, up:1, click:0, held:false});
+    await page.mouse.up();
+    await waitUntil(() => tab.view, "reconnect after cancellation");
+    await sleep(350);
+    await page.mouse.click(x, y);
+    await frame.waitForFunction(() => trace.up === 2, null, {timeout:3000});
+    assert.deepEqual(await frame.evaluate(() => trace), {down:2, up:2, click:1, held:false});
+    console.log(embedded ? "iframe" : "top", "capture cancelled before local up, next click once");
+  }
+}
+
+async function checkLegacy(page, remote, x, y) {
+  await remote.evaluate(() => {
+    window.counts = {click:0, dblclick:0};
+    addEventListener("click", () => counts.click++);
+    addEventListener("dblclick", () => counts.dblclick++);
+  });
+  const actions = [];
+  page.on("response", r => {
+    if (r.url().endsWith("/actions")) actions.push([r.request().postDataJSON().kind, r.status()]);
+  });
+  await page.mouse.dblclick(x, y);
+  await sleep(900);
+  console.log("old host", JSON.stringify(actions));
+  assert.deepEqual(await remote.evaluate(() => counts), {click:2, dblclick:1});
+  assert.deepEqual(actions.filter(a => a[0] !== "hover"), [["double_click", 200]]);
+}
+
+async function checkHandoff(page, remote, tab) {
+  await remote.evaluate(() => {
+    document.body.innerHTML = '<input id="field">';
+    field.focus();
+  });
+  await page.evaluate(() => {
+    // Hold one HTTP reply across the first live frame. The socket must
+    // not overtake this action even when the user keeps typing.
+    const action = client.ownerBrowserAction.bind(client);
+    client.ownerBrowserAction = async (...args) => {
+      const result = await action(...args);
+      if (args[2].text === "b") await new Promise(resolve => window.finishHTTP = resolve);
+      return result;
+    };
+    const Native = WebSocket;
+    window.WebSocket = class extends Native {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener("message", e => {
+          if (window.dropAck && typeof e.data === "string" && JSON.parse(e.data).type === "input") {
+            e.stopImmediatePropagation();
+            window.dropAck = false;
+            this.close();
+          }
+        });
+      }
+      send(raw) {
+        const message = JSON.parse(raw);
+        if (message.type === "start" && !window.upgraded) {
+          window.resumeHandshake = () => {
+            window.upgraded = true;
+            delete window.resumeHandshake;
+            super.send(raw);
+          };
+          return;
+        }
+        if (message.type === "ack") window.painted = true;
+        super.send(raw);
+      }
+    };
+    document.querySelector("#desktop-browser-input").focus();
+  });
+  const fallback = page.waitForResponse(r => r.url().endsWith("/frame") && r.ok());
+  tab.view.close();
+  await fallback;
+  await page.keyboard.press("a");
+  await page.waitForFunction(() => !!window.resumeHandshake, null, {timeout:6000});
+  await page.keyboard.press("b");
+  await page.waitForFunction(() => !!window.finishHTTP, null, {timeout:2000});
+  await page.evaluate(() => {
+    const sink = document.querySelector("#desktop-browser-input");
+    sink.dispatchEvent(new CompositionEvent("compositionstart"));
+    sink.dispatchEvent(new CompositionEvent("compositionend", {data:"中文"}));
+    sink.dispatchEvent(new InputEvent("input", {data:"中文"}));
+    resumeHandshake();
+  });
+  await page.waitForFunction(() => window.painted, null, {timeout:3000});
+  await page.keyboard.press("c");
+  assert.equal(await remote.inputValue("#field"), "ab");
+  await page.evaluate(() => finishHTTP());
+  await remote.waitForFunction(() => field.value === "ab中文c", null, {timeout:3000});
+  // Close after the action has run but before the client sees its ack.
+  const old = tab.view;
+  await page.evaluate(() => { window.dropAck = true; });
+  await page.keyboard.press("z");
+  await waitUntil(() => tab.view && tab.view !== old, "reconnect after uncertain delivery");
+  await page.keyboard.press("d");
+  await remote.waitForFunction(() => field.value.endsWith("d"), null, {timeout:3000});
+  assert.equal(await remote.inputValue("#field"), "ab中文czd");
+  console.log("ordered HTTP to WebSocket input, composition and lost ack passed");
 }
