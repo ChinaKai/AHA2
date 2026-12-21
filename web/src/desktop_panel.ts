@@ -1683,7 +1683,14 @@ function waitForPreview(binding: Binding, budget: number, mode: "stream" | "http
   const release = () => {
     if (binding.feedbackTimer !== timer) return;
     clearFeedbackWait(binding);
-    if (current(binding) && !binding.write && binding.inputs.length && !flushNextInput(binding)) updateDOM(binding);
+    if (current(binding) && !binding.write && binding.inputs.length && !flushNextInput(binding)) {
+      updateDOM(binding);
+      // A batch has no GET of its own. If its write expired, neither a
+      // read nor a write completion will restart the HTTP preview.
+      const {state} = binding;
+      if (mode === "batch" && !binding.read && !binding.socket && canAssist(state) &&
+          !state.status?.session?.switching && !state.appMode && !state.browserMode) schedule(binding);
+    }
   };
   let timer = window.setTimeout(release, budget);
   binding.feedbackTimer = timer;

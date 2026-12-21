@@ -165,7 +165,7 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		runDesktopFeedback(t, p, desktop.Window{ID: "fixture"}, .5, .5)
 		return
 	}
-	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" && mode != "http-delivery" && mode != "http-upgrade" {
+	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" && mode != "http-delivery" && mode != "http-upgrade" && mode != "http-expiry" {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
 	if mode != "synthetic" {
@@ -184,6 +184,9 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		}
 		if mode == "http-delivery" {
 			scenarios = []testCase{{"delivery-387", 270}, {"delivery-437", 320}}
+		}
+		if mode == "http-expiry" {
+			scenarios = []testCase{{"on-time", 370}, {"expired", 370}}
 		}
 		if mode == "http-upgrade" {
 			scenarios = []testCase{
@@ -218,7 +221,9 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 					want = []string{"key:LEFT", "scroll"}
 				case "key-blur":
 					want = []string{"key:LEFT"}
-				case "wheel-during", "wheel-after":
+				case "expired":
+					want = []string{"scroll"}
+				case "wheel-during", "wheel-after", "on-time":
 					want = []string{"scroll", "scroll"}
 				}
 				if want != nil {
@@ -269,8 +274,11 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 			writeJSON(w, http.StatusOK, map[string]any{"actions": len(sim.actions), "delta": sim.executedDelta})
 		})
 	}
-	var upgradeCase string
+	var upgradeCase, expiryCase string
 	if fallback {
+		if os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-expiry" {
+			expiryCase = sim.scenario
+		}
 		// Hold only the second real upgrade until the page reaches the
 		// intended input boundary. The first refusal establishes HTTP.
 		reached, release := make(chan struct{}), make(chan struct{})
@@ -327,8 +335,8 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	}
 	// Only the ephemeral browser context gets the test login, via stdin.
 	data, _ := json.Marshal(map[string]any{
-		"upgradeCase": upgradeCase,
-		"retryFocus":  fallback && sim.scenario == "retry-focus", "recoveryKey": fallback && sim.scenario == "recovery-key",
+		"upgradeCase": upgradeCase, "expiryCase": expiryCase,
+		"retryFocus": fallback && sim.scenario == "retry-focus", "recoveryKey": fallback && sim.scenario == "recovery-key",
 		"origin": server.URL, "id": task.ID, "csrf": csrf, "cookies": cookies, "x": x, "y": y,
 	})
 	cmd := exec.CommandContext(ctx, "node", filepath.Join("..", "..", "web", "tests", "desktop_feedback.mjs"))

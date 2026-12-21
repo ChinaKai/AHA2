@@ -5,9 +5,9 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import {json} from "node:stream/consumers";
 
-const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus, upgradeCase} = await json(process.stdin);
+const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus, upgradeCase, expiryCase} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-const fallback = ["http-fallback", "http-boundary", "http-delivery", "http-upgrade"].includes(process.env.AHA_DESKTOP_FEEDBACK);
+const fallback = ["http-fallback", "http-boundary", "http-delivery", "http-upgrade", "http-expiry"].includes(process.env.AHA_DESKTOP_FEEDBACK);
 const slowWS = process.env.AHA_DESKTOP_FEEDBACK === "ws-slow";
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
@@ -294,6 +294,69 @@ async function measure() {
     await page.mouse.move(box.x + box.width*x, box.y + box.height*y);
     await page.evaluate(() => window.lag = 110);
     const executed = () => page.evaluate(async () => (await fetch("/api/fixture/executed")).json());
+    if (expiryCase) {
+      const late = expiryCase === "expired";
+      // Hold the first successful reply until the crossed GET returns 409
+      // and its scheduled poll fires while the write still owns the panel.
+      await page.evaluate(late => {
+        window.lag = 0; // The held response already spans the slow capture and poll.
+        window.holdReply = new Promise(resolve => window.releaseReply = resolve);
+        const later = window.setTimeout.bind(window);
+        window.setTimeout = (fn, delay, ...args) => {
+          if (delay === 120 && stats.reads[1] === 409 && stats.inFlight) {
+            return later(() => {
+              fn(...args);
+              stats.pollDuringWrite = stats.inFlight === 1 && stats.reads.length === 2;
+            }, delay);
+          }
+          if (delay !== 100 || fn.name !== "release" || stats.batchAt) return later(fn, delay, ...args);
+          stats.batchAt = performance.now();
+          if (late) later(() => {
+            // A real long task on this isolated page. Do not change the
+            // deadline, timestamps, callback order or the browser's clock.
+            while (performance.now() - stats.batchAt < 490) {}
+          }, 0);
+          return later(() => {
+            stats.releaseAt = performance.now();
+            fn(...args);
+          }, delay);
+        };
+      }, late);
+      await page.waitForFunction(() => stats.reads[1] === "pending", null, {timeout: 3000});
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction(() => stats.pollDuringWrite && stats.heldStatus === 200, null, {timeout: 3000});
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction(() => stats.inputs.length === 2 && stats.inFlight === 1, null, {timeout: 3000});
+      await page.evaluate(() => window.releaseReply());
+      await page.waitForFunction(() => stats.releaseAt, null, {timeout: 3000});
+      await page.waitForTimeout(2400);
+      const end = await snapshot(), applied = await executed();
+      const expected = late ? 1 : 2;
+      const stopped = end.inputs[1];
+      const callbackMS = Math.round(end.releaseAt - end.batchAt);
+      const age = Math.round(end.releaseAt - stopped);
+      const first = end.visibleChanges.find(v => v.sequence === expected);
+      const visibleMS = first ? Math.round(first.ms + end.inputs[0] - stopped) : null;
+      console.log(JSON.stringify({expiryCase, callbackMS, age, visibleMS, reads: end.reads, shown: end.sequence,
+        inputs: end.inputDelta, sent: end.wheelTotal, writes: end.starts.length, peak: end.maxInFlight, applied}));
+      assert.ok(await surface.evaluate(el => el.getClientRects().length && document.activeElement === el));
+      assert.equal(end.reads[1], 409);
+      assert.ok(end.batchAt >= stopped && end.batchAt - stopped < 400);
+      if (late) assert.ok(end.releaseAt - end.batchAt >= 490);
+      assert.equal(age >= 400, late);
+      assert.equal(end.inputDelta, 160);
+      assert.equal(end.inputs.length, 2);
+      assert.equal(end.starts.length, expected);
+      assert.equal(end.wheelTotal, expected * 80);
+      assert.deepEqual(end.replies.map(r => r.status), Array(expected).fill(200));
+      assert.equal(end.maxInFlight, 1);
+      assert.equal(end.inFlight, 0);
+      assert.deepEqual(applied, {actions: expected, delta: expected * 80});
+      assert.ok(!end.invalidFrame && !end.failed);
+      assert.equal(end.sequence, expected, "the last executed wheel must become visible without another input");
+      assert.ok(first && visibleMS >= 0 && end.reads.slice(2).includes(200));
+      return;
+    }
     if (upgradeCase) {
       const touch = upgradeCase.startsWith("touch-");
       const drag = upgradeCase === "drag-during";

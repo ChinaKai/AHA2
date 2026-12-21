@@ -2668,7 +2668,8 @@ test("overlapping preview must follow the exact completed write and remain curre
 
 test("long HTTP capture aligns a batch, never renews its oldest wheel and rejects late receipts", async () => {
   const now = Date.now, clock = globalThis.performance;
-  for (const outcome of ["shown", "fast-ack", "no-merge", "reverse", "late", "expired", "blur", "stop", "surface", "key", "busy"]) {
+  for (const outcome of ["shown", "fast-ack", "no-merge", "reverse", "late", "expired", "blur", "stop", "surface", "key", "busy",
+    "batch-expired", "batch-read", "batch-revoked", "batch-blur", "batch-closed"]) {
     let ms = 0, reads = 0;
     const writes = [], timers = new Map();
     const status = foregroundStatus(foregroundSession());
@@ -2714,6 +2715,39 @@ test("long HTTP capture aligns a batch, never renews its oldest wheel and reject
       await flush();
       ms = 350;
       wheel();
+      if (outcome.startsWith("batch-")) {
+        ms = 437;
+        conflict.reject(Object.assign(new Error("overlap"), {code: "desktop_frame_superseded"}));
+        await flush();
+        await advance(570); // The scheduled poll returned while the first POST was pending.
+        assert.equal(reads, 2);
+        wheel();
+        ms = 590;
+        writes[0].reply.resolve({status});
+        await flush();
+        assert.equal(writes.length, 1);
+        if (outcome === "batch-closed") desktop.stopDesktopPanel();
+        if (outcome === "batch-revoked") status.session.controller = "owner";
+        if (outcome === "batch-blur") image.fire("blur");
+        if (outcome === "batch-read") {
+          h.panel.querySelector("#desktop-refresh").fire("click");
+          await flush();
+          assert.equal(reads, 3);
+        }
+        await advance(1080); // Callback delayed 490 ms, past the wheel deadline.
+        const inactive = outcome === "batch-revoked" || outcome === "batch-closed";
+        assert.equal(h.timers.size, outcome === "batch-expired" ? 1 : 0, outcome);
+        await advance(1300);
+        assert.equal(writes.length, 1, outcome);
+        assert.equal(reads, inactive ? 2 : 3, outcome);
+        if (!inactive) {
+          preview.resolve({observation: foregroundObservation({id: "last", image: "YmFy"})});
+          await flush();
+          assert.match(image.src, /YmFy$/);
+          assert.equal(h.timers.size, 1, "exactly one successor poll");
+        }
+        continue;
+      }
       ms = 420;
       wheel();
       ms = 437;
