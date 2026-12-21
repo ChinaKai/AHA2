@@ -7,7 +7,7 @@ import {json} from "node:stream/consumers";
 
 const {origin, id, csrf, cookies, x, y, recoveryKey, retryFocus, upgradeCase} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-const fallback = ["http-fallback", "http-boundary", "http-upgrade"].includes(process.env.AHA_DESKTOP_FEEDBACK);
+const fallback = ["http-fallback", "http-boundary", "http-delivery", "http-upgrade"].includes(process.env.AHA_DESKTOP_FEEDBACK);
 const slowWS = process.env.AHA_DESKTOP_FEEDBACK === "ws-slow";
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
@@ -96,7 +96,7 @@ async function measure() {
       };
       // Use only variables in scope at each site. Correlate reads by ordinal,
       // and report receipt comparisons as booleans without exposing IDs.
-      instrument("const timer = window.setTimeout(release, budget);", `
+      instrument("timer = window.setTimeout(release, budget);", `
         console.log("preview-test budget", Date.now(), budget, binding.inputs.length ?
           binding.inputs[0].until - Date.now() : pendingInputLifetimeMS, !!early);`);
       instrument("previewStarted = performance.now();", `
@@ -458,6 +458,8 @@ async function measure() {
     // Every input is positive. After 600 ms even the final event is past
     // its 400 ms lifetime. Unsent distance and unacknowledged POSTs differ.
     console.log(JSON.stringify({mode: "http-fallback", waitMS, ms: Math.round(end.now-start.now),
+      meanGapMS: Math.round((end.inputs.at(-1) - end.inputs[0]) / (end.inputs.length - 1)),
+      secondHalf: visible.filter(v => v.input > 16).length,
       focused, injected: 32, pageEvents: end.pageEvents, pageDelta: end.pageDelta, panelEvents: end.inputs.length,
       inputDelta: end.inputDelta, writes: end.starts.length, sentDelta: end.wheelTotal, inFlight: end.inFlight,
       settledEvents: settled.inputs.length, settledInput: settled.inputDelta, settledWrites: settled.starts.length,

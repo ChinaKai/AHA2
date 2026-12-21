@@ -35,6 +35,7 @@ type feedbackFixture struct {
 	desktopFixture
 	scenario      string
 	captureDelay  time.Duration
+	captureFloor  time.Duration
 	trace         bool
 	mu            sync.Mutex
 	actions       []string
@@ -72,18 +73,21 @@ func (p *feedbackFixture) ActForeground(ctx context.Context, w desktop.Window, a
 }
 
 // Delay only a completed HTTP observation, outside the manager's capture epoch.
-type delayedPreviewWriter struct{ http.ResponseWriter }
+type delayedPreviewWriter struct {
+	http.ResponseWriter
+	delay time.Duration
+}
 
 func (w delayedPreviewWriter) WriteHeader(status int) {
 	if status == http.StatusOK {
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(w.delay)
 	}
 	w.ResponseWriter.WriteHeader(status)
 }
 
 func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, o desktop.FrameOptions) (desktop.Observation, error) {
+	started := time.Now()
 	if p.trace {
-		started := time.Now()
 		before := p.calls.Load()
 		defer func() {
 			fmt.Printf("capture %d %d %d %d %d\n", started.UnixMilli(), time.Now().UnixMilli(), before, p.calls.Load(), o.MaxWidth)
@@ -142,6 +146,15 @@ func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, 
 		return frame, err
 	}
 	frame.Image = base64.StdEncoding.EncodeToString(buf.Bytes())
+	// Keep the full JPEG work. Pad only the remainder, inside the capture
+	// epoch, so a faster builder cannot hide a collision or a late body.
+	if p.captureFloor > 0 {
+		select {
+		case <-ctx.Done():
+			return desktop.Observation{}, ctx.Err()
+		case <-time.After(p.captureFloor - time.Since(started)):
+		}
+	}
 	return frame, nil
 }
 
@@ -152,7 +165,7 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		runDesktopFeedback(t, p, desktop.Window{ID: "fixture"}, .5, .5)
 		return
 	}
-	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" && mode != "http-upgrade" {
+	if mode != "synthetic" && mode != "http-fallback" && mode != "http-boundary" && mode != "http-delivery" && mode != "http-upgrade" {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
 	if mode != "synthetic" {
@@ -169,6 +182,9 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 				{"retry-focus", 100}, {"capture-250", 250}, {"capture-270", 270}, {"capture-320", 320},
 			}
 		}
+		if mode == "http-delivery" {
+			scenarios = []testCase{{"delivery-387", 270}, {"delivery-437", 320}}
+		}
 		if mode == "http-upgrade" {
 			scenarios = []testCase{
 				{"click-during", 0}, {"click-after", 0}, {"wheel-during", 0}, {"wheel-after", 0},
@@ -184,6 +200,9 @@ func TestDesktopFeedbackLoopback(t *testing.T) {
 		for _, scenario := range scenarios {
 			t.Run(scenario.name, func(t *testing.T) {
 				p := &feedbackFixture{trace: os.Getenv("AHA_DESKTOP_TRACE") == "1", scenario: scenario.name, captureDelay: time.Duration(scenario.captureMS) * time.Millisecond}
+				if mode == "http-delivery" {
+					p.captureFloor = p.captureDelay + 117*time.Millisecond
+				}
 				var want []string
 				switch scenario.name {
 				case "recovery-key":
@@ -270,9 +289,15 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 				w.WriteHeader(http.StatusNoContent)
 			})
 		}
+		var responseDelay time.Duration
 		if sim.scenario == "slow-response" {
+			responseDelay = 100 * time.Millisecond
+		} else if sim.captureFloor > 0 {
+			responseDelay = 12 * time.Millisecond
+		}
+		if responseDelay > 0 {
 			mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/observation", func(w http.ResponseWriter, r *http.Request) {
-				handler.ServeHTTP(delayedPreviewWriter{w}, r)
+				handler.ServeHTTP(delayedPreviewWriter{w, responseDelay}, r)
 			})
 		}
 		mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/stream", func(w http.ResponseWriter, r *http.Request) {

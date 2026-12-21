@@ -128,6 +128,7 @@ interface PendingInput {
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
   latestActionID?: string; continuousFrame?: string; releaseOnFrame?: () => void;
+  slowPreview?: boolean; releaseOnInput?: () => void;
   previewRead?: AbortController; captureBudgetMS: number; feedbackTimer?: number;
   read: AbortController | null; write: AbortController | null; epoch: number;
   removeVisibility: () => void;
@@ -180,6 +181,10 @@ const initialCaptureBudgetMS = 75;
 const normalCaptureLimitMS = pendingInputLifetimeMS / 2;
 const extendedCaptureLimitMS = pendingInputLifetimeMS * .75;
 const captureMargin = 1.25;
+// Leave about two 60 Hz ticks for timer jitter and dispatch. The actual expiry
+// is still checked against the oldest event at the point of sending.
+const dispatchReserveMS = 32;
+const slowPreviewThresholdMS = pendingInputLifetimeMS - pointerFlushMS;
 const pointerMoveScale = 1.6;
 
 export function desktopPreviewSize(width: number, height: number, availableWidth: number, availableHeight: number, zoom = 1): {width: number; height: number} {
@@ -1111,7 +1116,10 @@ function closeStream(binding: Binding, keepHTTP = false): void {
       binding.state.observedAt = 0;
     }
   }
-  if (!keepHTTP) binding.captureBudgetMS = initialCaptureBudgetMS;
+  if (!keepHTTP) {
+    binding.captureBudgetMS = initialCaptureBudgetMS;
+    binding.slowPreview = false;
+  }
   binding.lastFrameAt = 0;
   binding.state.fps = 0;
   binding.state.transport = "预览已暂停";
@@ -1555,6 +1563,7 @@ async function poll(binding: Binding, windows = false, feedback = false, afterAc
         acceptObservation(binding, observation);
         const now = performance.now();
         const elapsed = now - previewStarted;
+        if (elapsed <= slowPreviewThresholdMS) binding.slowPreview = false;
         // A fast response bounds the capture time from above. Decay any
         // extra allowance gradually, without penalizing a slow download.
         if (elapsed < binding.captureBudgetMS / 2) {
@@ -1575,9 +1584,13 @@ async function poll(binding: Binding, windows = false, feedback = false, afterAc
         const elapsed = performance.now() - previewStarted;
         // A capture that actually took longer than the ordinary allowance
         // can borrow one more quarter of the queue lifetime for scrolling.
+        binding.slowPreview = elapsed > slowPreviewThresholdMS;
         const limit = elapsed > normalCaptureLimitMS ? extendedCaptureLimitMS : normalCaptureLimitMS;
         binding.captureBudgetMS = Math.min(limit, Math.max(binding.captureBudgetMS * 1.5, elapsed * captureMargin));
       }
+      // An early request can reach the manager while native input is
+      // still running. Fall back to the normal read timing in that case.
+      if (afterAction && code === "desktop_busy") binding.slowPreview = false;
       if (code === "desktop_busy" || code === "desktop_frame_superseded") {
         // Capture contention is not an input failure. Preserve the displayed
         // frame and its original expiry while the next poll obtains a new one.
@@ -1603,11 +1616,13 @@ function clearFeedbackWait(binding: Binding): void {
   window.clearTimeout(binding.feedbackTimer);
   binding.feedbackTimer = undefined;
   binding.releaseOnFrame = undefined;
+  binding.releaseOnInput = undefined;
 }
 
 // The POST has already completed. Only pace continuous pointer events;
 // with an empty queue a key can interrupt this read like any other preview.
-function refreshBetweenInputs(binding: Binding, kind: InputKind | null, early?: Promise<void>, deferToNextWrite = false): boolean {
+function refreshBetweenInputs(binding: Binding, kind: InputKind | null, early?: Promise<void>, deferToNextWrite = false,
+  earlyPending = false): boolean {
   const {state, inputs} = binding;
   const continuous = kind === "scroll" || kind === "move";
   if (binding.gesture || binding.touchGesture?.mode === "pending" || !actionable(state)) return false;
@@ -1621,10 +1636,28 @@ function refreshBetweenInputs(binding: Binding, kind: InputKind | null, early?: 
     const stuck = id && id === binding.continuousFrame && age >= normalCaptureLimitMS;
     binding.continuousFrame = stuck ? undefined : id;
     if (!stuck || (head && head.kind !== "scroll" && head.kind !== "move")) return false;
-    return waitForPreview(binding, Math.min(extendedCaptureLimitMS, remaining - pointerFlushMS), true);
+    return waitForPreview(binding, Math.min(extendedCaptureLimitMS, remaining - pointerFlushMS), "stream");
   }
   const recovering = continuous && binding.captureBudgetMS > initialCaptureBudgetMS;
   if ((!inputs.length && !recovering) || (binding.read && !early)) return false;
+  if (binding.slowPreview && kind === "scroll" && typeof state.observation?.after_action_id === "string") {
+    // A second, incompatible batch needs its own round trip. Give it priority.
+    if (inputs.length > 1 || (head && head.kind !== "scroll")) return false;
+    // A fast ACK can beat the early timer. Start the stamped read now.
+    if (early || earlyPending) {
+      const read = early ?? poll(binding, false, true, binding.latestActionID);
+      return waitForPreview(binding, remaining - dispatchReserveMS, "delivery", read);
+    }
+    // Starting at ACK misses the entire overlap with this POST. Instead let
+    // the next wheel finish one batch and start the next capture together.
+    // A missing wheel cannot hold a write for more than a quarter lifetime.
+    if (!head) {
+      schedule(binding);
+      return true;
+    }
+    const budget = Math.min(pendingInputLifetimeMS / 4, remaining - normalCaptureLimitMS);
+    return waitForPreview(binding, budget, "batch");
+  }
   // A collision can arrive while the next POST is in flight. Starting
   // another read only at ACK would repeat the same losing schedule.
   if (deferToNextWrite && head && continuous && binding.captureBudgetMS >= extendedCaptureLimitMS &&
@@ -1641,20 +1674,39 @@ function refreshBetweenInputs(binding: Binding, kind: InputKind | null, early?: 
     budget = Math.min(budget, available);
   }
   if (age < frameOptions(binding).interval_ms) return false;
-  return waitForPreview(binding, budget, false, early);
+  return waitForPreview(binding, budget, "http", early);
 }
 
-function waitForPreview(binding: Binding, budget: number, streaming: boolean, early?: Promise<void>): boolean {
+function waitForPreview(binding: Binding, budget: number, mode: "stream" | "http" | "batch" | "delivery",
+  early?: Promise<void>): boolean {
   if (budget <= 0) return false;
   const release = () => {
     if (binding.feedbackTimer !== timer) return;
     clearFeedbackWait(binding);
     if (current(binding) && !binding.write && binding.inputs.length && !flushNextInput(binding)) updateDOM(binding);
   };
-  const timer = window.setTimeout(release, budget);
+  let timer = window.setTimeout(release, budget);
   binding.feedbackTimer = timer;
-  if (streaming) binding.releaseOnFrame = release;
-  else void (early || poll(binding, false, true)).finally(release);
+  if (mode === "stream") binding.releaseOnFrame = release;
+  else if (mode === "batch") binding.releaseOnInput = release;
+  else {
+    if (mode === "delivery") {
+      let awaitingFirst = !binding.inputs.length;
+      binding.releaseOnInput = () => {
+        if (binding.inputs.length > 1) return release();
+        // Start the input clock on the first actual queued event, never
+        // on a subsequent merge. The same read still releases it on arrival.
+        if (!awaitingFirst) return;
+        awaitingFirst = false;
+        const left = binding.inputs[0].until - Date.now() - dispatchReserveMS;
+        if (left <= 0) return release();
+        window.clearTimeout(timer);
+        timer = window.setTimeout(release, left);
+        binding.feedbackTimer = timer;
+      };
+    }
+    void (early || poll(binding, false, true)).finally(release);
+  }
   return true;
 }
 
@@ -1704,14 +1756,17 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
     if (kind) payload = {...payload, view_id: binding.viewID, action_id: actionID};
     binding.latestActionID = actionID;
     const pendingReply = request<{status: Status}>(binding, suffix, controller.signal, payload);
-    // With a saturated capture budget, start the GET one display tick
-    // after dispatch. Only the manager's stamp proves ordering, not this delay.
+    // After a long collision, start near dispatch to use the gap before
+    // the next wheel. Only the manager's stamp proves ordering.
+    const slowScroll = binding.slowPreview && kind === "scroll";
+    const minAge = slowScroll ? frameOptions(binding).interval_ms : extendedCaptureLimitMS;
     if (canOverlap && (kind === "scroll" || kind === "move") && binding.captureBudgetMS >= extendedCaptureLimitMS &&
-        !binding.socket && !binding.read && Date.now() - state.observedAt >= extendedCaptureLimitMS) {
+        !binding.socket && !binding.read && Date.now() - state.observedAt >= minAge) {
       earlyTimer = window.setTimeout(() => {
+        earlyTimer = 0;
         if (!valid() || binding.socket || binding.read || binding.gesture || !actionable(state, true)) return;
         early = poll(binding, false, true, actionID);
-      }, 16);
+      }, slowScroll ? 4 : 16);
     }
     const response = await pendingReply;
     if (!valid()) return;
@@ -1759,7 +1814,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
       binding.inputKind = null;
       state.busy = "";
       const feedbackStarted = confirmed && refreshBetweenInputs(binding, kind, binding.previewRead ? early : undefined,
-        canOverlap && readAtDispatch);
+        canOverlap && readAtDispatch, !!earlyTimer);
       if (confirmed && !feedbackStarted && flushNextInput(binding)) return;
       updateDOM(binding);
       if (binding.wheelQueue.pendingX || binding.wheelQueue.pendingY) scheduleWheelFlush(binding);
@@ -1898,6 +1953,7 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     const dy = Number(fields.delta_y) + Number(tail.payload.delta_y);
     if (Math.abs(dx) <= 2400 && Math.abs(dy) <= 2400) {
       Object.assign(tail.payload, {delta_x: dx, delta_y: dy});
+      binding.releaseOnInput?.();
       return;
     }
   }
@@ -1907,6 +1963,7 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     return;
   }
   binding.inputs.push({kind, payload, target, until: Math.min(Date.now() + pendingInputLifetimeMS, state.observedAt + 25000)});
+  binding.releaseOnInput?.();
 }
 
 // Centering can translate the image without resizing it. Both ends of a

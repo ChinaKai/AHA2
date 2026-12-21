@@ -2666,6 +2666,139 @@ test("overlapping preview must follow the exact completed write and remain curre
   }
 });
 
+test("long HTTP capture aligns a batch, never renews its oldest wheel and rejects late receipts", async () => {
+  const now = Date.now, clock = globalThis.performance;
+  for (const outcome of ["shown", "fast-ack", "no-merge", "reverse", "late", "expired", "blur", "stop", "surface", "key", "busy"]) {
+    let ms = 0, reads = 0;
+    const writes = [], timers = new Map();
+    const status = foregroundStatus(foregroundSession());
+    const conflict = deferred(), preview = deferred();
+    const h = harness("long-read-" + outcome, ({url, payload}) => {
+      if (url.endsWith("/windows")) return {windows: []};
+      if (url.endsWith("/stop")) return {status: foregroundStatus(null)};
+      if (url.endsWith("/actions")) {
+        const reply = deferred();
+        writes.push({payload, reply, at: ms});
+        return reply.promise;
+      }
+      if (url.includes("/observation?")) {
+        if (++reads === 2) return conflict.promise;
+        if (reads === 3) return preview.promise;
+        return {observation: foregroundObservation({after_action_id: ""})};
+      }
+      return {status};
+    });
+    Date.now = () => now() + ms;
+    globalThis.performance = {now: () => ms};
+    const set = window.setTimeout;
+    window.setTimeout = (fn, delay) => {
+      const id = set(fn);
+      timers.set(id, ms + delay);
+      return id;
+    };
+    // Deliver due timers at the indicated instant, including late wakeups.
+    const advance = async time => {
+      ms = time;
+      for (const [id, fn] of [...h.timers]) {
+        if (timers.get(id) <= ms && h.timers.delete(id)) fn();
+      }
+      await flush();
+    };
+    try {
+      h.bind();
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      image.focus();
+      const wheel = (deltaY = 80) => image.fire("wheel", {clientX: 25, clientY: 50, deltaX: 0, deltaY});
+      h.tick();
+      await flush();
+      ms = 350;
+      wheel();
+      ms = 420;
+      wheel();
+      ms = 437;
+      conflict.reject(Object.assign(new Error("overlap"), {code: "desktop_frame_superseded"}));
+      await flush();
+      ms = 460;
+      writes[0].reply.resolve({status});
+      await flush();
+      assert.equal(writes.length, 1, outcome);
+      if (outcome === "no-merge") {
+        await advance(560);
+        assert.equal(writes.length, 2);
+        assert.equal(writes[1].payload.delta_y, 80);
+        continue;
+      }
+      await advance(520);
+      wheel();
+      assert.equal(writes.length, 2);
+      assert.equal(writes[1].payload.delta_y, 160);
+      if (outcome === "fast-ack" || outcome === "key") {
+        ms = 521;
+        writes[1].reply.resolve({status});
+        await flush();
+      }
+      await advance(524);
+      assert.equal(reads, 3, "use the write round trip for capture");
+      if (outcome === "key") {
+        image.fire("keydown", {key: "ArrowLeft"});
+        assert.deepEqual(writes[2].payload.keys, ["LEFT"]);
+        assert.equal(writes[2].at, 524);
+        assert.equal(h.calls.filter(c => c.url.includes("/observation?")).at(-1).options.signal.aborted, true);
+        continue;
+      }
+      if (outcome === "busy") {
+        preview.reject(Object.assign(new Error("busy"), {code: "desktop_busy"}));
+        await flush();
+        ms = 630;
+        writes[1].reply.resolve({status});
+        await flush();
+        assert.equal(reads, 4, "resume normal preview after a busy early read");
+        assert.equal(writes.length, 2, "do not replay an action");
+        continue;
+      }
+      await advance(620);
+      wheel();
+      if (outcome !== "fast-ack") {
+        ms = 630;
+        writes[1].reply.resolve({status});
+        await flush();
+      }
+      if (outcome === "blur") image.fire("blur");
+      if (outcome === "stop") h.panel.querySelector("#desktop-stop").fire("click");
+      if (outcome === "reverse") {
+        wheel(-80);
+        assert.equal(writes[2].payload.delta_y, 80);
+        writes[2].reply.resolve({status});
+        await flush();
+        assert.equal(writes[3].payload.delta_y, -80);
+        continue;
+      }
+      if (!["stop", "blur"].includes(outcome)) {
+        await advance(720);
+        wheel();
+      }
+      await advance(977); // 437 ms capture plus 16 ms return, oldest event age 357 ms.
+      assert.equal(writes.length, 2);
+      if (outcome === "late") await advance(988);
+      if (outcome === "expired") await advance(1020);
+      const shown = outcome === "shown" || outcome === "fast-ack";
+      preview.resolve({observation: foregroundObservation({
+        id: "fresh", image: "YmFy", after_action_id: writes[1].payload.action_id,
+        surface: outcome === "surface" ? "other" : "geometry-1",
+      })});
+      await flush();
+      if (shown || outcome === "late") {
+        assert.equal(writes.length, 3);
+        assert.equal(writes[2].payload.observation_id, "observation-1");
+        assert.equal(writes[2].payload.delta_y, 160);
+        assert.equal(writes[2].at, shown ? 977 : 988);
+        assert.equal(image.src.endsWith("YmFy"), shown, outcome);
+      } else assert.equal(writes.length, 2, outcome);
+    } finally { Date.now = now; globalThis.performance = clock; h.close(); }
+  }
+});
+
 test("a stalled video stream paces only continuous input and releases on frame or deadline", async () => {
   for (const reason of ["frame", "deadline", "blur", "lost", "expired", "key", "stop"]) {
     const fixture = socketHarness("paced-stream-" + reason);
