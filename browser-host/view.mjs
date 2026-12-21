@@ -26,6 +26,47 @@ export async function viewport(page) {
   return size;
 }
 
+// A release still produces a trusted click in Chromium when clickCount is
+// zero. Pointer capture routes it to the pressed document, potentially an
+// out-of-process iframe. Install the guard in each document before releasing
+// and remove it before admitting the next operation in the input slot.
+async function cancelPress(page, client) {
+  const guards = await Promise.all(page.frames().map(async frame => {
+    const guard = frame.evaluateHandle(() => {
+      const controller = new AbortController();
+      const suppress = event => {
+        if (event.isTrusted && event.button === 0) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      };
+      const options = {capture: true, signal: controller.signal};
+      window.addEventListener("click", suppress, options);
+      window.addEventListener("dblclick", suppress, options);
+      // Failsafe for navigation or a detached CDP client during cleanup.
+      const timer = setTimeout(() => controller.abort(), 1000);
+      return () => {
+        clearTimeout(timer);
+        controller.abort();
+      };
+    });
+    return bounded(guard, 300).catch(() => null);
+  }));
+  try {
+    await bounded(client.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased", button: "left", x: -1, y: -1, buttons: 0, clickCount: 0,
+    }), 500);
+  } finally {
+    await Promise.allSettled(guards.filter(Boolean).map(async guard => {
+      try {
+        await bounded(guard.evaluate(disarm => disarm()), 300);
+      } finally {
+        await guard.dispose();
+      }
+    }));
+  }
+}
+
 export async function openView({tab, session, response, id, valid, maxBytes}) {
   const {page} = tab;
   let client, timer, still, guard, closed = false, busy = false, blocked = false;
@@ -48,24 +89,7 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
     if (client) void client.send("Page.stopScreencast").catch(() => {});
     void session.inputSlot.run(async () => {
       if (pressed && !page.isClosed() && (!session.window || await session.window.owns(page))) {
-        // Chromium derives click from the preceding down, even with
-        // clickCount:0 on release. Suppress only the off-viewport cancel.
-        await bounded(page.evaluate(() => {
-          const cancel = event => {
-            if (event.clientX < 0 && event.clientY < 0) {
-              event.preventDefault();
-              event.stopImmediatePropagation();
-            }
-          };
-          window.addEventListener("click", cancel, true);
-          window.addEventListener("dblclick", cancel, true);
-          setTimeout(() => {
-            window.removeEventListener("click", cancel, true);
-            window.removeEventListener("dblclick", cancel, true);
-          }, 1000);
-        }), 300).catch(() => {});
-        await bounded(client.send("Input.dispatchMouseEvent", {type:"mouseReleased", button:"left",
-          x:-1, y:-1, buttons:0, clickCount:0}), 500).catch(() => {});
+        await cancelPress(page, client);
       }
     }).catch(()=>{}).finally(async () => {
       if (client) await bounded(client.detach()).catch(() => {});
