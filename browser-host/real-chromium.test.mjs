@@ -145,6 +145,8 @@ async function startRealHost({downloadOptions = null} = {}) {
     root, token: TOKEN, hostID: "real",
     chromium: {launchPersistentContext: (dir, options) => chromium.launchPersistentContext(dir, {
       ...options, args: [...options.args, "--disable-background-networking",
+        ...(headed && process.platform === "linux" && process.env.AHA2_CHROMIUM_OZONE === "1"
+          ? ["--ozone-platform=headless", "--window-size=1280,900"] : []),
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=127.0.0.1"],
     })},
@@ -878,9 +880,39 @@ test("real chromium: shared windows isolate two grants and the owner across focu
     assert.equal((await a.call("POST", "/tabs/" + left + "/actions", {...action, width:size.width+1})).status, 400);
     await owner.bringToFront();
     assert.equal((await a.call("POST", "/tabs/" + left + "/actions", action)).status, 200);
-    await reader.cancel();
-    await waitFor(() => !a.scope.tabs.get(left).view);
+    // Keep two grant-bound live views. Opening another tab in A must
+    // invalidate only A's old stream, even if both tabs report visible.
+    const sibling = await host.stream(b.scope, right, "right-view");
+    assert.equal(sibling.status, 200);
+    const siblingReader = sibling.body.getReader();
+    assert.equal((await siblingReader.read()).done, false);
+    const next = await open(a);
+    const nextPage = a.scope.tabs.get(next).page;
+    await waitFor(() => !a.scope.tabs.get(left).view, 5000, "old A view detached");
+    assert.equal(a.scope.activeTabId, next);
+    assert.equal((await a.call("GET", "/tabs/" + left + "/frame")).status, 409);
     assert.equal((await a.call("POST", "/tabs/" + left + "/actions", action)).status, 409);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/actions", {...action,view_id:""})).status, 400);
+    const current = await host.stream(a.scope, next, "next-view");
+    assert.equal(current.status, 200);
+    const currentReader = current.body.getReader();
+    assert.equal((await currentReader.read()).done, false);
+    for (const [client, target, page, view_id] of [
+      [a, next, nextPage, "next-view"], [b, right, pageB, "right-view"],
+    ]) {
+      const dimensions = await page.evaluate(() => {
+        window.presses = 0;
+        document.addEventListener("click", () => window.presses++);
+        return {width:innerWidth,height:innerHeight};
+      });
+      assert.equal((await client.call("POST", "/tabs/" + target + "/actions", {
+        ...action, ...dimensions, view_id,
+      })).status, 200);
+      assert.equal(await page.evaluate(() => window.presses), 1);
+    }
+    await Promise.all([reader.cancel(), siblingReader.cancel(), currentReader.cancel()]);
+    assert.equal((await a.call("DELETE", "/tabs/" + next)).status, 200);
+    assert.equal((await a.call("POST", "/tabs/" + left + "/activate", {})).status, 200);
     await pageA.bringToFront();
     const frame = await a.call("GET", "/tabs/" + left + "/frame");
     assert.equal(frame.status, 200);

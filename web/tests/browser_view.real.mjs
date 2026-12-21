@@ -16,7 +16,8 @@ const secret = randomUUID();
 const host = createHostServer({
   root: process.argv[2], token: secret, hostID: "local",
   chromium: {launchPersistentContext: (dir, opts) => chromium.launchPersistentContext(dir, {
-    ...opts, args: [...opts.args, ...args],
+    ...opts, args: [...opts.args, ...args, ...(headed && process.platform === "linux" &&
+      process.env.AHA2_CHROMIUM_OZONE === "1" ? ["--ozone-platform=headless", "--window-size=1280,900"] : [])],
     ...(highDPI ? {viewport:{width:1280,height:800}, deviceScaleFactor:2} : {}),
   })},
   browserExecutable: kind => kind === "edge" ? executablePath : "",
@@ -87,7 +88,7 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     client.setCSRF(csrf);
   },{csrf});
   await page.evaluate(installWheelMeter);
-  if (process.env.AHA2_VIEW_CHECKS === "http-overflow") {
+  if (["document-http","http-overflow","resize-http"].includes(process.env.AHA2_VIEW_CHECKS)) {
     await page.evaluate(() => { window.savedSocket = WebSocket; window.WebSocket = undefined; });
   }
   await page.evaluate(async task => {
@@ -122,6 +123,9 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   await page.locator("#desktop-browser-control-toggle").click();
   const box=await page.locator("#desktop-browser-frame").boundingBox();
   const x=box.x+box.width/2, y=box.y+box.height/2;
+  if (["document","document-http"].includes(process.env.AHA2_VIEW_CHECKS)) return checkDocument(page,remote,x,y);
+  if (process.env.AHA2_VIEW_CHECKS === "resize-http") return checkResizeGesture(page,remote,x,y);
+  if (process.env.AHA2_VIEW_CHECKS === "host-switch") return checkHostSwitch(page,remote,scope,grant,tab,x,y);
   const readWheel = await trackWheelDelivery(page, remote);
   if (process.env.AHA2_VIEW_CHECKS === "wheel") return checkWheelBackpressure(page,remote,scope,tab,grant,readWheel,x,y);
   if (process.env.AHA2_VIEW_CHECKS === "regions") return checkRegions(page,remote,x,y);
@@ -1061,4 +1065,129 @@ async function checkDragTargets(page, remote, session, grant, tab, x, y) {
   assert.deepEqual(await remote.evaluate(() => pointerLog), []);
   assert.deepEqual(await other.page.evaluate(() => pointerLog), ["pointerdown","pointerup","click"]);
   console.log("held gestures discarded on tab switch and lease revocation");
+}
+
+// Reload the identical URL: neither the tab ID, geometry nor address changes.
+// Keep the physical press across the commit, then probe the new document.
+async function checkDocument(page, remote, x, y) {
+  const results = [];
+  const http = process.env.AHA2_VIEW_CHECKS === "document-http";
+  for (const [index,mode] of ["click","drag","unpainted"].entries()) {
+    if (!http) await page.waitForFunction(n => wheels.view > n && document.querySelector("#desktop-browser-frame")?.naturalWidth > 0, index, {timeout:10000});
+    const drag = mode === "drag";
+    const sx = drag ? x-90 : x;
+    await page.mouse.move(sx, y);
+    await page.mouse.down();
+    assert.ok(await page.evaluate(() => document.querySelector("#desktop-browser-stage").hasPointerCapture(1)));
+    // In the last case withhold even the first replacement bitmap. Only
+    // the host can reject an old press when the client has not seen a change.
+    if (mode === "unpainted") await page.evaluate(() => {
+      const decode = Image.prototype.decode;
+      const get = client.browserTabFrame.bind(client);
+      const gate = new Promise(resolve => window.showReplacement = resolve);
+      client.browserTabFrame = async (...args) => { await gate; return get(...args); };
+      Image.prototype.decode = async function() { await gate; return decode.call(this); };
+    });
+    await remote.reload();
+    await remote.evaluate(() => {
+      document.onclick = null;
+      window.log = [];
+      document.body.innerHTML = '<div id="source" draggable="true" style="position:fixed;inset:0 50% 0 0">Drag</div>' +
+        '<button id="dest" style="position:fixed;inset:0 0 0 50%">Drop</button>' +
+        '<div style="position:fixed;inset:0 0 auto;height:15vh;background:blue;pointer-events:none"></div>';
+      source.ondragstart = e => e.dataTransfer.setData("text/plain","local");
+      dest.ondragover = e => e.preventDefault();
+      for (const name of ["pointerdown","click","dragstart","drop"]) addEventListener(name, e => {
+        log.push(name);
+        if (name === "drop") e.preventDefault();
+      }, true);
+    });
+    if (mode !== "unpainted") await page.waitForFunction(() => stats.last === "scroll0",null,{timeout:5000});
+    else assert.equal(await page.evaluate(() => stats.last), "red");
+    if (drag) await page.mouse.move(x+90,y,{steps:6});
+    await page.mouse.up();
+    await drained(page);
+    if (mode === "unpainted") {
+      await page.evaluate(() => showReplacement());
+      await page.waitForFunction(() => stats.last === "scroll0",null,{timeout:5000});
+    }
+    const cancelled = await remote.evaluate(() => log.slice());
+    await page.mouse.click(x+90,y);
+    await remote.waitForFunction(n => log.filter(k => k==="click").length > n,
+      cancelled.filter(k => k==="click").length,{timeout:3000});
+    const after = await remote.evaluate(() => log.slice());
+    console.log("navigation", JSON.stringify({mode,cancelled,after}));
+    results.push({cancelled,after});
+    await remote.evaluate(() => document.body.innerHTML='<div style="position:fixed;inset:0;background:red"></div>');
+    await page.waitForFunction(() => stats.last === "red");
+  }
+  for (const {cancelled,after} of results) {
+    assert.deepEqual(cancelled,[]);
+    assert.deepEqual(after,["pointerdown","click"]);
+  }
+}
+
+async function checkResizeGesture(page, remote, x, y) {
+  const width = await remote.evaluate(() => innerWidth);
+  const height = await remote.evaluate(() => innerHeight);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await remote.setViewportSize({width:970, height:610});
+  await page.waitForFunction(() => document.querySelector("#desktop-browser-frame").naturalWidth === 970, null, {timeout:5000});
+  await remote.evaluate(() => {
+    document.onclick = null;
+    window.log = [];
+    document.body.innerHTML = '<button style="position:fixed;inset:0">New action</button>';
+    document.querySelector("button").onclick = () => log.push("click");
+  });
+  await remote.setViewportSize({width,height});
+  await page.waitForFunction(w => document.querySelector("#desktop-browser-frame").naturalWidth === w, width, {timeout:5000});
+  await page.mouse.up();
+  await drained(page);
+  const cancelled = await remote.evaluate(() => log.slice());
+  await page.mouse.click(x,y);
+  await drained(page);
+  const after = await remote.evaluate(() => log.slice());
+  console.log("resize gesture", {cancelled, after});
+  assert.deepEqual(cancelled, []);
+  assert.deepEqual(after, ["click"]);
+}
+
+// An external host operation has no optimistic panel selection. A stale
+// fallback response must not bring the previous page back to the front.
+async function checkHostSwitch(page, remote, scope, grant, tab, x, y) {
+  const original = await page.locator("[data-browser-tab][aria-pressed=true]").getAttribute("data-browser-tab");
+  const url = remote.url()+"?host-switch";
+  await remote.evaluate(() => { window.oldClicks = 0; document.onclick = () => oldClicks++; });
+  const activated = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/activate")) activated.push(request.url().split("/").at(-2));
+  });
+  await page.mouse.move(x,y);
+  await page.mouse.down();
+  const nextID = await page.evaluate(async ({grant,url}) => (await client.openTaskBrowserTab(grant,url)).tab.id, {grant,url});
+  const next = [...scope.tabs.values()].find(t => t.page.url() === url);
+  assert.ok(next);
+  await next.page.evaluate(() => { window.nextClicks = 0; document.onclick = () => nextClicks++; });
+  await waitUntil(() => !tab.view && next.view, "host switch followed without a panel click");
+  await page.waitForFunction(id => document.querySelector('[data-browser-tab="'+id+'"]')?.getAttribute("aria-pressed") === "true"
+    && document.querySelector("#desktop-browser-frame")?.naturalWidth > 0, nextID, {timeout:5000});
+  await page.mouse.up();
+  await drained(page);
+  assert.equal(await remote.evaluate(() => oldClicks),0);
+  assert.equal(await next.page.evaluate(() => nextClicks),0);
+  assert.ok(!activated.includes(original));
+  assert.equal(scope.activeTabId, next.id);
+  await page.mouse.click(x,y);
+  await next.page.waitForFunction(() => nextClicks === 1,null,{timeout:3000});
+  console.log("host switch, old gesture and automatic reactivation blocked");
+
+  await page.locator('[data-browser-tab="'+original+'"]').click();
+  await waitUntil(() => !next.view && tab.view, "explicit owner selection restored");
+  await page.waitForFunction(() => document.querySelector("#desktop-browser-frame")?.naturalWidth > 0);
+  await page.mouse.click(x,y);
+  await remote.waitForFunction(() => oldClicks === 1,null,{timeout:3000});
+  assert.equal(await next.page.evaluate(() => nextClicks),1);
+  assert.equal(scope.activeTabId, tab.id);
+  console.log("panel switch, new selection clickable exactly once");
 }
