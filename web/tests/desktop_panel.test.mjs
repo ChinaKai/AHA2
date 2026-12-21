@@ -2316,3 +2316,69 @@ test("dense text is stable and failed promotions back off", () => {
   run(1, 80, 90000);
   assert.equal(adaptive.level, 0);
 });
+
+test("HTTP feedback gets a turn during serialized input and revalidates queued receipts", async () => {
+  for (const reason of ["ok", "slow", "blur", "surface", "revoked", "stop", "rejected", "gesture"]) {
+    const first = deferred(), second = deferred(), preview = deferred();
+    let reads = 0, writes = 0, stopped = false;
+    const status = foregroundStatus(foregroundSession());
+    const h = harness("http-feedback-" + reason, ({url}) => {
+      if (url.endsWith("/windows")) return {windows: []};
+      if (url.endsWith("/actions")) return ++writes === 1 ? first.promise : second.promise;
+      if (url.includes("/observation?")) {
+        if (++reads === 2) return preview.promise;
+        return {observation: foregroundObservation({id: "http-" + reads})};
+      }
+      if (url.endsWith("/stop")) stopped = true;
+      return {status: stopped ? foregroundStatus(null) : status};
+    });
+    const now = Date.now;
+    try {
+      h.bind();
+      await flush();
+      const image = h.panel.querySelector("#desktop-image");
+      const point = {clientX: 25, clientY: 50, pointerId: 1, button: 0};
+      const wheel = () => image.fire("wheel", {...point, deltaX: 0, deltaY: 120});
+      image.focus();
+      wheel();
+      wheel();
+      assert.equal(writes, 1);
+      Date.now = () => now() + 115;
+      first.resolve({status});
+      await flush();
+      assert.equal(reads, 2, "preview must start before draining the queue");
+      assert.equal(writes, 1);
+      const get = h.calls.filter(call => call.url.includes("/observation?")).at(-1);
+      if (reason === "slow") {
+        h.tick();
+        await flush();
+        assert.equal(writes, 2, "a stalled preview must not hold the input lane indefinitely");
+        assert.equal(get.options.signal.aborted, false, "give the slow download a chance to complete");
+      }
+      if (reason === "blur") image.fire("blur");
+      if (reason === "stop") h.panel.querySelector("#desktop-stop").fire("click");
+      if (reason === "gesture") image.fire("pointerdown", point);
+      if (reason === "rejected") preview.reject(Object.assign(new Error("denied"), {status: 403}));
+      preview.resolve({observation: foregroundObservation({id: "updated", image: "YmFy",
+        ...(reason === "surface" ? {surface: "replacement"} : {}),
+        ...(reason === "revoked" ? {revision: 2} : {})})});
+      await flush();
+      if (reason === "ok" || reason === "slow") {
+        assert.match(image.src, /YmFy$/);
+        assert.equal(writes, 2);
+        wheel();
+        second.resolve({status});
+        await flush();
+        const actions = h.calls.filter(call => call.url.endsWith("/actions"));
+        assert.deepEqual(actions.map(call => call.payload.observation_id), ["http-1", "http-1", "updated"]);
+        assert.equal(new Set(actions.map(call => call.payload.action_id)).size, 3);
+      } else if (reason === "gesture") {
+        assert.equal(get.options.signal.aborted, true);
+        assert.doesNotMatch(image.src, /YmFy$/);
+      } else {
+        assert.equal(writes, 1, reason);
+        if (reason === "stop") assert.equal(get.options.signal.aborted, true);
+      }
+    } finally { Date.now = now; h.close(); }
+  }
+});

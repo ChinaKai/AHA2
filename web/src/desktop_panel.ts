@@ -123,6 +123,7 @@ interface PendingInput {
 }
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
+  previewRead?: AbortController;
   read: AbortController | null; write: AbortController | null; epoch: number;
   removeVisibility: () => void;
   changingTarget?: boolean;
@@ -1441,9 +1442,9 @@ async function request<T>(binding: Binding, suffix: string, signal: AbortSignal,
   });
 }
 
-async function poll(binding: Binding, windows = false): Promise<void> {
+async function poll(binding: Binding, windows = false, feedback = false): Promise<void> {
   if (windows) binding.refreshWindows = true;
-  if (!current(binding) || binding.state.remote || (binding.state.denied && !windows) || binding.read || binding.write) return;
+  if (!current(binding) || binding.state.remote || (binding.state.denied && !windows) || binding.read || (binding.write && !feedback)) return;
   if (document.hidden) { schedule(binding); return; }
   const controller = new AbortController();
   binding.read = controller;
@@ -1454,7 +1455,7 @@ async function poll(binding: Binding, windows = false): Promise<void> {
   state.loading = true;
   updateDOM(binding);
   try {
-    if (!state.status || Date.now() - binding.lastStatusAt >= 2500 || windows || !foreground(state)) {
+    if (!feedback && (!state.status || Date.now() - binding.lastStatusAt >= 2500 || windows || !foreground(state))) {
       const response = await request<{status: Status}>(binding, "", controller.signal);
       if (!valid()) return;
       binding.lastStatusAt = Date.now();
@@ -1469,7 +1470,7 @@ async function poll(binding: Binding, windows = false): Promise<void> {
       if (binding.socket) closeStream(binding);
       return;
     }
-    if ((state.status?.supported || state.status?.foreground_supported) && (binding.refreshWindows || !state.windowsLoaded)) {
+    if (!feedback && (state.status?.supported || state.status?.foreground_supported) && (binding.refreshWindows || !state.windowsLoaded)) {
       binding.refreshWindows = false;
       readingWindows = true;
       const result = state.status?.targets_supported
@@ -1491,16 +1492,23 @@ async function poll(binding: Binding, windows = false): Promise<void> {
       }
     }
     const session = state.status?.session;
-    const streaming = ensureStream(binding);
-    if (!streaming && (state.status?.supported || state.status?.foreground_supported) && session && !session.switching && !expired(session) && !binding.gesture) {
+    const streaming = feedback ? Boolean(binding.socket) : ensureStream(binding);
+    if (!streaming && (state.status?.supported || state.status?.foreground_supported) && session &&
+        !session.switching && !expired(session) && !binding.gesture && binding.touchGesture?.mode !== "pending") {
       const options = frameOptions(binding);
       const query = new URLSearchParams({session_id: session.id, view_id: binding.viewID,
         max_width: String(options.max_width), max_height: String(options.max_height), quality: String(options.quality)});
       const started = performance.now();
+      binding.previewRead = controller;
       const result = await request<{observation: Observation}>(binding, `/observation?${query}`, controller.signal);
       if (!valid()) return;
       const observation = result.observation;
-      if (observation.session_id !== session.id || observation.revision !== session.revision) {
+      const live = state.status?.session;
+      if (!live || live.switching || expired(live) || live.id !== session.id || live.revision !== session.revision ||
+          live.controller !== session.controller || observation.session_id !== live.id || observation.revision !== live.revision ||
+          observation.window?.id !== live.window.id) {
+        cancelPendingInput(binding);
+        binding.lastStatusAt = 0;
         state.observation = null;
         state.error = state.actionError || "控制状态已变化，正在重新读取";
       } else {
@@ -1527,6 +1535,7 @@ async function poll(binding: Binding, windows = false): Promise<void> {
       }
     }
   } finally {
+    if (binding.previewRead === controller) binding.previewRead = undefined;
     if (binding.read === controller) binding.read = null;
     if (valid()) {
       state.loading = false;
@@ -1536,17 +1545,35 @@ async function poll(binding: Binding, windows = false): Promise<void> {
   }
 }
 
+// The server discards captures that cross a native action. Give a due
+// fallback capture a short head start after a confirmed write. A slower
+// download can finish alongside the next write, still one read at a time.
+async function refreshBetweenInputs(binding: Binding): Promise<void> {
+  let timer = 0;
+  try {
+    await Promise.race([
+      poll(binding, false, true),
+      new Promise<void>(resolve => { timer = window.setTimeout(resolve, 75); }),
+    ]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function mutate(binding: Binding, suffix: string, payload: object, busy: string, urgent = false): Promise<void> {
   if (!current(binding) || binding.state.remote || (binding.write && !urgent)) return;
   const {state} = binding;
   window.clearTimeout(binding.timer);
   if (suffix !== "/actions") binding.epoch++;
-  binding.read?.abort();
-  binding.read = null;
+  const kind = suffix === "/actions" ? (payload as {kind: InputKind}).kind : null;
+  if (!binding.previewRead || binding.read !== binding.previewRead || (kind !== "scroll" && kind !== "move")) {
+    binding.read?.abort();
+    binding.read = null;
+  }
   binding.write?.abort();
   const controller = new AbortController();
   binding.write = controller;
-  binding.inputKind = suffix === "/actions" ? (payload as {kind: InputKind}).kind : null;
+  binding.inputKind = kind;
   let confirmed = false;
   const valid = () => current(binding) && binding.write === controller && !controller.signal.aborted;
   state.loading = false;
@@ -1579,6 +1606,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
         session.controller !== reply.controller || session.window.id !== reply.window.id || session.switching ||
         reply.switching || expired(reply) || state.denied) {
         binding.lastStatusAt = 0;
+        if (binding.previewRead) pauseObservation(binding);
         closeStream(binding);
         state.observation = null;
         state.observedAt = 0;
@@ -1596,8 +1624,14 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
     }
     if (suffix === "/stop") state.sessionNote = "共享已停止";
     if (suffix === "/actions") state.dirty = false;
+    if (confirmed && binding.inputs.length && !binding.read && !binding.socket && !binding.gesture &&
+        binding.touchGesture?.mode !== "pending" && actionable(state, true) &&
+        Date.now() - state.observedAt >= frameOptions(binding).interval_ms) {
+      await refreshBetweenInputs(binding);
+    }
   } catch (error) {
     if (valid()) {
+      if (binding.previewRead) pauseObservation(binding);
       if (draftSubmitted) state.inputDraft = sentText + state.inputDraft;
       fail(binding, error, true);
       if (suffix === "/switch") {

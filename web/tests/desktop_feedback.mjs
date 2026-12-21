@@ -7,11 +7,12 @@ import {json} from "node:stream/consumers";
 
 const {origin, id, csrf, cookies, x, y} = await json(process.stdin);
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+const fallback = process.env.AHA_DESKTOP_FEEDBACK === "http-fallback";
 const build = process.env.AHA_DESKTOP_BUILD || resolve(import.meta.dirname, "../build");
 const tools = process.env.AHA2_WEB_VALIDATION_DIR || resolve(import.meta.dirname, "../../.tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
 const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE, headless: true, args: ["--no-proxy-server"]});
-try {
+async function measure() {
   const page = await browser.newPage({viewport: {width: 1440, height: 900}, deviceScaleFactor: 1.5});
   await page.context().addCookies(Object.entries(cookies).map(([name, value]) => ({name, value, url: origin})));
   await page.route("**/*", async route => {
@@ -25,14 +26,14 @@ try {
   await page.goto(origin);
   const source = await readFile(resolve(build, "desktop_panel.js"), "utf8");
   const apiPath = source.match(/from "(\.\/api\.js[^"]*)"/)[1];
-  await page.evaluate(async ({apiPath, id, csrf, x, y}) => {
+  await page.evaluate(async ({apiPath, id, csrf, x, y, fallback}) => {
     const {api} = await import(apiPath);
     api.setCSRF(csrf);
     const desktop = await import("/desktop_panel.js");
     const {renderTaskToolPanel} = await import("/task_tools.js");
     const detail = {task: {id}};
     document.querySelector("main").innerHTML = renderTaskToolPanel("browser", detail, "main", "", "split", "", false, "", desktop.renderDesktopPanel);
-    const stats = window.stats = {bytes: 0, drawn: 0, changes: 0, capture: [], decode: [], inputs: [], starts: [], color: 0, sizes: []};
+    const stats = window.stats = {bytes: 0, drawn: 0, changes: 0, capture: [], decode: [], inputs: [], starts: [], color: 0};
     window.WebSocket = class extends WebSocket {
       constructor(...args) {
         super(...args);
@@ -41,7 +42,6 @@ try {
           stats.bytes += data.byteLength;
           const frame = desktop.parseDesktopFrame(data);
           stats.capture.push(frame.capture_ms);
-          stats.sizes.push(frame.observation.preview_width);
         });
       }
     };
@@ -52,21 +52,34 @@ try {
       if (!this.isConnected) stats.decode.push(performance.now() - start);
     };
     const fetch = window.fetch;
+    if (fallback) Object.assign(stats, {reads: 0, receipts: [], inputDelta: 0, wheelTotal: 0, inFlight: 0, maxInFlight: 0, visibleChanges: []});
     window.fetch = async (...args) => {
+      if (fallback && String(args[0]).includes("/observation?")) stats.reads++;
       if (!String(args[0]).endsWith("/actions")) return fetch(...args);
+      if (fallback) {
+        const payload = JSON.parse(args[1].body);
+        stats.receipts.push(payload.observation_id);
+        stats.wheelTotal += payload.delta_y;
+        stats.maxInFlight = Math.max(stats.maxInFlight, ++stats.inFlight);
+      }
       stats.starts.push(performance.now());
       const response = await fetch(...args);
       if (!response.ok) stats.failed = response.status;
       if (window.lag) await new Promise(resolve => setTimeout(resolve, window.lag));
+      if (fallback) stats.inFlight--;
       return response;
     };
     const image = document.querySelector("#desktop-image");
-    for (const name of ["pointerup", "wheel"]) image.addEventListener(name, () => stats.inputs.push(performance.now()), true);
+    for (const name of ["pointerup", "wheel"]) image.addEventListener(name, event => {
+      stats.inputs.push(performance.now());
+      // Chromium converts wheel injection to CSS pixels at the current DPR.
+      if (fallback && name === "wheel") stats.inputDelta += event.deltaY;
+    }, true);
     const ctx = document.createElement("canvas").getContext("2d", {willReadFrequently: true});
     let previous = "";
     function paint() {
       requestAnimationFrame(paint);
-      if (!image.complete || !image.naturalWidth || !image.src.startsWith("blob:") || previous === image.currentSrc || !image.getClientRects().length) return;
+      if (!image.complete || !image.naturalWidth || !image.src.startsWith(fallback ? "data:image/" : "blob:") || previous === image.currentSrc || !image.getClientRects().length) return;
       previous = image.currentSrc;
       ctx.drawImage(image, Math.floor(image.naturalWidth*x), Math.floor(image.naturalHeight*y), 1, 1, 0, 0, 1, 1);
       const [red,,blue] = ctx.getImageData(0, 0, 1, 1).data;
@@ -76,22 +89,57 @@ try {
         stats.changes++;
         stats.color = color;
         stats.changedAt = performance.now();
+        if (fallback && stats.inputs.length) stats.visibleChanges.push(stats.inputs.length);
       }
     }
     requestAnimationFrame(paint);
     desktop.bindDesktopPanel(detail, () => {});
-  }, {id, csrf, apiPath, x, y});
+  }, {id, csrf, apiPath, x, y, fallback});
   await page.waitForFunction(() => stats.color);
-  await page.waitForTimeout(1500);
   const snapshot = () => page.evaluate(() => ({...stats, now: performance.now()}));
+  if (fallback) {
+    await page.waitForFunction(() => document.querySelector("#desktop-video-metrics").textContent.includes("HTTP"));
+    const surface = page.locator("#desktop-image");
+    await surface.focus();
+    const box = await surface.boundingBox();
+    await page.mouse.move(box.x + box.width*x, box.y + box.height*y);
+    await page.evaluate(() => window.lag = 110);
+    const start = await snapshot();
+    for (let i = 0; i < 32; i++) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForTimeout(75);
+    }
+    const end = await snapshot();
+    await page.waitForTimeout(600);
+    const settled = await snapshot();
+    const visible = end.visibleChanges.filter(n => n < 32);
+    const distinct = new Set(end.receipts).size;
+    console.log({mode: "http-fallback", seconds: (end.now-start.now)/1000, writes: end.starts.length,
+      reads: end.reads-start.reads, distinct, visible, maxInFlight: settled.maxInFlight,
+      settledReads: settled.reads-end.reads, inputDelta: end.inputDelta, settledDelta: settled.wheelTotal});
+    assert.equal(end.inputs.length, 32);
+    assert.equal(settled.maxInFlight, 1);
+    assert.ok(!settled.failed);
+    assert.ok(visible.length >= 2 && visible.some(n => n >= 16), "marker must keep changing before the last wheel event");
+    assert.ok(end.reads-start.reads >= 2 && distinct >= 2, "expected actions on refreshed receipts");
+    assert.ok(end.inputDelta > 0);
+    assert.equal(settled.wheelTotal, end.inputDelta, "coalescing must preserve the wheel distance");
+    return;
+  }
+  await page.waitForTimeout(1500);
   const before = await snapshot();
   await page.waitForTimeout(4000);
   const idle = await snapshot();
   // Sample only the synthetic text band, above the changing marker.
   // Restore logical size for a 1:1 comparison against the known glyphs.
-  const textMAE = process.env.AHA_DESKTOP_FEEDBACK === "synthetic" ? await page.evaluate(async () => {
+  // Pin the already painted image synchronously in this animation frame.
+  // A decode promise on the live element can be invalidated by the next src.
+  const sampleHandle = await page.waitForFunction(synthetic => {
     const image = document.querySelector("#desktop-image");
-    await image.decode();
+    if (!image.complete || !image.naturalWidth || image.currentSrc !== image.src ||
+        !image.currentSrc.startsWith("blob:") || !image.getClientRects().length) return false;
+    const width = image.naturalWidth, height = image.naturalHeight;
+    if (!synthetic) return {width, height};
     const canvas = document.createElement("canvas");
     canvas.width = 1920;
     canvas.height = 360;
@@ -106,8 +154,14 @@ try {
       error += Math.abs(pixels[index] - (ink ? 24 : 255)) + Math.abs(pixels[index+1] - (ink ? 43 : 255))
         + Math.abs(pixels[index+2] - (ink ? 76 : 255));
     }
-    return +(error / (1920*360*3)).toFixed(2);
-  }) : undefined;
+    return {width, height, textMAE: +(error / (1920*360*3)).toFixed(2)};
+  }, process.env.AHA_DESKTOP_FEEDBACK === "synthetic", {polling: "raf", timeout: 5000});
+  const {width: idleWidth, height: idleHeight, textMAE} = await sampleHandle.jsonValue();
+  await sampleHandle.dispose();
+  if (process.env.AHA_DESKTOP_FEEDBACK === "synthetic") {
+    assert.ok(idleWidth <= 1920 && Math.abs(idleWidth * 9 / 16 - idleHeight) < 1);
+    assert.ok(Number.isFinite(textMAE));
+  }
   const bounds = await page.locator("#desktop-image").boundingBox();
   const px = bounds.x + bounds.width*x, py = bounds.y + bounds.height*y;
   const feedback = {click: [], wheel: []}, waits = [];
@@ -143,11 +197,15 @@ try {
     return [values.length, ...[.5,.95].map(q => +sorted[Math.ceil(q*sorted.length)-1].toFixed(1))];
   };
   const rate = (a,b,key) => +((b[key]-a[key])*1000/(b.now-a.now)).toFixed(2);
-  console.log({browser: browser.version(), mode: process.env.AHA_DESKTOP_FEEDBACK, idleWidth: idle.sizes.at(-1), textMAE,
+  console.log({browser: browser.version(), mode: process.env.AHA_DESKTOP_FEEDBACK, idleWidth, idleHeight, textMAE,
     idleBytesSec: rate(before,idle,"bytes"), click: distribution(feedback.click), wheel: distribution(feedback.wheel),
     dispatch: distribution(waits), capture: distribution(end.capture), decode: distribution(end.decode),
     bursts: bursts.map(({lag, start, end}) => [lag, +((end.now-start.now)/1000).toFixed(2), rate(start,end,"bytes"),
       rate(start,end,"drawn"), rate(start,end,"changes"), end.starts.length-start.starts.length])});
+}
+
+try {
+  await measure();
 } finally {
   await browser.close();
 }

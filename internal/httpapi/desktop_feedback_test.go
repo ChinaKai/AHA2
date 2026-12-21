@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,7 +68,7 @@ func (p *feedbackFixture) ObservePreview(ctx context.Context, w desktop.Window, 
 }
 
 func TestDesktopFeedbackLoopback(t *testing.T) {
-	if os.Getenv("AHA_DESKTOP_FEEDBACK") != "synthetic" {
+	if mode := os.Getenv("AHA_DESKTOP_FEEDBACK"); mode != "synthetic" && mode != "http-fallback" {
 		t.Skip("opt-in synthetic JPEG loopback")
 	}
 	runDesktopFeedback(t, &feedbackFixture{}, desktop.Window{ID: "fixture"}, .5, .5)
@@ -90,6 +91,16 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	api := New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), App: app.NewService(db, nil, app.StubExecutor{}), Desktop: m})
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api.Handler())
+	fallback := os.Getenv("AHA_DESKTOP_FEEDBACK") == "http-fallback"
+	var upgrades atomic.Int32
+	if fallback {
+		mux.HandleFunc("/api/v1/tasks/"+task.ID+"/desktop/stream", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Upgrade") == "websocket" {
+				upgrades.Add(1)
+			}
+			http.Error(w, "no WebSocket in fallback fixture", http.StatusServiceUnavailable)
+		})
+	}
 	mux.HandleFunc("/{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.Write([]byte(`<!doctype html><link rel="stylesheet" href="/styles.css"><body class="task-view-active"><main class="task-grid task-tool-open task-tool-split" style="height:100vh;display:block"></main>`))
@@ -111,5 +122,8 @@ func runDesktopFeedback(t *testing.T, p desktop.Provider, w desktop.Window, x, y
 	cmd.Stderr = os.Stderr
 	if err = cmd.Run(); err != nil {
 		t.Fatal(err)
+	}
+	if fallback && upgrades.Load() == 0 {
+		t.Fatal("expected a real WebSocket upgrade rejected with HTTP 503")
 	}
 }
