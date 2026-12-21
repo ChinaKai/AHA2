@@ -123,7 +123,7 @@ interface PendingInput {
 }
 interface Binding {
   root: HTMLElement; state: PanelState; notify: Notice; timer: number;
-  previewRead?: AbortController;
+  previewRead?: AbortController; captureBudgetMS: number;
   read: AbortController | null; write: AbortController | null; epoch: number;
   removeVisibility: () => void;
   changingTarget?: boolean;
@@ -169,6 +169,8 @@ const defaultMouseOpacity = 70;
 const minMouseOpacity = 30;
 const maxMouseOpacity = 100;
 const pointerFlushMS = 50;
+const pendingInputLifetimeMS = 400;
+const initialCaptureBudgetMS = 75;
 const pointerMoveScale = 1.6;
 
 export function desktopPreviewSize(width: number, height: number, availableWidth: number, availableHeight: number, zoom = 1): {width: number; height: number} {
@@ -1096,6 +1098,7 @@ function closeStream(binding: Binding): void {
     binding.state.observation = null;
     binding.state.observedAt = 0;
   }
+  binding.captureBudgetMS = initialCaptureBudgetMS;
   binding.lastFrameAt = 0;
   binding.state.fps = 0;
   binding.state.transport = "预览已暂停";
@@ -1452,6 +1455,7 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
   const valid = () => current(binding) && !controller.signal.aborted && binding.epoch === epoch;
   const {state} = binding;
   let readingWindows = false;
+  let previewStarted: number | undefined;
   state.loading = true;
   updateDOM(binding);
   try {
@@ -1498,9 +1502,12 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
       const options = frameOptions(binding);
       const query = new URLSearchParams({session_id: session.id, view_id: binding.viewID,
         max_width: String(options.max_width), max_height: String(options.max_height), quality: String(options.quality)});
-      const started = performance.now();
+      previewStarted = performance.now();
       binding.previewRead = controller;
-      const result = await request<{observation: Observation}>(binding, `/observation?${query}`, controller.signal);
+      // Retire a hung download before the displayed receipt ages out.
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
+      const result = await request<{observation: Observation}>(binding, `/observation?${query}`, signal);
+      signal.throwIfAborted();
       if (!valid()) return;
       const observation = result.observation;
       const live = state.status?.session;
@@ -1515,8 +1522,14 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
         clearImage(binding);
         acceptObservation(binding, observation);
         const now = performance.now();
+        const elapsed = now - previewStarted;
+        // A fast response bounds the capture time from above. Decay any
+        // extra allowance gradually, without penalizing a slow download.
+        if (elapsed < binding.captureBudgetMS / 2) {
+          binding.captureBudgetMS = Math.max(initialCaptureBudgetMS, binding.captureBudgetMS * .75);
+        }
         recordFrame(binding, Math.round((observation.image?.length || 0) * .75), 0,
-          binding.lastFrameAt ? now - binding.lastFrameAt : performance.now() - started);
+          binding.lastFrameAt ? now - binding.lastFrameAt : elapsed);
         binding.lastFrameAt = now;
         state.transport = foreground(state) && state.status?.stream_supported ? "HTTP 预览（视频流不可用）" : "HTTP 预览";
       }
@@ -1524,6 +1537,13 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
   } catch (error) {
     if (valid()) {
       const code = (error as {code?: string}).code;
+      if (previewStarted !== undefined && code === "desktop_frame_superseded") {
+        // Only a confirmed overlap earns a larger window. A late successful
+        // download can overlap the next action without losing a capture.
+        const elapsed = performance.now() - previewStarted;
+        binding.captureBudgetMS = Math.min(pendingInputLifetimeMS / 2,
+          Math.max(binding.captureBudgetMS * 1.5, elapsed * 1.25));
+      }
       if (code === "desktop_busy" || code === "desktop_frame_superseded") {
         // Capture contention is not an input failure. Preserve the displayed
         // frame and its original expiry while the next poll obtains a new one.
@@ -1549,11 +1569,16 @@ async function poll(binding: Binding, windows = false, feedback = false): Promis
 // fallback capture a short head start after a confirmed write. A slower
 // download can finish alongside the next write, still one read at a time.
 async function refreshBetweenInputs(binding: Binding): Promise<void> {
+  const head = binding.inputs[0];
+  const remaining = head ? head.until - Date.now() : pendingInputLifetimeMS;
+  // Never spend the last part of an input's lifetime waiting for video.
+  const budget = Math.min(binding.captureBudgetMS, remaining - pointerFlushMS);
+  if (budget <= 0) return;
   let timer = 0;
   try {
     await Promise.race([
       poll(binding, false, true),
-      new Promise<void>(resolve => { timer = window.setTimeout(resolve, 75); }),
+      new Promise<void>(resolve => { timer = window.setTimeout(resolve, budget); }),
     ]);
   } finally {
     window.clearTimeout(timer);
@@ -1575,6 +1600,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   binding.write = controller;
   binding.inputKind = kind;
   let confirmed = false;
+  let feedbackStarted = false;
   const valid = () => current(binding) && binding.write === controller && !controller.signal.aborted;
   state.loading = false;
   state.busy = busy;
@@ -1624,9 +1650,13 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
     }
     if (suffix === "/stop") state.sessionNote = "共享已停止";
     if (suffix === "/actions") state.dirty = false;
-    if (confirmed && binding.inputs.length && !binding.read && !binding.socket && !binding.gesture &&
+    // With fast replies the queue can be empty at every ACK. After a
+    // collision, protect the next due read even in that case.
+    const recovering = binding.captureBudgetMS > initialCaptureBudgetMS && (kind === "scroll" || kind === "move");
+    if (confirmed && (binding.inputs.length || recovering) && !binding.read && !binding.socket && !binding.gesture &&
         binding.touchGesture?.mode !== "pending" && actionable(state, true) &&
         Date.now() - state.observedAt >= frameOptions(binding).interval_ms) {
+      feedbackStarted = true;
       await refreshBetweenInputs(binding);
     }
   } catch (error) {
@@ -1653,7 +1683,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
       // Retain operation errors until the next scheduled status refresh.
       if (suffix === "/switch" && state.error) void poll(binding);
       else if (state.error) schedule(binding);
-      else if (confirmed && binding.socketReady && !binding.refreshWindows) schedule(binding);
+      else if (confirmed && (binding.socketReady || feedbackStarted) && !binding.refreshWindows) schedule(binding);
       else void poll(binding);
     }
   }
@@ -1787,7 +1817,7 @@ function performInput(binding: Binding, kind: InputKind, fields: Record<string, 
     updateDOM(binding);
     return;
   }
-  binding.inputs.push({kind, payload, target, until: Math.min(Date.now() + 400, state.observedAt + 25000)});
+  binding.inputs.push({kind, payload, target, until: Math.min(Date.now() + pendingInputLifetimeMS, state.observedAt + 25000)});
 }
 
 function imagePointAt(binding: Binding, clientX: number, clientY: number): {x: number; y: number} | null {
@@ -2485,7 +2515,7 @@ export function bindDesktopPanel(
     mousePadPointers: new Map(), mousePadGesture: null,
     viewID: randomID(), socket: null, socketKey: "", socketGeneration: 0, changes: false, socketReady: false, socketTimer: 0,
     retries: 0, retryAt: 0, retryKey: "", sequence: 0, displayed: 0, decoders: new Map(), blobURLs: new Set(),
-    imageURL: "", lastFrameAt: 0, lastStatusAt: 0, decodePending: 0, pendingText: null, removeLayout: () => {},
+    captureBudgetMS: initialCaptureBudgetMS, imageURL: "", lastFrameAt: 0, lastStatusAt: 0, decodePending: 0, pendingText: null, removeLayout: () => {},
     previewWidth: 0, previewHeight: 0, stageFullscreen: false, removePopover: () => {}, browserHandle: null, browserProbe: null,
     onSharedControlChange, listeners: []};
   active = binding;

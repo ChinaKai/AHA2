@@ -2382,3 +2382,95 @@ test("HTTP feedback gets a turn during serialized input and revalidates queued r
     } finally { Date.now = now; h.close(); }
   }
 });
+
+test("HTTP capture learns from supersession, bounds a hung read and lets stop preempt it", async () => {
+  const status = foregroundStatus(foregroundSession());
+  const writes = [], previews = [];
+  const h = harness("http-budget", ({url, options, payload}) => {
+    if (url.endsWith("/windows")) return {windows: []};
+    if (url.endsWith("/stop")) return {status: foregroundStatus(null)};
+    if (url.endsWith("/actions")) {
+      const reply = deferred();
+      writes.push({payload, reply});
+      return reply.promise;
+    }
+    if (url.includes("/observation?")) {
+      if (!writes.length) return {observation: foregroundObservation()};
+      const reply = deferred();
+      previews.push({reply, signal: options.signal});
+      return reply.promise;
+    }
+    return {status};
+  });
+  const realNow = Date.now, realPerformance = globalThis.performance;
+  let time = 0;
+  const origin = realNow();
+  Date.now = () => origin + time;
+  globalThis.performance = {now: () => time};
+  const delays = [];
+  const setTimer = window.setTimeout;
+  window.setTimeout = (callback, delay) => {
+    delays.push(delay);
+    return setTimer(callback, delay);
+  };
+  try {
+    h.bind();
+    await flush();
+    const image = h.panel.querySelector("#desktop-image");
+    image.focus();
+    const wheel = () => image.fire("wheel", {clientX: 25, clientY: 50, deltaX: 0, deltaY: 120});
+    const ack = async () => {
+      time += 110;
+      writes.at(-1).reply.resolve({status});
+      await flush();
+      return delays.at(-1);
+    };
+    wheel();
+    wheel();
+    const firstBudget = await ack();
+    assert.equal(previews.length, 1);
+    time += firstBudget;
+    h.tick();
+    await flush();
+    assert.equal(writes.length, 2);
+    time += 130 - firstBudget;
+    previews[0].reply.reject(Object.assign(new Error("superseded"), {code: "desktop_frame_superseded"}));
+    await flush();
+    // Even if no input is queued at ACK time, the next wheel must not
+    // preempt a recovering capture.
+    const learned = await ack();
+    assert.ok(learned >= 130 && learned <= 200, "allow the measured capture, bounded by half the queue lifetime");
+    wheel();
+    assert.equal(writes.length, 2);
+    time += 130;
+    previews[1].reply.resolve({observation: foregroundObservation({id: "new", image: "YmFy"})});
+    await flush();
+    assert.equal(writes.length, 3);
+    assert.equal(writes[2].payload.observation_id, "observation-1");
+    assert.match(image.src, /YmFy$/);
+    wheel();
+    const stalledBudget = await ack();
+    assert.ok(stalledBudget <= 200);
+    time += stalledBudget;
+    h.tick();
+    await flush();
+    assert.equal(writes.length, 4);
+    assert.equal(writes[3].payload.observation_id, "new");
+    assert.equal(new Set(writes.map(w => w.payload.action_id)).size, 4);
+    assert.equal(previews.length, 3);
+    assert.equal(previews[2].signal.aborted, false);
+    wheel();
+    h.panel.querySelector("#desktop-stop").fire("click");
+    assert.equal(previews[2].signal.aborted, true);
+    assert.equal(h.calls.at(-1).url.endsWith("/stop"), true);
+    writes[3].reply.resolve({status});
+    previews[2].reply.resolve({observation: foregroundObservation({id: "late"})});
+    await flush();
+    assert.equal(writes.length, 4);
+    assert.equal(h.panel.querySelector("#desktop-preview").hidden, true);
+  } finally {
+    Date.now = realNow;
+    globalThis.performance = realPerformance;
+    h.close();
+  }
+});
