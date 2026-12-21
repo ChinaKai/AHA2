@@ -496,3 +496,37 @@ $env:AHA_DESKTOP_FEEDBACK = 'http-boundary'
 .\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$/^(retry-focus|capture-320)$' -test.count=1 -test.parallel=8
 Remove-Item Env:AHA_DESKTOP_TRACE
 ```
+
+### 第二次握手 503 与 HTTP 输入交错（基线 8f198a79）
+
+复验使用 `8f198a79c2a21fde25be3705bc165c1962bf5ee1` 和 `95eab0b150743a19305e2193b9d0b67698b4c011` 各自的 Web 构建，共用修订版的 `internal/httpapi/desktop_feedback_test.go` 和 `web/tests/desktop_feedback.mjs`。Linux 隔离 Chromium、1440×900、DPR 1.5、回环合成画面。首次 503 建立 HTTP 回退，服务端收到第二次真实 Upgrade 后暂缓返回。夹具在指定输入阶段放行 503。滚轮和方向键的在途场景先确认首笔写已返回 200，再让浏览器暂缓交给面板，原有 110 ms 回执延迟仍保留。每轮只聚焦图像一次。
+
+| 场景 | 旧版 | 候选每轮的服务端执行结果 |
+| --- | --- | --- |
+| 按下后、抬起前返回 503 | 图像仍有焦点，点击 0 次 | 点击 1 次，按下与抬起边界相同 |
+| 点击回执后返回 503 | 点击 1 次 | 点击 1 次 |
+| 两次滚轮已到达，第一笔写仍在途时返回 503 | 仅执行 80/160 | 两次滚轮，合计 160/160 |
+| 两笔滚轮回执后返回 503 | 合计 160/160 | 两次滚轮，合计 160/160 |
+| 左方向键回执前返回 503，再滚动 | 图像隐藏并失焦，仅执行按键 | 左方向键一次，随后滚动 80 一次 |
+| 左方向键回执后返回 503，再滚动 | 按键及滚动均执行 | 左方向键一次，随后滚动 80 一次 |
+| 左方向键在途时主动移焦到文字框，再返回 503 | 文字框也丢焦点 | 只执行按键，文字框保持焦点，滚动 0 |
+
+旧版 4 项失败，退出 1。候选七项各三轮通过，写并发峰值均为 1。模拟端检查动作顺序和净位移，浏览器检查焦点、可见性、控件状态、原帧凭据和最终画面序号。按键在途时图像保持可见，输入控件仍禁用，回执后才恢复。
+
+失败的升级原本会清除 HTTP 手势及待发输入。仅修正这处清理后，滚轮恢复，点击仍失败。临时追踪确认错误提示把图像高度从 761 改为 721 CSS px，触发了真实的布局保护。现有 HTTP 画面仍有效时改用传输状态显示重试失败，避免改变画面布局。判断能否保留画面时，单独考虑动作正在等待回执的情况。保留画面不会取得额外操作权限。实际尺寸或目标变化、失焦、到期、撤销、已建立视频流断开仍清理对应输入。未确认的写不会重发。
+
+用原有的隔离测试环境和本次构建的 Web、脚本、Go 测试程序复验。新模式只在测试回环服务中增加同步握手的入口。
+
+```sh
+AHA_DESKTOP_FEEDBACK=http-upgrade go test -p 8 -parallel 8 -count=3 -v ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+AHA_DESKTOP_FEEDBACK=http-upgrade go test -race -p 8 -parallel 8 -count=1 ./internal/httpapi -run '^TestDesktopFeedbackLoopback$'
+```
+
+Windows 合成回环在 `internal/httpapi` 目录运行，不需要系统输入或真实窗口。
+
+```powershell
+$env:AHA_DESKTOP_FEEDBACK = 'http-upgrade'
+.\httpapi.test.exe -test.v -test.run '^TestDesktopFeedbackLoopback$' -test.count=3 -test.parallel=8
+```
+
+本轮的 TMPDIR 和 GOTMPDIR 均为 `/srv/build/users/kaikai/tmp-for-build/task-1281.1u6xru`。Web 构建、83 项单测及 3 套 Chromium 回归通过。沿用原 `http-fallback` 和 `http-boundary` 各三轮，全部通过，恢复按键仍为两次滚动加一次左方向键。标准 WS 正常和慢回执显示 9.99 / 8.70 FPS。合成采集加 100 ms 的 WS 为 2.38 / 3.38 FPS，停手前 12 / 17 次可见更新，仍低于流畅目标。未改动采集与调度，未复测原有 400 ms 压力点。Windows 新版合成回环、真实桌面及局域网效果尚未验证。
