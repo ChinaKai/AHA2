@@ -80,11 +80,15 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   await page.setContent(`<link rel="stylesheet" href="/styles.css">
     <aside id="desktop-tool" style="display:flex;flex-direction:column;height:860px;width:100%">
     <div id="selector"></div><div id="panel" class="desktop-browser-main"></div></aside>`);
-  await page.evaluate(async ({task,csrf})=>{
-    const {mountBrowserTaskPanel} = await import("/browser_task_panel.js");
+  await page.evaluate(async ({csrf})=>{
+    await import("/browser_task_panel.js");
     const apiURL = performance.getEntriesByType("resource").find(entry=>entry.name.includes("/api.js?")).name;
     window.client = (await import(apiURL)).api;
     client.setCSRF(csrf);
+  },{csrf});
+  await page.evaluate(installWheelMeter);
+  await page.evaluate(async task => {
+    const {mountBrowserTaskPanel} = await import("/browser_task_panel.js");
     window.panelHandle=mountBrowserTaskPanel({container:panel,selector,taskID:task,notify:()=>{},onChange:()=>{}});
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d",{willReadFrequently:true});
@@ -109,11 +113,13 @@ async function run({url,cookies,csrf,task,profile,grant}) {
       }
     }
     sample();
-  },{task,csrf});
+  },task);
   await page.waitForFunction(()=>stats.last==="red");
   await page.locator("#desktop-browser-control-toggle").click();
   const box=await page.locator("#desktop-browser-frame").boundingBox();
   const x=box.x+box.width/2, y=box.y+box.height/2;
+  const readWheel = await trackWheelDelivery(page, remote);
+  if (process.env.AHA2_VIEW_CHECKS === "wheel") return checkWheelBackpressure(page,remote,scope,tab,grant,readWheel,x,y);
   if (legacy) return checkLegacy(page, remote, x, y);
   if (process.env.AHA2_VIEW_CHECKS === "cancel") return checkCancel(page, remote, tab, x, y);
   if (process.env.AHA2_VIEW_CHECKS === "handoff") return checkHandoff(page, remote, tab);
@@ -137,6 +143,7 @@ async function run({url,cookies,csrf,task,profile,grant}) {
   const idle=bytes;
   await sleep(4000);
   console.log("idle bytes/4s", bytes-idle, "node cpu ms", cpuMillis(idleCPU));
+  const settledPNGs = stills;
   const frames=await page.evaluate(()=>stats.frames);
   const activeCPU = process.cpuUsage();
   const active=bytes, start=performance.now();
@@ -144,27 +151,29 @@ async function run({url,cookies,csrf,task,profile,grant}) {
     await page.mouse.wheel(0,48);
     await sleep(Math.max(0,start+(i+1)*50-performance.now()));
   }
+  const stopped=Date.now();
   const elapsed=(performance.now()-start)/1000;
   console.log("active bytes",bytes-active,"node cpu ms",cpuMillis(activeCPU),"seconds",elapsed.toFixed(2),"fps",((await page.evaluate(()=>stats.frames)-frames)/elapsed).toFixed(1));
-  const first = await remote.evaluate(() => scrollY);
-  let end = first, stableSince = Date.now();
-  const deadline = stableSince + 15000;
-  do {
-    await sleep(100);
-    const current = await remote.evaluate(() => scrollY);
-    if (current !== end) stableSince = Date.now();
-    end = current;
-    if (Date.now() >= deadline) break;
-  } while (end !== 4800 || Date.now() - stableSince < 500);
-  console.log("scrollY first", first, "end", end, "unchanged ms", Date.now() - stableSince);
+  const failures = [];
+  const verify = async (name, check) => {
+    try {
+      await check();
+      console.log(name, "PASS");
+    } catch (err) {
+      console.log(name, "FAIL");
+      failures.push(err);
+    }
+  };
+  await verify("scroll", () => observeScroll(readWheel, stopped, 4800));
   if (process.env.AHA2_VIEW_CHECKS === "1") {
-    assert.equal(end, 4800);
-    assert.ok(Date.now() - stableSince >= 500, "scroll endpoint still moving");
-    assert.equal(sockets,1);
-    assert.ok(stills>0);
-    console.log("lossless stills", stills);
-    await checkInputs(page, remote, tab, grant, x, y);
+    await verify("socket", () => assert.equal(sockets,1));
+    await verify("PNG", () => {
+      console.log("lossless stills before scrolling", settledPNGs);
+      assert.ok(settledPNGs > 0);
+    });
+    await verify("input", () => checkInputs(page, remote, tab, grant, x, y));
   }
+  if (failures.length) throw new AggregateError(failures, "browser view checks failed");
   await page.close();
   if (process.env.AHA2_CAPTURE_PROBE==="1") await compareCapture(remote);
 }
@@ -459,4 +468,202 @@ async function checkHandoff(page, remote, tab) {
   await remote.waitForFunction(() => field.value.endsWith("d"), null, {timeout:3000});
   assert.equal(await remote.inputValue("#field"), "ab中文czd");
   console.log("ordered HTTP to WebSocket input, composition and lost ack passed");
+}
+// Observe the real panel's input boundary without changing the queue. Track
+// positive and negative pixel totals separately: zero net can hide lost input.
+function installWheelMeter() {
+  function counter() { return {events:0, positive:0, negative:0}; }
+  const stats = window.wheels = {
+    raw:counter(), sent:counter(), ack:counter(), queuedMax:0, outstandingMax:0, merged:0,
+  };
+  function add(key, dy) {
+    const c = stats[key];
+    c.events++;
+    if (dy > 0) c.positive += dy;
+    else c.negative -= dy;
+    const distance = c => c.positive + c.negative;
+    stats.queuedMax = Math.max(stats.queuedMax, distance(stats.raw) - distance(stats.sent));
+    stats.outstandingMax = Math.max(stats.outstandingMax, distance(stats.sent) - distance(stats.ack));
+    if (key === "sent" && Math.abs(dy) > 48) stats.merged++;
+  }
+  document.addEventListener("wheel", e => {
+    stats.lastInput = Date.now();
+    add("raw", e.deltaY);
+  }, {capture:true, passive:true});
+  const connections = new WeakMap();
+  window.WebSocket = class extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      const pending = new Map();
+      connections.set(this, pending);
+      this.addEventListener("message", e => {
+        if (typeof e.data !== "string" || e.syntheticAck) return;
+        const msg = JSON.parse(e.data);
+        if (msg.type !== "input" || !pending.has(msg.seq)) return;
+        const dy = pending.get(msg.seq);
+        pending.delete(msg.seq);
+        const deliver = () => add("ack", dy);
+        if (!window.holdWheelAck) return deliver();
+        e.stopImmediatePropagation();
+        window.heldWheelAcks.push(() => {
+          deliver();
+          const replay = new MessageEvent("message", {data:e.data});
+          replay.syntheticAck = true;
+          this.dispatchEvent(replay);
+        });
+      }, true);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.type === "input" && msg.action.kind === "scroll") {
+        add("sent", msg.action.delta_y);
+        connections.get(this).set(msg.seq, msg.action.delta_y);
+      }
+      super.send(raw);
+    }
+  };
+  const action = client.ownerBrowserAction.bind(client);
+  client.ownerBrowserAction = async (...args) => {
+    const dy = args[2].kind === "scroll" && args[2].delta_y;
+    if (dy) add("sent", dy);
+    const result = await action(...args);
+    if (dy) add("ack", dy);
+    return result;
+  };
+}
+
+async function trackWheelDelivery(page, remote) {
+  const host = {events:0, positive:0, negative:0};
+  const delay = Number(process.env.AHA2_VIEW_WHEEL_DELAY_MS || 0);
+  if (delay) console.log("simulated extra host time per wheel ms", delay);
+  const wheel = remote.mouse.wheel.bind(remote.mouse);
+  remote.mouse.wheel = async (dx, dy) => {
+    if (delay) await sleep(delay);
+    await wheel(dx, dy);
+    host.events++;
+    if (dy > 0) host.positive += dy;
+    else host.negative -= dy;
+  };
+  await remote.evaluate(() => {
+    const meter = window.wheelMeter = {events:0,positive:0,negative:0};
+    addEventListener("wheel", e => {
+      meter.events++;
+      if (e.deltaY > 0) meter.positive += e.deltaY;
+      else meter.negative -= e.deltaY;
+    }, {passive:true});
+    addEventListener("scroll", () => window.lastScroll = Date.now(), {passive:true});
+  });
+  return async () => {
+    const [input, output] = await Promise.all([
+      page.evaluate(() => wheels),
+      remote.evaluate(() => ({received:wheelMeter, y:scrollY, last:window.lastScroll})),
+    ]);
+    const total = c => c.positive + c.negative;
+    return {...input, queued:total(input.raw)-total(input.sent), outstanding:total(input.sent)-total(input.ack),
+      host:{...host}, ...output};
+  };
+}
+
+async function observeScroll(read, stopped, positive, negative = 0) {
+  const end = positive - negative;
+  const deadline = stopped + 15000;
+  // Keep the original 1 s checkpoint; read its scrollY exactly once.
+  await sleep(Math.max(0, stopped + 1000 - Date.now()));
+  const checkpoint = await read();
+  let sample = checkpoint;
+  console.log("wheel +1s", JSON.stringify(checkpoint));
+  let stable = false;
+  while (Date.now() < deadline) {
+    if (sample.y === end && !sample.queued && !sample.outstanding &&
+        sample.received.positive === positive && sample.received.negative === negative &&
+        Date.now() - sample.last >= 500) {
+      stable = true;
+      break;
+    }
+    await sleep(100);
+    sample = await read();
+  }
+  console.log("wheel final", JSON.stringify(sample), "last scroll after stop ms",
+    sample.last - stopped, "after last owner event ms", sample.last - sample.lastInput, "observed ms", Date.now() - stopped);
+  for (const key of ["raw","sent","ack","host","received"]) {
+    assert.equal(sample[key].positive, positive, key+" positive pixels");
+    assert.equal(sample[key].negative, negative, key+" negative pixels");
+  }
+  assert.equal(sample.y, end, "final scroll distance");
+  assert.ok(stable, "endpoint did not settle within 15 s");
+  assert.equal(checkpoint.y, end, "scroll settled, but missed the original +1 s target");
+  return sample;
+}
+
+// Withhold real input receipts without delaying frame ACKs or heartbeats.
+// Release at a direction change, then repeat with an actual tab switch.
+async function checkWheelBackpressure(page, remote, scope, tab, grant, read, x, y) {
+  const hold = () => page.evaluate(() => {
+    window.heldWheelAcks = [];
+    window.holdWheelAck = true;
+  });
+  const release = () => page.evaluate(() => {
+    window.holdWheelAck = false;
+    for (const ack of window.heldWheelAcks.splice(0)) ack();
+  });
+  const wheel = async (count, dy) => {
+    for (let i=0; i<count; i++) {
+      await page.mouse.wheel(0, dy);
+      await sleep(30);
+    }
+  };
+  const waitFull = () => page.waitForFunction(() => heldWheelAcks.length === 4, null, {timeout:4000}).catch(async error => {
+    console.log("receipt stall", JSON.stringify(await page.evaluate(() => [wheels,heldWheelAcks.length])));
+    throw error;
+  });
+  await page.mouse.move(x,y);
+  await hold();
+  await wheel(30,48);
+  await waitFull();
+  await wheel(12,-48);
+  await wheel(8,48);
+  const before = await read();
+  assert.equal(before.sent.events,4);
+  assert.ok(before.queued > 0 && before.outstanding > 0);
+  const stopped = Date.now();
+  await release();
+  const after = await observeScroll(read,stopped,38*48,12*48);
+  assert.ok(after.sent.events < after.raw.events && after.merged > 0);
+  console.log("slow receipts and reverse direction PASS");
+
+  const original = await page.locator("[data-browser-tab][aria-pressed=true]").getAttribute("data-browser-tab");
+  const url = remote.url()+"?wheel-target";
+  const id = await page.evaluate(async ({grant,url}) => (await client.openTaskBrowserTab(grant,url)).tab.id, {grant,url});
+  const switchTo = async id => {
+    const button = page.locator('[data-browser-tab="'+id+'"]');
+    await button.click();
+    await page.waitForFunction(id => document.querySelector('[data-browser-tab="'+id+'"]')?.getAttribute("aria-pressed")==="true"
+      && document.querySelector("#desktop-browser-frame")?.naturalWidth>0, id);
+  };
+  await switchTo(id);
+  const other = [...scope.tabs.values()].find(t => t.page.url() === url);
+  await waitUntil(() => other?.view, "stream on second tab");
+  await page.waitForFunction(() => stats.last === "red");
+  await page.mouse.move(x,y);
+  await hold();
+  const sentBefore = await page.evaluate(() => wheels.sent.positive);
+  await wheel(14,48);
+  await waitFull();
+  const sentToOther = await page.evaluate(() => wheels.sent.positive) - sentBefore;
+  assert.ok(sentToOther > 0 && sentToOther < 14*48);
+  await page.keyboard.press("k");
+  await remote.evaluate(() => {
+    const sink = document.createElement("input");
+    sink.id = "canary";
+    document.body.append(sink);
+    sink.focus({preventScroll:true});
+  });
+  await switchTo(original);
+  await waitUntil(() => tab.view && !other.view, "original view restored");
+  await release();
+  await sleep(600);
+  assert.equal(await remote.inputValue("#canary"), "");
+  assert.equal(await remote.evaluate(() => scrollY), after.y);
+  assert.equal(await other.page.evaluate(() => scrollY), sentToOther);
+  console.log("queued wheel, key and stale receipts isolated after switch PASS");
 }

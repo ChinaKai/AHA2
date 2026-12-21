@@ -71,7 +71,7 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
   const {page} = tab;
   let client, timer, still, guard, closed = false, busy = false, blocked = false;
   let pending, last, lastNative, serial = 0, lastSent = 0, pressed = 0;
-  const view = {id, input, close};
+  const view = {id, input, close, owns: () => !closed && session.window.owns(page, client)};
   tab.view = view;
   response.once("close", close);
   page.once("close", close);
@@ -99,7 +99,7 @@ export async function openView({tab, session, response, id, valid, maxBytes}) {
 
   async function check() {
     if (closed) throw invalid();
-    if (!await bounded(valid()) || closed || tab.view !== view) throw invalid();
+    if (!await bounded(valid(client)) || closed || tab.view !== view) throw invalid();
   }
 
   async function input(action, width, height, perform) {

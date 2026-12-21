@@ -1445,12 +1445,14 @@ export function createHostServer(options) {
         });
       }
       const tab = parts[4] ? session.tabs.get(parts[4]) : null;
-      if (!tab || (session.window && !await session.window.owns(tab.page)) ||
+      const owns = () => tab.view && tab.view.id === body.view_id
+        ? tab.view.owns() : session.window.owns(tab.page);
+      if (!tab || (session.window && !await owns()) ||
           ((session.window || session.fence.startsWith("browser_login_")) && !validateURL(tab.page.url()))) {
         return json(response, 404, fail(404, "browser_tab_not_found", "tab not found").body);
       }
       // A page may have moved while this request waited behind the gate.
-      const stillOwned = async () => await session.window.owns(tab.page) && !session.retired && validateURL(tab.page.url());
+      const stillOwned = async () => await owns() && !session.retired && validateURL(tab.page.url());
       if (parts.length === 5 && request.method === "DELETE") {
         const closed = await runMutation(response, session, url.searchParams.get("fence") || "", beforeMutation, failLeaseHold, async () => {
           if (session.window && !await stillOwned()) return fenceFailure(response, "browser_fence_stale");
@@ -1506,7 +1508,8 @@ export function createHostServer(options) {
         if (!id || !fence || fence !== session.fence || suppliedSession !== session.id || tab.view) {
           return fenceFailure(response, "browser_fence_stale");
         }
-        const valid = async () => (!session.window || await stillOwned()) &&
+        const valid = async client => (!session.window ||
+          (await session.window.owns(tab.page, client) && validateURL(tab.page.url()))) &&
           state.get(profileID) === parent && !session.retired && !session.switching &&
           session.fence === fence && (!session.expiry || session.expiry > Date.now()) &&
           session.tabs.get(tab.id) === tab && isTabPageLive(tab) &&

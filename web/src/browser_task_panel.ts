@@ -880,7 +880,22 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
       controlHover = null;
     }
     const item = {action, width: state.frameViewportWidth, height: state.frameViewportHeight};
-    if (action.kind === "move" && controlQueue.at(-1)?.action.kind === "move") {
+    // When the delivery window fills, combine only unsent wheel deltas.
+    // Never cross a key, pointer target, resize, direction change or limit.
+    const tail = controlQueue.at(-1);
+    if (action.kind === "scroll" && tail?.action.kind === "scroll"
+      && tail.width === item.width && tail.height === item.height
+      && tail.action.x === action.x && tail.action.y === action.y) {
+      const ax = tail.action.delta_x || 0, ay = tail.action.delta_y || 0;
+      const bx = action.delta_x || 0, by = action.delta_y || 0;
+      if (ax * bx >= 0 && ay * by >= 0 && Math.abs(ax + bx) <= BROWSER_CONTROL_MAX_SCROLL
+          && Math.abs(ay + by) <= BROWSER_CONTROL_MAX_SCROLL) {
+        tail.action.delta_x = ax + bx;
+        tail.action.delta_y = ay + by;
+        return true;
+      }
+    }
+    if (action.kind === "move" && tail?.action.kind === "move") {
       controlQueue[controlQueue.length - 1] = item;
       return true;
     }
@@ -1048,6 +1063,8 @@ export function mountBrowserTaskPanel(options: BrowserTaskPanelOptions): Browser
 
   const queueControlScroll = (point: BrowserPoint, dx: number, dy: number): void => {
     if (!controlReady()) return;
+    if (controlWheel && (controlWheel.dx * dx < 0 || controlWheel.dy * dy < 0
+        || controlWheel.x !== point.x || controlWheel.y !== point.y)) flushControlWheel();
     controlWheel ||= {x: point.x, y: point.y, dx: 0, dy: 0};
     controlWheel.x = point.x;
     controlWheel.y = point.y;
