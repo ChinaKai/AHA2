@@ -41,6 +41,29 @@ func TestExecutionEventsCarryTheSameActivityAsTaskDetail(t *testing.T) {
 	ctx := context.Background()
 	turn := activityTurn(now)
 
+	// Seed the parent through the store so the event stream starts empty.
+	project := domain.Project{ID: "activity-project", Name: "Activity", CreatedAt: now, UpdatedAt: now}
+	workspace := domain.Workspace{ID: "activity-workspace", ProjectID: project.ID, Transport: "native", RootPath: t.TempDir(), CreatedAt: now, UpdatedAt: now}
+	if err := database.CreateProjectWithWorkspace(ctx, project, workspace); err != nil {
+		t.Fatal(err)
+	}
+	env := domain.EnvGroup{ID: "activity-env", Backend: "stub", Revision: 1, CreatedAt: now, UpdatedAt: now}
+	if err := database.UpsertEnvGroup(ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	model := domain.Model{ID: "activity-model", Backend: env.Backend, DefaultEnvGroupID: env.ID, CreatedAt: now, UpdatedAt: now}
+	if err := database.UpsertModel(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := domain.RuntimeConfigSnapshot{ID: "activity-runtime", WorkspaceID: workspace.ID, Backend: env.Backend,
+		ModelID: model.ID, EnvGroupID: env.ID, EnvGroupRevision: env.Revision, CreatedAt: now}
+	if _, err := database.CreateTaskWithSnapshot(ctx, snapshot, domain.Task{
+		ID: turn.TaskID, ProjectID: project.ID, WorkspaceID: workspace.ID, Status: domain.TaskActive,
+		RuntimeConfigSnapshotID: snapshot.ID, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	service.noteExecutionActivity(turn, ExecutionEvent{
 		Type: "agent_command_started",
 		Data: map[string]any{

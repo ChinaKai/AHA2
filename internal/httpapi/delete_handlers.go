@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -294,7 +295,15 @@ func (s *Server) deleteTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.app != nil {
-		s.app.CleanupDeletedTaskScratch(r.Context(), workspaces, tasks)
+		s.cleanupTaskBatchScratch(r.Context(), workspaces, tasks)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(tasks)})
+}
+
+// A disconnect can no longer roll back the committed batch. Keep cleanup
+// synchronous and give all of its SSH commands a single shared deadline.
+func (s *Server) cleanupTaskBatchScratch(ctx context.Context, workspaces []domain.Workspace, tasks []domain.Task) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+	defer cancel()
+	s.app.CleanupDeletedTaskScratch(cleanupCtx, workspaces, tasks)
 }

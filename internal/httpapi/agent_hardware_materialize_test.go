@@ -431,6 +431,14 @@ func serveMaterializeSSH(t *testing.T, device *fakeDeviceFiles, password string)
 							length := binary.BigEndian.Uint32(channelRequest.Payload)
 							command := string(channelRequest.Payload[4 : 4+length])
 							_ = channelRequest.Reply(true, nil)
+							// Workspace cleanup sends its script over stdin. Read it before
+							// acknowledging completion so the client cannot race an early EOF.
+							if command == "sh -s" {
+								if _, err := io.Copy(io.Discard, channel); err != nil {
+									_ = channel.Close()
+									return
+								}
+							}
 							status := 0
 							if command == "fail" {
 								_, _ = channel.Stderr().Write([]byte("boom"))

@@ -1557,9 +1557,14 @@ func (s *Service) CleanupDeletedTaskScratch(ctx context.Context, workspaces []do
 	for _, item := range workspaces {
 		byID[item.ID] = item
 	}
-	for _, task := range tasks {
+	for i, task := range tasks {
+		if err := ctx.Err(); err != nil {
+			log.Printf("cleanup task scratch stopped before %s: %v (%d tasks remaining)", task.ID, err, len(tasks)-i)
+			return
+		}
 		item, ok := byID[task.WorkspaceID]
 		if !ok {
+			log.Printf("cleanup task scratch %s: missing workspace %s", task.ID, task.WorkspaceID)
 			continue
 		}
 		if err := s.CleanupTaskScratchIn(ctx, item, task); err != nil {

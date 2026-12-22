@@ -1,12 +1,15 @@
 package httpapi
 
 import (
+	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -72,6 +75,12 @@ func TestTaskBatchDeleteAcrossPages(t *testing.T) {
 		}
 		targets = append(targets, item.TaskDeleteTarget)
 	}
+	// Cancellation must still abort the database work before commit.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := db.DeleteTasksWithSyncTombstones(cancelled, "owner", scope, targets); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled batch: %v", err)
+	}
 	payload := map[string]any{"scope": scope, "targets": targets}
 	check := func(c *http.Client, header string, body any, want int) {
 		t.Helper()
@@ -121,5 +130,52 @@ func TestTaskBatchDeleteAcrossPages(t *testing.T) {
 	}
 	if events, err := db.EventsAfter(ctx, "task", targets[0].ID, 0, 1); err != nil || len(events) != 0 {
 		t.Fatalf("left events: %d %v", len(events), err)
+	}
+}
+
+// The loopback SSH fixture records exec requests without running any commands.
+func TestTaskBatchDeleteSSHCleanupAfterDisconnect(t *testing.T) {
+	device := &fakeDeviceFiles{}
+	password := rand.Text()
+	host, port := serveMaterializeSSH(t, device, password)
+	t.Setenv("USERPROFILE", os.Getenv("HOME")) // Use the fixture's known_hosts on Windows too.
+	ws := domain.Workspace{ID: "fixture", RootPath: "/fixture", Transport: "ssh", Locality: "remote", Platform: "linux/amd64",
+		SSHHost: host, SSHPort: port, SSHUser: "root", SSHAuth: "password", SSHPassword: password}
+	tasks := []domain.Task{{ID: "first", WorkspaceID: ws.ID}, {ID: "second", WorkspaceID: ws.ID}}
+	api := &Server{app: app.NewService(nil, nil, app.StubExecutor{})}
+	clientCtx, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		disconnect()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			t.Error("handler did not observe disconnect")
+			return
+		}
+		api.cleanupTaskBatchScratch(r.Context(), []domain.Workspace{ws}, tasks)
+	}))
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, server.URL, nil)
+	if err != nil {
+		server.Close()
+		t.Fatal(err)
+	}
+	resp, err := server.Client().Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	server.Close() // Wait for the handler and its synchronous cleanup.
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected client disconnect, got %v", err)
+	}
+	device.mu.Lock()
+	defer device.mu.Unlock()
+	if len(device.calls) != len(tasks) {
+		t.Fatalf("SSH cleanup calls = %d, want %d", len(device.calls), len(tasks))
+	}
+	for _, cmd := range device.calls {
+		if cmd != "sh -s" {
+			t.Fatal("unexpected SSH command")
+		}
 	}
 }
