@@ -246,6 +246,7 @@ type ChannelInboxReceipt struct {
 }
 
 type ChannelMention struct {
+	FeishuBotAppID string `json:"feishu_bot_app_id,omitempty"` // Verified raw bot Open ID, scoped to this app.
 	ExternalUserID string `json:"external_user_id"`
 	DisplayName    string `json:"display_name"`
 	IsBot          bool   `json:"is_bot"`
@@ -276,8 +277,9 @@ type ChannelReplyContext struct {
 // FeishuWake identifies a structured bot mention. Only the core may
 // promote it to MentionedBot after checking the current group binding.
 type FeishuWake struct {
-	AppID string `json:"app_id"`
-	BotID string `json:"bot_id"`
+	BindingID string `json:"binding_id,omitempty"` // Stamped by the core on acceptance.
+	AppID     string `json:"app_id"`
+	BotID     string `json:"bot_id"`
 }
 
 type ChannelInboundEnvelope struct {

@@ -134,7 +134,7 @@ func TestCompleteFeishuGroupRefreshKeepsResolvedNameOverUnresolved(t *testing.T)
 		if err != nil || len(leased) != 1 {
 			t.Fatalf("claim refresh: %v, %v", leased, err)
 		}
-		if err := database.CompleteFeishuGroupRefresh(ctx, instance.ID, id, leased[0].LeaseID, groups, now); err != nil {
+		if _, err := database.CompleteFeishuGroupRefresh(ctx, instance.ID, id, leased[0].LeaseID, groups, now); err != nil {
 			t.Fatal(err)
 		}
 		stored, _, err := database.feishuConversationGroups(ctx, instance.ID)

@@ -21,7 +21,8 @@
       {
         "external_user_id": "ou_backup",
         "display_name": "@@Fallback",
-        "is_bot": true
+        "is_bot": true,
+        "feishu_bot_app_id": "cli_mock"
       }
     ],
     "mentioned_bot": true,
@@ -49,7 +50,8 @@
       {
         "external_user_id": "ou_backup",
         "display_name": "@@Fallback",
-        "is_bot": true
+        "is_bot": true,
+        "feishu_bot_app_id": "cli_mock"
       }
     ],
     "mentioned_bot": false,
@@ -78,6 +80,34 @@
     "thread_id": "",
     "root_id": "",
     "mentions": [],
+    "mentioned_bot": true,
+    "resources": []
+  },
+  {
+    "schema_version": 1,
+    "request_id": "evt_fallback_id",
+    "instance_id": "multi-source-instance",
+    "external_event_id": "evt_fallback_id",
+    "event_type": "message",
+    "occurred_at": "2026-01-01T00:00:00Z",
+    "chat_type": "group",
+    "external_chat_id": "oc_a",
+    "external_sender_id": "ou_actor",
+    "external_message_id": "om_fallback_id",
+    "content": "@@@Fallback ping",
+    "chat_display_name": "",
+    "sender_display_name": "",
+    "sender_is_bot": false,
+    "sender_type": "user",
+    "thread_id": "",
+    "root_id": "",
+    "mentions": [
+      {
+        "external_user_id": "ou_impostor",
+        "display_name": "@@Fallback",
+        "is_bot": true
+      }
+    ],
     "mentioned_bot": true,
     "resources": []
   }

@@ -487,7 +487,7 @@ export function groupWebhookFields(h: GroupWebhook): string {
     <small>备用回复是同群独立消息，不在原话题内。全群可见提问人、问题摘要和答复。关闭此项时，自动模式仍尝试原机器人，仅 Webhook 模式下话题答复会失败。</small>
     <label class="channel-check"><input type="checkbox" data-hook-wake ${bound ? "checked" : ""} ${canWake ? "" : "disabled"}>${tr("@ 备用机器人也唤醒")}</label>
     <small>${tr("需先确认目标群，授予原应用读取群消息的权限，并为本群开启「接收全量消息」。此开关不改变收件和发送方式。")}</small>
-    ${!bots.length ? `<small>${tr("还没识别到备用机器人。请在本群同一条消息里点选 @ 原机器人和备用机器人，附上正文，稍后刷新状态。")}</small>` : ""}
+    ${!bots.length ? `<small>${tr("没有可确认的机器人 Open ID。旧记录可能缺少此信息，请在本群同一条消息里重新点选 @ 原机器人和备用机器人，附上正文，稍后刷新状态。")}</small>` : ""}
     ${h.wake_bot_id && !bound ? `<small class="hook-error">${tr("原绑定已失效，请核对权限和机器人后重新选择。")}</small>` : ""}
     <label data-hook-target ${bound ? "" : "hidden"}>${tr("选择本群的备用机器人")}
       <select data-hook-bot>

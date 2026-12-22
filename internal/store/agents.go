@@ -1307,7 +1307,9 @@ func (s *Store) ClaimInboxAndCreateTurn(
 		}
 	}
 	if len(claimed) == 0 {
-		return domain.Turn{}, nil, nil
+		// Valid items may already have been claimed live. Keep any stale
+		// channel rows suppressed in this transaction.
+		return domain.Turn{}, nil, tx.Commit()
 	}
 	if render != nil {
 		turn, err = render(claimed)

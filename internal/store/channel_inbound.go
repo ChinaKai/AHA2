@@ -30,6 +30,12 @@ func (s *Store) ReceiveChannelInbox(ctx context.Context, item domain.ChannelInbo
 	if !isFeishuTopicMention(item) && item.NormalizedPayload["feishu_wake"] == nil {
 		return receiveChannelInbox(ctx, s.db, item)
 	}
+	return s.ReceiveFeishuHostMention(ctx, item, "", "")
+}
+
+// ReceiveFeishuHostMention preserves the original non-batched host route,
+// including the fallback when a bound route disappears during ingress.
+func (s *Store) ReceiveFeishuHostMention(ctx context.Context, item domain.ChannelInboxReceipt, chat, message string) (domain.ChannelInboxReceipt, bool, error) {
 	// The group route can disappear between lookup and ingress. Keep mention
 	// restoration atomic with the fallback receipt as well.
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -37,6 +43,15 @@ func (s *Store) ReceiveChannelInbox(ctx context.Context, item domain.ChannelInbo
 		return domain.ChannelInboxReceipt{}, false, err
 	}
 	defer tx.Rollback()
+	if message != "" {
+		existing, err := existingFeishuGroupMessage(ctx, tx, item.InstanceID, chat, message)
+		if err == nil {
+			return existing, true, tx.Commit()
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return domain.ChannelInboxReceipt{}, false, err
+		}
+	}
 	stored, duplicate, err := receiveChannelInbox(ctx, tx, item)
 	if err != nil || duplicate {
 		return stored, duplicate, err
@@ -56,7 +71,7 @@ func receiveChannelInbox(ctx context.Context, db interface {
 		chat, _ := item.NormalizedPayload["external_chat_id"].(string)
 		app, _ := wake["app_id"].(string)
 		bot, _ := wake["bot_id"].(string)
-		if err := checkFeishuWake(ctx, db, item.InstanceID, chat, app, bot); err != nil {
+		if err := checkFeishuWake(ctx, db, item.InstanceID, chat, app, bot, stringValue(wake["binding_id"])); err != nil {
 			return domain.ChannelInboxReceipt{}, false, err
 		}
 	}
@@ -162,7 +177,7 @@ func (s *Store) ResetChannelExternalBinding(ctx context.Context, instanceID stri
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_instances SET config_json=`+clearBotIdentitySQL+` WHERE id=?`, instanceID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,wake_bot_id='',challenge='',revision=lower(hex(randomblob(16))) WHERE instance_id=?`, instanceID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,wake_bot_id='',wake_binding_id='',challenge='',revision=lower(hex(randomblob(16))) WHERE instance_id=?`, instanceID); err != nil {
 		return err
 	}
 
@@ -457,6 +472,8 @@ func (s *Store) enqueueChannelMessage(
 			if err := checkGroupInboxRoute(ctx, tx, receiptID, message.TaskID); err != nil {
 				return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, err
 			}
+		} else if err := checkHostWakeReceipt(ctx, tx, receiptID, ""); err != nil {
+			return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, err
 		}
 	} else {
 		var receiptState, receiptConversationID string

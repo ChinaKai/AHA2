@@ -117,6 +117,18 @@ func checkGroupRouteTx(ctx context.Context, tx *sql.Tx, route domain.ChannelTask
 	return nil
 }
 
+// A host receipt may have no conversation yet, and a group may acquire a
+// Task route between retries. The provider message key survives both changes.
+func existingFeishuGroupMessage(ctx context.Context, tx *sql.Tx, instanceID, chatID, messageID string) (domain.ChannelInboxReceipt, error) {
+	return scanChannelInbox(tx.QueryRowContext(ctx, `
+		SELECT `+channelInboxColumns+` FROM channel_inbox_dedup
+		WHERE instance_id=? AND event_type='message'
+		AND json_extract(normalized_payload_json,'$.chat_type')='group'
+		AND json_extract(normalized_payload_json,'$.external_chat_id')=?
+		AND json_extract(normalized_payload_json,'$.external_message_id')=?
+		ORDER BY received_at,rowid LIMIT 1`, instanceID, chatID, messageID))
+}
+
 func (s *Store) ReceiveChannelGroupMessage(ctx context.Context, receipt domain.ChannelInboxReceipt, route domain.ChannelTaskRoute, envelope domain.ChannelInboundEnvelope) (domain.ChannelInboxReceipt, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -129,11 +141,7 @@ func (s *Store) ReceiveChannelGroupMessage(ctx context.Context, receipt domain.C
 	receipt.ConversationID = route.ConversationID
 	if envelope.ExternalMessageID != "" {
 		// Feishu can redeliver the same message using another event ID.
-		existing, err := scanChannelInbox(tx.QueryRowContext(ctx, `
-			SELECT `+channelInboxColumns+` FROM channel_inbox_dedup
-			WHERE conversation_id=? AND event_type='message'
-			  AND json_extract(normalized_payload_json,'$.external_message_id')=?
-			ORDER BY received_at LIMIT 1`, route.ConversationID, envelope.ExternalMessageID))
+		existing, err := existingFeishuGroupMessage(ctx, tx, receipt.InstanceID, envelope.ExternalChatID, envelope.ExternalMessageID)
 		if err == nil {
 			return existing, true, tx.Commit()
 		}
@@ -422,17 +430,18 @@ func (s *Store) ChannelTopicBotTurns(ctx context.Context, conversationID, thread
 
 func checkGroupInboxRoute(ctx context.Context, tx *sql.Tx, receiptID, taskID string) error {
 	var route domain.ChannelTaskRoute
-	var chatID, wakeApp, wakeBot string
+	var chatID, wakeApp, wakeBot, wakeBinding string
 	var mentioned bool
 	err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(g.route_id,''),g.target_task_id,g.conversation_id,r.instance_id,
 		       json_extract(r.normalized_payload_json,'$.external_chat_id'),
 		       COALESCE(json_extract(r.normalized_payload_json,'$.mentioned_bot'),0),
 		       COALESCE(json_extract(r.normalized_payload_json,'$.feishu_wake.app_id'),''),
-		       COALESCE(json_extract(r.normalized_payload_json,'$.feishu_wake.bot_id'),'')
+		       COALESCE(json_extract(r.normalized_payload_json,'$.feishu_wake.bot_id'),''),
+		       COALESCE(json_extract(r.normalized_payload_json,'$.feishu_wake.binding_id'),'')
 		FROM channel_group_receipts g
 		JOIN channel_inbox_dedup r ON r.id=g.receipt_id
-		WHERE g.receipt_id=?`, receiptID).Scan(&route.ID, &route.TargetTaskID, &route.ConversationID, &route.InstanceID, &chatID, &mentioned, &wakeApp, &wakeBot)
+		WHERE g.receipt_id=?`, receiptID).Scan(&route.ID, &route.TargetTaskID, &route.ConversationID, &route.InstanceID, &chatID, &mentioned, &wakeApp, &wakeBot, &wakeBinding)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && route.TargetTaskID != taskID) {
 		return ErrChannelGroupUnbound
 	}
@@ -441,7 +450,7 @@ func checkGroupInboxRoute(ctx context.Context, tx *sql.Tx, receiptID, taskID str
 	}
 	if wakeBot != "" {
 		// A queued Task message may outlive the binding or full-reception policy.
-		if err := checkFeishuWake(ctx, tx, route.InstanceID, chatID, wakeApp, wakeBot); err != nil {
+		if err := checkFeishuWake(ctx, tx, route.InstanceID, chatID, wakeApp, wakeBot, wakeBinding); err != nil {
 			return err
 		}
 	}
@@ -483,21 +492,26 @@ func markChannelTopicLiveHuman(ctx context.Context, tx *sql.Tx, turnID string) e
 
 func suppressChannelInboxItem(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem, outcome string, now time.Time) error {
 	at := timeString(now)
-	if _, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status='cancelled',processed_at=? WHERE id=? AND status='pending'`, at, item.ID); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status='cancelled',processed_at=? WHERE id=? AND status='pending'`, at, item.ID)
+	if err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE channel_inbox_dedup SET state='rejected',outcome=?,processed_at=? WHERE id=?`,
+	// A live claim can have won after the scheduler took its snapshot.
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE channel_inbox_dedup SET state='rejected',outcome=?,processed_at=? WHERE id=?`,
 		outcome, at, stringValue(item.Payload["channel_receipt_id"]))
 	return err
 }
 
 func prepareChannelTopicTurn(ctx context.Context, tx *sql.Tx, items []domain.AgentInboxItem, turn domain.Turn) ([]domain.AgentInboxItem, channelTopicTurn, error) {
-	if items[0].SourceKind != "channel_group_message" {
-		return items, channelTopicTurn{}, nil
-	}
 	eligible, err := recheckChannelGroupInbox(ctx, tx, turn.TaskID, items, turn.QueuedAt)
 	if err != nil || len(eligible) == 0 {
 		return nil, channelTopicTurn{}, err
+	}
+	if eligible[0].SourceKind != "channel_group_message" {
+		return eligible, channelTopicTurn{}, nil
 	}
 	return eligible, channelTopicForInbox(eligible), nil
 }
@@ -505,17 +519,21 @@ func prepareChannelTopicTurn(ctx context.Context, tx *sql.Tx, items []domain.Age
 func recheckChannelGroupInbox(ctx context.Context, tx *sql.Tx, taskID string, items []domain.AgentInboxItem, now time.Time) ([]domain.AgentInboxItem, error) {
 	eligible := items[:0]
 	for _, item := range items {
-		if item.SourceKind == "channel_group_message" {
-			err := checkGroupInboxRoute(ctx, tx, stringValue(item.Payload["channel_receipt_id"]), taskID)
-			if errors.Is(err, ErrChannelGroupUnbound) || errors.Is(err, ErrChannelGroupNotAllowed) {
-				if err := suppressChannelInboxItem(ctx, tx, item, err.Error(), now); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if err != nil {
+		var err error
+		switch item.SourceKind {
+		case "channel_group_message":
+			err = checkGroupInboxRoute(ctx, tx, stringValue(item.Payload["channel_receipt_id"]), taskID)
+		case "owner_message":
+			err = checkHostWakeItem(ctx, tx, item)
+		}
+		if errors.Is(err, ErrChannelGroupUnbound) || errors.Is(err, ErrChannelGroupNotAllowed) {
+			if err := suppressChannelInboxItem(ctx, tx, item, err.Error(), now); err != nil {
 				return nil, err
 			}
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		eligible = append(eligible, item)
 	}

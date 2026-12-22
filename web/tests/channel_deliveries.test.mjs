@@ -101,7 +101,7 @@ test("webhook settings distinguish dead letters from delayed delivery and cleanu
 test("group webhook wake requires an explicit observed bot and escapes names", async () => {
   const legacy = channels.groupWebhookFields({mode: "auto", verified: true});
   assert.match(legacy, /data-hook-wake\s+disabled/);
-  assert.match(legacy, /同一条消息.*刷新状态/);
+  assert.match(legacy, /旧记录.*同一条消息.*重新点选.*刷新状态/);
   const hook = {mode: "auto", verified: true, wake_available: true, wake_bot_id: "ou_b",
     wake_bots: ["ou_a", "ou_b"].map(id => ({id, name: "@@<same>"}))};
   const html = channels.groupWebhookFields(hook);

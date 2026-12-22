@@ -19,6 +19,9 @@ import (
 func TestFeishuWebhookWakeDispatcher(t *testing.T) {
 	ctx := context.Background()
 	boot := bootstrap{AppID: "cli_mock", AppSecret: "mock", ProviderTenantID: "tenant", GroupMessageAllowlist: []string{"oc_a"}, GroupWakeBots: map[string]string{"oc_a": "ou_backup"}}
+	if err := json.Unmarshal([]byte(`{"feishu_bot_mention_proof":true}`), &boot); err != nil {
+		t.Fatal(err)
+	}
 	reactions := make(chan string, 16)
 	client := lark.NewClient(boot.AppID, boot.AppSecret, lark.WithHttpClient(mockHTTPClient{do: func(r *http.Request) (*http.Response, error) {
 		switch {
@@ -58,6 +61,7 @@ func TestFeishuWebhookWakeDispatcher(t *testing.T) {
 		send("backup", "@_user_2", backup, "")
 		send("primary", "@_user_1", main, "")
 	}
+	send("fallback_id", "@_user_1 @_user_2", main+","+strings.Replace(backup, `"open_id":"ou_backup"`, `"user_id":"ou_impostor"`, 1), "")
 	send("literal", "@@@Fallback", "", "")
 	send("user", "@_user_2", strings.Replace(backup, `"bot"`, `"user"`, 1), "")
 	send("missing", "@_user_2", strings.Replace(backup, "open_id", "user_id", 1), "")
@@ -100,7 +104,7 @@ func TestFeishuWebhookWakeDispatcher(t *testing.T) {
 		}
 	}
 	seen := map[string]bool{}
-	for range 3 {
+	for range 4 {
 		select {
 		case path := <-reactions:
 			seen[path] = true
@@ -108,7 +112,7 @@ func TestFeishuWebhookWakeDispatcher(t *testing.T) {
 			t.Fatal("missing reaction")
 		}
 	}
-	for _, id := range []string{"dual", "primary", "backup"} {
+	for _, id := range []string{"dual", "primary", "backup", "fallback_id"} {
 		if !seen["/open-apis/im/v1/messages/om_"+id+"/reactions"] {
 			t.Fatalf("unexpected reactions: %v", seen)
 		}

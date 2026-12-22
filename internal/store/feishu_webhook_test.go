@@ -237,7 +237,9 @@ func TestFeishuWebhookMigrationSharesHistory(t *testing.T) {
     ALTER TABLE channel_delivery_attempts DROP COLUMN transport;
     ALTER TABLE channel_delivery_attempts DROP COLUMN app_error;
     ALTER TABLE channel_delivery_attempts DROP COLUMN certainty;
-    DELETE FROM schema_migrations WHERE version IN (197,211);`
+    DROP INDEX idx_feishu_group_message;
+    ALTER TABLE channel_conversation_members DROP COLUMN feishu_bot_app_id;
+    DELETE FROM schema_migrations WHERE version IN (197,211,212);`
 	for _, c := range []struct {
 		name           string
 		has196, has197 bool
@@ -437,7 +439,11 @@ func TestFeishuWebhookConfigurationRaceAndOrdinary429(t *testing.T) {
 
 func TestFeishuWebhookWakeMigration(t *testing.T) {
 	f, h, _ := hookFixture(t)
-	if _, err := f.database.db.ExecContext(f.ctx, `ALTER TABLE channel_feishu_webhooks DROP COLUMN wake_bot_id; DELETE FROM schema_migrations WHERE version=211;`); err != nil {
+	if _, err := f.database.db.ExecContext(f.ctx, `DROP INDEX idx_feishu_group_message;
+    ALTER TABLE channel_conversation_members DROP COLUMN feishu_bot_app_id;
+    ALTER TABLE channel_feishu_webhooks DROP COLUMN wake_binding_id;
+    ALTER TABLE channel_feishu_webhooks DROP COLUMN wake_bot_id;
+    DELETE FROM schema_migrations WHERE version IN (211,212);`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.database.Close(); err != nil {
@@ -452,6 +458,39 @@ func TestFeishuWebhookWakeMigration(t *testing.T) {
 		if err != nil || got.WakeBotID != "" || !got.Verified || got.Revision != h.Revision || got.SecretRef != h.SecretRef || got.Mode != h.Mode || got.Topics != h.Topics {
 			t.Fatalf("legacy webhook changed: %v", err)
 		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestFeishuWebhookWakeLegacyProofMigration(t *testing.T) {
+	f, h, _ := hookFixture(t)
+	if _, err := f.database.db.ExecContext(f.ctx, `
+ DROP INDEX idx_feishu_group_message;
+ ALTER TABLE channel_conversation_members DROP COLUMN feishu_bot_app_id;
+ ALTER TABLE channel_feishu_webhooks DROP COLUMN wake_binding_id;
+ UPDATE channel_feishu_webhooks SET wake_bot_id='ou_untyped';
+ DELETE FROM schema_migrations WHERE version=212;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var revision string
+	for range 2 {
+		db, err := Open(f.ctx, f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := readHook(f.ctx, db.db, h.InstanceID, h.ChatID)
+		if err != nil || got.WakeBotID != "" || got.WakeBindingID != "" || !got.Verified || got.Revision == h.Revision || got.Mode != h.Mode || got.SecretRef != h.SecretRef || got.Topics != h.Topics {
+			t.Fatalf("legacy wake survived or delivery changed: %v", err)
+		}
+		if revision != "" && got.Revision != revision {
+			t.Fatal("migration repeated")
+		}
+		revision = got.Revision
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}

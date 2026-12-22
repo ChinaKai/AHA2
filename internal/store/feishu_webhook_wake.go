@@ -26,6 +26,32 @@ func (s *Store) migrateFeishuWebhookWake(ctx context.Context) error {
 	return tx.Commit()
 }
 
+// v211 stored a generic external ID, which could have been a user_id.
+// Never infer Open ID provenance from an old string or restore an old wake.
+func (s *Store) migrateFeishuWakeProof(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=212)").Scan(&applied); err != nil || applied {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `
+ ALTER TABLE channel_feishu_webhooks ADD COLUMN wake_binding_id TEXT NOT NULL DEFAULT '';
+ ALTER TABLE channel_conversation_members ADD COLUMN feishu_bot_app_id TEXT NOT NULL DEFAULT '';
+ UPDATE channel_feishu_webhooks SET wake_bot_id='',wake_binding_id='',revision=lower(hex(randomblob(16))) WHERE wake_bot_id<>'';
+ CREATE INDEX idx_feishu_group_message ON channel_inbox_dedup(instance_id,
+    json_extract(normalized_payload_json,'$.external_chat_id'),
+    json_extract(normalized_payload_json,'$.external_message_id'))
+    WHERE event_type='message' AND json_extract(normalized_payload_json,'$.chat_type')='group';
+ INSERT INTO schema_migrations(version,applied_at) VALUES(212,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type FeishuWakeBot struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -38,7 +64,7 @@ const wakeCandidatesSQL = `SELECT DISTINCT l.external_user_id,l.display_name
  JOIN channel_endpoints e ON e.id=c.endpoint_id AND e.instance_id=c.instance_id AND e.kind='group_digital_human' AND e.enabled=1
  JOIN channel_conversation_members m ON m.conversation_id=c.id AND m.is_bot=1 AND m.source='observed' AND m.observed_at<>''
  JOIN channel_identity_links l ON l.id=m.identity_link_id AND l.instance_id=c.instance_id AND l.status='active' AND l.role='participant'
- WHERE c.instance_id=? AND c.external_chat_id=? AND c.status='active' AND l.external_user_id<>? `
+ WHERE c.instance_id=? AND c.external_chat_id=? AND c.status='active' AND l.external_user_id<>? AND m.feishu_bot_app_id=? `
 
 func wakeScope(ctx context.Context, q rowQueryer, h FeishuWebhook) (string, bool, error) {
 	var config string
@@ -72,7 +98,7 @@ func (s *Store) loadWakeOptions(ctx context.Context, h *FeishuWebhook) error {
 		return err
 	}
 	h.WakeAvailable = receiving && h.Configured && h.Verified && h.Mode != "app"
-	rows, err := s.db.QueryContext(ctx, wakeCandidatesSQL+" ORDER BY l.display_name,l.external_user_id", h.InstanceID, h.ChatID, self)
+	rows, err := s.db.QueryContext(ctx, wakeCandidatesSQL+" ORDER BY l.display_name,l.external_user_id", h.InstanceID, h.ChatID, self, h.AppID)
 	if err != nil {
 		return err
 	}
@@ -98,7 +124,7 @@ func validWakeBinding(ctx context.Context, q rowQueryer, h FeishuWebhook) (bool,
 		return false, err
 	}
 	var observed bool
-	err = q.QueryRowContext(ctx, "SELECT EXISTS("+wakeCandidatesSQL+" AND l.external_user_id=?)", h.InstanceID, h.ChatID, self, h.WakeBotID).Scan(&observed)
+	err = q.QueryRowContext(ctx, "SELECT EXISTS("+wakeCandidatesSQL+" AND l.external_user_id=?)", h.InstanceID, h.ChatID, self, h.AppID, h.WakeBotID).Scan(&observed)
 	return observed, err
 }
 
@@ -107,7 +133,7 @@ func validWakeBinding(ctx context.Context, q rowQueryer, h FeishuWebhook) (bool,
 func (s *Store) FeishuWakeHints(ctx context.Context, i domain.ChannelInstance) (map[string]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT w.chat_id,w.wake_bot_id FROM channel_feishu_webhooks w
  JOIN channel_feishu_groups g ON g.instance_id=w.instance_id AND g.chat_id=w.chat_id AND g.receive_all_messages=1
- WHERE w.instance_id=? AND w.app_id=? AND w.verified=1 AND w.mode<>'app' AND w.wake_bot_id<>''`, i.ID, i.AppID)
+ WHERE w.instance_id=? AND w.app_id=? AND w.verified=1 AND w.mode<>'app' AND w.wake_bot_id<>'' AND w.wake_binding_id<>''`, i.ID, i.AppID)
 	if err != nil {
 		return nil, err
 	}
@@ -131,19 +157,19 @@ func (s *Store) FeishuWakeHook(ctx context.Context, instance, chat, app, bot str
 
 func feishuWakeHook(ctx context.Context, q rowQueryer, instance, chat, app, bot string) (FeishuWebhook, bool, error) {
 	h, err := readHook(ctx, q, instance, chat)
-	if err != nil || h.AppID != app || h.WakeBotID != bot {
+	if err != nil || h.AppID != app || h.WakeBotID != bot || h.WakeBindingID == "" {
 		return FeishuWebhook{}, false, err
 	}
 	ok, err := validWakeBinding(ctx, q, h)
 	return h, ok, err
 }
 
-func checkFeishuWake(ctx context.Context, q rowQueryer, instance, chat, app, bot string) error {
-	_, ok, err := feishuWakeHook(ctx, q, instance, chat, app, bot)
+func checkFeishuWake(ctx context.Context, q rowQueryer, instance, chat, app, bot, binding string) error {
+	h, ok, err := feishuWakeHook(ctx, q, instance, chat, app, bot)
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !ok || binding == "" || binding != h.WakeBindingID {
 		return ErrChannelGroupNotAllowed
 	}
 	return nil
@@ -151,6 +177,35 @@ func checkFeishuWake(ctx context.Context, q rowQueryer, instance, chat, app, bot
 
 // Invalidate even if the owner later switches back to the old application.
 func clearFeishuWakeBindings(ctx context.Context, tx *sql.Tx, instance string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET wake_bot_id='',revision=lower(hex(randomblob(16))) WHERE instance_id=? AND wake_bot_id<>''`, instance)
+	_, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET wake_bot_id='',wake_binding_id='',revision=lower(hex(randomblob(16))) WHERE instance_id=? AND wake_bot_id<>''`, instance)
 	return err
+}
+
+// A top-level host mention is an owner_message without a topic batch. Check
+// its original receipt both at enqueue and at the actual claim (live or next
+// Turn). A permission continuation only references the receipt for replies.
+func checkHostWakeItem(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem) error {
+	id := stringValue(item.Payload["channel_receipt_id"])
+	if id == "" || item.MessageID == "" {
+		return nil
+	}
+	return checkHostWakeReceipt(ctx, tx, id, item.MessageID)
+}
+
+func checkHostWakeReceipt(ctx context.Context, tx *sql.Tx, id, message string) error {
+	var instance, chat, app, bot, binding string
+	err := tx.QueryRowContext(ctx, `SELECT instance_id,
+ COALESCE(json_extract(normalized_payload_json,'$.external_chat_id'),''),
+ COALESCE(json_extract(normalized_payload_json,'$.feishu_wake.app_id'),''),
+ COALESCE(json_extract(normalized_payload_json,'$.feishu_wake.bot_id'),''),
+ COALESCE(json_extract(normalized_payload_json,'$.feishu_wake.binding_id'),'')
+ FROM channel_inbox_dedup WHERE id=? AND aha_message_id=?
+ AND json_type(normalized_payload_json,'$.feishu_wake')='object'`, id, message).Scan(&instance, &chat, &app, &bot, &binding)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return checkFeishuWake(ctx, tx, instance, chat, app, bot, binding)
 }

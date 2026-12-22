@@ -82,5 +82,9 @@ func (s *Service) completeFeishuGroupRefresh(ctx context.Context, command domain
 		// store keeps any real name it already has over it.
 		group.DisplayName = safeChannelDisplayName(group.DisplayName, domain.ChannelFallbackChat, command.InstanceID, group.ChatID)
 	}
-	return s.store.CompleteFeishuGroupRefresh(ctx, command.InstanceID, command.ID, leaseID, groups, s.now().UTC())
+	removedWake, err := s.store.CompleteFeishuGroupRefresh(ctx, command.InstanceID, command.ID, leaseID, groups, s.now().UTC())
+	if err == nil && removedWake {
+		s.stopPluginProcess(command.InstanceID)
+	}
+	return err
 }

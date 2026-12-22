@@ -134,10 +134,10 @@ const feishuGroupColumns = `chat_id,display_name,receive_all_messages,topic_wake
 
 const FeishuGroupRefreshCommand = "sync_feishu_groups"
 
-func (s *Store) CompleteFeishuGroupRefresh(ctx context.Context, instanceID, id, leaseID string, groups []domain.FeishuGroup, now time.Time) error {
+func (s *Store) CompleteFeishuGroupRefresh(ctx context.Context, instanceID, id, leaseID string, groups []domain.FeishuGroup, now time.Time) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	at := timeString(now)
@@ -147,25 +147,25 @@ func (s *Store) CompleteFeishuGroupRefresh(ctx context.Context, instanceID, id, 
 		  AND EXISTS(SELECT 1 FROM channel_instances WHERE id=? AND retired_at='' AND status IN ('ready','degraded'))`,
 		at, instanceID, id, FeishuGroupRefreshCommand, leaseID, at, instanceID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	count, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if count != 1 {
-		return ErrChannelRevision
+		return false, ErrChannelRevision
 	}
-	var newer bool
+	var newer, removedWake bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_plugin_commands
 		WHERE instance_id=? AND kind=? AND state='completed'
 		  AND rowid>(SELECT rowid FROM channel_plugin_commands WHERE id=?))`,
 		instanceID, FeishuGroupRefreshCommand, id).Scan(&newer); err != nil {
-		return err
+		return false, err
 	}
 	if !newer {
 		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_groups SET provider_listed=0 WHERE instance_id=? AND provider_listed=1`, instanceID); err != nil {
-			return err
+			return false, err
 		}
 		for _, group := range groups {
 			// A refresh that could not resolve the name (API quota, lookup
@@ -179,18 +179,21 @@ func (s *Store) CompleteFeishuGroupRefresh(ctx context.Context, instanceID, id, 
 				VALUES(?,?,?,1) ON CONFLICT(instance_id,chat_id) DO UPDATE
 				SET display_name=CASE WHEN ? AND TRIM(channel_feishu_groups.display_name)<>'' THEN channel_feishu_groups.display_name ELSE excluded.display_name END,
 				    provider_listed=1`, instanceID, group.ChatID, name, unresolved); err != nil {
-				return err
+				return false, err
 			}
 		}
 		// Losing the group invalidates the previous destination proof.
-		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,wake_bot_id='',challenge='',revision=lower(hex(randomblob(16)))
-         WHERE instance_id=? AND (verified=1 OR challenge<>'') AND NOT EXISTS(
-           SELECT 1 FROM channel_feishu_groups g WHERE g.instance_id=channel_feishu_webhooks.instance_id
-            AND g.chat_id=channel_feishu_webhooks.chat_id AND g.provider_listed=1)`, instanceID); err != nil {
-			return err
+		const missingGroup = ` WHERE instance_id=? AND NOT EXISTS(
+			SELECT 1 FROM channel_feishu_groups g WHERE g.instance_id=channel_feishu_webhooks.instance_id
+			AND g.chat_id=channel_feishu_webhooks.chat_id AND g.provider_listed=1)`
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_feishu_webhooks`+missingGroup+` AND wake_bot_id<>'')`, instanceID).Scan(&removedWake); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,wake_bot_id='',wake_binding_id='',challenge='',revision=lower(hex(randomblob(16)))`+missingGroup+` AND (verified=1 OR challenge<>'' OR wake_bot_id<>'')`, instanceID); err != nil {
+			return false, err
 		}
 	}
-	return tx.Commit()
+	return removedWake, tx.Commit()
 }
 
 func (s *Store) feishuConversationGroups(ctx context.Context, instanceID string) (map[string]domain.FeishuGroup, bool, error) {
@@ -252,7 +255,7 @@ func (s *Store) SetFeishuGroupReception(ctx context.Context, instanceID, ownerID
 		return domain.FeishuGroup{}, false, err
 	}
 	if !enabled && count > 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET wake_bot_id='',revision=lower(hex(randomblob(16))) WHERE instance_id=? AND chat_id=? AND wake_bot_id<>''`, instanceID, chatID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET wake_bot_id='',wake_binding_id='',revision=lower(hex(randomblob(16))) WHERE instance_id=? AND chat_id=? AND wake_bot_id<>''`, instanceID, chatID); err != nil {
 			return domain.FeishuGroup{}, false, err
 		}
 	}

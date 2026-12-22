@@ -242,12 +242,16 @@ func restorePostMentionKeys(body map[string]any, mentions []channeltypes.Mention
 }
 
 func normalizedInboundMentions(message *channeltypes.NormalizedMessage, selfBotOpenID ...string) []map[string]any {
-	result := []map[string]any{}
 	selfID := ""
 	if len(selfBotOpenID) > 0 {
 		selfID = strings.TrimSpace(selfBotOpenID[0])
 	}
-	for _, mention := range message.Mentions {
+	return (inboundBotIdentity{}).inboundMentions(message, selfID)
+}
+
+func (bot inboundBotIdentity) inboundMentions(message *channeltypes.NormalizedMessage, selfID string) []map[string]any {
+	result := []map[string]any{}
+	for i, mention := range message.Mentions {
 		externalID := strings.TrimSpace(mention.OpenID)
 		if externalID == "" {
 			externalID = strings.TrimSpace(mention.UserID)
@@ -258,11 +262,16 @@ func normalizedInboundMentions(message *channeltypes.NormalizedMessage, selfBotO
 		if selfID != "" && externalID == selfID {
 			continue
 		}
-		result = append(result, map[string]any{
+		item := map[string]any{
 			"external_user_id": externalID,
 			"display_name":     strings.TrimSpace(mention.Name),
 			"is_bot":           mention.IsBot,
-		})
+		}
+		// Older cores reject unknown JSON fields.
+		if bot.reportMentionProof && bot.verifiedBotMention(message, i) {
+			item["feishu_bot_app_id"] = bot.appID
+		}
+		result = append(result, item)
 	}
 	return result
 }

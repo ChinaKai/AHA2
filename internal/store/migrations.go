@@ -4551,6 +4551,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateFeishuWebhookWake(ctx); err != nil {
 		return fmt.Errorf("apply schema v211 Feishu webhook wake: %w", err)
 	}
+	if err := s.migrateFeishuWakeProof(ctx); err != nil {
+		return fmt.Errorf("apply schema v212 Feishu wake identity and binding: %w", err)
+	}
 	return nil
 }
 

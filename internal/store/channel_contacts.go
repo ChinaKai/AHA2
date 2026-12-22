@@ -20,13 +20,27 @@ type TaskChannelContactInput struct {
 }
 
 func (s *Store) UpsertChannelConversationMember(ctx context.Context, conversationID, identityLinkID string, isBot bool, observedAt time.Time) error {
+	return s.upsertChannelMember(ctx, conversationID, identityLinkID, isBot, observedAt, "")
+}
+
+// Only a typed observation from the matching application proves the ID.
+// Keep earlier proof when a later event supplies only an untyped member.
+func (s *Store) UpsertChannelMention(ctx context.Context, conversationID, identityLinkID string, mention domain.ChannelMention, observedAt time.Time, instance domain.ChannelInstance) error {
+	app := ""
+	if instance.ProviderKey == "feishu" && mention.IsBot && mention.FeishuBotAppID == instance.AppID && ValidFeishuOpenID(mention.ExternalUserID) {
+		app = instance.AppID
+	}
+	return s.upsertChannelMember(ctx, conversationID, identityLinkID, mention.IsBot, observedAt, app)
+}
+
+func (s *Store) upsertChannelMember(ctx context.Context, conversationID, identityLinkID string, isBot bool, observedAt time.Time, app string) error {
 	if conversationID == "" || identityLinkID == "" || observedAt.IsZero() {
 		return errors.New("channel conversation member is incomplete")
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO channel_conversation_members(
-			conversation_id,identity_link_id,is_bot,observed_at,provider_seen_at,provider_active,source,updated_at
-		) VALUES(?,?,?,?,?,?,?,?)
+			conversation_id,identity_link_id,is_bot,observed_at,provider_seen_at,provider_active,source,updated_at,feishu_bot_app_id
+		) VALUES(?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(conversation_id,identity_link_id) DO UPDATE SET
 			is_bot=CASE
 				WHEN channel_conversation_members.is_bot=1 OR excluded.is_bot=1 THEN 1 ELSE 0 END,
@@ -34,8 +48,9 @@ func (s *Store) UpsertChannelConversationMember(ctx context.Context, conversatio
 				WHEN channel_conversation_members.observed_at='' OR channel_conversation_members.observed_at<excluded.observed_at
 				THEN excluded.observed_at ELSE channel_conversation_members.observed_at END,
 			source='observed',
+			feishu_bot_app_id=COALESCE(NULLIF(excluded.feishu_bot_app_id,''),channel_conversation_members.feishu_bot_app_id),
 			updated_at=excluded.updated_at`,
-		conversationID, identityLinkID, isBot, timeString(observedAt), "", false, "observed", timeString(observedAt))
+		conversationID, identityLinkID, isBot, timeString(observedAt), "", false, "observed", timeString(observedAt), app)
 	return err
 }
 

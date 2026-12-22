@@ -156,6 +156,12 @@ func (eligibility *liveInboxEligibility) deferReason(ctx context.Context, tx *sq
 	}
 	switch item.SourceKind {
 	case "owner_message":
+		if err := checkHostWakeItem(ctx, tx, item); err != nil {
+			if errors.Is(err, ErrChannelGroupNotAllowed) {
+				return err.Error(), nil
+			}
+			return "", err
+		}
 		// Hosted groups without topic batching submit owner_message with group
 		// provenance. A Turn without group input takes the first one; after
 		// that only the same group and topic join. Web, private-chat and

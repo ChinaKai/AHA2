@@ -151,16 +151,21 @@ func (s *Service) maintainGroupScheduling(ctx context.Context, lastPrune *time.T
 	return failures
 }
 
-func (s *Service) feishuWakeMatches(ctx context.Context, i domain.ChannelInstance, e domain.ChannelInboundEnvelope) (bool, error) {
+func (s *Service) feishuWakeMatches(ctx context.Context, i domain.ChannelInstance, e domain.ChannelInboundEnvelope, ingress bool) (bool, error) {
 	w := e.FeishuWake
 	if w.AppID == "" || w.AppID != i.AppID || !store.ValidFeishuOpenID(w.BotID) || !domain.FeishuFullGroupMessagesEnabled(i.Config) {
 		return false, nil
 	}
 	for _, m := range e.Mentions {
-		if m.IsBot && m.ExternalUserID == w.BotID {
+		if m.IsBot && m.FeishuBotAppID == i.AppID && m.ExternalUserID == w.BotID {
 			h, ok, err := s.store.FeishuWakeHook(ctx, i.ID, e.ExternalChatID, w.AppID, w.BotID)
 			if err != nil || !ok {
 				return false, err
+			}
+			if ingress {
+				w.BindingID = h.WakeBindingID
+			} else if w.BindingID != h.WakeBindingID {
+				return false, nil
 			}
 			_, ok = s.feishuHookSecret(h)
 			return ok, nil

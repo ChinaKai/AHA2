@@ -60,6 +60,7 @@ func feishuMonth(now time.Time) string {
 }
 
 type FeishuWebhook struct {
+	WakeBindingID string          `json:"-"`
 	WakeBotID     string          `json:"wake_bot_id"`
 	WakeAvailable bool            `json:"wake_available"`
 	WakeBots      []FeishuWakeBot `json:"wake_bots,omitempty"`
@@ -90,8 +91,8 @@ type FeishuWebhook struct {
 
 func readHook(ctx context.Context, q rowQueryer, instance, chat string) (FeishuWebhook, error) {
 	h := FeishuWebhook{InstanceID: instance, ChatID: chat, Mode: "app"}
-	err := q.QueryRowContext(ctx, `SELECT app_id,revision,mode,topics,secret_ref,fingerprint,signed,verified,challenge,expires_ms,last_result,last_failure,last_at,wake_bot_id
- FROM channel_feishu_webhooks WHERE instance_id=? AND chat_id=?`, instance, chat).Scan(&h.AppID, &h.Revision, &h.Mode, &h.Topics, &h.SecretRef, &h.Fingerprint, &h.Signed, &h.Verified, &h.Challenge, &h.ExpiresMS, &h.LastResult, &h.LastFailure, &h.LastAt, &h.WakeBotID)
+	err := q.QueryRowContext(ctx, `SELECT app_id,revision,mode,topics,secret_ref,fingerprint,signed,verified,challenge,expires_ms,last_result,last_failure,last_at,wake_bot_id,wake_binding_id
+ FROM channel_feishu_webhooks WHERE instance_id=? AND chat_id=?`, instance, chat).Scan(&h.AppID, &h.Revision, &h.Mode, &h.Topics, &h.SecretRef, &h.Fingerprint, &h.Signed, &h.Verified, &h.Challenge, &h.ExpiresMS, &h.LastResult, &h.LastFailure, &h.LastAt, &h.WakeBotID, &h.WakeBindingID)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -186,13 +187,20 @@ func (s *Store) SaveFeishuWebhook(ctx context.Context, owner string, h *FeishuWe
 			return ErrChannelRevision
 		}
 	}
+	// Keep the wake lifetime independent of outbound settings revisions.
+	h.WakeBindingID = old.WakeBindingID
+	if h.WakeBotID == "" {
+		h.WakeBindingID = ""
+	} else if old.WakeBotID != h.WakeBotID || old.WakeBindingID == "" {
+		h.WakeBindingID = domain.NewID("wake")
+	}
 	h.Revision = domain.NewID("hook")
-	_, err = tx.ExecContext(ctx, `INSERT INTO channel_feishu_webhooks(instance_id,chat_id,app_id,revision,mode,topics,secret_ref,fingerprint,signed,verified,challenge,expires_ms,last_result,last_failure,last_at,wake_bot_id)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance_id,chat_id) DO UPDATE SET
+	_, err = tx.ExecContext(ctx, `INSERT INTO channel_feishu_webhooks(instance_id,chat_id,app_id,revision,mode,topics,secret_ref,fingerprint,signed,verified,challenge,expires_ms,last_result,last_failure,last_at,wake_bot_id,wake_binding_id)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance_id,chat_id) DO UPDATE SET
  app_id=excluded.app_id,revision=excluded.revision,mode=excluded.mode,topics=excluded.topics,secret_ref=excluded.secret_ref,
  fingerprint=excluded.fingerprint,signed=excluded.signed,verified=excluded.verified,challenge=excluded.challenge,expires_ms=excluded.expires_ms,
- last_result=excluded.last_result,last_failure=excluded.last_failure,last_at=excluded.last_at,wake_bot_id=excluded.wake_bot_id`,
-		h.InstanceID, h.ChatID, h.AppID, h.Revision, h.Mode, h.Topics, h.SecretRef, h.Fingerprint, h.Signed, h.Verified, h.Challenge, h.ExpiresMS, h.LastResult, h.LastFailure, h.LastAt, h.WakeBotID)
+ last_result=excluded.last_result,last_failure=excluded.last_failure,last_at=excluded.last_at,wake_bot_id=excluded.wake_bot_id,wake_binding_id=excluded.wake_binding_id`,
+		h.InstanceID, h.ChatID, h.AppID, h.Revision, h.Mode, h.Topics, h.SecretRef, h.Fingerprint, h.Signed, h.Verified, h.Challenge, h.ExpiresMS, h.LastResult, h.LastFailure, h.LastAt, h.WakeBotID, h.WakeBindingID)
 	if err != nil {
 		return err
 	}

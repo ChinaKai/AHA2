@@ -18,11 +18,12 @@ import (
 // One channel process serves one application. Only live discoveries flow back
 // through health reports. A bootstrap hint must never renew itself.
 type inboundBotIdentity struct {
-	wakeBots        map[string]string
-	appID, tenantID string
-	fallback        string
-	sdk             func(context.Context) *channeltypes.BotIdentity
-	restorePolicy   func()
+	reportMentionProof bool
+	wakeBots           map[string]string
+	appID, tenantID    string
+	fallback           string
+	sdk                func(context.Context) *channeltypes.BotIdentity
+	restorePolicy      func()
 }
 
 func (r *channelHealthReporter) observeBot(id, name string) string {
@@ -45,7 +46,7 @@ func (runtime *runtimeClient) newInboundChannel(ctx context.Context, boot bootst
 		allowlist = nil
 	}
 	ch := larkchannel.NewChannel(client, ws, inboundChannelOptions(allowlist)...)
-	bot := inboundBotIdentity{wakeBots: boot.GroupWakeBots, appID: boot.AppID, tenantID: boot.ProviderTenantID, fallback: boot.BotOpenID, sdk: ch.GetBotIdentity}
+	bot := inboundBotIdentity{reportMentionProof: boot.FeishuBotMentionProof, wakeBots: boot.GroupWakeBots, appID: boot.AppID, tenantID: boot.ProviderTenantID, fallback: boot.BotOpenID, sdk: ch.GetBotIdentity}
 	id, name := feishuBotIdentity(ctx, client)
 	// Warm the SDK's own cache before it starts applying its group policy.
 	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -137,21 +138,27 @@ func (bot inboundBotIdentity) wakeMention(msg *channeltypes.NormalizedMessage, s
 	if id == "" || id == self || msg.MentionedBot || msg.ChatType != "group" || bot.appID == "" {
 		return ""
 	}
-	event, _ := msg.RawEvent.(*larkim.P2MessageReceiveV1)
-	if event == nil || event.EventV2Base == nil || event.EventV2Base.Header == nil || event.EventV2Base.Header.AppID != bot.appID || event.Event == nil || event.Event.Message == nil {
-		return ""
-	}
 	for i, m := range msg.Mentions {
-		if !m.IsBot || m.OpenID != id || m.Key == "" || m.Key == "@_all" || m.Key == "@all" || i >= len(event.Event.Message.Mentions) {
-			continue
+		if m.OpenID == id && bot.verifiedBotMention(msg, i) {
+			return id
 		}
-		raw := event.Event.Message.Mentions[i]
-		if raw == nil || raw.Id == nil || raw.Id.OpenId == nil || *raw.Id.OpenId != id || raw.Key == nil || *raw.Key != m.Key ||
-			raw.MentionedType == nil || !strings.EqualFold(*raw.MentionedType, "bot") ||
-			(raw.TenantKey != nil && *raw.TenantKey != "" && *raw.TenantKey != event.EventV2Base.Header.TenantKey) {
-			continue
-		}
-		return id
 	}
 	return ""
+}
+
+// Use exactly the same raw fields for learning a candidate and waking it.
+// SDK UserID fallback remains useful for ordinary mentions, never as proof.
+func (bot inboundBotIdentity) verifiedBotMention(msg *channeltypes.NormalizedMessage, i int) bool {
+	m := msg.Mentions[i]
+	if msg.ChatType != "group" || bot.appID == "" || !m.IsBot || m.OpenID == "" || strings.TrimSpace(m.OpenID) != m.OpenID || m.Key == "" || m.Key == "@_all" || m.Key == "@all" {
+		return false
+	}
+	event, _ := msg.RawEvent.(*larkim.P2MessageReceiveV1)
+	if event == nil || event.EventV2Base == nil || event.EventV2Base.Header == nil || event.EventV2Base.Header.AppID != bot.appID || event.Event == nil || event.Event.Message == nil || i >= len(event.Event.Message.Mentions) {
+		return false
+	}
+	raw := event.Event.Message.Mentions[i]
+	return raw != nil && raw.Id != nil && raw.Id.OpenId != nil && *raw.Id.OpenId == m.OpenID &&
+		raw.Key != nil && *raw.Key == m.Key && raw.MentionedType != nil && strings.EqualFold(*raw.MentionedType, "bot") &&
+		(raw.TenantKey == nil || *raw.TenantKey == "" || *raw.TenantKey == event.EventV2Base.Header.TenantKey)
 }

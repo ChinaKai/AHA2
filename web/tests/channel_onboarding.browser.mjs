@@ -286,7 +286,7 @@ try {
   await panel.locator("[data-hook-mode]").selectOption("auto");
   await panel.locator("[data-hook-topics]").check();
   assert.ok(await panel.locator("[data-hook-wake]").isDisabled());
-  assert.match(await panel.innerText(), /同一条消息里点选/);
+  assert.match(await panel.innerText(), /旧记录.*同一条消息里重新点选/);
   assert.match(await panel.innerText(), /不在原话题内/);
   assert.match(await panel.innerText(), /oc_demo/);
   await panel.locator("[data-hook-url]").fill("https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-demo");

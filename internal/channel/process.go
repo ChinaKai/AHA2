@@ -52,7 +52,8 @@ type pluginBootstrap struct {
 	Registration          bool     `json:"registration"`
 	GroupMessageAllowlist []string `json:"group_message_allowlist,omitempty"`
 
-	GroupWakeBots map[string]string `json:"group_wake_bots,omitempty"`
+	FeishuBotMentionProof bool              `json:"feishu_bot_mention_proof,omitempty"`
+	GroupWakeBots         map[string]string `json:"group_wake_bots,omitempty"`
 }
 
 type secretIPCMessage struct {
@@ -196,6 +197,7 @@ func (s *Service) ensurePluginProcess(instanceID, rawCapability string) error {
 		}
 	}
 	if plugin.ProviderKey == "feishu" && bootstrap.AppSecret != "" {
+		bootstrap.FeishuBotMentionProof = true
 		bootstrap.ProviderTenantID = instance.ProviderTenantID
 		if id, lookupErr := s.store.FeishuBotOpenID(runCtx, instance); lookupErr != nil {
 			s.logger.Warn("Feishu saved bot identity lookup failed", "instance_id", instance.ID)

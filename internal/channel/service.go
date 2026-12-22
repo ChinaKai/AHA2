@@ -2085,7 +2085,10 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 				// The primary mention always takes precedence, including dual mentions.
 				envelope.FeishuWake = nil
 			} else if envelope.FeishuWake != nil {
-				matched, err := s.feishuWakeMatches(ctx, instance, envelope)
+				// Ignore any plugin-supplied version and pin this receipt to the current binding.
+				wake := *envelope.FeishuWake
+				envelope.FeishuWake = &wake
+				matched, err := s.feishuWakeMatches(ctx, instance, envelope, true)
 				if err != nil {
 					return domain.ChannelInboxReceipt{}, false, err
 				}
@@ -2130,11 +2133,13 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 		if envelope.MentionedBot && errors.Is(groupErr, store.ErrChannelGroupUnbound) {
 			// The route may have been released since the ingress lookup.
 			// An explicit mention can still enter the original inbox.
-			receipt, duplicate, err = s.store.ReceiveChannelInbox(ctx, receipt)
+			receipt, duplicate, err = s.store.ReceiveFeishuHostMention(ctx, receipt, envelope.ExternalChatID, envelope.ExternalMessageID)
 		} else {
 			receipt, duplicate, err = stored, existing, groupErr
 			s.logFeishuGroupRejection(ctx, envelope, err)
 		}
+	} else if feishuGroup && envelope.MentionedBot {
+		receipt, duplicate, err = s.store.ReceiveFeishuHostMention(ctx, receipt, envelope.ExternalChatID, envelope.ExternalMessageID)
 	} else {
 		receipt, duplicate, err = s.store.ReceiveChannelInbox(ctx, receipt)
 	}
@@ -2213,7 +2218,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 	var groupReceipt store.ChannelGroupReceipt
 	if feishuGroup {
 		if envelope.FeishuWake != nil {
-			matched, err := s.feishuWakeMatches(ctx, instance, envelope)
+			matched, err := s.feishuWakeMatches(ctx, instance, envelope, false)
 			if err != nil {
 				return err
 			}
@@ -2430,7 +2435,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 			Role: "participant", DisplayName: mentionDisplayName, Status: "active", LinkedAt: s.now().UTC(),
 		}, safeChannelDisplayName("", fallback, instance.ID, mention.ExternalUserID))
 		if linkErr == nil {
-			if err := s.store.UpsertChannelConversationMember(ctx, conversation.ID, linked.ID, mention.IsBot, envelope.OccurredAt); err != nil {
+			if err := s.store.UpsertChannelMention(ctx, conversation.ID, linked.ID, mention, envelope.OccurredAt, instance); err != nil {
 				s.logger.Warn("record channel member observation failed", "conversation_id", conversation.ID, "identity_link_id", linked.ID, "error", err)
 			}
 			mentions = append(mentions, map[string]any{"identity_link_id": linked.ID, "display_name": linked.DisplayName, "is_bot": mention.IsBot})
