@@ -234,3 +234,52 @@ export function formatTaskFilterSummary({
   if (selectedLabels.length === 1) return selectedLabels[0];
   return selectedCountText(selectedCount);
 }
+
+export interface TaskDeleteScope {
+  project_id: string;
+  workspace_id: string;
+  search: string;
+  statuses: string[];
+  devices: string[];
+}
+
+export interface TaskDeleteTarget {
+  id: string;
+  status: string;
+  updated_at: string;
+}
+
+export interface TaskDeleteCandidate extends TaskDeleteTarget {
+  code: string;
+  eligible: boolean;
+}
+
+// Only this preview can supply IDs. Loading another page or receiving a new
+// task through SSE must never grow a previously confirmed selection.
+export class TaskDeleteSelection {
+  readonly items: TaskDeleteCandidate[];
+  readonly eligible: Set<string>;
+  readonly selected = new Set<string>();
+
+  constructor(items: TaskDeleteCandidate[]) {
+    this.items = items;
+    this.eligible = new Set(items.filter(item => item.eligible).map(item => item.id));
+  }
+
+  toggle(id: string, checked: boolean): void {
+    if (checked && this.eligible.has(id)) this.selected.add(id);
+    else this.selected.delete(id);
+  }
+
+  // Count protected tasks among the newest, then select only deletable ones.
+  selectExceptNewest(keep: number): void {
+    if (!Number.isSafeInteger(keep) || keep < 0) return;
+    this.selected.clear();
+    for (const item of this.items.slice(keep)) this.toggle(item.id, true);
+  }
+
+  targets(): TaskDeleteTarget[] {
+    return this.items.filter(item => this.selected.has(item.id) && item.eligible)
+      .map(({id, status, updated_at}) => ({id, status, updated_at}));
+  }
+}

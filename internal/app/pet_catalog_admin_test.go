@@ -338,6 +338,10 @@ func TestPetDeleteProjectRollsBackWholeGraph(t *testing.T) {
 		return project, workspace, task
 	}
 	targetProject, targetWorkspace, targetTask := createGraph("待删除项目图")
+	scratch := filepath.Join(targetWorkspace.RootPath, ".aha2-context", targetTask.ID, "scratch")
+	if err := os.MkdirAll(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
 	otherProject, otherWorkspace, sharingTask := createGraph("引用项目图")
 	if err := fixture.database.UpdateTaskRuntimeSnapshot(fixture.ctx, sharingTask.ID, targetTask.RuntimeConfigSnapshotID, ""); err != nil {
 		t.Fatal(err)
@@ -364,6 +368,9 @@ func TestPetDeleteProjectRollsBackWholeGraph(t *testing.T) {
 			t.Fatalf("half-deleted project: %s is gone: %v", name, err)
 		}
 	}
+	if _, err := os.Stat(scratch); err != nil {
+		t.Fatalf("scratch lost on rollback: %v", err)
+	}
 	// Retry after clearing the reference: the whole graph is removed now.
 	if err := fixture.database.DeleteTaskWithSyncTombstone(fixture.ctx, sharingTask.ID); err != nil {
 		t.Fatal(err)
@@ -382,6 +389,9 @@ func TestPetDeleteProjectRollsBackWholeGraph(t *testing.T) {
 	}
 	if _, err := fixture.database.Task(fixture.ctx, targetTask.ID); err == nil {
 		t.Fatal("target task still exists after a successful retry")
+	}
+	if _, err := os.Stat(scratch); !os.IsNotExist(err) {
+		t.Fatalf("scratch after successful retry: %v", err)
 	}
 	if _, err := fixture.database.Project(fixture.ctx, otherProject.ID); err != nil {
 		t.Fatalf("other project was deleted: %v", err)

@@ -14,6 +14,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/desktop"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/hardware"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 func retireResourceChannel(t *testing.T, f *browserAPIFixture, task domain.Task) {
@@ -44,7 +45,7 @@ func retireResourceChannel(t *testing.T, f *browserAPIFixture, task domain.Task)
 }
 
 func TestTaskResourceRelease(t *testing.T) {
-	for _, op := range []string{"complete", "pet_complete", "cancel", "task", "workspace", "project", "pet_project", "retire", "failed"} {
+	for _, op := range []string{"complete", "pet_complete", "cancel", "task", "batch", "workspace", "project", "pet_project", "retire", "failed"} {
 		t.Run(op, func(t *testing.T) {
 			ctx := context.Background()
 			screen := desktop.New(&desktopFixture{})
@@ -62,7 +63,7 @@ func TestTaskResourceRelease(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if op == "cancel" {
+			if op == "cancel" || op == "batch" {
 				task.ID = domain.NewID("task")
 				task.TaskWorkspacePath = ""
 				task.Status = domain.TaskDraft
@@ -111,6 +112,9 @@ func TestTaskResourceRelease(t *testing.T) {
 					t.Fatalf("%s %s: %d %v", method, path, resp.StatusCode, body)
 				}
 			}
+			if _, err := f.store.AppendEvent(ctx, domain.Event{ID: domain.NewID("evt"), AggregateType: "task", AggregateID: task.ID, Type: "reply"}); err != nil {
+				t.Fatal(err)
+			}
 			deleted := false
 			switch op {
 			case "complete":
@@ -122,6 +126,15 @@ func TestTaskResourceRelease(t *testing.T) {
 			case "task":
 				deleted = true
 				request("DELETE", "tasks/"+task.ID)
+			case "batch":
+				deleted = true
+				target := store.TaskDeleteTarget{ID: task.ID, Status: task.Status, UpdatedAt: task.UpdatedAt.UTC().Format(time.RFC3339Nano)}
+				resp, body := f.do(t, "POST", "/api/v1/tasks/batch-delete", map[string]any{
+					"scope": store.TaskDeleteScope{ProjectID: task.ProjectID}, "targets": []store.TaskDeleteTarget{target},
+				})
+				if resp.StatusCode != 200 {
+					t.Fatalf("bulk delete: %d %v", resp.StatusCode, body)
+				}
 			case "workspace":
 				deleted = true
 				request("DELETE", "workspaces/"+task.WorkspaceID)
@@ -147,6 +160,9 @@ func TestTaskResourceRelease(t *testing.T) {
 			}
 			row, err := f.store.BrowserTaskGrant(ctx, grant.ID)
 			if deleted {
+				if events, err := f.store.EventsAfter(ctx, "task", task.ID, 0, 1); err != nil || len(events) != 0 {
+					t.Fatalf("events after %s: %d, err=%v", op, len(events), err)
+				}
 				if !errors.Is(err, sql.ErrNoRows) {
 					t.Fatalf("grant did not cascade: %v", err)
 				}

@@ -148,11 +148,13 @@ func TestPetInsightsIndexesUpgrade(t *testing.T) {
 	}
 	defer database.Close()
 	if _, err := database.db.ExecContext(ctx, `
+		DROP TRIGGER task_event_parent;
+		DROP TRIGGER task_delete_events;
 		DROP INDEX idx_pet_silent_inspection_task_at;
 		DROP INDEX idx_turns_agent_started_at;
 		DROP INDEX idx_agent_inbox_task_batch_source;
 		DROP INDEX idx_turns_pet_insights;
-		DELETE FROM schema_migrations WHERE version IN (178,190);`); err != nil {
+		DELETE FROM schema_migrations WHERE version IN (178,190,213);`); err != nil {
 		t.Fatal(err)
 	}
 

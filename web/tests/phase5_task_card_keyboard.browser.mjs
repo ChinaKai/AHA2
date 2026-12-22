@@ -221,7 +221,9 @@ try {
   await cardOpen(page, "t-alpha").focus();
   await page.keyboard.press("Enter");
   await page.waitForSelector(".task-screen", {timeout: 15000});
-  await page.locator("#message-form textarea").focus();
+  // The loading shell already has a textarea, but it cannot receive focus.
+  await page.locator("#message-form textarea:enabled").focus();
+  assert.ok(await page.evaluate(() => document.activeElement.matches("#message-form textarea")), "composer did not receive focus");
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".task-screen").count(), 1, "Escape in the composer closed the Task detail");
 

@@ -197,13 +197,7 @@ func (s *Server) searchTasks(ctx context.Context, projectID, query string, filte
 	for _, mirror := range mirrors {
 		tasks = append(tasks, mirror.Task)
 	}
-	canonical := ""
-	if digits, ok := strings.CutPrefix(query, "task-"); ok && strings.Trim(digits, "0123456789") == "" {
-		if n, err := strconv.ParseUint(digits, 10, 63); err == nil && n > 0 {
-			canonical = fmt.Sprintf("task-%03d", n)
-		}
-	}
-	terms := strings.Fields(query)
+	match := store.TaskTextMatcher(query)
 	workspaceID := filters.Get("search_workspace")
 	selectedProjects, statuses, devices := filters["search_project"], filters["search_status"], filters["search_device"]
 	return slices.DeleteFunc(tasks, func(task domain.Task) bool {
@@ -212,14 +206,9 @@ func (s *Server) searchTasks(ctx context.Context, projectID, query string, filte
 			len(devices) > 0 && !slices.Contains(devices, store.TaskDeviceFilterKey(task.ReadOnly, task.OwnerDeviceID)) {
 			return true
 		}
-		exact := query != "" && (strings.EqualFold(task.Code, query) || strings.EqualFold(task.Code, "task-"+query) || canonical != "" && strings.EqualFold(task.Code, canonical))
-		if !exact && len(terms) > 0 {
-			fields := strings.ToLower(strings.Join([]string{task.Code, task.Title, names[task.ProjectID], task.ProjectID}, " "))
-			for _, term := range terms {
-				if !strings.Contains(fields, term) {
-					return true
-				}
-			}
+		matches, exact := match(task, names[task.ProjectID])
+		if !matches {
+			return true
 		}
 		scope.Status[string(task.Status)]++
 		if len(statuses) > 0 && !slices.Contains(statuses, string(task.Status)) {

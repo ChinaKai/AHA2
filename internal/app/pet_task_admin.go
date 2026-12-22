@@ -358,11 +358,11 @@ func (s *Service) deleteTaskNow(ctx context.Context, taskID string) error {
 	} else if !errors.Is(activeErr, sql.ErrNoRows) {
 		return activeErr
 	}
-	if cleanupErr := s.CleanupTaskScratch(ctx, task); cleanupErr != nil {
-		log.Printf("cleanup task scratch %s: %v", task.ID, cleanupErr)
-	}
 	if err := s.store.DeleteTaskWithSyncTombstone(ctx, task.ID); err != nil {
 		return err
+	}
+	if cleanupErr := s.CleanupTaskScratch(ctx, task); cleanupErr != nil {
+		log.Printf("cleanup task scratch %s: %v", task.ID, cleanupErr)
 	}
 	if task.RuntimeConfigSnapshotID != "" {
 		_ = s.store.DeleteRuntimeSnapshot(ctx, task.RuntimeConfigSnapshotID)

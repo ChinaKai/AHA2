@@ -144,11 +144,14 @@ func (s *Service) deleteProjectNow(ctx context.Context, projectID string) error 
 	// scratch directories and SSH credentials can be removed afterwards. The
 	// store deletes the whole graph in one transaction, so a refusal leaves the
 	// project, its Tasks and its Workspaces intact.
-	tasks, err := s.store.ListTasks(ctx, "")
+	tasks, err := s.store.ListTasks(ctx, project.ID)
 	if err != nil {
 		return err
 	}
-	workspaces, _ := s.store.ListWorkspaces(ctx, "")
+	workspaces, err := s.store.ListWorkspaces(ctx, "")
+	if err != nil {
+		return err
+	}
 	if err := s.store.DeleteProjectWithSyncTombstone(ctx, project.ID); err != nil {
 		switch {
 		case errors.Is(err, store.ErrProjectHasActiveTurn):
@@ -158,14 +161,7 @@ func (s *Service) deleteProjectNow(ctx context.Context, projectID string) error 
 		}
 		return err
 	}
-	for _, task := range tasks {
-		if task.ProjectID != project.ID {
-			continue
-		}
-		if cleanupErr := s.CleanupTaskScratch(ctx, task); cleanupErr != nil {
-			log.Printf("cleanup task scratch %s: %v", task.ID, cleanupErr)
-		}
-	}
+	s.CleanupDeletedTaskScratch(ctx, workspaces, tasks)
 	for _, workspace := range workspaces {
 		if workspace.ProjectID == project.ID {
 			s.deleteWorkspaceSecret(workspace)

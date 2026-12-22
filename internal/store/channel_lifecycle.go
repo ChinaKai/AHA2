@@ -196,21 +196,12 @@ func (s *Store) PurgeRetiredChannelInstance(ctx context.Context, id, ownerID str
 	if instance.Revision != expectedRevision {
 		return domain.ChannelInstance{}, ErrChannelRevision
 	}
-	hashRows, err := tx.QueryContext(ctx, `SELECT DISTINCT attachment.sha256 FROM attachments attachment JOIN tasks task ON task.id=attachment.task_id WHERE task.project_id=?`, instance.HostProjectID)
-	if err != nil {
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks t WHERE project_id=? AND `+taskHasActiveTurnSQL+`)`, instance.HostProjectID).Scan(&active); err != nil {
 		return domain.ChannelInstance{}, err
 	}
-	hashes := []string{}
-	for hashRows.Next() {
-		var hash string
-		if err := hashRows.Scan(&hash); err != nil {
-			hashRows.Close()
-			return domain.ChannelInstance{}, err
-		}
-		hashes = append(hashes, hash)
-	}
-	if err := hashRows.Close(); err != nil {
-		return domain.ChannelInstance{}, err
+	if active {
+		return domain.ChannelInstance{}, ErrActiveTurn
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_instances WHERE id=? AND owner_id=? AND revision=? AND retired_at<>''`, id, ownerID, expectedRevision); err != nil {
 		return domain.ChannelInstance{}, err
@@ -218,24 +209,20 @@ func (s *Store) PurgeRetiredChannelInstance(ctx context.Context, id, ownerID str
 	if err := deleteMailBindingsForProjectTx(ctx, tx, instance.HostProjectID); err != nil {
 		return domain.ChannelInstance{}, err
 	}
-	// build_artifacts.attachment_id is ON DELETE RESTRICT; remove task
-	// artifacts before the task cascade deletes their source attachments.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM build_artifacts
-		WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)`, instance.HostProjectID); err != nil {
-		return domain.ChannelInstance{}, err
-	}
 	taskIDs, err := projectTaskIDsTx(ctx, tx, instance.HostProjectID)
 	if err != nil {
 		return domain.ChannelInstance{}, err
 	}
 	resources := make(deletedTaskResources)
+	// Retirement is local to the channel host. Keep the existing no-sync
+	// policy while sharing the task graph and attachment cleanup.
+	var hashes []string
 	for _, id := range taskIDs {
-		if err := resources.capture(ctx, tx, id); err != nil {
+		blobs, err := s.deleteTaskTx(ctx, tx, id, false, resources)
+		if err != nil {
 			return domain.ChannelInstance{}, err
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE project_id=?`, instance.HostProjectID); err != nil {
-		return domain.ChannelInstance{}, err
+		hashes = append(hashes, blobs...)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_config_snapshots
 		WHERE workspace_id IN (SELECT id FROM workspaces WHERE project_id=?)
@@ -255,6 +242,7 @@ func (s *Store) PurgeRetiredChannelInstance(ctx context.Context, id, ownerID str
 	}
 	resources.release(ctx, s)
 	s.removeOrphanedAttachmentBlobs(ctx, hashes)
+	s.removeTaskHardwareIOFiles(taskIDs...)
 	return instance, nil
 }
 

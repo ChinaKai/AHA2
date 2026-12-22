@@ -34,8 +34,8 @@ import {createCommandItem, createCommandPaletteController, createDebouncer, isPe
 import type {CommandItem} from "./command_palette.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
-import type {TaskStatusGroup} from "./task_filters.js";
-import {clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
+import {TaskDeleteSelection, type TaskDeleteScope, type TaskStatusGroup} from "./task_filters.js";
+import {TASK_DRAFT_SEPARATOR, clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
 import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldRefreshSharedControlOnFallback, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
 import type {SharedControlProbe, TaskTool} from "./task_tools.js";
 import {TASK_SLASH_COMMANDS, anchorViewportDialog, bindMessageBubbleControls, captureInteractiveRegion, clearNavigationSnapshot, createLatestRequest, createListRefreshScheduler, createResourceLoader, copyText, createStatusAnnouncer, eventRefreshesTaskList, taskStatusNeedsAnnouncement, exactSlashCommand, executeAgentSessionAction, installDialogEntryFocus, layoutPixels, layoutRect, layoutViewportHeight, layoutViewportWidth, loadNavigationSnapshot, matchingSlashCommands, paginateItems, paginationHTML, planKeyedNodes, stableTextSignature, readPerfPanelPreference, renderModelHealthCell, replaceInteractiveRegion, resizeGrowingTextarea, restoreInteractiveRegion, setMessageExpanded, saveNavigationSnapshot, staleViewHashTarget, textMatchesQuery, viewLinkClickHash, writePerfPanelPreference} from "./ui_helpers.js";
@@ -1415,6 +1415,7 @@ function scopedTasks(): boolean {
 }
 
 function resetTaskSearch(): void {
+  taskBatch = undefined;
   taskSearchVersion++;
   taskSearchSilent = false;
   taskLoadMoreNoMatch = false;
@@ -2790,8 +2791,9 @@ async function loadCoreData(force = false): Promise<void> {
       listPages.projects = {cursor: result.next_cursor || "", hasMore: Boolean(result.has_more), loadingMore: false};
     }),
     loadResource("workspaces", force, async () => { state.workspaces = (await api.workspaces()).workspaces || []; }),
-    loadResource("tasks", force, async () => {
+    loadResource("tasks", force, async current => {
       const result = await api.tasks("", {limit: taskRefreshLimit(), order: taskListOrder});
+      if (!current()) return;
       state.tasks = result.tasks || [];
       state.taskFacetCounts = result.counts || null;
       taskLoadMoreNoMatch = false;
@@ -4482,6 +4484,7 @@ let projectVisitID = 0;
 let parkedTaskScroll: number | undefined;
 
 function leaveProjectVisit(): void {
+  taskBatch = undefined;
   projectTaskVisit?.restoreFilters?.();
   projectTaskVisit = undefined;
 }
@@ -5862,10 +5865,173 @@ function taskStatusText(task: Task, memory?: TaskDetail["memory"]): string {
   return needsTaskDecision(task, memory) ? t("tasks.decision") : tr(statusLabel(task.status));
 }
 
+interface TaskBatch {
+  scope: TaskDeleteScope;
+  project: string;
+  selection?: TaskDeleteSelection;
+  limit: number;
+  keep: string;
+  appliedKeep: string;
+}
+let taskBatch: TaskBatch | undefined;
+let deletingTasks = false;
+let taskDeletionVersion = 0;
+
+function batchScope(): TaskDeleteScope | undefined {
+  if (state.taskProjectFilters.size !== 1) return;
+  return {
+    project_id: [...state.taskProjectFilters][0],
+    workspace_id: projectTaskVisit?.workspaceFilterID || "",
+    search: taskSearchQuery.trim(),
+    statuses: taskSearchStatuses(state.taskProjectFilters, state.taskStatusFilters, state.taskDeviceFilters),
+    devices: [...state.taskDeviceFilters],
+  };
+}
+
+function taskBatchSummary(batch: TaskBatch): string[] {
+  const selection = batch.selection!;
+  const total = selection.items.length;
+  const kept = selection.items.filter(item => !selection.selected.has(item.id));
+  const lines = [
+    t("tasks.batch.scope", {project: batch.project}),
+    t("tasks.batch.counts", {total, selected: selection.selected.size, kept: kept.length, protected: total - selection.eligible.size}),
+  ];
+  if (kept.length && selection.selected.size) {
+    const codes = kept.slice(0, 20).map(item => item.code || item.id);
+    if (kept.length > codes.length) codes.push(t("tasks.batch.more", {count: kept.length}));
+    lines.push(t("tasks.batch.kept", {codes: codes.join(", ")}));
+  }
+  return lines;
+}
+
+function taskBatchHTML(): string {
+  const batch = taskBatch;
+  if (!batch) return "";
+  const selection = batch.selection;
+  if (!selection || deletingTasks) return `<div class="task-batch-bar" role="status">${t(deletingTasks ? "tasks.batch.deleting" : "tasks.batch.loading")}</div>`;
+  const count = selection.selected.size;
+  const [scope, counts, kept] = taskBatchSummary(batch);
+  return `<div class="task-batch-bar">
+    <div class="task-batch-summary"><span>${escapeHTML(scope)}</span><strong aria-live="polite">${escapeHTML(counts)}</strong></div>
+    <button type="button" data-task-batch-all ${selection.eligible.size ? "" : "disabled"}>${t("tasks.batch.all")}</button>
+    <button type="button" data-task-batch-none ${count ? "" : "disabled"}>${t("tasks.batch.none")}</button>
+    <label>${t("tasks.batch.keep")}<input type="number" min="1" max="${selection.items.length}" step="1" required data-task-keep inputmode="numeric" placeholder="N" value="${escapeHTML(batch.keep)}"></label>
+    <button type="button" data-task-batch-rest ${selection.eligible.size ? "" : "disabled"}>${t("tasks.batch.rest")}</button>
+    <button type="button" data-task-batch-delete class="danger" ${count && count <= batch.limit && batch.keep === batch.appliedKeep ? "" : "disabled"}>${t("tasks.batch.delete", {count})}</button>
+    ${count > batch.limit ? `<small role="alert">${t("tasks.batch.limit", {limit: batch.limit})}</small>` : ""}
+    ${kept ? `<small>${escapeHTML(kept)}</small>` : ""}
+  </div>`;
+}
+
+function taskPickHTML(task: Task): string {
+  const selection = taskBatch?.selection;
+  const enabled = !deletingTasks && !task.read_only && !task.channel_retired && selection?.eligible.has(task.id);
+  const label = t("tasks.batch.select", {task: task.code || task.title});
+  return `<div class="task-card-actions">
+    <span class="status task-card-actions-status ${statusClass(task.status)}">${taskStatusText(task)}</span>
+    <label class="task-pick" title="${escapeHTML(enabled ? label : t("tasks.batch.disabled"))}">
+      <input type="checkbox" data-task-pick="${escapeHTML(task.id)}" aria-label="${escapeHTML(label)}" ${selection?.selected.has(task.id) ? "checked" : ""} ${enabled ? "" : "disabled"}>
+    </label>
+  </div>`;
+}
+
+async function toggleTaskBatch(): Promise<void> {
+  if (deletingTasks) return;
+  if (taskBatch) {
+    taskBatch = undefined;
+    patchTaskList();
+    return;
+  }
+  const scope = batchScope();
+  if (!scope) {
+    state.taskOpenFilter = "project";
+    const chooser = document.querySelector<HTMLDetailsElement>('[data-task-filter="project"]');
+    if (chooser) chooser.open = true;
+    setMessage("notice", t("tasks.batch.project"));
+    return;
+  }
+  const project = state.projects.find(item => item.id === scope.project_id)?.name || scope.project_id;
+  const batch: TaskBatch = {scope, project, keep: "", appliedKeep: "", limit: 0};
+  taskBatch = batch;
+  patchTaskList();
+  try {
+    const preview = await api.previewTaskDeletion(scope);
+    if (taskBatch !== batch) return;
+    if (!preview.ok || !Array.isArray(preview.tasks) || !preview.limit) throw new Error(t("tasks.batch.loadError"));
+    batch.selection = new TaskDeleteSelection(preview.tasks);
+    batch.limit = preview.limit;
+    patchTaskList();
+  } catch (error) {
+    if (taskBatch !== batch) return;
+    taskBatch = undefined;
+    setMessage("error", t("tasks.batch.loadError") + " " + String(error));
+  }
+}
+
+async function refreshDeletedTasks(ids: Set<string>): Promise<boolean> {
+  if (ids.has(openingTaskID) || ids.has(state.selectedTask?.task.id || "")) {
+    cancelTaskOpen();
+    stopTaskToolPanels();
+    state.selectedTask = null;
+    resetTaskSharedControlState();
+    clearTaskCardFocusReturn();
+    closeEvents();
+  }
+  for (const key of Object.keys(state.taskDraftStore)) {
+    if (ids.has(key.split(TASK_DRAFT_SEPARATOR)[0])) delete state.taskDraftStore[key];
+  }
+  persistTaskDrafts();
+  state.tasks = state.tasks.filter(item => !ids.has(item.id));
+  taskSearchItems = taskSearchItems.filter(item => !ids.has(item.id));
+  commandPalette.rebuildIfOpen();
+  taskSearchVersion++;
+  taskDeletionVersion++;
+  loadResource.invalidate("tasks");
+  try {
+    await Promise.all([loadCoreData(true), refreshTaskSearch()]);
+    return !taskSearchError && !resourceStates.tasks.error;
+  } catch {
+    return false;
+  }
+}
+
+async function deleteTaskBatch(): Promise<void> {
+  const batch = taskBatch;
+  if (!batch?.selection || deletingTasks || JSON.stringify(batch.scope) !== JSON.stringify(batchScope())) return;
+  const targets = batch.selection.targets();
+  const count = targets.length;
+  if (!count || count > batch.limit || batch.keep !== batch.appliedKeep) return;
+  const breakdown = new Map<string, number>();
+  for (const {status} of targets) breakdown.set(status, (breakdown.get(status) || 0) + 1);
+  const statuses = [...breakdown].map(([status, n]) => `${tr(statusLabel(status))} × ${n}`).join(" · ");
+  const workspace = state.workspaces.find(item => item.id === batch.scope.workspace_id);
+  const prompt = [...taskBatchSummary(batch), workspace?.name || batch.scope.workspace_id,
+    batch.scope.search, statuses, t("tasks.batch.confirm", {count})].filter(Boolean).join("\n");
+  if (!window.confirm(prompt)) return;
+  deletingTasks = true;
+  patchTaskList();
+  try {
+    const result = await api.deleteTasks(batch.scope, targets);
+    if (!result.ok || result.deleted !== count) throw new Error(t("tasks.batch.failed"));
+    taskBatch = undefined;
+    const refreshed = await refreshDeletedTasks(new Set(targets.map(item => item.id)));
+    setMessage(refreshed ? "notice" : "error", t(refreshed ? "tasks.batch.success" : "tasks.batch.refreshError", {count}));
+  } catch (error) {
+    taskBatch = undefined;
+    const message = error instanceof Error ? error.message : String(error);
+    setMessage("error", (error as {status?: number}).status ? message : t("tasks.batch.failed"));
+    void refreshTaskSearch();
+  } finally {
+    deletingTasks = false;
+    render();
+  }
+}
+
 function taskCardSignature(task: Task, project?: Project, workspace?: Workspace): string {
   // A stable signature lets a list refresh keep every unchanged row as the
   // same DOM node, so focus, text selection and in-row state survive.
-  return stableTextSignature([task, project?.name || "", workspace?.root_path || ""]);
+  return stableTextSignature([task, project?.name || "", workspace?.root_path || "",
+    taskBatch && [deletingTasks, taskBatch.selection?.eligible.has(task.id), taskBatch.selection?.selected.has(task.id)]]);
 }
 
 function taskCardHtml(task: Task): string {
@@ -5905,10 +6071,10 @@ function taskCardHtml(task: Task): string {
         ${activityDisplay ? `<span data-task-activity-time title="${escapeHTML(activityTitle)}">${icon("clock")}<span>${activityDisplay}</span></span>` : ""}
       </div>
     </div>
-    <div class="task-card-actions${readonlyBadge ? "" : " has-status"}">
+    ${taskBatch ? taskPickHTML(task) : `<div class="task-card-actions${readonlyBadge ? "" : " has-status"}">
       ${readonlyBadge ? "" : `<span class="status task-card-actions-status ${statusClass(task.status)}"><span class="task-card-actions-status-text">${taskStatusText(task)}</span></span>`}
       ${archived ? `<span class="status warn">归档只读</span>` : task.read_only ? `<button type="button" data-retire-remote-task="${task.id}" class="icon-button danger" title="移除孤立只读任务">${icon("close")}</button><span class="status warn" title="所属设备：${escapeHTML(task.owner_device_id || "未知")}">只读</span>` : task.status === "completed" ? `<span data-completed-readonly class="status warn" title="${t("flow.frozen")}">${tr("已完成只读")}</span><button type="button" data-delete-task="${task.id}" class="icon-button" title="删除任务">${icon("close")}</button>` : `<button type="button" data-edit-task-title="${task.id}" class="icon-button" title="编辑标题">${icon("edit")}</button><button type="button" data-delete-task="${task.id}" class="icon-button" title="删除任务">${icon("close")}</button>`}
-    </div>
+    </div>`}
   </article>`;
 }
 
@@ -6100,7 +6266,9 @@ function tasksPageHTML(): string {
     ${pageHead("任务", "Task 是长期目标，每条用户输入创建一个独立 Turn。", `<button data-dialog="task">${icon("plus")}创建任务</button>`)}
     <div data-onboarding-host></div>
     ${temporaryTaskBanner()}
-    <div class="task-search-bar"><input id="task-list-search" type="search" autocomplete="off" data-allow-rerender="true" placeholder="${t("tasks.search")}" aria-label="${t("tasks.search")}" value="${escapeHTML(taskSearchQuery)}"><span class="task-search-status" aria-live="polite">${escapeHTML(searchStatus)}</span></div>
+    <div class="task-search-bar"><input id="task-list-search" type="search" autocomplete="off" data-allow-rerender="true" placeholder="${t("tasks.search")}" aria-label="${t("tasks.search")}" value="${escapeHTML(taskSearchQuery)}"><span class="task-search-status" aria-live="polite">${escapeHTML(searchStatus)}</span>
+      <button type="button" data-task-batch-toggle ${deletingTasks ? "disabled" : ""}>${t(taskBatch ? "tasks.batch.exit" : "tasks.batch.enter")}</button>
+    </div>
     <div class="task-filters">
       ${taskFilterPopover("project", t("tasks.filter.project"), t("tasks.filter.project.all"), projectOptions)}
       ${taskFilterPopover("status", t("tasks.filter.status"), t("tasks.filter.status.all"), statusOptions)}
@@ -6108,6 +6276,7 @@ function tasksPageHTML(): string {
       ${activeOnly ? `<button type="button" data-task-show-all aria-label="${t("tasks.showAll")}">${t("tasks.filter.status.active")} ×</button>` : ""}
       <span class="task-count" title="${escapeHTML(countTitle)}">${escapeHTML(countTitle)}${counts ? " / "+t("tasks.globalCount", {count: totalTasks}) : ""}</span>
     </div>
+    <div data-task-batch-host>${taskBatchHTML()}</div>
     ${hiddenText ? `<div class="task-filter-hint" data-task-hidden-status>${icon("filter")}<span>${t("tasks.hidden", {groups: hiddenText})}</span>${hits}<button type="button" data-task-show-all>${t("tasks.showAll")}</button></div>` : ""}
     <div class="task-list" tabindex="-1">${rows || `<div class="empty">${searchStatus ? "" : empty}</div>`}${noMatchHint}${emptyProject ? "" : loadMoreHTML("tasks")}</div>
     ${taskDialog()}
@@ -6261,6 +6430,18 @@ function patchTaskList(): boolean {
 
   const searchStatus = section.querySelector(".task-search-status");
   if (searchStatus) searchStatus.textContent = nextSection.querySelector(".task-search-status")?.textContent || "";
+  const toggle = section.querySelector<HTMLButtonElement>("[data-task-batch-toggle]");
+  if (toggle) {
+    toggle.textContent = t(taskBatch ? "tasks.batch.exit" : "tasks.batch.enter");
+    toggle.disabled = deletingTasks;
+  }
+  const batchHost = section.querySelector<HTMLElement>("[data-task-batch-host]");
+  const nextBatch = nextSection.querySelector<HTMLElement>("[data-task-batch-host]");
+  if (batchHost && nextBatch && batchHost.innerHTML !== nextBatch.innerHTML) {
+    const focus = captureTaskListFocus(batchHost);
+    batchHost.innerHTML = nextBatch.innerHTML;
+    restoreTaskListFocus(batchHost, focus);
+  }
   patchTaskHiddenHint(section, nextSection);
   patchTaskRows(list, nextList);
   patchTaskListTail(list, nextList);
@@ -7875,6 +8056,7 @@ function updateTaskLiveRegions(): void {
 
 function render(): void {
   if (!app) return;
+  if (state.view !== "tasks" || state.selectedTask || !state.auth?.authenticated) taskBatch = undefined;
   if (isWorkspaceViewer && state.auth?.authenticated && !state.loading) {
     const module = workspaceViewerPage.loaded();
     if (module) {
@@ -8224,6 +8406,43 @@ function bindTaskListControls(root: ParentNode = document): void {
   };
   each("[data-project-return]", button => button.onclick = () => returnFromProjectVisit());
   each("[data-project-restore]", button => button.onclick = () => returnFromProjectVisit("tasks"));
+  each("[data-task-batch-toggle]", button => button.onclick = event => {
+    // Leave the project chooser open when the list has no single project.
+    if (!taskBatch && state.taskProjectFilters.size !== 1) event.stopPropagation();
+    void toggleTaskBatch();
+  });
+  const manualSelection = () => {
+    if (!taskBatch || deletingTasks) return;
+    taskBatch.keep = taskBatch.appliedKeep = "";
+    return taskBatch.selection;
+  };
+  each("[data-task-pick]", input => input.onchange = () => {
+    manualSelection()?.toggle(input.dataset.taskPick!, (input as HTMLInputElement).checked);
+    patchTaskList();
+  });
+  each("[data-task-batch-all]", button => button.onclick = () => {
+    manualSelection()?.selectExceptNewest(0);
+    patchTaskList();
+  });
+  each("[data-task-batch-none]", button => button.onclick = () => {
+    manualSelection()?.selected.clear();
+    patchTaskList();
+  });
+  each("[data-task-keep]", input => input.oninput = () => {
+    if (!taskBatch?.selection) return;
+    taskBatch.keep = (input as HTMLInputElement).value;
+    const button = root.querySelector<HTMLButtonElement>("[data-task-batch-delete]");
+    const count = taskBatch.selection.selected.size;
+    if (button) button.disabled = !count || count > taskBatch.limit || taskBatch.keep !== taskBatch.appliedKeep;
+  });
+  each("[data-task-batch-rest]", button => button.onclick = () => {
+    const keep = root.querySelector<HTMLInputElement>("[data-task-keep]");
+    if (!taskBatch?.selection || !keep?.reportValidity()) return;
+    taskBatch.appliedKeep = taskBatch.keep = keep.value;
+    taskBatch.selection.selectExceptNewest(keep.valueAsNumber);
+    patchTaskList();
+  });
+  each("[data-task-batch-delete]", button => button.onclick = () => void deleteTaskBatch());
   each("#task-list-search", element => {
     const input = element as HTMLInputElement;
     const update = () => {
@@ -8240,6 +8459,10 @@ function bindTaskListControls(root: ParentNode = document): void {
   });
   const openTaskFromCard = (taskID: string): void => {
     if (!taskID || openingTaskID) return;
+    if (taskBatch) {
+      root.querySelector<HTMLInputElement>(`[data-task-pick="${CSS.escape(taskID)}"]`)?.click();
+      return;
+    }
     taskCardFocusReturnID = taskID;
     void openTask(taskID).catch(error => {
       taskCardFocusReturnID = "";
@@ -8273,15 +8496,8 @@ function bindTaskListControls(root: ParentNode = document): void {
     if (!window.confirm("删除该任务？此操作不可恢复。")) return;
     void runWithFeedback(button, "删除中", async () => {
       await api.deleteTask(id);
-      if (state.selectedTask?.task.id === id) {
-        state.selectedTask = null;
-        clearTaskCardFocusReturn();
-        closeEvents();
-      }
-      state.tasks = state.tasks.filter(item => item.id !== id);
-      taskSearchItems = taskSearchItems.filter(item => item.id !== id);
-      if (scopedTasks()) void refreshTaskSearch();
-      setMessage("notice", "任务已删除");
+      const refreshed = await refreshDeletedTasks(new Set([id]));
+      setMessage(refreshed ? "notice" : "error", refreshed ? "任务已删除" : t("tasks.batch.refreshError", {count: 1}));
       render();
     });
   }));
@@ -8314,6 +8530,7 @@ function bindTaskListControls(root: ParentNode = document): void {
   each("[data-task-filter]", element => {
     const details = element as HTMLDetailsElement;
     details.addEventListener("toggle", () => {
+      if (!details.isConnected) return;
       const kind = details.dataset.taskFilter as TaskFilterKind;
       if (details.open) {
         state.taskOpenFilter = kind;
@@ -10243,10 +10460,12 @@ function flushDeferredListRefresh(): void {
 async function performListRefresh(): Promise<void> {
   listRefreshInFlight = true;
   const requestedBandRevision = bandRevision;
+  const deletionVersion = taskDeletionVersion;
   perfMetrics.listRefreshRequests++;
   const startedAt = performance.now();
   try {
     const [tasks, projects, workspaces] = await Promise.all([api.tasks("", {limit: taskRefreshLimit(), order: taskListOrder}), api.projects({limit: projectRefreshLimit()}), api.workspaces()]);
+    if (taskDeletionVersion !== deletionVersion) return;
     state.tasks = tasks.tasks || [];
     const selected = state.selectedTask;
     if (selected && !state.taskDetailLoading) {

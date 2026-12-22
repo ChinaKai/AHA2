@@ -1550,6 +1550,24 @@ func (s *Service) CleanupTaskScratch(ctx context.Context, task domain.Task) erro
 	return s.CleanupTaskScratchIn(ctx, item, task)
 }
 
+// CleanupDeletedTaskScratch uses the pre-delete workspace snapshot even
+// when the project transaction has already removed its workspace rows.
+func (s *Service) CleanupDeletedTaskScratch(ctx context.Context, workspaces []domain.Workspace, tasks []domain.Task) {
+	byID := make(map[string]domain.Workspace, len(workspaces))
+	for _, item := range workspaces {
+		byID[item.ID] = item
+	}
+	for _, task := range tasks {
+		item, ok := byID[task.WorkspaceID]
+		if !ok {
+			continue
+		}
+		if err := s.CleanupTaskScratchIn(ctx, item, task); err != nil {
+			log.Printf("cleanup task scratch %s: %v", task.ID, err)
+		}
+	}
+}
+
 // CleanupTaskScratchIn removes a Task's scratch directory using an already
 // loaded Workspace. Callers that deleted the Workspace row first still need the
 // root path and transport that lived on that row.

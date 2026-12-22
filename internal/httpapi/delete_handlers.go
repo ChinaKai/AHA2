@@ -22,18 +22,13 @@ func (s *Server) deleteTask(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusNotFound, "task_not_found")
 		return
 	}
-	active, err := s.taskHasActiveTurn(request.Context(), task.ID)
-	if err != nil {
-		writeError(writer, http.StatusInternalServerError, "delete_task_failed")
-		return
-	}
-	if active {
-		writeJSON(writer, http.StatusConflict, map[string]any{
-			"ok": false, "error": "active_turn_exists", "message": "任务有执行中的 Turn，请先中断或等待完成后再删除",
-		})
-		return
-	}
 	if err := s.store.DeleteTaskWithSyncTombstone(request.Context(), id); err != nil {
+		if errors.Is(err, store.ErrActiveTurn) {
+			writeJSON(writer, http.StatusConflict, map[string]any{
+				"ok": false, "error": "active_turn_exists", "message": "任务有执行中的 Turn，请先中断或等待完成后再删除",
+			})
+			return
+		}
 		writeError(writer, http.StatusInternalServerError, "delete_task_failed")
 		return
 	}
@@ -167,7 +162,7 @@ func (s *Server) deleteProject(writer http.ResponseWriter, request *http.Request
 		})
 		return
 	}
-	tasks, err := s.store.ListTasks(request.Context(), "")
+	tasks, err := s.store.ListTasks(request.Context(), id)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "delete_project_failed")
 		return
@@ -177,79 +172,26 @@ func (s *Server) deleteProject(writer http.ResponseWriter, request *http.Request
 		writeError(writer, http.StatusInternalServerError, "delete_project_failed")
 		return
 	}
-	projectWorkspaces := map[string]bool{}
+	// Use the same atomic graph deletion as the pet approval flow. Keep the
+	// original workspace details for post-commit scratch and secret cleanup.
+	if err := s.store.DeleteProjectWithSyncTombstone(request.Context(), id); err != nil {
+		switch {
+		case errors.Is(err, store.ErrProjectHasActiveTurn):
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "active_turn_exists", "message": "项目下有执行中的任务，请先中断或等待完成后再删除"})
+		case errors.Is(err, store.ErrWorkspaceInUse), errors.Is(err, store.ErrActiveRuntimeWorkspace), errors.Is(err, store.ErrBuiltInWorkspace):
+			writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "workspace_in_use", "message": "项目的 Workspace 仍被其他任务或运行记录引用"})
+		default:
+			writeError(writer, http.StatusInternalServerError, "delete_project_failed")
+		}
+		return
+	}
+	if s.app != nil {
+		s.app.CleanupDeletedTaskScratch(request.Context(), workspaces, tasks)
+	}
 	for _, workspace := range workspaces {
 		if workspace.ProjectID == id {
-			projectWorkspaces[workspace.ID] = true
+			s.cleanupWorkspaceSecret(workspace)
 		}
-	}
-	var active []string
-	for _, task := range tasks {
-		// A Task of another Project running in one of this Project's
-		// Workspaces (a channel group host reading it) blocks the delete too.
-		if task.ProjectID != id && !projectWorkspaces[task.WorkspaceID] {
-			continue
-		}
-		ok, err := s.taskHasActiveTurn(request.Context(), task.ID)
-		if err != nil {
-			writeError(writer, http.StatusInternalServerError, "delete_project_failed")
-			return
-		}
-		if ok {
-			active = append(active, task.ID)
-		}
-	}
-	if len(active) > 0 {
-		writeJSON(writer, http.StatusConflict, map[string]any{
-			"ok": false, "error": "active_turn_exists", "message": "项目下有执行中的任务，请先中断或等待完成后再删除",
-		})
-		return
-	}
-	for _, task := range tasks {
-		if task.ProjectID != id {
-			continue
-		}
-		if err := s.store.DeleteTaskWithSyncTombstone(request.Context(), task.ID); err != nil {
-			writeError(writer, http.StatusInternalServerError, "delete_project_failed")
-			return
-		}
-		s.cleanupTaskScratch(request.Context(), task)
-		if task.RuntimeConfigSnapshotID != "" {
-			_ = s.store.DeleteRuntimeSnapshot(request.Context(), task.RuntimeConfigSnapshotID)
-		}
-	}
-	for _, workspace := range workspaces {
-		if workspace.ProjectID != id {
-			continue
-		}
-		// DeleteWorkspaceWithSyncTombstone also moves channel group hosts
-		// reading the Workspace back to their channel Workspace and resets the
-		// groups that selected it. A refusal stops here instead of leaving the
-		// Project row behind a foreign-key error or orphaned group settings.
-		var deleteErr error
-		if workspace.ReadOnly {
-			deleteErr = s.store.DeleteWorkspace(request.Context(), workspace.ID)
-		} else {
-			deleteErr = s.store.DeleteWorkspaceWithSyncTombstone(request.Context(), workspace.ID)
-		}
-		if deleteErr != nil {
-			switch {
-			case errors.Is(deleteErr, store.ErrWorkspaceHasActiveTurn):
-				writeJSON(writer, http.StatusConflict, map[string]any{
-					"ok": false, "error": "active_turn_exists", "message": "项目下有执行中的任务，请先中断或等待完成后再删除",
-				})
-			case errors.Is(deleteErr, store.ErrWorkspaceInUse):
-				writeJSON(writer, http.StatusConflict, map[string]any{"ok": false, "error": "workspace_in_use", "message": "项目的 Workspace 仍被其他 Workspace 的任务或运行记录引用"})
-			default:
-				writeJSON(writer, http.StatusInternalServerError, map[string]any{"ok": false, "error": "delete_project_failed", "message": "删除项目的 Workspace 失败：" + deleteErr.Error()})
-			}
-			return
-		}
-		s.cleanupWorkspaceSecret(workspace)
-	}
-	if err := s.store.DeleteProject(request.Context(), id); err != nil {
-		writeError(writer, http.StatusInternalServerError, "delete_project_failed")
-		return
 	}
 	s.audit(request, "project.delete", "project", id, nil)
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true})
@@ -300,4 +242,59 @@ func (s *Server) taskHasActiveTurn(ctx context.Context, taskID string) (bool, er
 		return false, nil
 	}
 	return false, err
+}
+
+func (s *Server) previewTaskDeletion(w http.ResponseWriter, r *http.Request) {
+	var scope store.TaskDeleteScope
+	if err := decodeJSON(r, &scope); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_task_delete_scope")
+		return
+	}
+	items, err := s.store.PreviewTaskDeletion(r.Context(), scope)
+	if err != nil {
+		if errors.Is(err, store.ErrTaskDeleteSelection) {
+			writeError(w, http.StatusBadRequest, "invalid_task_delete_scope")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "task_delete_preview_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tasks": items, "limit": store.MaxTaskDeleteBatch})
+}
+
+func (s *Server) deleteTasks(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Scope   store.TaskDeleteScope    `json:"scope"`
+		Targets []store.TaskDeleteTarget `json:"targets"`
+	}
+	if err := decodeJSON(r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_task_delete_selection")
+		return
+	}
+	if input.Scope.ProjectID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_task_delete_scope")
+		return
+	}
+	workspaces, err := s.store.ListWorkspaces(r.Context(), input.Scope.ProjectID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "delete_tasks_failed")
+		return
+	}
+	session, _ := sessionFromContext(r.Context())
+	tasks, err := s.store.DeleteTasksWithSyncTombstones(r.Context(), session.OwnerID, input.Scope, input.Targets)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrTaskDeleteSelection):
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_task_delete_selection", "message": "请选择同一项目内的任务，不能重复或超过批量上限。"})
+		case errors.Is(err, store.ErrTaskDeleteConflict), errors.Is(err, store.ErrActiveTurn):
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "task_delete_conflict", "message": "任务已变化、超出范围或受保护，本次未删除任何任务。请重新选择。"})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "delete_tasks_failed", "message": "批量删除失败，请刷新任务列表后重试。"})
+		}
+		return
+	}
+	if s.app != nil {
+		s.app.CleanupDeletedTaskScratch(r.Context(), workspaces, tasks)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(tasks)})
 }

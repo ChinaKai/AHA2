@@ -5159,3 +5159,19 @@ dialog .ob-spot-shade { background: rgba(15,23,42,.32); }
   .task-app-controls select { flex-basis: 100%; }
   .task-app-controls button { flex: 1; }
 }
+
+.task-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-accent-soft); color: var(--color-accent-ink); font-size: var(--font-size-12); overflow-wrap: anywhere; }
+.task-batch-summary { display: flex; flex-wrap: wrap; flex-basis: 100%; gap: 4px 12px; }
+.task-batch-bar label { display: flex; align-items: center; gap: 6px; margin: 0; }
+.task-batch-bar input { width: 76px; }
+.task-batch-bar small { flex-basis: 100%; font-size: var(--font-size-11); }
+.task-batch-bar button.danger { margin-left: auto; }
+.task-card:has([data-task-pick]:checked) { border-color: var(--color-accent); background: var(--color-accent-soft); }
+.task-card-actions .task-pick { display: grid; place-items: center; min-width: 40px; min-height: 40px; margin: 0; cursor: pointer; }
+.task-pick input { width: 18px; height: 18px; margin: 0; accent-color: var(--color-accent); }
+.task-pick:has(:disabled) { cursor: default; }
+@container ui-viewport (max-width: 760px) {
+  .task-batch-bar { padding: 10px; gap: 6px; }
+  .task-batch-bar button { min-height: 36px; }
+  .task-card-actions:has(.task-pick) { flex-direction: column; justify-content: center; }
+}

@@ -108,6 +108,8 @@ func TestBrowserTaskAutoOpenMigrationFromV207(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := st.db.ExecContext(ctx, `
+		DROP TRIGGER task_event_parent;
+		DROP TRIGGER task_delete_events;
 		DROP INDEX idx_feishu_group_message;
 		ALTER TABLE channel_conversation_members DROP COLUMN feishu_bot_app_id;
 		ALTER TABLE channel_feishu_webhooks DROP COLUMN wake_binding_id;
@@ -118,7 +120,7 @@ func TestBrowserTaskAutoOpenMigrationFromV207(t *testing.T) {
 		ALTER TABLE task_memory DROP COLUMN writes_json;
 		DROP INDEX idx_turns_usage_timing;
 		DROP TABLE browser_task_auto_open;
-		DELETE FROM schema_migrations WHERE version IN (208,209,210,211,212);`); err != nil {
+		DELETE FROM schema_migrations WHERE version IN (208,209,210,211,212,213);`); err != nil {
 		t.Fatal(err)
 	}
 	var maxVersion int

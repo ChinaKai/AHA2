@@ -265,6 +265,14 @@ func TestRemoteTaskMirrorIsListedAndReadOnly(t *testing.T) {
 		t.Fatalf("remote task delete status=%d", response.StatusCode)
 	}
 	response.Body.Close()
+	response = requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/tasks/batch-delete", map[string]any{
+		"scope":   store.TaskDeleteScope{ProjectID: project.ID},
+		"targets": []store.TaskDeleteTarget{{ID: list.Tasks[0].ID, Status: task.Status, UpdatedAt: now.Format(time.RFC3339Nano)}},
+	}, csrf)
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("remote task batch delete status=%d", response.StatusCode)
+	}
+	response.Body.Close()
 	if found, err := database.RemoteTaskObjectExists(ctx, "dev_remote", "task", task.ID); err != nil || !found {
 		t.Fatalf("remote task mirror was deleted: found=%t err=%v", found, err)
 	}

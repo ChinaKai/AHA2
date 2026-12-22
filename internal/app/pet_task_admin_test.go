@@ -114,4 +114,7 @@ func TestPetTaskLifecycleAndRead(t *testing.T) {
 	if _, err := fixture.database.Task(fixture.ctx, task.ID); err == nil {
 		t.Fatal("task still exists after approval")
 	}
+	if events, err := fixture.database.EventsAfter(fixture.ctx, "task", task.ID, 0, 1); err != nil || len(events) != 0 {
+		t.Fatalf("events after approved deletion: %d, err=%v", len(events), err)
+	}
 }

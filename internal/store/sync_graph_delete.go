@@ -194,6 +194,19 @@ func (s *Store) DeleteWorkspaceWithSyncTombstone(ctx context.Context, id string)
 	return nil
 }
 
+// A runtime snapshot may still be referenced by another task or project.
+func deleteUnusedTaskSnapshotTx(ctx context.Context, tx *sql.Tx, id string) error {
+	if id == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM runtime_config_snapshots
+				WHERE id=?
+				  AND NOT EXISTS(SELECT 1 FROM tasks WHERE tasks.runtime_config_snapshot_id=runtime_config_snapshots.id)
+				  AND NOT EXISTS(SELECT 1 FROM task_agents WHERE task_agents.runtime_config_snapshot_id=runtime_config_snapshots.id)
+				  AND NOT EXISTS(SELECT 1 FROM turns WHERE turns.runtime_config_snapshot_id=runtime_config_snapshots.id)`, id)
+	return err
+}
+
 // DeleteProjectWithSyncTombstone removes a Project together with its Tasks, its
 // Workspaces and its knowledge-library bindings in one transaction. The pet's
 // project deletion used to run one transaction per object, so a workspace that
@@ -250,17 +263,8 @@ func (s *Store) DeleteProjectWithSyncTombstone(ctx context.Context, id string) e
 			return err
 		}
 		attachmentHashes = append(attachmentHashes, hashes...)
-		// The task's snapshot may be shared with another Project; only drop it
-		// when nothing references it anymore, matching the old per-task delete.
-		if task.snapshotID != "" {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_config_snapshots
-				WHERE id=?
-				  AND NOT EXISTS(SELECT 1 FROM tasks WHERE tasks.runtime_config_snapshot_id=runtime_config_snapshots.id)
-				  AND NOT EXISTS(SELECT 1 FROM task_agents WHERE task_agents.runtime_config_snapshot_id=runtime_config_snapshots.id)
-				  AND NOT EXISTS(SELECT 1 FROM turns WHERE turns.runtime_config_snapshot_id=runtime_config_snapshots.id)`,
-				task.snapshotID); err != nil {
-				return err
-			}
+		if err := deleteUnusedTaskSnapshotTx(ctx, tx, task.snapshotID); err != nil {
+			return err
 		}
 	}
 	workspaceRows, err := tx.QueryContext(ctx, `SELECT id,owner_device_id,read_only FROM workspaces WHERE project_id=? ORDER BY id`, id)
@@ -287,6 +291,18 @@ func (s *Store) DeleteProjectWithSyncTombstone(ctx context.Context, id string) e
 	}
 	workspaceRows.Close()
 	for _, workspace := range workspaces {
+		if !workspace.readOnly {
+			builtIn, active, err := workspaceRuntimeProtection(ctx, tx, workspace.id)
+			if err != nil {
+				return err
+			}
+			if builtIn {
+				return ErrBuiltInWorkspace
+			}
+			if active {
+				return ErrActiveRuntimeWorkspace
+			}
+		}
 		// Channel group host Tasks reading this Workspace move back to their
 		// channel Workspace and every group that selected it resets, exactly
 		// as when the Workspace alone is deleted.

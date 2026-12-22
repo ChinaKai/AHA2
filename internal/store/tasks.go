@@ -966,21 +966,32 @@ func (s *Store) deleteTaskTx(ctx context.Context, tx *sql.Tx, id string, tombsto
 	if err := resources.capture(ctx, tx, id); err != nil {
 		return nil, err
 	}
-	rows, _ := tx.QueryContext(ctx, `SELECT DISTINCT sha256 FROM attachments WHERE task_id=?`, id)
-	var hashes []string
-	if rows != nil {
-		for rows.Next() {
-			var hash string
-			if rows.Scan(&hash) == nil {
-				hashes = append(hashes, hash)
-			}
-		}
-		rows.Close()
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT sha256 FROM attachments WHERE task_id=?`, id)
+	if err != nil {
+		return nil, err
 	}
+	var hashes []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		hashes = append(hashes, hash)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
 	if tombstone {
 		var ownerDeviceID string
-		if err := tx.QueryRowContext(ctx, `SELECT workspace.owner_device_id FROM tasks task JOIN workspaces workspace ON workspace.id=task.workspace_id WHERE task.id=?`, id).Scan(&ownerDeviceID); err != nil {
+		var active bool
+		if err := tx.QueryRowContext(ctx, `SELECT w.owner_device_id,`+taskHasActiveTurnSQL+` FROM tasks t JOIN workspaces w ON w.id=t.workspace_id WHERE t.id=?`, id).Scan(&ownerDeviceID, &active); err != nil {
 			return nil, err
+		}
+		if active {
+			return nil, ErrActiveTurn
 		}
 		if err := enqueueOwnedGraphDeleteTx(ctx, tx, "task", id, ownerDeviceID, time.Now().UTC()); err != nil {
 			return nil, err
@@ -1000,8 +1011,16 @@ func (s *Store) deleteTaskTx(ctx context.Context, tx *sql.Tx, id string, tombsto
 	if err := s.purgeTaskChannelReferencesTx(ctx, tx, id, time.Now().UTC()); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id=?`, id); err != nil {
+	result, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id=?`, id)
+	if err != nil {
 		return nil, err
+	}
+	if tombstone {
+		if n, err := result.RowsAffected(); err != nil {
+			return nil, err
+		} else if n != 1 {
+			return nil, ErrTaskDeleteConflict
+		}
 	}
 	return hashes, nil
 }

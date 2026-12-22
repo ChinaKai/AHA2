@@ -17,6 +17,8 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = legacy.Close() })
 	if _, err := legacy.db.ExecContext(ctx, `
+		DROP TRIGGER task_event_parent;
+		DROP TRIGGER task_delete_events;
 		DROP INDEX idx_conversation_pet_delegate;
 		DROP INDEX idx_turns_finished_at;
 		DROP INDEX idx_turns_task_finished_at;
@@ -66,7 +68,7 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		DROP INDEX idx_memory_epoch;
 		DROP INDEX idx_memory_finalize;
 		ALTER TABLE task_memory DROP COLUMN writes_json;
-		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212);`); err != nil {
+		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213);`); err != nil {
 		t.Fatal(err)
 	}
 	var version int

@@ -4554,6 +4554,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateFeishuWakeProof(ctx); err != nil {
 		return fmt.Errorf("apply schema v212 Feishu wake identity and binding: %w", err)
 	}
+	if err := s.migrateTaskEvents(ctx); err != nil {
+		return fmt.Errorf("apply schema v213 task event lifetime and audited deletions: %w", err)
+	}
 	return nil
 }
 

@@ -1,3 +1,4 @@
+import type {TaskDeleteCandidate, TaskDeleteScope, TaskDeleteTarget} from "./task_filters.js";
 import type {
   AgentAPISettings,
 	BackendSettings,
@@ -1013,6 +1014,14 @@ class APIClient {
 
   taskAgents(id: string): Promise<{agents: TaskAgent[]}> {
     return this.request(`/api/v1/tasks/${id}/agents`);
+  }
+
+  previewTaskDeletion(scope: TaskDeleteScope): Promise<{ok: boolean; tasks: TaskDeleteCandidate[]; limit: number}> {
+    return this.request("/api/v1/tasks/batch-delete-preview", {method: "POST", body: JSON.stringify(scope)});
+  }
+
+  deleteTasks(scope: TaskDeleteScope, targets: TaskDeleteTarget[]): Promise<{ok: boolean; deleted: number}> {
+    return this.request("/api/v1/tasks/batch-delete", {method: "POST", body: JSON.stringify({scope, targets})});
   }
 
   deleteTask(id: string): Promise<{ok: boolean}> {
