@@ -1,0 +1,84 @@
+[
+  {
+    "schema_version": 1,
+    "request_id": "evt_dual",
+    "instance_id": "multi-source-instance",
+    "external_event_id": "evt_dual",
+    "event_type": "message",
+    "occurred_at": "2026-01-01T00:00:00Z",
+    "chat_type": "group",
+    "external_chat_id": "oc_a",
+    "external_sender_id": "ou_actor",
+    "external_message_id": "om_dual",
+    "content": "@@@Fallback ping",
+    "chat_display_name": "",
+    "sender_display_name": "",
+    "sender_is_bot": false,
+    "sender_type": "user",
+    "thread_id": "",
+    "root_id": "",
+    "mentions": [
+      {
+        "external_user_id": "ou_backup",
+        "display_name": "@@Fallback",
+        "is_bot": true
+      }
+    ],
+    "mentioned_bot": true,
+    "resources": []
+  },
+  {
+    "schema_version": 1,
+    "request_id": "evt_backup",
+    "instance_id": "multi-source-instance",
+    "external_event_id": "evt_backup",
+    "event_type": "message",
+    "occurred_at": "2026-01-01T00:00:00Z",
+    "chat_type": "group",
+    "external_chat_id": "oc_a",
+    "external_sender_id": "ou_actor",
+    "external_message_id": "om_backup",
+    "content": "@@@Fallback ping",
+    "chat_display_name": "",
+    "sender_display_name": "",
+    "sender_is_bot": false,
+    "sender_type": "user",
+    "thread_id": "",
+    "root_id": "",
+    "mentions": [
+      {
+        "external_user_id": "ou_backup",
+        "display_name": "@@Fallback",
+        "is_bot": true
+      }
+    ],
+    "mentioned_bot": false,
+    "resources": [],
+    "feishu_wake": {
+      "app_id": "cli_mock",
+      "bot_id": "ou_backup"
+    }
+  },
+  {
+    "schema_version": 1,
+    "request_id": "evt_primary",
+    "instance_id": "multi-source-instance",
+    "external_event_id": "evt_primary",
+    "event_type": "message",
+    "occurred_at": "2026-01-01T00:00:00Z",
+    "chat_type": "group",
+    "external_chat_id": "oc_a",
+    "external_sender_id": "ou_actor",
+    "external_message_id": "om_primary",
+    "content": "ping",
+    "chat_display_name": "",
+    "sender_display_name": "",
+    "sender_is_bot": false,
+    "sender_type": "user",
+    "thread_id": "",
+    "root_id": "",
+    "mentions": [],
+    "mentioned_bot": true,
+    "resources": []
+  }
+]

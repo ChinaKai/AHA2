@@ -158,12 +158,20 @@ func (s *Store) CompleteChannelRegistration(ctx context.Context, onboardingID, c
 	}
 	registrationPayload := decodeJSON(registrationPayloadJSON, map[string]any{})
 	configPatch := map[string]any{"tenant_brand": tenantBrand}
-	if brand, _ := instance.Config["tenant_brand"].(string); onboarding.Mode != "existing_app" || brand != tenantBrand {
+	brand, _ := instance.Config["tenant_brand"].(string)
+	resetBot := onboarding.Mode != "existing_app" || brand != tenantBrand
+	permissionIDs, permissionsChanged := registrationPayload["permission_ids"]
+	if resetBot || (permissionsChanged && !domain.FeishuFullGroupMessagesEnabled(map[string]any{"channel_permission_ids": permissionIDs})) {
+		if err := clearFeishuWakeBindings(ctx, tx, instance.ID); err != nil {
+			return domain.ChannelInstance{}, domain.ChannelIdentityLink{}, err
+		}
+	}
+	if resetBot {
 		// JSON merge patch removes fields with a null value.
 		configPatch["runtime_bot_open_id"], configPatch["runtime_bot_scope"] = nil, nil
 		configPatch["runtime_bot_provider_display_name"], configPatch["runtime_bot_display_name"] = nil, nil
 	}
-	if permissionIDs, present := registrationPayload["permission_ids"]; present {
+	if permissionsChanged {
 		configPatch["channel_permission_ids"] = permissionIDs
 	}
 	identityID := domain.NewID("channel_identity")

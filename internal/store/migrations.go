@@ -4548,6 +4548,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateMemoryWrites(ctx); err != nil {
 		return fmt.Errorf("apply schema v210 task memory writes: %w", err)
 	}
+	if err := s.migrateFeishuWebhookWake(ctx); err != nil {
+		return fmt.Errorf("apply schema v211 Feishu webhook wake: %w", err)
+	}
 	return nil
 }
 

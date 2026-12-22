@@ -5,7 +5,7 @@ import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
 const root = resolve(import.meta.dirname, "../..");
-const tools = resolve(root, ".tools/web-validation");
+const tools = process.env.AHA_WEB_VALIDATION_DIR || resolve(root, ".tools/web-validation");
 const {chromium} = await import(pathToFileURL(resolve(tools, "node_modules/playwright/index.mjs")));
 const {default: binary} = await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
 const output = resolve(tools, "screenshots");
@@ -74,7 +74,8 @@ window.fetch = async (input, init = {}) => {
         hook.mode = data.mode;
         hook.topics = Boolean(data.topics);
         hook.configured = data.mode !== "app";
-        hook.verified = false;
+        if (data.address || !hook.configured) hook.verified = false;
+        hook.wake_bot_id = hook.verified ? data.wake_bot_id : "";
         hook.signed = Boolean(data.signing_key);
         hook.cleanup_failed = data.mode === "app";
       }
@@ -82,7 +83,8 @@ window.fetch = async (input, init = {}) => {
       if (data.action === "confirm") {
         if (data.code !== "sample") return json({error: "feishu_webhook_code_invalid"}, 400);
         hook.awaiting_code = false;
-        hook.verified = true;
+        hook.verified = hook.wake_available = true;
+        hook.wake_bots = [{id:"ou_one",name:"@@同名"}, {id:"ou_two",name:"@@同名"}];
       }
       hook.revision += "x";
     }
@@ -283,6 +285,8 @@ try {
   assert.match(await panel.innerText(), /未确认.*死信.*不会改用原机器人/);
   await panel.locator("[data-hook-mode]").selectOption("auto");
   await panel.locator("[data-hook-topics]").check();
+  assert.ok(await panel.locator("[data-hook-wake]").isDisabled());
+  assert.match(await panel.innerText(), /同一条消息里点选/);
   assert.match(await panel.innerText(), /不在原话题内/);
   assert.match(await panel.innerText(), /oc_demo/);
   await panel.locator("[data-hook-url]").fill("https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-demo");
@@ -303,16 +307,33 @@ try {
   await panel.locator("[data-hook-code]").fill("sample");
   await action("confirm");
   await panel.getByText("已确认目标群").waitFor();
+  const wake = panel.locator("[data-hook-wake]");
+  const bot = panel.locator("[data-hook-bot]");
+  await wake.check();
+  assert.equal(await bot.inputValue(), "");
+  await action("save");
+  await panel.getByText("请先选择本群的备用机器人。").waitFor();
+  await bot.selectOption("ou_two");
+  assert.equal(await panel.locator("[data-hook-open-id]").innerText(), "ou_two");
+  await action("save");
+  await panel.locator("[data-hook-reload]").click();
+  assert.ok(await wake.isChecked());
+  assert.equal(await bot.inputValue(), "ou_two");
   for (const width of [390, 760, 1200]) {
     await page.setViewportSize({width, height: 844});
     assert.ok(await panel.evaluate(d => d.scrollWidth <= d.clientWidth && d.querySelector(".dialog-body").scrollWidth <= d.querySelector(".dialog-body").clientWidth));
   }
+  await wake.uncheck();
+  await action("save");
+  await panel.locator("[data-hook-reload]").click();
+  assert.ok(!await wake.isChecked());
+  assert.ok(await bot.isHidden());
   await panel.locator("[data-hook-mode]").selectOption("app");
   await action("save");
   await panel.getByText("未设置备用机器人").waitFor();
   assert.match(await panel.innerText(), /已保存.*旧凭据.*无需重新提交/);
   assert.doesNotMatch(await panel.innerText(), /保存失败/);
-  assert.deepEqual(await page.evaluate(() => window.hookEvents), ["save", "test", "confirm", "confirm", "save"]);
+  assert.deepEqual(await page.evaluate(() => window.hookEvents), ["save", "test", "confirm", "confirm", "save", "save", "save"]);
   await panel.locator("[data-hook-close]").first().click();
   await panel.waitFor({state: "detached"});
   assert.deepEqual(errors, []);

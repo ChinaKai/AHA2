@@ -273,7 +273,15 @@ type ChannelReplyContext struct {
 	ErrorCode       string                 `json:"error_code,omitempty"`
 }
 
+// FeishuWake identifies a structured bot mention. Only the core may
+// promote it to MentionedBot after checking the current group binding.
+type FeishuWake struct {
+	AppID string `json:"app_id"`
+	BotID string `json:"bot_id"`
+}
+
 type ChannelInboundEnvelope struct {
+	FeishuWake        *FeishuWake          `json:"feishu_wake,omitempty"`
 	SchemaVersion     int                  `json:"schema_version"`
 	RequestID         string               `json:"request_id"`
 	InstanceID        string               `json:"instance_id"`

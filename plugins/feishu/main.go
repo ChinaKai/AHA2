@@ -43,6 +43,8 @@ type bootstrap struct {
 	BotOpenID             string   `json:"bot_open_id,omitempty"`
 	Registration          bool     `json:"registration"`
 	GroupMessageAllowlist []string `json:"group_message_allowlist,omitempty"`
+
+	GroupWakeBots map[string]string `json:"group_wake_bots,omitempty"`
 }
 
 type runtimeClient struct {
@@ -612,7 +614,9 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 		}
 		reporter.state.inbound()
 		threadID, rootID := inboundTopic(message)
-		listenOnly := message.ChatType == "group" && !message.MentionedBot && threadID == ""
+		restoreInboundMentionTypes(message)
+		wakeID := bot.wakeMention(message, selfBotOpenID)
+		listenOnly := message.ChatType == "group" && !message.MentionedBot && wakeID == "" && threadID == ""
 		senderIsBot := inboundSenderIsBot(message)
 		acknowledge := message.ChatType == "p2p" || (message.ChatType == "group" && message.MentionedBot)
 		if acknowledge && !senderIsBot && reactions.claim(message.MessageID, time.Now()) {
@@ -626,7 +630,6 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 			}
 			replyContextResult <- inboundReplyContext(eventCtx, client, message)
 		}()
-		restoreInboundMentionTypes(message)
 		content, resources := normalizedInboundMedia(message, selfBotOpenID)
 		chatName, senderName := feishuDisplayNames(eventCtx, client, message)
 		if listenOnly {
@@ -645,10 +648,22 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 		if replyContext := <-replyContextResult; replyContext != nil {
 			payload["reply_context"] = replyContext
 		}
-		if err := runtime.inbound(eventCtx, payload); err != nil {
+		var result struct {
+			Wake bool `json:"feishu_wake"`
+		}
+		var response any
+		if wakeID != "" {
+			payload["feishu_wake"] = map[string]string{"app_id": bot.appID, "bot_id": wakeID}
+			response = &result
+		}
+		if err := runtime.inboundWithResult(eventCtx, payload, response); err != nil {
 			return err
 		}
-		if runtime.groupTopics && message.ChatType == "group" && threadID != "" && !message.MentionedBot && senderIsBot {
+		// Stale bootstrap hints and duplicate receipts must not generate reactions.
+		if result.Wake && !senderIsBot && reactions.claim(message.MessageID, time.Now()) {
+			go sendReceiptReaction(context.WithoutCancel(eventCtx), client, message.MessageID)
+		}
+		if runtime.groupTopics && message.ChatType == "group" && threadID != "" && !message.MentionedBot && !result.Wake && senderIsBot {
 			reporter.state.observeNonMentionBotTopic()
 			reporter.notify()
 		}
@@ -898,6 +913,10 @@ func (c *runtimeClient) health(ctx context.Context, status, code string, metadat
 }
 
 func (c *runtimeClient) inbound(ctx context.Context, payload map[string]any) error {
+	return c.inboundWithResult(ctx, payload, nil)
+}
+
+func (c *runtimeClient) inboundWithResult(ctx context.Context, payload map[string]any, response any) error {
 	if !c.groupTopics {
 		// Older cores reject unknown JSON fields. Keep the original v1
 		// sender fields and the quote context understood by those cores.
@@ -911,7 +930,7 @@ func (c *runtimeClient) inbound(ctx context.Context, payload map[string]any) err
 	}
 	path := "/api/channel-runtime/v1/instances/" + c.instanceID + "/inbound-events"
 	err = retryRuntimeInbound(ctx, func(attemptCtx context.Context) error {
-		return c.requestJSON(attemptCtx, http.MethodPost, path, raw, nil)
+		return c.requestJSON(attemptCtx, http.MethodPost, path, raw, response)
 	}, waitRuntime)
 	if err != nil {
 		var status runtimeStatusError

@@ -1711,6 +1711,7 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 11px; }
 .channel-hook-dialog .dialog-body { max-height: 68vh; overflow: auto; }
 .channel-hook-dialog fieldset, .channel-hook-dialog section:not([hidden]) { display: grid; gap: 10px; min-width: 0; }
 .channel-hook-dialog fieldset { border: 0; margin: 0; padding: 0; }
+.channel-hook-dialog [data-hook-target][hidden] { display: none; }
 .channel-hook-dialog label:not(.channel-check) { display: grid; gap: 5px; min-width: 0; }
 .channel-hook-dialog input:not([type=checkbox]), .channel-hook-dialog select { width: 100%; min-width: 0; }
 .channel-hook-dialog .hook-state { background: var(--color-surface); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px; }

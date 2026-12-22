@@ -27,7 +27,7 @@ func scanChannelInbox(scanner interface{ Scan(...any) error }) (domain.ChannelIn
 }
 
 func (s *Store) ReceiveChannelInbox(ctx context.Context, item domain.ChannelInboxReceipt) (domain.ChannelInboxReceipt, bool, error) {
-	if !isFeishuTopicMention(item) {
+	if !isFeishuTopicMention(item) && item.NormalizedPayload["feishu_wake"] == nil {
 		return receiveChannelInbox(ctx, s.db, item)
 	}
 	// The group route can disappear between lookup and ingress. Keep mention
@@ -51,6 +51,15 @@ func receiveChannelInbox(ctx context.Context, db interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, item domain.ChannelInboxReceipt) (domain.ChannelInboxReceipt, bool, error) {
+	// Both routed and host receipts must still be eligible under the write lock.
+	if wake, ok := item.NormalizedPayload["feishu_wake"].(map[string]any); ok {
+		chat, _ := item.NormalizedPayload["external_chat_id"].(string)
+		app, _ := wake["app_id"].(string)
+		bot, _ := wake["bot_id"].(string)
+		if err := checkFeishuWake(ctx, db, item.InstanceID, chat, app, bot); err != nil {
+			return domain.ChannelInboxReceipt{}, false, err
+		}
+	}
 	result, err := db.ExecContext(ctx, `INSERT INTO channel_inbox_dedup(id,instance_id,external_event_id,event_type,payload_digest,normalized_payload_json,state,lease_id,lease_until,conversation_id,aha_message_id,outcome,occurred_at,received_at,processed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance_id,external_event_id) DO NOTHING`,
 		item.ID, item.InstanceID, item.ExternalEventID, item.EventType, item.PayloadDigest, encodeJSON(item.NormalizedPayload), item.State,
 		item.LeaseID, timeString(item.LeaseUntil), nullableString(item.ConversationID), item.AHAMessageID, item.Outcome,
@@ -153,7 +162,7 @@ func (s *Store) ResetChannelExternalBinding(ctx context.Context, instanceID stri
 	if _, err := tx.ExecContext(ctx, `UPDATE channel_instances SET config_json=`+clearBotIdentitySQL+` WHERE id=?`, instanceID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,challenge='',revision=lower(hex(randomblob(16))) WHERE instance_id=?`, instanceID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,wake_bot_id='',challenge='',revision=lower(hex(randomblob(16))) WHERE instance_id=?`, instanceID); err != nil {
 		return err
 	}
 

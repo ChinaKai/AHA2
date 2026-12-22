@@ -411,6 +411,9 @@ function conversationBoundTask(item: ChannelConversationSummary): string {
 }
 
 interface GroupWebhook {
+  wake_bot_id?: string;
+  wake_available?: boolean;
+  wake_bots?: {id: string; name: string}[];
   cleanup_failed?: boolean;
   mode: "app" | "auto" | "webhook";
   topics: boolean;
@@ -458,6 +461,9 @@ const hookLabels: Record<string, string> = {
 };
 
 export function groupWebhookFields(h: GroupWebhook): string {
+  const bots = h.wake_bots ?? [];
+  const canWake = h.wake_available && bots.length > 0;
+  const bound = canWake && bots.some(bot => bot.id === h.wake_bot_id);
   const verification = !h.configured ? "未设置备用机器人" : h.verified ? "已确认目标群" : "目标群未确认";
   const quota = h.limited ? "本月额度已用尽，自动模式次月起对新消息重试原机器人" : "未检测到月限";
   const disabled = !h.ready ? "disabled" : "";
@@ -479,6 +485,18 @@ export function groupWebhookFields(h: GroupWebhook): string {
     <small data-hook-only-warning class="hook-error" ${h.mode === "webhook" ? "" : "hidden"}>仅 Webhook 模式下，未确认目标群时，群消息会直接进死信，不会改用原机器人。确认后需手动重放。</small>
     <label class="channel-check"><input type="checkbox" data-hook-topics ${h.topics ? "checked" : ""}>允许把话题答复发到群里</label>
     <small>备用回复是同群独立消息，不在原话题内。全群可见提问人、问题摘要和答复。关闭此项时，自动模式仍尝试原机器人，仅 Webhook 模式下话题答复会失败。</small>
+    <label class="channel-check"><input type="checkbox" data-hook-wake ${bound ? "checked" : ""} ${canWake ? "" : "disabled"}>${tr("@ 备用机器人也唤醒")}</label>
+    <small>${tr("需先确认目标群，授予原应用读取群消息的权限，并为本群开启「接收全量消息」。此开关不改变收件和发送方式。")}</small>
+    ${!bots.length ? `<small>${tr("还没识别到备用机器人。请在本群同一条消息里点选 @ 原机器人和备用机器人，附上正文，稍后刷新状态。")}</small>` : ""}
+    ${h.wake_bot_id && !bound ? `<small class="hook-error">${tr("原绑定已失效，请核对权限和机器人后重新选择。")}</small>` : ""}
+    <label data-hook-target ${bound ? "" : "hidden"}>${tr("选择本群的备用机器人")}
+      <select data-hook-bot>
+        <option value="">${tr("请选择机器人")}</option>
+        ${bots.map(bot => `<option value="${escapeHTML(bot.id)}" ${bound && bot.id === h.wake_bot_id ? "selected" : ""}>${escapeHTML(bot.name || tr("未命名机器人"))} · ${escapeHTML(bot.id)}</option>`).join("")}
+      </select>
+      <code data-hook-open-id>${bound ? escapeHTML(h.wake_bot_id) : ""}</code>
+      <small>${tr("同名时请核对 Open ID。更换地址、密钥或重新测试后需要重新绑定。")}</small>
+    </label>
     <label>飞书 Webhook 地址<input data-hook-url type="password" autocomplete="new-password" spellcheck="false" placeholder="${h.configured ? "已保存，留空保留" : "粘贴本群自定义机器人的地址"}"></label>
     <label>签名密钥（可选）<input data-hook-key type="password" autocomplete="new-password" spellcheck="false" placeholder="${h.signed ? "已设置，替换地址时请重填" : "启用签名校验时填写"}"></label>
     <small>更换地址或签名请一起重填，保存后需重新确认。仅保存不会试发。私聊和交互卡片仍走原机器人。备用支持群文字和图片，图片需由原应用上传。普通文件无法走备用，失败详情见「投递异常」。</small>
@@ -532,6 +550,8 @@ function openGroupWebhook(instanceID: string, chatID: string, name: string): voi
     }
   };
   fields.addEventListener("change", () => {
+    fields.querySelector<HTMLElement>("[data-hook-open-id]")!.textContent = input("bot").value;
+    fields.querySelector<HTMLElement>("[data-hook-target]")!.hidden = !input("wake").checked;
     fields.querySelector<HTMLElement>("[data-hook-options]")!.hidden = input("mode").value === "app";
     fields.querySelector<HTMLElement>("[data-hook-only-warning]")!.hidden = input("mode").value !== "webhook";
   });
@@ -542,17 +562,24 @@ function openGroupWebhook(instanceID: string, chatID: string, name: string): voi
     const topics = input("topics").checked;
     const address = input("url").value.trim();
     const signing_key = input("key").value.trim();
+    const wake = mode !== "app" && !address && input("wake").checked;
+    const wake_bot_id = wake ? input("bot").value : "";
     if (action === "save") {
+      if (wake && !wake_bot_id) {
+        status.textContent = tr("请先选择本群的备用机器人。");
+        input("bot").focus();
+        return;
+      }
       if (mode !== "app" && !address && (!state.configured || signing_key)) {
         status.textContent = "请填写本群 Webhook 地址。更换密钥时也要重填地址。";
         return;
       }
       if (mode === "app" && state.configured && !window.confirm("关闭备用发送并删除本群保存的地址和密钥？")) return;
       input("url").value = input("key").value = "";
-      void request(mode === "app" ? {action, mode} : {action, mode, topics, address, signing_key});
+      void request(mode === "app" ? {action, mode} : {action, mode, topics, address, signing_key, wake_bot_id});
       return;
     }
-    if (mode !== state.mode || topics !== state.topics || address || signing_key) {
+    if (mode !== state.mode || topics !== state.topics || (wake && !wake_bot_id) || wake_bot_id !== (state.wake_bot_id || "") || address || signing_key) {
       status.textContent = "设置有改动，请先保存或刷新状态。";
       return;
     }

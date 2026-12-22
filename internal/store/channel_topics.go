@@ -168,6 +168,11 @@ func (s *Store) ReceiveChannelGroupMessage(ctx context.Context, receipt domain.C
 	if err != nil || duplicate {
 		return stored, duplicate, err
 	}
+	// A top-level host wake used the group path only for message-ID dedup.
+	// Like a direct @, it has no topic batch or bound Task receipt.
+	if route.ID == "" && envelope.ThreadID == "" && envelope.FeishuWake != nil {
+		return stored, false, tx.Commit()
+	}
 	if err := restoreFeishuTopicOnMention(ctx, tx, stored); err != nil {
 		return domain.ChannelInboxReceipt{}, false, err
 	}
@@ -417,20 +422,28 @@ func (s *Store) ChannelTopicBotTurns(ctx context.Context, conversationID, thread
 
 func checkGroupInboxRoute(ctx context.Context, tx *sql.Tx, receiptID, taskID string) error {
 	var route domain.ChannelTaskRoute
-	var chatID string
+	var chatID, wakeApp, wakeBot string
 	var mentioned bool
 	err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(g.route_id,''),g.target_task_id,g.conversation_id,r.instance_id,
 		       json_extract(r.normalized_payload_json,'$.external_chat_id'),
-		       COALESCE(json_extract(r.normalized_payload_json,'$.mentioned_bot'),0)
+		       COALESCE(json_extract(r.normalized_payload_json,'$.mentioned_bot'),0),
+		       COALESCE(json_extract(r.normalized_payload_json,'$.feishu_wake.app_id'),''),
+		       COALESCE(json_extract(r.normalized_payload_json,'$.feishu_wake.bot_id'),'')
 		FROM channel_group_receipts g
 		JOIN channel_inbox_dedup r ON r.id=g.receipt_id
-		WHERE g.receipt_id=?`, receiptID).Scan(&route.ID, &route.TargetTaskID, &route.ConversationID, &route.InstanceID, &chatID, &mentioned)
+		WHERE g.receipt_id=?`, receiptID).Scan(&route.ID, &route.TargetTaskID, &route.ConversationID, &route.InstanceID, &chatID, &mentioned, &wakeApp, &wakeBot)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && route.TargetTaskID != taskID) {
 		return ErrChannelGroupUnbound
 	}
 	if err != nil {
 		return err
+	}
+	if wakeBot != "" {
+		// A queued Task message may outlive the binding or full-reception policy.
+		if err := checkFeishuWake(ctx, tx, route.InstanceID, chatID, wakeApp, wakeBot); err != nil {
+			return err
+		}
 	}
 	return checkGroupRouteTx(ctx, tx, route, chatID, mentioned)
 }

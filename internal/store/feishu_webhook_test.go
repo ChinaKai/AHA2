@@ -237,7 +237,7 @@ func TestFeishuWebhookMigrationSharesHistory(t *testing.T) {
     ALTER TABLE channel_delivery_attempts DROP COLUMN transport;
     ALTER TABLE channel_delivery_attempts DROP COLUMN app_error;
     ALTER TABLE channel_delivery_attempts DROP COLUMN certainty;
-    DELETE FROM schema_migrations WHERE version=197;`
+    DELETE FROM schema_migrations WHERE version IN (197,211);`
 	for _, c := range []struct {
 		name           string
 		has196, has197 bool
@@ -432,5 +432,28 @@ func TestFeishuWebhookConfigurationRaceAndOrdinary429(t *testing.T) {
 	}
 	if p, err := f.database.PrepareFeishuHook(f.ctx, h.InstanceID, d.ID, d.LeaseID, true, "", f.now); p != nil || err != nil {
 		t.Fatal("changed hook received an old lease")
+	}
+}
+
+func TestFeishuWebhookWakeMigration(t *testing.T) {
+	f, h, _ := hookFixture(t)
+	if _, err := f.database.db.ExecContext(f.ctx, `ALTER TABLE channel_feishu_webhooks DROP COLUMN wake_bot_id; DELETE FROM schema_migrations WHERE version=211;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		db, err := Open(f.ctx, f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := readHook(f.ctx, db.db, h.InstanceID, h.ChatID)
+		if err != nil || got.WakeBotID != "" || !got.Verified || got.Revision != h.Revision || got.SecretRef != h.SecretRef || got.Mode != h.Mode || got.Topics != h.Topics {
+			t.Fatalf("legacy webhook changed: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

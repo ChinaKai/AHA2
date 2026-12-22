@@ -2060,6 +2060,9 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 	if envelope.EventType == "menu_action" && (envelope.ChatType != "p2p" || !validChannelMenuKey(stringField(envelope.MenuAction, "key"))) {
 		return domain.ChannelInboxReceipt{}, false, fmt.Errorf("invalid_envelope")
 	}
+	if envelope.FeishuWake != nil && (envelope.ChatType != "group" || envelope.EventType != "message") {
+		return domain.ChannelInboxReceipt{}, false, fmt.Errorf("invalid_envelope")
+	}
 	feishuGroup := false
 	var route domain.ChannelTaskRoute
 	if envelope.ChatType == "group" && envelope.EventType == "message" {
@@ -2068,12 +2071,29 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 			return domain.ChannelInboxReceipt{}, false, err
 		}
 		feishuGroup = instance.ProviderKey == "feishu"
+		if !feishuGroup {
+			envelope.FeishuWake = nil
+		}
 		if feishuGroup {
 			if err := normalizeGroupMetadata(&envelope); err != nil {
 				return domain.ChannelInboxReceipt{}, false, err
 			}
 			if envelope.ExternalSenderID == stringField(instance.Config, "runtime_bot_open_id") {
 				return domain.ChannelInboxReceipt{}, false, store.ErrChannelGroupSelf
+			}
+			if envelope.MentionedBot {
+				// The primary mention always takes precedence, including dual mentions.
+				envelope.FeishuWake = nil
+			} else if envelope.FeishuWake != nil {
+				matched, err := s.feishuWakeMatches(ctx, instance, envelope)
+				if err != nil {
+					return domain.ChannelInboxReceipt{}, false, err
+				}
+				if matched {
+					envelope.MentionedBot = true
+				} else {
+					envelope.FeishuWake = nil
+				}
 			}
 			route, err = s.feishuGroupIngressRoute(ctx, instance, envelope)
 			if err != nil {
@@ -2192,6 +2212,15 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 	var groupRoute domain.ChannelTaskRoute
 	var groupReceipt store.ChannelGroupReceipt
 	if feishuGroup {
+		if envelope.FeishuWake != nil {
+			matched, err := s.feishuWakeMatches(ctx, instance, envelope)
+			if err != nil {
+				return err
+			}
+			if !matched {
+				return store.ErrChannelGroupNotAllowed
+			}
+		}
 		allowed, allowErr := s.store.FeishuGroupMessageAllowed(ctx, instance, envelope.ExternalChatID, envelope.MentionedBot)
 		if allowErr != nil {
 			return allowErr

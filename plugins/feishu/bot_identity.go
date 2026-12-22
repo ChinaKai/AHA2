@@ -18,6 +18,7 @@ import (
 // One channel process serves one application. Only live discoveries flow back
 // through health reports. A bootstrap hint must never renew itself.
 type inboundBotIdentity struct {
+	wakeBots        map[string]string
 	appID, tenantID string
 	fallback        string
 	sdk             func(context.Context) *channeltypes.BotIdentity
@@ -44,7 +45,7 @@ func (runtime *runtimeClient) newInboundChannel(ctx context.Context, boot bootst
 		allowlist = nil
 	}
 	ch := larkchannel.NewChannel(client, ws, inboundChannelOptions(allowlist)...)
-	bot := inboundBotIdentity{appID: boot.AppID, tenantID: boot.ProviderTenantID, fallback: boot.BotOpenID, sdk: ch.GetBotIdentity}
+	bot := inboundBotIdentity{wakeBots: boot.GroupWakeBots, appID: boot.AppID, tenantID: boot.ProviderTenantID, fallback: boot.BotOpenID, sdk: ch.GetBotIdentity}
 	id, name := feishuBotIdentity(ctx, client)
 	// Warm the SDK's own cache before it starts applying its group policy.
 	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -127,4 +128,30 @@ func (bot inboundBotIdentity) resolve(ctx context.Context, msg *channeltypes.Nor
 		msg.Mentions[i].IsBot = true
 	}
 	return id, true
+}
+
+// Never set MentionedBot for the fallback. Only the server knows whether the
+// owner still has this binding enabled. UserID fallbacks are not Open IDs.
+func (bot inboundBotIdentity) wakeMention(msg *channeltypes.NormalizedMessage, self string) string {
+	id := bot.wakeBots[msg.ChatID]
+	if id == "" || id == self || msg.MentionedBot || msg.ChatType != "group" || bot.appID == "" {
+		return ""
+	}
+	event, _ := msg.RawEvent.(*larkim.P2MessageReceiveV1)
+	if event == nil || event.EventV2Base == nil || event.EventV2Base.Header == nil || event.EventV2Base.Header.AppID != bot.appID || event.Event == nil || event.Event.Message == nil {
+		return ""
+	}
+	for i, m := range msg.Mentions {
+		if !m.IsBot || m.OpenID != id || m.Key == "" || m.Key == "@_all" || m.Key == "@all" || i >= len(event.Event.Message.Mentions) {
+			continue
+		}
+		raw := event.Event.Message.Mentions[i]
+		if raw == nil || raw.Id == nil || raw.Id.OpenId == nil || *raw.Id.OpenId != id || raw.Key == nil || *raw.Key != m.Key ||
+			raw.MentionedType == nil || !strings.EqualFold(*raw.MentionedType, "bot") ||
+			(raw.TenantKey != nil && *raw.TenantKey != "" && *raw.TenantKey != event.EventV2Base.Header.TenantKey) {
+			continue
+		}
+		return id
+	}
+	return ""
 }

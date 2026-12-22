@@ -77,6 +77,8 @@ var (
 )
 
 type FeishuWebhookInput struct {
+	WakeBotID *string `json:"wake_bot_id,omitempty"`
+
 	Action      string `json:"action"`
 	Mode        string `json:"mode"`
 	Topics      bool   `json:"topics"`
@@ -104,7 +106,11 @@ func (s *Service) OwnerFeishuWebhook(ctx context.Context, owner, instance, chat 
 	if !validFeishuGroupID(chat) {
 		return store.FeishuWebhook{}, sql.ErrNoRows
 	}
-	return s.store.OwnerFeishuWebhook(ctx, owner, instance, chat, s.now())
+	h, err := s.store.OwnerFeishuWebhook(ctx, owner, instance, chat, s.now())
+	if h.WakeAvailable {
+		_, h.WakeAvailable = s.feishuHookSecret(h)
+	}
+	return h, err
 }
 
 func (s *Service) UpdateFeishuWebhook(ctx context.Context, owner, instance, chat string, in FeishuWebhookInput) (store.FeishuWebhook, error) {
@@ -115,13 +121,19 @@ func (s *Service) UpdateFeishuWebhook(ctx context.Context, owner, instance, chat
 	if h.Revision != in.Revision {
 		return store.FeishuWebhook{}, store.ErrChannelRevision
 	}
-	old := h.SecretRef
+	old, oldBot := h.SecretRef, h.WakeBotID
 	switch in.Action {
 	case "save":
 		if in.Mode != "webhook" && in.Mode != "auto" && in.Mode != "app" {
 			return store.FeishuWebhook{}, ErrWebhookSettings
 		}
 		h.Mode, h.Topics = in.Mode, in.Topics
+		if in.WakeBotID != nil && in.Address == "" && in.Mode != "app" {
+			h.WakeBotID = *in.WakeBotID
+			if h.WakeBotID != "" && (!h.WakeAvailable || !store.ValidFeishuOpenID(h.WakeBotID)) {
+				return store.FeishuWebhook{}, ErrWebhookSettings
+			}
+		}
 		if in.Mode == "app" {
 			h.SecretRef, h.Fingerprint, h.Challenge, h.LastResult, h.LastFailure, h.LastAt = "", "", "", "", "", ""
 			h.Signed, h.Verified, h.Topics = false, false, false
@@ -150,6 +162,10 @@ func (s *Service) UpdateFeishuWebhook(ctx context.Context, owner, instance, chat
 		if err = s.store.SaveFeishuWebhook(ctx, owner, &h, false); err != nil {
 			return store.FeishuWebhook{}, err
 		}
+		if oldBot != "" {
+			s.stopPluginProcess(instance)
+			oldBot = ""
+		}
 		code := rand.Text()[:10]
 		result, unknown := s.postFeishuHook(ctx, &store.FeishuHookDelivery{Hook: h}, map[string]any{"msg_type": "text", "content": map[string]string{"text": "【AHA 备用测试】请在预期群内核对，确认码 " + code + "（10 分钟内有效）。若群不对，请勿确认。"}})
 		h.LastAt = s.now().UTC().Format(time.RFC3339)
@@ -176,7 +192,11 @@ func (s *Service) UpdateFeishuWebhook(ctx context.Context, owner, instance, chat
 		}
 		return store.FeishuWebhook{}, err
 	}
+	if oldBot != h.WakeBotID {
+		s.stopPluginProcess(instance)
+	}
 	if old != "" && old != h.SecretRef {
+		h.WakeAvailable = false
 		// The swap has committed. A detached vault entry cannot roll back
 		// the new revision, and resubmitting would replace it a second time.
 		h.CleanupFailed = s.secrets == nil || s.secrets.DeleteMany([]string{old}) != nil
@@ -278,17 +298,25 @@ func hookBody(body map[string]any, key string, at time.Time) []byte {
 	return buf.Bytes()
 }
 
-// Never return a provider body, URL, transport error or redirect location.
-// A custom bot has no idempotency key. Every network outcome is terminal.
-func (s *Service) postFeishuHook(ctx context.Context, p *store.FeishuHookDelivery, body map[string]any) (string, bool) {
-	h := p.Hook
+func (s *Service) feishuHookSecret(h store.FeishuWebhook) (hookSecret, bool) {
 	vault, available := s.secrets.(hookVault)
 	if !available {
-		return "feishu_webhook_secret_missing", false
+		return hookSecret{}, false
 	}
 	raw, ok := vault.FeishuWebhook(h.SecretRef)
 	var secret hookSecret
 	if !ok || json.Unmarshal([]byte(raw), &secret) != nil || !feishuWebhookAddress.MatchString(secret.Address) || hookDigest(secret.Address) != h.Fingerprint {
+		return hookSecret{}, false
+	}
+	return secret, true
+}
+
+// Never return a provider body, URL, transport error or redirect location.
+// A custom bot has no idempotency key. Every network outcome is terminal.
+func (s *Service) postFeishuHook(ctx context.Context, p *store.FeishuHookDelivery, body map[string]any) (string, bool) {
+	h := p.Hook
+	secret, ok := s.feishuHookSecret(h)
+	if !ok {
 		return "feishu_webhook_secret_missing", false
 	}
 	data := hookBody(body, secret.SigningKey, s.now())

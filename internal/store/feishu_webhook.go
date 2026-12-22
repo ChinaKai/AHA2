@@ -60,6 +60,10 @@ func feishuMonth(now time.Time) string {
 }
 
 type FeishuWebhook struct {
+	WakeBotID     string          `json:"wake_bot_id"`
+	WakeAvailable bool            `json:"wake_available"`
+	WakeBots      []FeishuWakeBot `json:"wake_bots,omitempty"`
+
 	Mode         string `json:"mode"`
 	Topics       bool   `json:"topics"`
 	Revision     string `json:"revision"`
@@ -86,8 +90,8 @@ type FeishuWebhook struct {
 
 func readHook(ctx context.Context, q rowQueryer, instance, chat string) (FeishuWebhook, error) {
 	h := FeishuWebhook{InstanceID: instance, ChatID: chat, Mode: "app"}
-	err := q.QueryRowContext(ctx, `SELECT app_id,revision,mode,topics,secret_ref,fingerprint,signed,verified,challenge,expires_ms,last_result,last_failure,last_at
- FROM channel_feishu_webhooks WHERE instance_id=? AND chat_id=?`, instance, chat).Scan(&h.AppID, &h.Revision, &h.Mode, &h.Topics, &h.SecretRef, &h.Fingerprint, &h.Signed, &h.Verified, &h.Challenge, &h.ExpiresMS, &h.LastResult, &h.LastFailure, &h.LastAt)
+	err := q.QueryRowContext(ctx, `SELECT app_id,revision,mode,topics,secret_ref,fingerprint,signed,verified,challenge,expires_ms,last_result,last_failure,last_at,wake_bot_id
+ FROM channel_feishu_webhooks WHERE instance_id=? AND chat_id=?`, instance, chat).Scan(&h.AppID, &h.Revision, &h.Mode, &h.Topics, &h.SecretRef, &h.Fingerprint, &h.Signed, &h.Verified, &h.Challenge, &h.ExpiresMS, &h.LastResult, &h.LastFailure, &h.LastAt, &h.WakeBotID)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -132,11 +136,15 @@ func (s *Store) OwnerFeishuWebhook(ctx context.Context, owner, instance, chat st
 	}
 	if h.AppID != i.AppID {
 		h.Verified = false
+		h.WakeBotID = ""
 		h.Challenge = ""
 	}
 	h.AppID = i.AppID
 	h.AwaitingCode = h.Challenge != "" && h.ExpiresMS > now.UnixMilli()
 	h.Shared = i.ProviderTenantID != ""
+	if err := s.loadWakeOptions(ctx, &h); err != nil {
+		return FeishuWebhook{}, err
+	}
 	h.Ready = i.Status == "ready" || i.Status == "degraded"
 	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_feishu_quota WHERE scope=? AND month=?)`, quotaScope(i), feishuMonth(now)).Scan(&h.Limited)
 	return h, err
@@ -167,13 +175,24 @@ func (s *Store) SaveFeishuWebhook(ctx context.Context, owner string, h *FeishuWe
 		}
 		return tx.Commit()
 	}
+	if !h.Verified || old.SecretRef != h.SecretRef || old.AppID != h.AppID || h.Mode == "app" {
+		h.WakeBotID = ""
+	} else if h.WakeBotID != "" {
+		ok, err := validWakeBinding(ctx, tx, *h)
+		if err != nil {
+			return err
+		}
+		if !ok || !old.Verified {
+			return ErrChannelRevision
+		}
+	}
 	h.Revision = domain.NewID("hook")
-	_, err = tx.ExecContext(ctx, `INSERT INTO channel_feishu_webhooks(instance_id,chat_id,app_id,revision,mode,topics,secret_ref,fingerprint,signed,verified,challenge,expires_ms,last_result,last_failure,last_at)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance_id,chat_id) DO UPDATE SET
+	_, err = tx.ExecContext(ctx, `INSERT INTO channel_feishu_webhooks(instance_id,chat_id,app_id,revision,mode,topics,secret_ref,fingerprint,signed,verified,challenge,expires_ms,last_result,last_failure,last_at,wake_bot_id)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance_id,chat_id) DO UPDATE SET
  app_id=excluded.app_id,revision=excluded.revision,mode=excluded.mode,topics=excluded.topics,secret_ref=excluded.secret_ref,
  fingerprint=excluded.fingerprint,signed=excluded.signed,verified=excluded.verified,challenge=excluded.challenge,expires_ms=excluded.expires_ms,
- last_result=excluded.last_result,last_failure=excluded.last_failure,last_at=excluded.last_at`,
-		h.InstanceID, h.ChatID, h.AppID, h.Revision, h.Mode, h.Topics, h.SecretRef, h.Fingerprint, h.Signed, h.Verified, h.Challenge, h.ExpiresMS, h.LastResult, h.LastFailure, h.LastAt)
+ last_result=excluded.last_result,last_failure=excluded.last_failure,last_at=excluded.last_at,wake_bot_id=excluded.wake_bot_id`,
+		h.InstanceID, h.ChatID, h.AppID, h.Revision, h.Mode, h.Topics, h.SecretRef, h.Fingerprint, h.Signed, h.Verified, h.Challenge, h.ExpiresMS, h.LastResult, h.LastFailure, h.LastAt, h.WakeBotID)
 	if err != nil {
 		return err
 	}

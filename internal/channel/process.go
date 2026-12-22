@@ -51,6 +51,8 @@ type pluginBootstrap struct {
 	BotOpenID             string   `json:"bot_open_id,omitempty"`
 	Registration          bool     `json:"registration"`
 	GroupMessageAllowlist []string `json:"group_message_allowlist,omitempty"`
+
+	GroupWakeBots map[string]string `json:"group_wake_bots,omitempty"`
 }
 
 type secretIPCMessage struct {
@@ -232,6 +234,9 @@ func (s *Service) ensurePluginProcess(instanceID, rawCapability string) error {
 		return nil
 	}
 	bootstrap.GroupMessageAllowlist, err = s.store.FeishuGroupMessageAllowlist(runCtx, instance)
+	if err == nil && len(bootstrap.GroupMessageAllowlist) > 0 {
+		bootstrap.GroupWakeBots, err = s.store.FeishuWakeHints(runCtx, instance)
+	}
 	if err != nil {
 		s.processMu.Unlock()
 		cancel()

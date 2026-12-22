@@ -2706,6 +2706,15 @@ const enUS: Record<string, string> = {
 // semantic keys yet. Values are exact Chinese text nodes or labels, so the
 // same table is used by tr() and the DOM translation safety net below.
 const legacyEnglish: Record<string, string> = {
+  "@ 备用机器人也唤醒": "Also wake the primary bot when the fallback bot is @mentioned",
+  "需先确认目标群，授予原应用读取群消息的权限，并为本群开启「接收全量消息」。此开关不改变收件和发送方式。": "Verify the destination, grant the original app access to group messages and turn on Receive all messages for this group. This switch leaves reception and delivery settings unchanged.",
+  "还没识别到备用机器人。请在本群同一条消息里点选 @ 原机器人和备用机器人，附上正文，稍后刷新状态。": "No fallback bot found. In this group, select both bots with @ in one message, add some text, then refresh the status.",
+  "原绑定已失效，请核对权限和机器人后重新选择。": "The previous binding is inactive. Check permissions and select the bot again.",
+  "选择本群的备用机器人": "Choose the fallback bot for this group",
+  "请选择机器人": "Select a bot",
+  "未命名机器人": "Unnamed bot",
+  "同名时请核对 Open ID。更换地址、密钥或重新测试后需要重新绑定。": "Check the Open ID if names match. Select the bot again after replacing credentials or retesting.",
+  "请先选择本群的备用机器人。": "Select the fallback bot for this group first.",
   "已跳过评审": "Review skipped",
   "需要评审": "Review required",
   "取消": "Cancel",

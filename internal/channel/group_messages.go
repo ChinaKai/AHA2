@@ -24,8 +24,10 @@ func (s *Service) feishuGroupIngressRoute(ctx context.Context, instance domain.C
 	if !errors.Is(err, store.ErrChannelGroupUnbound) {
 		return route, err
 	}
-	if envelope.MentionedBot && envelope.ThreadID == "" {
-		// A top-level mention still uses the original host inbox.
+	// A fallback mention always has an observed group. Keep its message-ID
+	// deduplication against both listening history and the host inbox.
+	if envelope.MentionedBot && envelope.ThreadID == "" && envelope.FeishuWake == nil {
+		// A primary top-level mention still uses the original host inbox.
 		return domain.ChannelTaskRoute{}, nil
 	}
 	if conversation.ID == "" {
@@ -147,4 +149,22 @@ func (s *Service) maintainGroupScheduling(ctx context.Context, lastPrune *time.T
 		failures = errors.Join(failures, s.application.ScheduleChannelGroupInbox(ctx, id))
 	}
 	return failures
+}
+
+func (s *Service) feishuWakeMatches(ctx context.Context, i domain.ChannelInstance, e domain.ChannelInboundEnvelope) (bool, error) {
+	w := e.FeishuWake
+	if w.AppID == "" || w.AppID != i.AppID || !store.ValidFeishuOpenID(w.BotID) || !domain.FeishuFullGroupMessagesEnabled(i.Config) {
+		return false, nil
+	}
+	for _, m := range e.Mentions {
+		if m.IsBot && m.ExternalUserID == w.BotID {
+			h, ok, err := s.store.FeishuWakeHook(ctx, i.ID, e.ExternalChatID, w.AppID, w.BotID)
+			if err != nil || !ok {
+				return false, err
+			}
+			_, ok = s.feishuHookSecret(h)
+			return ok, nil
+		}
+	}
+	return false, nil
 }

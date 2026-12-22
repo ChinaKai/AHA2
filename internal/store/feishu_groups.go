@@ -183,7 +183,7 @@ func (s *Store) CompleteFeishuGroupRefresh(ctx context.Context, instanceID, id, 
 			}
 		}
 		// Losing the group invalidates the previous destination proof.
-		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,challenge='',revision=lower(hex(randomblob(16)))
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET verified=0,wake_bot_id='',challenge='',revision=lower(hex(randomblob(16)))
          WHERE instance_id=? AND (verified=1 OR challenge<>'') AND NOT EXISTS(
            SELECT 1 FROM channel_feishu_groups g WHERE g.instance_id=channel_feishu_webhooks.instance_id
             AND g.chat_id=channel_feishu_webhooks.chat_id AND g.provider_listed=1)`, instanceID); err != nil {
@@ -250,6 +250,11 @@ func (s *Store) SetFeishuGroupReception(ctx context.Context, instanceID, ownerID
 	count, err := result.RowsAffected()
 	if err != nil {
 		return domain.FeishuGroup{}, false, err
+	}
+	if !enabled && count > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE channel_feishu_webhooks SET wake_bot_id='',revision=lower(hex(randomblob(16))) WHERE instance_id=? AND chat_id=? AND wake_bot_id<>''`, instanceID, chatID); err != nil {
+			return domain.FeishuGroup{}, false, err
+		}
 	}
 	return group, count > 0, tx.Commit()
 }

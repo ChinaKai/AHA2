@@ -302,6 +302,11 @@ func (s *Store) UpdateChannelInstance(ctx context.Context, item domain.ChannelIn
 			config[key] = value
 		}
 	}
+	if !sameBinding || (domain.FeishuFullGroupMessagesEnabled(current.Config) && !domain.FeishuFullGroupMessagesEnabled(config)) {
+		if err := clearFeishuWakeBindings(ctx, tx, item.ID); err != nil {
+			return domain.ChannelInstance{}, err
+		}
+	}
 	projectID, currentWorkspaceID := current.HostProjectID, current.ExecutionWorkspaceID()
 	workspaceID := item.RuntimeWorkspaceID
 	if workspaceID == "" {

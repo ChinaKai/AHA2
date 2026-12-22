@@ -145,7 +145,11 @@ func (s *Server) channelRuntimeInbound(writer http.ResponseWriter, request *http
 	if duplicate {
 		status = http.StatusOK
 	}
-	writeJSON(writer, status, map[string]any{"ok": true, "receipt_id": receipt.ID, "duplicate": duplicate, "state": receipt.State})
+	response := map[string]any{"ok": true, "receipt_id": receipt.ID, "duplicate": duplicate, "state": receipt.State}
+	if !duplicate && receipt.NormalizedPayload["feishu_wake"] != nil {
+		response["feishu_wake"] = true
+	}
+	writeJSON(writer, status, response)
 }
 
 func (s *Server) channelRuntimeCommandProgress(writer http.ResponseWriter, request *http.Request) {

@@ -64,7 +64,7 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		DROP INDEX idx_memory_epoch;
 		DROP INDEX idx_memory_finalize;
 		ALTER TABLE task_memory DROP COLUMN writes_json;
-		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210);`); err != nil {
+		DELETE FROM schema_migrations WHERE version IN (190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211);`); err != nil {
 		t.Fatal(err)
 	}
 	var version int
