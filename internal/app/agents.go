@@ -1106,10 +1106,9 @@ func (s *Service) scheduleAgentLocked(ctx context.Context, taskID, agentID strin
 }
 
 // scheduleAgentOnce makes one pass over the pending inbox with scheduleMu
-// held. A non-empty item ID means it started nothing because the head of the
-// queue belonged to a closed Round, whose pending items it cancelled; the
-// ID is that head. cancelledTwice names a head the two previous passes have
-// already cancelled; finding it at the head again is an error.
+// held. A non-empty item ID asks the caller to read the queue again after
+// cancelling a closed Round's leftovers or suppressing an invalid group head.
+// cancelledTwice guards against repeatedly cancelling the same closed Round.
 func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancelledTwice string) (domain.Turn, bool, string, error) {
 	items, err := s.store.PendingAgentInbox(ctx, taskID, agentID)
 	if err != nil || len(items) == 0 {
@@ -1201,9 +1200,18 @@ func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancel
 		return domain.Turn{}, false, "", err
 	}
 	if len(claimed) == 0 {
-		// The running Turn's live inbox delivered every message in the
-		// snapshot before this scheduler claimed it. The submit has already
-		// succeeded and no follow-up Turn (or duplicate delivery) is owed.
+		// A group head occupies a batch by itself. If the claim cancelled
+		// it, later Web input or an approval can still need a Turn. An empty
+		// claim alone is not progress (e.g. a Task still preparing).
+		if head := items[0]; head.SourceKind == "channel_group_message" {
+			cancelled, err := s.store.GroupInboxItemCancelled(ctx, head.ID)
+			if err != nil {
+				return domain.Turn{}, false, "", err
+			}
+			if cancelled {
+				return domain.Turn{}, false, head.ID, nil
+			}
+		}
 		return domain.Turn{}, false, "", nil
 	}
 	s.emitTurn(ctx, turn, "turn_queued", map[string]any{

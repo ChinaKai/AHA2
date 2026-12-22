@@ -490,6 +490,13 @@ func markChannelTopicLiveHuman(ctx context.Context, tx *sql.Tx, turnID string) e
 	return err
 }
 
+func (s *Store) GroupInboxItemCancelled(ctx context.Context, id string) (bool, error) {
+	var cancelled bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_inbox
+		WHERE id=? AND source_kind='channel_group_message' AND status='cancelled')`, id).Scan(&cancelled)
+	return cancelled, err
+}
+
 func suppressChannelInboxItem(ctx context.Context, tx *sql.Tx, item domain.AgentInboxItem, outcome string, now time.Time) error {
 	at := timeString(now)
 	result, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status='cancelled',processed_at=? WHERE id=? AND status='pending'`, at, item.ID)

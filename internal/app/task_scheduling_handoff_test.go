@@ -1397,3 +1397,40 @@ func TestSchedulingHandoffConcurrentSubmits(t *testing.T) {
 		t.Fatalf("%d submissions reported a started Turn, %d Turns exist", started, len(turns))
 	}
 }
+
+// An empty claim is not sufficient reason to retry. Ignore the first
+// cancellation of an unbound group message. A second pass would succeed,
+// making a mistaken retry observable without hanging the test.
+func TestSchedulingHandoffUnchangedGroupHead(t *testing.T) {
+	h := handoffStart(t, nil, "", "")
+	h.submit(t, "missing group route")
+	h.submit(t, "later input")
+	db := petWorkRaw(t, h.petDeskFixture)
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE agent_inbox SET source_kind='channel_group_message'
+		WHERE task_id=? AND content='missing group route' AND status='pending'`, h.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE group_cancel_attempts(id TEXT);
+		CREATE TRIGGER ignore_first_group_cancel BEFORE UPDATE OF status ON agent_inbox
+		WHEN OLD.source_kind='channel_group_message' AND NEW.status='cancelled' BEGIN
+			INSERT INTO group_cancel_attempts VALUES(OLD.id);
+			SELECT RAISE(IGNORE) WHERE (SELECT COUNT(*) FROM group_cancel_attempts)=1;
+		END`); err != nil {
+		t.Fatal(err)
+	}
+	h.firstRun.finish()
+	handoffCallbackDone(t, h.petDeskFixture, h.first.ID)
+	var attempts int
+	if err := db.QueryRow("SELECT COUNT(*) FROM group_cancel_attempts").Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("cancel attempts=%d, want one: %v", attempts, err)
+	}
+	handoffWant(t, h.petDeskFixture, h.task.ID, "unchanged group head",
+		"task=active",
+		`round1=running pending=""`,
+		"turn1=succeeded round1",
+		`inbox "first input"=processed round1 turn1`,
+		`inbox "missing group route"=pending round1 turn0`,
+		`inbox "later input"=pending round1 turn0`)
+}

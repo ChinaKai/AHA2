@@ -1224,8 +1224,8 @@ func (s *Store) LatestSucceededTurnForAgent(ctx context.Context, taskID, agentID
 // instead of failing the submit, while any other state change stays a
 // conflict. render rebuilds the Turn from the items actually claimed, so a
 // snapshot item that was already delivered is never repeated in the new Turn.
-// Returning no Turn and no error means every item in the snapshot was already
-// delivered and no follow-up Turn is owed.
+// An empty claim can mean live delivery, suppressed channel input, or a Task
+// that is not ready for a Turn yet.
 func (s *Store) ClaimInboxAndCreateTurn(
 	ctx context.Context,
 	turn domain.Turn,
