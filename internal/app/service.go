@@ -516,9 +516,10 @@ func (s *Service) SetTaskAgentCreateHook(hook func()) {
 }
 
 type sharedContextState struct {
-	root  string
-	scope string
-	refs  int
+	root         string
+	scope        string
+	refs         int
+	repairFailed bool
 }
 
 func (s *Service) SetWorkspacePreparer(preparer WorkspacePreparer) {
@@ -2724,12 +2725,15 @@ func (s *Service) materializeSharedContext(
 		key = scope + "\x00" + root
 	}
 	state := s.sharedContexts[key]
-	if state != nil && state.refs == 0 && (state.scope != scope || s.latestShared[scope] != root) {
+	if state != nil && state.refs == 0 && (state.repairFailed || state.scope != scope || s.latestShared[scope] != root) {
 		delete(s.sharedContexts, key)
 		state = nil
 	}
 	reuse := state != nil
 	if reuse && workspace.Transport == "ssh" {
+		if state.repairFailed {
+			return nil, errors.New("cannot rebuild a failed SSH shared snapshot while it is in use")
+		}
 		// A previous Turn's lease does not prove the files still exist.
 		var err error
 		reuse, err = workspacepkg.CheckSSHSharedContext(ctx, workspace, root, files, state.refs > 0)
@@ -2739,6 +2743,11 @@ func (s *Service) materializeSharedContext(
 	}
 	if !reuse {
 		if err := workspacepkg.MaterializeContext(ctx, workspace, workDir, root, files); err != nil {
+			// A failed extraction can leave every file readable but truncated.
+			// Keep outstanding leases and force a full rebuild once they drain.
+			if state != nil {
+				state.repairFailed = true
+			}
 			return nil, err
 		}
 		if state == nil {
@@ -2810,7 +2819,11 @@ func (s *Service) pruneSharedContextsLocked(
 ) error {
 	keep := make([]string, 0, len(s.sharedContexts)+1)
 	for _, state := range s.sharedContexts {
-		if state.scope == scope && state.refs > 0 {
+		// Distinct SSH logins can share a filesystem. Protect active roots
+		// across identities only for pruning. PruneSharedContexts filters
+		// these paths to direct children of the current Task directory.
+		sshRoot := workspace.Transport == "ssh" && strings.HasPrefix(state.scope, "ssh\x00")
+		if state.refs > 0 && (state.scope == scope || sshRoot) {
 			keep = append(keep, state.root)
 		}
 	}

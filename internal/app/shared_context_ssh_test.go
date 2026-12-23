@@ -20,11 +20,17 @@ import (
 )
 
 type snapshotHost struct {
-	dir string
-	ws  domain.Workspace
+	counts *viewerSSHCounts
+	dir    string
+	ws     domain.Workspace
 }
 
 func snapshotHosts(t *testing.T) (*Service, snapshotHost, snapshotHost) {
+	t.Helper()
+	return snapshotHostsAt(t, t.TempDir(), t.TempDir())
+}
+
+func snapshotHostsAt(t *testing.T, firstDir, secondDir string) (*Service, snapshotHost, snapshotHost) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("loopback host uses POSIX shell")
@@ -36,16 +42,16 @@ func snapshotHosts(t *testing.T) (*Service, snapshotHost, snapshotHost) {
 		t.Fatal(err)
 	}
 	var pins []byte
-	newHost := func(bind string) snapshotHost {
+	newHost := func(bind, dir string) snapshotHost {
 		t.Helper()
-		dir := t.TempDir()
-		r := loopbackSSHFixture(t, new(viewerSSHCounts), bind, dir)
+		counts := new(viewerSSHCounts)
+		r := loopbackSSHFixture(t, counts, bind, dir)
 		pin, err := os.ReadFile(r.KnownHostsPaths[0])
 		if err != nil {
 			t.Fatal(err)
 		}
 		pins = append(pins, pin...)
-		return snapshotHost{dir, domain.Workspace{
+		return snapshotHost{counts: counts, dir: dir, ws: domain.Workspace{
 			ID: "workspace-1", Transport: "ssh", RootPath: ".", Platform: r.Platform, AgentAPIMode: "auto",
 			SSHHost: r.Host, SSHPort: r.Port, SSHUser: r.User, SSHAuth: r.Auth, SSHPassword: r.Password,
 		}}
@@ -54,7 +60,7 @@ func snapshotHosts(t *testing.T) (*Service, snapshotHost, snapshotHost) {
 	if runtime.GOOS == "linux" {
 		second = "127.0.0.2"
 	}
-	a, b := newHost("127.0.0.1"), newHost(second)
+	a, b := newHost("127.0.0.1", firstDir), newHost(second, secondDir)
 	if err := os.WriteFile(filepath.Join(home, ".ssh", "known_hosts"), pins, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -290,5 +296,124 @@ func TestSSHSharedSnapshotErrors(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(a.dir, name)); err != nil || string(got) != want {
 			t.Fatalf("failed to restore %s: %v", name, err)
 		}
+	}
+}
+
+func TestSSHSharedSnapshotFailedRepair(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active=%t", active), func(t *testing.T) {
+			s, a, _ := snapshotHosts(t)
+			root := ".aha2-context/task-1/shared-" + strings.Repeat("a", 64)
+			files := map[string]string{root + "/one.md": "one", root + "/two.md": "two"}
+			acquire := func(wantError bool) func() {
+				t.Helper()
+				release, err := s.materializeSharedContext(t.Context(), a.ws, ".", root, files)
+				if (err != nil) != wantError || (release == nil) != wantError {
+					t.Fatalf("want error %t, got %v, lease=%t", wantError, err, release != nil)
+				}
+				return release
+			}
+			held := acquire(false)
+			if !active {
+				held()
+			}
+			if err := os.RemoveAll(filepath.Join(a.dir, root)); err != nil {
+				t.Fatal(err)
+			}
+			// Extract all entries, then corrupt one file and report failure. A
+			// subsequent readability check alone cannot detect this failed write.
+			home := os.Getenv("HOME")
+			bin := filepath.Join(home, "bin")
+			if err := os.Mkdir(bin, 0700); err != nil {
+				t.Fatal(err)
+			}
+			tar, err := exec.LookPath("tar")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tar, filepath.Join(bin, "real-tar")); err != nil {
+				t.Fatal(err)
+			}
+			const wrapper = `#!/bin/sh
+set -eu
+"$HOME/bin/real-tar" "$@"
+if [ ! -f "$HOME/writes" ]; then
+  echo failed > "$HOME/writes"
+  : > "$4/one.md"
+  exit 1
+fi
+echo restored >> "$HOME/writes"
+`
+			if err := os.WriteFile(filepath.Join(bin, "tar"), []byte(wrapper), 0700); err != nil {
+				t.Fatal(err)
+			}
+			acquire(true)
+			check := func(name, want string) {
+				t.Helper()
+				if got, err := os.ReadFile(filepath.Join(a.dir, root, name)); err != nil || string(got) != want {
+					t.Fatalf("%s: got %q, want %q, err=%v", name, got, want, err)
+				}
+			}
+			check("one.md", "")
+			check("two.md", "two")
+			if active {
+				acquire(true) // No reset or new lease while the original reader is active.
+				check("one.md", "")
+				held()
+			}
+			for turn := range 2 {
+				before := a.counts.handshakes.Load()
+				release := acquire(false)
+				check("one.md", "one")
+				check("two.md", "two")
+				release()
+				if n := a.counts.handshakes.Load() - before; turn == 1 && n != 2 {
+					t.Fatalf("hot Turn used %d SSH connections, want one check and one prune", n)
+				}
+			}
+			if got, err := os.ReadFile(filepath.Join(home, "writes")); err != nil || string(got) != "failed\nrestored\n" {
+				t.Fatalf("expected one failed extraction and one rebuild, got %q: %v", got, err)
+			}
+		})
+	}
+}
+
+func TestSSHSharedSnapshotIdentityChange(t *testing.T) {
+	for _, change := range []string{"login", "endpoint"} {
+		t.Run(change, func(t *testing.T) {
+			dir := t.TempDir()
+			s, a, b := snapshotHostsAt(t, dir, dir)
+			if change == "login" {
+				b = a
+				b.ws.SSHUser = "another-user"
+			}
+			old := ".aha2-context/task-1/shared-" + strings.Repeat("a", 64)
+			newer := ".aha2-context/task-1/shared-" + strings.Repeat("b", 64)
+			acquire := func(host snapshotHost, root, body string) func() {
+				t.Helper()
+				release, err := s.materializeSharedContext(t.Context(), host.ws, ".", root, map[string]string{root + "/note.md": body})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return release
+			}
+			check := func(root, want string) {
+				t.Helper()
+				if got, err := os.ReadFile(filepath.Join(dir, root, "note.md")); err != nil || string(got) != want {
+					t.Fatalf("active snapshot %q: got %q, err=%v", want, got, err)
+				}
+			}
+			first := acquire(a, old, "old")
+			second := acquire(b, newer, "new")
+			check(old, "old")
+			check(newer, "new")
+			first()
+			check(newer, "new")
+			second()
+			check(newer, "new")
+			if _, err := os.Stat(filepath.Join(dir, old)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("released snapshot survived pruning by the new identity: %v", err)
+			}
+		})
 	}
 }
