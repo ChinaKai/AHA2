@@ -1,4 +1,5 @@
 import {bindTerminalScale, terminalFontSize} from "./terminal_assets.js";
+import {pointerEnvironment, touchIsPrimaryInput} from "./ui_helpers.js";
 import type {HardwareTerminalStatus} from "./types.js";
 
 type Transport = "serial" | "network";
@@ -116,10 +117,6 @@ function terminalOptions(status: HardwareTerminalStatus): Record<string, unknown
   };
 }
 
-function usesTouchInput(): boolean {
-  return navigator.maxTouchPoints > 0 || Boolean(window.matchMedia?.("(pointer: coarse)").matches);
-}
-
 export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBinding | null {
   const Constructor = window.Terminal;
   if (!Constructor) {
@@ -133,7 +130,7 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
     terminal.textarea.inputMode = "text";
     terminal.textarea.enterKeyHint = "enter";
   }
-  const touchInput = usesTouchInput();
+  const touchInput = touchIsPrimaryInput(pointerEnvironment());
   const mobileView = touchInput ? document.createElement("div") : null;
   if (mobileView) {
     mobileView.className = "hardware-mobile-terminal-view";
