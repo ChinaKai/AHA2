@@ -1184,6 +1184,38 @@ export function layoutViewportHeight(): number {
   return typeof window === "undefined" ? 0 : layoutPixels(window.innerHeight);
 }
 
+export interface PointerEnvironment {
+  coarse: boolean;
+  fine: boolean;
+  maxTouchPoints: number;
+}
+
+export function pointerEnvironment(): PointerEnvironment {
+  return {
+    coarse: Boolean(window.matchMedia?.("(pointer: coarse)").matches),
+    fine: Boolean(window.matchMedia?.("(pointer: fine)").matches),
+    maxTouchPoints: navigator.maxTouchPoints,
+  };
+}
+
+// Touch points alone do not make touch the primary input: a PC with a touch
+// screen, pen tablet or remote-desktop touch forwarding reports them while it is
+// driven by mouse and keyboard. They only count without a fine primary pointer.
+export function touchIsPrimaryInput({coarse, fine, maxTouchPoints}: PointerEnvironment): boolean {
+  return coarse || (!fine && maxTouchPoints > 0);
+}
+
+// Unmodified Enter submits the composer. Narrow and touch-first screens keep it
+// as a newline for their soft keyboard.
+export function composerEnterSubmits(
+  event: Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey">,
+  layoutWidth: number,
+  pointer: PointerEnvironment,
+): boolean {
+  return event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+    && layoutWidth > 760 && !touchIsPrimaryInput(pointer);
+}
+
 export function layoutRect(element: Element): DOMRect {
   const rect = element.getBoundingClientRect();
   const scale = uiScale();
