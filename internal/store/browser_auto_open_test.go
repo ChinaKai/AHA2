@@ -120,7 +120,7 @@ func TestBrowserTaskAutoOpenMigrationFromV207(t *testing.T) {
 		ALTER TABLE task_memory DROP COLUMN writes_json;
 		DROP INDEX idx_turns_usage_timing;
 		DROP TABLE browser_task_auto_open;
-		DELETE FROM schema_migrations WHERE version IN (208,209,210,211,212,213);`); err != nil {
+		DELETE FROM schema_migrations WHERE version IN (208,209,210,211,212,213,214);`); err != nil {
 		t.Fatal(err)
 	}
 	var maxVersion int

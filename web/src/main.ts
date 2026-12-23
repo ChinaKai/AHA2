@@ -36,6 +36,8 @@ import type {CommandItem} from "./command_palette.js";
 import {renderComposerAgentOptions, renderComposerTools, renderConversationFilter, TASK_ATTACHMENT_MAX_COUNT, taskAttachmentLimitHint, taskAttachmentValidationError} from "./task_composer.js";
 import {DEFAULT_TASK_SCOPE_LABEL, DEFAULT_TASK_STATUS_FILTERS, LOCAL_TASK_DEVICE_FILTER, TASK_STATUS_GROUP_LABELS, formatCompactTokenCount, formatTaskFilterSummary, hiddenTaskStatusGroups, hiddenTaskStatusText, isDefaultTaskFilterSelection, isPetSystemTask, taskDeviceFilterOptions, taskInDefaultTaskScope, taskListActivityTimestamp, taskMatchesFilters, taskSearchStatuses, taskStatusGroupCounts} from "./task_filters.js";
 import {TaskDeleteSelection, type TaskDeleteScope, type TaskStatusGroup} from "./task_filters.js";
+import {createTaskDeleteJobPanel} from "./task_delete_job.js";
+import type {TaskDeleteJob} from "./task_filters.js";
 import {TASK_DRAFT_SEPARATOR, clearTaskDraft, loadTaskDraftStore, readTaskDraft, saveTaskDraftStore, taskDraftKey, writeTaskDraft} from "./task_drafts.js";
 import {TASK_TOOL_DEFAULT_WIDTH, hasActiveSharedControlTarget, isTaskHardwareActive, isTaskMailActive, normalizePinnedTaskTool, normalizeTaskToolWidth, renderTaskToolButtons, renderTaskToolContent, renderTaskToolPanel, shouldRefreshSharedControlOnFallback, syncTaskToolConnected, syncTaskToolConnectedButton, taskToolShortLabel} from "./task_tools.js";
 import type {SharedControlProbe, TaskTool} from "./task_tools.js";
@@ -5874,8 +5876,16 @@ interface TaskBatch {
   appliedKeep: string;
 }
 let taskBatch: TaskBatch | undefined;
+// True only while a batch is being submitted; the server job tracks the rest.
 let deletingTasks = false;
 let taskDeletionVersion = 0;
+// The Tasks this page submitted, to drop their drafts once all are gone.
+let submittedTaskDelete: {jobID: string; ids: Set<string>} | undefined;
+let taskDeleteListTimer = 0;
+const taskDeleteJob = createTaskDeleteJobPanel({
+  changed: onTaskDeleteJobChanged,
+  errorText: error => errorText(error),
+});
 
 function batchScope(): TaskDeleteScope | undefined {
   if (state.taskProjectFilters.size !== 1) return;
@@ -5935,8 +5945,52 @@ function taskPickHTML(task: Task): string {
   </div>`;
 }
 
+// Follow a running batch in the lists, and leave a Task that was just deleted.
+function onTaskDeleteJobChanged(job: TaskDeleteJob | null, previous: TaskDeleteJob | null | undefined): void {
+  const running = job?.status === "running";
+  if (running !== (previous?.status === "running")) {
+    if (running) taskBatch = undefined;
+    if (state.view === "tasks" && !state.selectedTask) patchTaskList();
+  }
+  // The first state after sign-in comes with freshly loaded lists.
+  if (!job || previous === undefined) return;
+  // A short job of another page may already be over when first seen here.
+  const finished = !running && (previous?.id !== job.id || previous.status === "running");
+  if (finished) {
+    window.clearTimeout(taskDeleteListTimer);
+    taskDeleteListTimer = 0;
+    const submitted = submittedTaskDelete;
+    submittedTaskDelete = undefined;
+    void refreshAfterTaskDelete(submitted?.jobID === job.id && job.deleted === job.total ? submitted.ids : new Set());
+  } else if (running && previous?.id === job.id && job.deleted > previous.deleted && !taskDeleteListTimer) {
+    taskDeleteListTimer = window.setTimeout(() => {
+      taskDeleteListTimer = 0;
+      void refreshAfterTaskDelete(new Set());
+    }, 3000);
+  }
+}
+
+async function refreshAfterTaskDelete(ids: Set<string>): Promise<void> {
+  if (!state.auth?.authenticated) return;
+  const open = state.selectedTask?.task.id;
+  if (open && !ids.has(open)) {
+    try {
+      await api.task(open);
+    } catch (error) {
+      if ((error as {status?: number}).status === 404) ids.add(open);
+    }
+    // Keep the open Task as it is; only the band behind it follows the list.
+    if (!ids.size) {
+      refreshListData();
+      return;
+    }
+  }
+  if (!await refreshDeletedTasks(ids)) setMessage("error", t("tasks.batch.listError"));
+  else render();
+}
+
 async function toggleTaskBatch(): Promise<void> {
-  if (deletingTasks) return;
+  if (deletingTasks || taskDeleteJob.running()) return;
   if (taskBatch) {
     taskBatch = undefined;
     patchTaskList();
@@ -5997,7 +6051,7 @@ async function refreshDeletedTasks(ids: Set<string>): Promise<boolean> {
 
 async function deleteTaskBatch(): Promise<void> {
   const batch = taskBatch;
-  if (!batch?.selection || deletingTasks || JSON.stringify(batch.scope) !== JSON.stringify(batchScope())) return;
+  if (!batch?.selection || deletingTasks || taskDeleteJob.running() || JSON.stringify(batch.scope) !== JSON.stringify(batchScope())) return;
   const targets = batch.selection.targets();
   const count = targets.length;
   if (!count || count > batch.limit || batch.keep !== batch.appliedKeep) return;
@@ -6012,15 +6066,17 @@ async function deleteTaskBatch(): Promise<void> {
   patchTaskList();
   try {
     const result = await api.deleteTasks(batch.scope, targets);
-    if (!result.ok || result.deleted !== count) throw new Error(t("tasks.batch.failed"));
+    if (!result.ok || !result.job) throw new Error(t("tasks.batch.failed"));
     taskBatch = undefined;
-    const refreshed = await refreshDeletedTasks(new Set(targets.map(item => item.id)));
-    setMessage(refreshed ? "notice" : "error", t(refreshed ? "tasks.batch.success" : "tasks.batch.refreshError", {count}));
+    submittedTaskDelete = {jobID: result.job.id, ids: new Set(targets.map(item => item.id))};
+    taskDeleteJob.adopt(result.job);
   } catch (error) {
     taskBatch = undefined;
     const message = error instanceof Error ? error.message : String(error);
     setMessage("error", (error as {status?: number}).status ? message : t("tasks.batch.failed"));
     void refreshTaskSearch();
+    // The response may be lost after the server accepted the batch.
+    void taskDeleteJob.refresh();
   } finally {
     deletingTasks = false;
     render();
@@ -6267,7 +6323,7 @@ function tasksPageHTML(): string {
     <div data-onboarding-host></div>
     ${temporaryTaskBanner()}
     <div class="task-search-bar"><input id="task-list-search" type="search" autocomplete="off" data-allow-rerender="true" placeholder="${t("tasks.search")}" aria-label="${t("tasks.search")}" value="${escapeHTML(taskSearchQuery)}"><span class="task-search-status" aria-live="polite">${escapeHTML(searchStatus)}</span>
-      <button type="button" data-task-batch-toggle ${deletingTasks ? "disabled" : ""}>${t(taskBatch ? "tasks.batch.exit" : "tasks.batch.enter")}</button>
+      <button type="button" data-task-batch-toggle ${deletingTasks || taskDeleteJob.running() ? "disabled" : ""}>${t(taskBatch ? "tasks.batch.exit" : "tasks.batch.enter")}</button>
     </div>
     <div class="task-filters">
       ${taskFilterPopover("project", t("tasks.filter.project"), t("tasks.filter.project.all"), projectOptions)}
@@ -6433,7 +6489,7 @@ function patchTaskList(): boolean {
   const toggle = section.querySelector<HTMLButtonElement>("[data-task-batch-toggle]");
   if (toggle) {
     toggle.textContent = t(taskBatch ? "tasks.batch.exit" : "tasks.batch.enter");
-    toggle.disabled = deletingTasks;
+    toggle.disabled = deletingTasks || taskDeleteJob.running();
   }
   const batchHost = section.querySelector<HTMLElement>("[data-task-batch-host]");
   const nextBatch = nextSection.querySelector<HTMLElement>("[data-task-batch-host]");
@@ -8017,6 +8073,8 @@ function updateTaskLiveRegions(): void {
 function render(): void {
   if (!app) return;
   if (state.view !== "tasks" || state.selectedTask || !state.auth?.authenticated) taskBatch = undefined;
+  if (state.auth?.authenticated) taskDeleteJob.render();
+  else taskDeleteJob.stop();
   if (isWorkspaceViewer && state.auth?.authenticated && !state.loading) {
     const module = workspaceViewerPage.loaded();
     if (module) {
@@ -10473,6 +10531,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   notifyPetDesk("wake");
   void refreshOnboarding();
+  if (globalEvents) void taskDeleteJob.refresh();
   resumePetNavigation();
   if (listRefreshScheduler.pending()) listRefreshScheduler.request();
   if (!secondaryPrefetchDone) prefetchSecondaryData();
@@ -10510,6 +10569,7 @@ window.addEventListener("pointercancel", () => {
 function openGlobalEvents(): void {
   if (globalEvents) return;
   globalEvents = new EventSource("/api/v1/events");
+  void taskDeleteJob.refresh();
   void refreshPetPendingApprovalCount();
   petPendingApprovalTimer = window.setInterval(() => void refreshPetPendingApprovalCount(), 60_000);
   globalEvents.addEventListener("update", event => {
@@ -10529,6 +10589,10 @@ function openGlobalEvents(): void {
       return;
     }
     if (type === "pet_approval") refreshPetApprovalState();
+    if (type === "task_delete_job") {
+      void taskDeleteJob.refresh();
+      return;
+    }
     // A refresher only exists once the desk chunk has loaded, so the event
     // classifier is read from the chunk too.
     if (petDeskRefreshers.size && petDeskPage.loaded()?.petDeskRefreshEvent(type)) notifyPetDesk("event");
@@ -10544,6 +10608,7 @@ function openGlobalEvents(): void {
   globalEvents.addEventListener("open", () => {
     refreshListData();
     refreshPetApprovalState();
+    void taskDeleteJob.refresh();
     // Events may have been missed while disconnected.
     notifyPetDesk("wake");
     // A background Turn may have queued an open_task while no tab was
@@ -10553,6 +10618,7 @@ function openGlobalEvents(): void {
 }
 
 function closeGlobalEvents(): void {
+  taskDeleteJob.stop();
   globalEvents?.close();
   globalEvents = null;
   window.clearInterval(petPendingApprovalTimer);

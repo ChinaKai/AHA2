@@ -647,6 +647,8 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/tasks/{id}/onboarding-start", s.withAuth(http.HandlerFunc(s.startOnboardingTask)))
 	mux.Handle("POST /api/v1/tasks/batch-delete-preview", s.withAuth(http.HandlerFunc(s.previewTaskDeletion)))
 	mux.Handle("POST /api/v1/tasks/batch-delete", s.withAuth(http.HandlerFunc(s.deleteTasks)))
+	mux.Handle("GET /api/v1/tasks/batch-delete/job", s.withAuth(http.HandlerFunc(s.taskDeleteJob)))
+	mux.Handle("POST /api/v1/tasks/batch-delete/job/{job}/dismiss", s.withAuth(http.HandlerFunc(s.dismissTaskDeleteJob)))
 	mux.Handle("DELETE /api/v1/tasks/{id}", s.withAuth(http.HandlerFunc(s.deleteTask)))
 	mux.Handle("DELETE /api/v1/tasks/{id}/remote-mirror", s.withAuth(http.HandlerFunc(s.retireRemoteTaskMirror)))
 	mux.Handle("POST /api/v1/tasks/{id}/takeover", s.withAuth(http.HandlerFunc(s.takeoverTask)))

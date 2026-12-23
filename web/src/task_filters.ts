@@ -254,6 +254,28 @@ export interface TaskDeleteCandidate extends TaskDeleteTarget {
   eligible: boolean;
 }
 
+// The server-side state of one background batch delete.
+export interface TaskDeleteFailure {
+  task_id: string;
+  code: string;
+  reason: "changed" | "busy" | "error";
+  message: string;
+}
+
+export interface TaskDeleteJob {
+  id: string;
+  project_id: string;
+  status: "running" | "completed" | "failed";
+  total: number;
+  deleted: number;
+  failed: number;
+  cleanup_failed: number;
+  error: "" | "interrupted" | "internal";
+  failures: TaskDeleteFailure[];
+  current_task_id: string;
+  current_code: string;
+}
+
 // Only this preview can supply IDs. Loading another page or receiving a new
 // task through SSE must never grow a previously confirmed selection.
 export class TaskDeleteSelection {

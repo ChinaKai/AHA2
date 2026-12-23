@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,7 +124,7 @@ func TestTaskEventMigrationOnlyAuditedMissingTasks(t *testing.T) {
 	count(1, "SELECT count(*) FROM messages WHERE id='unknown'")
 }
 
-func TestTaskBatchDeleteAtomicCleanup(t *testing.T) {
+func TestTaskDeleteForJobCleanup(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	s := openDataRetentionTestStore(t)
@@ -163,6 +165,7 @@ func TestTaskBatchDeleteAtomicCleanup(t *testing.T) {
 	private := attach(first.ID, "private")
 	attach(second.ID, "shared")
 	shared := attach(other.ID, "shared")
+	startTaskDeleteTestJob(t, s, "job", first.ProjectID, len(targets))
 	released := map[string]bool{}
 	s.SetTaskResourceReleaser(func(_ context.Context, id string, _ []domain.BrowserTaskGrant) {
 		if _, err := s.Task(ctx, id); !errors.Is(err, sql.ErrNoRows) {
@@ -170,66 +173,75 @@ func TestTaskBatchDeleteAtomicCleanup(t *testing.T) {
 		}
 		released[id] = true
 	})
-	if _, err := s.db.Exec(`CREATE TRIGGER fail_second BEFORE INSERT ON audit_events
- WHEN NEW.action='task.delete' AND EXISTS(SELECT 1 FROM audit_events WHERE action='task.delete')
- BEGIN SELECT RAISE(ABORT,'injected'); END`); err != nil {
-		t.Fatal(err)
+	remove := func(index int) error {
+		_, err := s.DeleteTaskForJob(ctx, "owner", "job", scope, targets[index])
+		return err
 	}
-	if _, err := s.DeleteTasksWithSyncTombstones(ctx, "owner", scope, targets); err == nil {
-		t.Fatal("second deletion must fail")
-	}
-	check := func(deleted bool) {
+	check := func(gone ...string) {
 		t.Helper()
 		for _, id := range []string{first.ID, second.ID, other.ID} {
-			gone := deleted && id != other.ID
-			if released[id] != gone {
+			deleted := slices.Contains(gone, id)
+			if released[id] != deleted {
 				t.Fatalf("release %s: %t", id, released[id])
 			}
 			for _, where := range []string{"tasks WHERE id=?", "messages WHERE task_id=?", "conversation_items WHERE task_id=?", "events WHERE aggregate_type='task' AND aggregate_id=?", "attachments WHERE task_id=?"} {
 				var n int
-				if err := s.db.QueryRow("SELECT count(*) FROM "+where, id).Scan(&n); err != nil || (n == 0) != gone {
+				if err := s.db.QueryRow("SELECT count(*) FROM "+where, id).Scan(&n); err != nil || (n == 0) != deleted {
 					t.Fatalf("%s id=%s n=%d err=%v", where, id, n, err)
 				}
 			}
 			_, err := s.SyncTombstone(ctx, "task", "owner-device:"+id)
-			if gone && err != nil || !gone && !errors.Is(err, sql.ErrNoRows) {
+			if deleted && err != nil || !deleted && !errors.Is(err, sql.ErrNoRows) {
 				t.Fatalf("tombstone %s: %v", id, err)
 			}
 		}
-		if _, err := s.AttachmentContent(private); deleted && !os.IsNotExist(err) || !deleted && err != nil {
-			t.Fatalf("private blob: %v", err)
-		}
-		if body, err := s.AttachmentContent(shared); err != nil || string(body) != "shared" {
-			t.Fatalf("shared blob: %v", err)
-		}
 		audits, err := s.BrowserAuditEvents(ctx, "task.delete", 10)
-		if err != nil || len(audits) != len(released) {
+		if err != nil || len(audits) != len(gone) {
 			t.Fatalf("audit count=%d err=%v", len(audits), err)
 		}
+		job, err := s.LatestTaskDeleteJob(ctx, "owner")
+		if err != nil || job.Deleted != len(gone) {
+			t.Fatalf("job progress=%d err=%v", job.Deleted, err)
+		}
 	}
-	check(false)
-	if _, err := s.db.Exec("DROP TRIGGER fail_second"); err != nil {
+	if err := remove(0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`CREATE TRIGGER skip_second BEFORE DELETE ON tasks
-	 WHEN EXISTS(SELECT 1 FROM audit_events WHERE action='task.delete')
-	 BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+	// A later failure must neither undo the first Task nor leave half of its own.
+	if _, err := s.db.Exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events
+ WHEN NEW.action='task.delete' BEGIN SELECT RAISE(ABORT,'injected'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DeleteTasksWithSyncTombstones(ctx, "owner", scope, targets); !errors.Is(err, ErrTaskDeleteConflict) {
+	if err := remove(1); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("audit failure: %v", err)
+	}
+	check(targets[0].ID)
+	if _, err := s.db.Exec("DROP TRIGGER fail_audit"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER skip_second BEFORE DELETE ON tasks BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := remove(1); !errors.Is(err, ErrTaskDeleteConflict) {
 		t.Fatalf("silently skipped a row: %v", err)
 	}
-	check(false)
+	check(targets[0].ID)
 	if _, err := s.db.Exec("DROP TRIGGER skip_second"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DeleteTasksWithSyncTombstones(ctx, "owner", scope, targets); err != nil {
+	if err := remove(1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.KnowledgeRootForProject(ctx, first.ProjectID); err != nil {
 		t.Fatalf("lost project knowledge root: %v", err)
 	}
-	check(true)
+	if _, err := s.AttachmentContent(private); !os.IsNotExist(err) {
+		t.Fatalf("private blob: %v", err)
+	}
+	if body, err := s.AttachmentContent(shared); err != nil || string(body) != "shared" {
+		t.Fatalf("shared blob: %v", err)
+	}
+	check(first.ID, second.ID)
 }
 
 func TestTaskBatchDeleteRechecksScopeAndProtection(t *testing.T) {
@@ -255,10 +267,16 @@ func TestTaskBatchDeleteRechecksScopeAndProtection(t *testing.T) {
 	if active.Eligible || !done.Eligible {
 		t.Fatal("unexpected eligibility")
 	}
+	startTaskDeleteTestJob(t, s, "job", task.ProjectID, 1)
 	reject := func(scope TaskDeleteScope, want error, targets ...TaskDeleteTarget) {
 		t.Helper()
-		if _, err := s.DeleteTasksWithSyncTombstones(ctx, "owner", scope, targets); !errors.Is(err, want) {
+		if _, err := s.CheckTaskDeleteSelection(ctx, "owner", scope, targets); !errors.Is(err, want) {
 			t.Fatalf("got %v, want %v", err, want)
+		}
+		if len(targets) == 1 && errors.Is(want, ErrTaskDeleteConflict) {
+			if _, err := s.DeleteTaskForJob(ctx, "owner", "job", scope, targets[0]); !errors.Is(err, want) {
+				t.Fatalf("per task: got %v, want %v", err, want)
+			}
 		}
 		if _, err := s.Task(ctx, task.ID); err != nil {
 			t.Fatal("partially deleted")
@@ -338,7 +356,8 @@ func TestTaskBatchDeleteProtectsChannelHost(t *testing.T) {
 		t.Fatalf("before: %v err=%v", before, err)
 	}
 	fixture := createChannelHistoryFixture(t, s, host.ID, other.ID)
-	if _, err := s.DeleteTasksWithSyncTombstones(ctx, "owner", scope, []TaskDeleteTarget{before[0].TaskDeleteTarget}); !errors.Is(err, ErrTaskDeleteConflict) {
+	startTaskDeleteTestJob(t, s, "job", host.ProjectID, 1)
+	if _, err := s.DeleteTaskForJob(ctx, "owner", "job", scope, before[0].TaskDeleteTarget); !errors.Is(err, ErrTaskDeleteConflict) {
 		t.Fatalf("host task: %v", err)
 	}
 	if !s.IsManagedChannelTask(ctx, host.ID) {
@@ -388,12 +407,13 @@ func TestTaskBatchDeleteConcurrentWriters(t *testing.T) {
 	}
 	// A second client can commit the very same preview only if the first
 	// transaction rolled back. An event racing either write cannot survive.
+	startTaskDeleteTestJob(t, s, "job", task.ProjectID, 1)
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for range 2 {
 		go func() {
 			<-start
-			_, err := s.DeleteTasksWithSyncTombstones(ctx, "owner", scope, []TaskDeleteTarget{items[0].TaskDeleteTarget})
+			_, err := s.DeleteTaskForJob(ctx, "owner", "job", scope, items[0].TaskDeleteTarget)
 			results <- err
 		}()
 	}
@@ -408,5 +428,13 @@ func TestTaskBatchDeleteConcurrentWriters(t *testing.T) {
 	}
 	if events, err := s.EventsAfter(ctx, "task", task.ID, 0, 1); err != nil || len(events) > 0 {
 		t.Fatalf("late event: %d err=%v", len(events), err)
+	}
+}
+
+func startTaskDeleteTestJob(t *testing.T, s *Store, id, projectID string, total int) {
+	t.Helper()
+	now := time.Now().UTC()
+	if err := s.CreateTaskDeleteJob(t.Context(), "owner", domain.TaskDeleteJob{ID: id, ProjectID: projectID, Total: total, StartedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
 	}
 }

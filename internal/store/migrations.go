@@ -4557,6 +4557,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateTaskEvents(ctx); err != nil {
 		return fmt.Errorf("apply schema v213 task event lifetime and audited deletions: %w", err)
 	}
+	if err := s.migrateTaskDeleteJobs(ctx); err != nil {
+		return fmt.Errorf("apply schema v214 task delete jobs and cascade indexes: %w", err)
+	}
 	return nil
 }
 

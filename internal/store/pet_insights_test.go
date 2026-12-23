@@ -154,7 +154,7 @@ func TestPetInsightsIndexesUpgrade(t *testing.T) {
 		DROP INDEX idx_turns_agent_started_at;
 		DROP INDEX idx_agent_inbox_task_batch_source;
 		DROP INDEX idx_turns_pet_insights;
-		DELETE FROM schema_migrations WHERE version IN (178,190,213);`); err != nil {
+		DELETE FROM schema_migrations WHERE version IN (178,190,213,214);`); err != nil {
 		t.Fatal(err)
 	}
 

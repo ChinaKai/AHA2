@@ -1,4 +1,4 @@
-import type {TaskDeleteCandidate, TaskDeleteScope, TaskDeleteTarget} from "./task_filters.js";
+import type {TaskDeleteCandidate, TaskDeleteJob, TaskDeleteScope, TaskDeleteTarget} from "./task_filters.js";
 import type {
   AgentAPISettings,
 	BackendSettings,
@@ -1020,8 +1020,17 @@ class APIClient {
     return this.request("/api/v1/tasks/batch-delete-preview", {method: "POST", body: JSON.stringify(scope)});
   }
 
-  deleteTasks(scope: TaskDeleteScope, targets: TaskDeleteTarget[]): Promise<{ok: boolean; deleted: number}> {
+  // Accepts the batch; the server deletes it in the background.
+  deleteTasks(scope: TaskDeleteScope, targets: TaskDeleteTarget[]): Promise<{ok: boolean; job: TaskDeleteJob}> {
     return this.request("/api/v1/tasks/batch-delete", {method: "POST", body: JSON.stringify({scope, targets})});
+  }
+
+  taskDeleteJob(): Promise<{ok: boolean; job: TaskDeleteJob | null}> {
+    return this.request("/api/v1/tasks/batch-delete/job");
+  }
+
+  dismissTaskDeleteJob(id: string): Promise<{ok: boolean}> {
+    return this.request(`/api/v1/tasks/batch-delete/job/${encodeURIComponent(id)}/dismiss`, {method: "POST"});
   }
 
   deleteTask(id: string): Promise<{ok: boolean}> {

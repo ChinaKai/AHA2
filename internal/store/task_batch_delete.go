@@ -78,7 +78,7 @@ const taskHasActiveTurnSQL = `EXISTS(SELECT 1 FROM turns WHERE task_id=t.id
 // protected from deletion, independently of the list's attention ranking.
 func taskDeleteCandidates(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, scope TaskDeleteScope) ([]TaskDeleteCandidate, error) {
+}, scope TaskDeleteScope, onlyID string) ([]TaskDeleteCandidate, error) {
 	if strings.TrimSpace(scope.ProjectID) == "" {
 		return nil, ErrTaskDeleteSelection
 	}
@@ -86,7 +86,7 @@ func taskDeleteCandidates(ctx context.Context, db interface {
 	if len(scope.Devices) > 0 && !slices.Contains(scope.Devices, TaskDeviceLocalKey) {
 		return result, nil
 	}
-	rows, err := db.QueryContext(ctx, `
+	query := `
  SELECT t.id,t.code,t.title,t.status,t.updated_at,t.workspace_id,p.name,t.created_at,
    t.status IN ('draft','waiting_user','blocked','failed','completed','cancelled')
    AND t.updated_at<>'' AND t.id<>? AND t.id NOT GLOB 'remote_*'
@@ -96,13 +96,18 @@ func taskDeleteCandidates(ctx context.Context, db interface {
    AND NOT EXISTS(SELECT 1 FROM channel_instances WHERE host_project_id=t.project_id OR host_workspace_id=t.workspace_id)
    AND NOT EXISTS(SELECT 1 FROM channel_conversations WHERE host_task_id=t.id)
    AND NOT EXISTS(SELECT 1 FROM channel_subscriptions WHERE source_task_id=t.id AND kind='conversation_host')
-   AND NOT `+taskHasActiveTurnSQL+`
+   AND NOT ` + taskHasActiveTurnSQL + `
    AND NOT EXISTS(SELECT 1 FROM task_rounds WHERE task_id=t.id AND status NOT IN ('completed','failed','interrupted'))
    AND NOT EXISTS(SELECT 1 FROM task_permission_requests WHERE task_id=t.id AND status='pending')
    AND NOT EXISTS(SELECT 1 FROM pet_approvals a WHERE a.status IN ('pending','executing') AND
       (a.task_id=t.id OR json_extract(CASE WHEN json_valid(a.payload_json) THEN a.payload_json ELSE '{}' END,'$.task_id')=t.id))
  FROM tasks t JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.id=t.workspace_id
- WHERE t.project_id=?`, domain.PetTaskID, scope.ProjectID)
+ WHERE t.project_id=?`
+	args := []any{domain.PetTaskID, scope.ProjectID}
+	if onlyID != "" {
+		query, args = query+" AND t.id=?", append(args, onlyID)
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +131,7 @@ func taskDeleteCandidates(ctx context.Context, db interface {
 }
 
 func (s *Store) PreviewTaskDeletion(ctx context.Context, scope TaskDeleteScope) ([]TaskDeleteCandidate, error) {
-	items, err := taskDeleteCandidates(ctx, s.db, scope)
+	items, err := taskDeleteCandidates(ctx, s.db, scope, "")
 	if err != nil {
 		return nil, err
 	}
@@ -141,10 +146,10 @@ func (s *Store) PreviewTaskDeletion(ctx context.Context, scope TaskDeleteScope) 
 	return items, nil
 }
 
-// DeleteTasksWithSyncTombstones never expands a filter into a delete. Recheck
-// every explicit ID under BEGIN IMMEDIATE before changing any task. Return the
-// committed task snapshots for host scratch cleanup only after commit.
-func (s *Store) DeleteTasksWithSyncTombstones(ctx context.Context, ownerID string, scope TaskDeleteScope, targets []TaskDeleteTarget) ([]domain.Task, error) {
+// CheckTaskDeleteSelection validates an explicit selection before a job is
+// accepted and returns the Task codes by ID. It never expands a filter into a
+// delete: every target must still match the preview and be eligible.
+func (s *Store) CheckTaskDeleteSelection(ctx context.Context, ownerID string, scope TaskDeleteScope, targets []TaskDeleteTarget) (map[string]string, error) {
 	if ownerID == "" || len(targets) == 0 || len(targets) > MaxTaskDeleteBatch {
 		return nil, ErrTaskDeleteSelection
 	}
@@ -156,52 +161,65 @@ func (s *Store) DeleteTasksWithSyncTombstones(ctx context.Context, ownerID strin
 		}
 		selected[target.ID] = target
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	candidates, err := taskDeleteCandidates(ctx, s.db, scope, "")
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	candidates, err := taskDeleteCandidates(ctx, tx, scope)
-	if err != nil {
-		return nil, err
-	}
+	codes := make(map[string]string, len(targets))
 	for _, item := range candidates {
 		if item.Eligible && selected[item.ID] == item.TaskDeleteTarget {
 			delete(selected, item.ID)
+			codes[item.ID] = item.Code
 		}
 	}
 	if len(selected) > 0 {
 		return nil, ErrTaskDeleteConflict
 	}
+	return codes, nil
+}
 
+// DeleteTaskForJob removes one selected Task in its own short write
+// transaction, so other writers run between the Tasks of a batch. The
+// eligibility of the Task is checked again under BEGIN IMMEDIATE, and the
+// audit row and the job progress commit together with the deletion. The
+// returned snapshot is for host scratch cleanup.
+func (s *Store) DeleteTaskForJob(ctx context.Context, ownerID, jobID string, scope TaskDeleteScope, target TaskDeleteTarget) (domain.Task, error) {
+	var task domain.Task
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return task, fmt.Errorf("begin task delete: %w", err)
+	}
+	defer tx.Rollback()
+	candidates, err := taskDeleteCandidates(ctx, tx, scope, target.ID)
+	if err != nil {
+		return task, fmt.Errorf("check task: %w", err)
+	}
+	if len(candidates) != 1 || !candidates[0].Eligible || candidates[0].TaskDeleteTarget != target {
+		return task, ErrTaskDeleteConflict
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT id,workspace_id,task_workspace_path,runtime_config_snapshot_id FROM tasks WHERE id=?`, target.ID).Scan(&task.ID, &task.WorkspaceID, &task.TaskWorkspacePath, &task.RuntimeConfigSnapshotID); err != nil {
+		return task, fmt.Errorf("read task: %w", err)
+	}
 	resources := make(deletedTaskResources)
-	var hashes []string
-	var tasks []domain.Task
-	var ids []string
-	for _, target := range targets {
-		var task domain.Task
-		if err := tx.QueryRowContext(ctx, `SELECT id,workspace_id,task_workspace_path,runtime_config_snapshot_id FROM tasks WHERE id=?`, target.ID).Scan(&task.ID, &task.WorkspaceID, &task.TaskWorkspacePath, &task.RuntimeConfigSnapshotID); err != nil {
-			return nil, err
-		}
-		blobs, err := s.deleteTaskTx(ctx, tx, target.ID, true, resources)
-		if err != nil {
-			return nil, err
-		}
-		if err := deleteUnusedTaskSnapshotTx(ctx, tx, task.RuntimeConfigSnapshotID); err != nil {
-			return nil, err
-		}
-		if err := appendAudit(ctx, tx, ownerID, "task.delete", "task", target.ID, nil, timeString(time.Now().UTC())); err != nil {
-			return nil, err
-		}
-		hashes = append(hashes, blobs...)
-		tasks = append(tasks, task)
-		ids = append(ids, task.ID)
+	hashes, err := s.deleteTaskTx(ctx, tx, target.ID, true, resources)
+	if err != nil {
+		return task, fmt.Errorf("delete task rows: %w", err)
+	}
+	if err := deleteUnusedTaskSnapshotTx(ctx, tx, task.RuntimeConfigSnapshotID); err != nil {
+		return task, fmt.Errorf("delete runtime snapshot: %w", err)
+	}
+	now := timeString(time.Now().UTC())
+	if err := appendAudit(ctx, tx, ownerID, "task.delete", "task", target.ID, nil, now); err != nil {
+		return task, fmt.Errorf("audit task delete: %w", err)
+	}
+	if err := updateRunningTaskDeleteJob(ctx, tx, `deleted=deleted+1,updated_at=?`, jobID, now); err != nil {
+		return task, fmt.Errorf("record progress: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return task, fmt.Errorf("commit task delete: %w", err)
 	}
 	resources.release(ctx, s)
 	s.removeOrphanedAttachmentBlobs(context.WithoutCancel(ctx), hashes)
-	s.removeTaskHardwareIOFiles(ids...)
-	return tasks, nil
+	s.removeTaskHardwareIOFiles(task.ID)
+	return task, nil
 }

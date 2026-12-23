@@ -511,6 +511,11 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 			"pet_approvals", recovery.PetApprovals,
 		)
 	}
+	if interrupted, err := database.FailInterruptedTaskDeleteJobs(ctx); err != nil {
+		return err
+	} else if interrupted > 0 {
+		logger.Warn("batch task delete was interrupted by a restart; deleted tasks stay deleted", "jobs", interrupted)
+	}
 	secretStore, err := secrets.Open(filepath.Join(absoluteDataDir, "secrets.json"))
 	if err != nil {
 		return err

@@ -132,8 +132,21 @@ func TestTaskResourceRelease(t *testing.T) {
 				resp, body := f.do(t, "POST", "/api/v1/tasks/batch-delete", map[string]any{
 					"scope": store.TaskDeleteScope{ProjectID: task.ProjectID}, "targets": []store.TaskDeleteTarget{target},
 				})
-				if resp.StatusCode != 200 {
+				if resp.StatusCode != 202 {
 					t.Fatalf("bulk delete: %d %v", resp.StatusCode, body)
+				}
+				for deadline := time.Now().Add(time.Minute); ; time.Sleep(10 * time.Millisecond) {
+					resp, body = f.do(t, "GET", "/api/v1/tasks/batch-delete/job", nil)
+					job, _ := body["job"].(map[string]any)
+					if resp.StatusCode != 200 || job == nil || time.Now().After(deadline) {
+						t.Fatalf("bulk delete job: %d %v", resp.StatusCode, body)
+					}
+					if job["status"] != "running" {
+						if job["status"] != "completed" || job["deleted"] != float64(1) {
+							t.Fatalf("bulk delete job: %v", job)
+						}
+						break
+					}
 				}
 			case "workspace":
 				deleted = true

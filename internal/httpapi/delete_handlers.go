@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -257,12 +256,15 @@ func (s *Server) previewTaskDeletion(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_task_delete_scope")
 			return
 		}
+		s.logTaskDeleteError("preview", scope.ProjectID, err)
 		writeError(w, http.StatusInternalServerError, "task_delete_preview_failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tasks": items, "limit": store.MaxTaskDeleteBatch})
 }
 
+// deleteTasks only accepts the batch. The deletion itself runs in the service,
+// so closing or reloading the page does not cancel it.
 func (s *Server) deleteTasks(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Scope   store.TaskDeleteScope    `json:"scope"`
@@ -276,34 +278,58 @@ func (s *Server) deleteTasks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_task_delete_scope")
 		return
 	}
-	workspaces, err := s.store.ListWorkspaces(r.Context(), input.Scope.ProjectID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "delete_tasks_failed")
-		return
-	}
 	session, _ := sessionFromContext(r.Context())
-	tasks, err := s.store.DeleteTasksWithSyncTombstones(r.Context(), session.OwnerID, input.Scope, input.Targets)
+	job, err := s.app.StartTaskDeleteJob(r.Context(), session.OwnerID, input.Scope, input.Targets)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrTaskDeleteSelection):
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_task_delete_selection", "message": "请选择同一项目内的任务，不能重复或超过批量上限。"})
-		case errors.Is(err, store.ErrTaskDeleteConflict), errors.Is(err, store.ErrActiveTurn):
+		case errors.Is(err, store.ErrTaskDeleteConflict):
 			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "task_delete_conflict", "message": "任务已变化、超出范围或受保护，本次未删除任何任务。请重新选择。"})
+		case errors.Is(err, store.ErrTaskDeleteJobRunning):
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "task_delete_job_running", "message": "已有一批任务正在删除，请等它结束后再试。"})
 		default:
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "delete_tasks_failed", "message": "批量删除失败，请刷新任务列表后重试。"})
+			s.logTaskDeleteError("start", input.Scope.ProjectID, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "delete_tasks_failed", "message": "批量删除没有启动，请刷新任务列表后重试。"})
 		}
 		return
 	}
-	if s.app != nil {
-		s.cleanupTaskBatchScratch(r.Context(), workspaces, tasks)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(tasks)})
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "job": job})
 }
 
-// A disconnect can no longer roll back the committed batch. Keep cleanup
-// synchronous and give all of its SSH commands a single shared deadline.
-func (s *Server) cleanupTaskBatchScratch(ctx context.Context, workspaces []domain.Workspace, tasks []domain.Task) {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
-	defer cancel()
-	s.app.CleanupDeletedTaskScratch(cleanupCtx, workspaces, tasks)
+// taskDeleteJob reports the running or not yet dismissed job; job is null when
+// there is none.
+func (s *Server) taskDeleteJob(w http.ResponseWriter, r *http.Request) {
+	session, _ := sessionFromContext(r.Context())
+	job, err := s.app.TaskDeleteJob(r.Context(), session.OwnerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": nil})
+		return
+	}
+	if err != nil {
+		s.logTaskDeleteError("status", "", err)
+		writeError(w, http.StatusInternalServerError, "task_delete_job_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": job})
+}
+
+func (s *Server) dismissTaskDeleteJob(w http.ResponseWriter, r *http.Request) {
+	session, _ := sessionFromContext(r.Context())
+	err := s.app.DismissTaskDeleteJob(r.Context(), session.OwnerID, r.PathValue("job"))
+	if errors.Is(err, store.ErrTaskDeleteJobRunning) {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "task_delete_job_running", "message": "删除仍在进行中，结束后才能关闭提示。"})
+		return
+	}
+	if err != nil {
+		s.logTaskDeleteError("dismiss", "", err)
+		writeError(w, http.StatusInternalServerError, "task_delete_job_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// The response carries only a generic code, so the cause goes to the log.
+func (s *Server) logTaskDeleteError(step, projectID string, err error) {
+	s.logger.Error("batch task delete failed", "step", step, "project", projectID, "error", err)
 }

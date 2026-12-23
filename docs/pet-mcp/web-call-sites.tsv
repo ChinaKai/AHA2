@@ -288,6 +288,8 @@ web/src/api.ts	POST	/api/v1/tasks/${taskID}/hardware/${encodeURIComponent(hardwa
 web/src/api.ts	GET/see-source	/api/v1/tasks/${taskID}/hardware/${encodeURIComponent(hardwareID)}/terminal?${query}	1
 web/src/api.ts	POST	/api/v1/tasks/batch-delete	1
 web/src/api.ts	POST	/api/v1/tasks/batch-delete-preview	1
+web/src/api.ts	GET/see-source	/api/v1/tasks/batch-delete/job	1
+web/src/api.ts	POST	/api/v1/tasks/batch-delete/job/${encodeURIComponent(id)}/dismiss	1
 web/src/api.ts	POST	/api/v1/turns/${id}/interrupt	1
 web/src/api.ts	POST	/api/v1/workspaces	1
 web/src/api.ts	GET/see-source	/api/v1/workspaces${query}	1

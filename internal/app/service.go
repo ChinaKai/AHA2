@@ -403,9 +403,12 @@ type Service struct {
 	// process serves a data directory (instancelock), so this lock covers it.
 	firstMessageMu sync.Mutex
 
-	mu                  sync.Mutex
-	cancels             map[string]context.CancelFunc
-	runContext          context.Context
+	mu         sync.Mutex
+	cancels    map[string]context.CancelFunc
+	runContext context.Context
+	// At most one background batch Task delete runs at a time.
+	taskDeleteMu        sync.Mutex
+	taskDeleteRun       *taskDeleteRun
 	runWG               sync.WaitGroup
 	closing             bool
 	settleMu            sync.Mutex
@@ -717,6 +720,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	for _, cancel := range cancels {
 		cancel()
 	}
+	s.stopTaskDeleteJob()
 	s.collaborationMu.Lock()
 	for parentTurnID, timer := range s.collaborationTimers {
 		timer.Stop()

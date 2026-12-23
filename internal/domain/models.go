@@ -1058,6 +1058,39 @@ type SkillFile struct {
 	Content string `json:"content"`
 }
 
+// TaskDeleteJob is the server-side state of one background batch delete. Every
+// Task is removed in its own transaction, so Deleted is exact at any moment.
+type TaskDeleteJob struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	// running, completed (every Task was attempted; Failed may be above zero)
+	// or failed (nothing was deleted, or the job stopped early; see Error).
+	Status  string `json:"status"`
+	Total   int    `json:"total"`
+	Deleted int    `json:"deleted"`
+	Failed  int    `json:"failed"`
+	// CleanupFailed counts deleted Tasks whose host scratch directory remains.
+	CleanupFailed int `json:"cleanup_failed"`
+	// Error is why the job stopped early: "interrupted" or "internal".
+	Error    string              `json:"error"`
+	Failures []TaskDeleteFailure `json:"failures"`
+	// The Task being deleted right now; only set while running.
+	CurrentTaskID string    `json:"current_task_id"`
+	CurrentCode   string    `json:"current_code"`
+	StartedAt     time.Time `json:"started_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	FinishedAt    time.Time `json:"finished_at"`
+}
+
+// TaskDeleteFailure is one Task the job kept, and why.
+type TaskDeleteFailure struct {
+	TaskID string `json:"task_id"`
+	Code   string `json:"code"`
+	// changed, busy or error.
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
 type Event struct {
 	Sequence      int64          `json:"sequence"`
 	ID            string         `json:"id"`
