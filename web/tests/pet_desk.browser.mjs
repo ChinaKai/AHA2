@@ -783,7 +783,7 @@ window.fetch = async (input, init = {}) => {
     }
     return json({ok: true, turn: {id: "new-turn"}});
   }
-  // The records nav probes the pet workspace's viewer before enabling its link;
+  // The records nav probes the pet workspace only on activation.
   // ?petws=fail answers like a server that cannot open it.
   if (path === "/api/v1/workspaces/workspace_pet/viewer/state") {
     return params.get("petws") === "fail" ? json({ok: false, error: "workspace_viewer_unavailable"}, 404) : json({available: true});
@@ -1245,16 +1245,18 @@ async function checkPetWorkspaceEntry(browser) {
     assert.equal(await page.locator("#pet-record-toc-nav [data-pet-record-group]").count(), 6);
   }
   const [popup] = await Promise.all([context.waitForEvent("page"), link.click()]);
+  await popup.waitForURL("**/workspace-viewer?workspace=workspace_pet");
   const opened = new URL(popup.url());
   assert.equal(opened.pathname + opened.search, "/workspace-viewer?workspace=workspace_pet");
   await popup.close();
   // Switching groups repaints the nav without a full render; the new link is
-  // probed and enabled again.
+  // enabled without another probe.
   await page.locator('[data-pet-record-group="worklog"]').click();
   await page.locator("#pet-record-worklog").waitFor();
   await page.locator("#pet-record-toc-nav a.pet-record-workspace[href]").waitFor();
   // A viewer that cannot open the workspace leaves the link disabled and says why.
   await page.goto(`${url}/?phase7=records9&language=en-US&petws=fail#pet-workbench?tab=records&group=judgment`);
+  await link.click();
   await link.locator("[data-workspace-entry-reason]:not([hidden])").waitFor();
   assert.equal(await link.getAttribute("href"), null);
   assert.equal(await link.getAttribute("aria-disabled"), "true");

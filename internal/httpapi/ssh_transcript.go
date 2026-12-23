@@ -136,8 +136,8 @@ func (c *sshTranscriptCache) read(ctx context.Context, key sshTranscriptKey, loa
 
 func sshTranscriptFromRunner(ctx context.Context, runner workspace.Runner, dir string, session domain.BackendSession, item domain.Workspace) sshTranscript {
 	cmd := sessionArtifactCommand(runner, dir, remoteBackendSessionRoot(session, dir), isolatedClaudeSessionRoot(session, item, dir), session.ProviderSession, true)
-	result, err := runner.Run(ctx, cmd, nil)
-	if err != nil || result.ExitCode != 0 {
+	result, runErr := runner.Run(ctx, cmd, nil)
+	if result.ExitCode != 0 || (runErr != nil && !workspace.IsProcessOutputError(runErr)) {
 		return sshTranscript{}
 	}
 	header, tail, ok := strings.Cut(result.Stdout, "\n")
@@ -146,6 +146,11 @@ func sshTranscriptFromRunner(ctx context.Context, runner workspace.Runner, dir s
 		return sshTranscript{}
 	}
 	value := sshTranscript{size: size, exists: true}
+	// The size line was complete before the scanner rejected a later
+	// record. Preserve it but never treat a partial tail as current usage.
+	if runErr != nil {
+		return value
+	}
 	extract := codexContextSample
 	if session.Backend == "claude" {
 		extract = claudeContextSample

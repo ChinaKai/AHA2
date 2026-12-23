@@ -21,6 +21,8 @@ import (
 type operationPeer struct {
 	handshakes, sessions, execs atomic.Int32
 	disconnected                chan struct{}
+	singleSession               atomic.Bool
+	refusals                    atomic.Int32
 }
 
 func operationFixture(t *testing.T, handle func(int32, ssh.NewChannel, *operationPeer)) (domain.Workspace, *operationPeer) {
@@ -65,7 +67,14 @@ func operationFixture(t *testing.T, handle func(int32, ssh.NewChannel, *operatio
 				defer server.Close()
 				peer.handshakes.Add(1)
 				go ssh.DiscardRequests(requests)
+				opened := false
 				for ch := range channels {
+					if opened && peer.singleSession.Load() {
+						peer.refusals.Add(1)
+						_ = ch.Reject(ssh.ResourceShortage, "one session per connection")
+						continue
+					}
+					opened = true
 					handle(peer.sessions.Add(1), ch, peer)
 				}
 				peer.disconnected <- struct{}{}
@@ -249,4 +258,46 @@ func TestSSHOperationBoundsSessionOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.check(t, 2, 3, 2)
+}
+
+func TestSSHOperationSingleSessionServer(t *testing.T) {
+	item, peer := operationFixture(t, func(_ int32, ch ssh.NewChannel, p *operationPeer) { p.success(ch) })
+	peer.singleSession.Store(true)
+	runner, release := RunnerForOperation(item)
+	defer release()
+	for i, data := range []string{"first", "second", "third"} {
+		_, err := runner.Run(t.Context(), Command{Executable: "test-write", Stdin: data, Timeout: 3 * time.Second}, nil)
+		if err != nil {
+			t.Fatalf("command %d: %v", i+1, err)
+		}
+		// One accepted session and one exec per write, including the one
+		// that had to switch to a new transport.
+		n := int32(i + 1)
+		peer.check(t, n, n, n)
+	}
+	if got := peer.refusals.Load(); got != 1 {
+		t.Fatalf("repeated channel refusals: %d", got)
+	}
+}
+
+func TestSSHOperationRefusalOnFreshConnectionIsFinal(t *testing.T) {
+	item, peer := operationFixture(t, func(i int32, ch ssh.NewChannel, p *operationPeer) {
+		if i == 1 {
+			p.success(ch)
+			return
+		}
+		_ = ch.Reject(ssh.Prohibited, "denied")
+	})
+	runner, release := RunnerForOperation(item)
+	defer release()
+	cmd := Command{Executable: "test-write", Timeout: 3 * time.Second}
+	if _, err := runner.Run(t.Context(), cmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err := runner.Run(t.Context(), cmd, nil)
+	var refused *ssh.OpenChannelError
+	if !errors.As(err, &refused) {
+		t.Fatalf("want channel refusal, got %v", err)
+	}
+	peer.check(t, 2, 3, 1)
 }

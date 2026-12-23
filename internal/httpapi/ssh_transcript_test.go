@@ -145,3 +145,31 @@ func TestSSHTranscriptWindowsArguments(t *testing.T) {
 		t.Fatal("transcript arguments mixed with PowerShell code")
 	}
 }
+
+func TestSSHTranscriptOversizedLineKeepsFileMetrics(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX transcript fixture")
+	}
+	w := domain.Workspace{ID: "fixture", RootPath: t.TempDir()}
+	counts := newTranscriptSSH(t, &w)
+	session := domain.BackendSession{ID: "backend", Backend: "codex", ProviderSession: "large", TaskID: "task", AgentID: "main"}
+	root := filepath.Join(os.Getenv("HOME"), ".codex", "sessions")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The earlier, valid usage must not be presented as the latest sample
+	// once a subsequent record exceeds the 4 MiB scanner limit.
+	const valid = `{"payload":{"type":"token_count","info":{"model_context_window":200,"last_token_usage":{"input_tokens":50}}}}` + "\n"
+	data := valid + strings.Repeat("x", 5<<20) + "\n"
+	if err := os.WriteFile(filepath.Join(root, "large.jsonl"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var s Server
+	got := s.readSSHTranscript(t.Context(), w, w.RootPath, session, domain.Turn{ID: "1", Status: domain.TurnRunning})
+	if !got.exists || got.size != int64(len(data)) || got.sample != (runtimeContextSample{}) {
+		t.Fatalf("exists=%v, size=%d (want %d), unexpected usage=%v", got.exists, got.size, len(data), got.sample.InputTokens)
+	}
+	if counts.commands.Load() != 1 {
+		t.Fatal("size required a second read")
+	}
+}

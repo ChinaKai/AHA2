@@ -1,6 +1,7 @@
 import type {ProjectTaskSource} from "./project_list.js";
 import {bindAgyAccounts, loadAgyAccounts, renderAgyAccounts} from "./agy_accounts.js";
 import {api, setAPIRequestObserver, workspaceViewerEndpoints} from "./api.js";
+import {bindWorkspaceLinks} from "./workspace_entry.js";
 import type {APIRequestSample} from "./api.js";
 import type {OnboardingChecklist} from "./onboarding.js";
 import {assistantTaskID, handlePetStreamEvent, mountAssistant, showPetSettings, notifyPetTaskIdle, notifyPetTaskReply, notifyPetTaskThinking, resumePetNavigation, setAssistantVisible} from "./assistant.js";
@@ -836,7 +837,6 @@ const state: State = {
 applyLocale("auto");
 const app = document.querySelector<HTMLDivElement>("#app");
 const isWorkspaceViewer = window.location.pathname === "/workspace-viewer";
-const workspaceEntryProbes = new Map<string, {expires: number; result: Promise<string>}>();
 let onboarding: OnboardingChecklist | null = null;
 let loadingOnboarding: Promise<OnboardingChecklist> | null = null;
 
@@ -7567,47 +7567,7 @@ function workspaceEntryHTML(className: string, {task = "", workspace = "", proje
 }
 
 function bindWorkspaceEntries(root: ParentNode = document): void {
-  const now = Date.now();
-  for (const [key, probe] of workspaceEntryProbes) {
-    if (probe.expires <= now) workspaceEntryProbes.delete(key);
-  }
-  for (const link of root.querySelectorAll<HTMLAnchorElement>("[data-workspace-entry]")) {
-    const {workspaceEntry: task = "", workspaceId: workspace = "", workspaceProject: project} = link.dataset;
-    if (!task && !workspace) continue;
-    const endpoint = workspaceViewerEndpoints(task, workspace);
-    let probe = workspaceEntryProbes.get(endpoint.view);
-    if (!probe) {
-      const result = api.request(`${endpoint.view}/state?availability=1`).then(() => "", async (error: {code?: string}) => {
-        if (error.code !== "workspace_viewer_transport_unsupported") return task ? "workspaceViewer.unavailable" : "workspaceViewer.workspaceUnavailable";
-        // Windows SSH can provide a PTY even when the POSIX viewer cannot run.
-        const terminal = await api.request<{cwd?: string}>(endpoint.terminal).catch(() => null);
-        return terminal?.cwd ? "" : "workspaceViewer.transport";
-      });
-      probe = {expires: now + 10_000, result};
-      workspaceEntryProbes.set(endpoint.view, probe);
-    }
-    void probe.result.then(error => {
-      if (!link.isConnected) return;
-      const label = link.getAttribute("aria-label") || t("workspaceViewer.open");
-      if (error) {
-        link.title = t(error);
-        link.setAttribute("aria-label", `${label} — ${link.title}`);
-        const reason = link.querySelector<HTMLElement>("[data-workspace-entry-reason]");
-        if (reason) {
-          reason.textContent = link.title;
-          reason.hidden = false;
-        }
-        return;
-      }
-      link.href = `/workspace-viewer?${new URLSearchParams(task ? {task} : {workspace})}`;
-      link.title = label;
-      link.removeAttribute("aria-disabled");
-      if (project) link.addEventListener("click", () => {
-        try { localStorage.setItem(`aha2.projectWorkspace.${project}`, workspace); } catch {}
-        link.closest("dialog")?.close();
-      });
-    });
-  }
+  bindWorkspaceLinks(root, announceStatus);
 }
 
 function draftOverview(detail: TaskDetail, workspace?: Workspace): string {

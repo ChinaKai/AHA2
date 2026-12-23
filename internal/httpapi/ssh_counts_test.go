@@ -151,7 +151,7 @@ func TestSSHRefreshCounts(t *testing.T) {
 		if err := f.database.UpsertBackendSession(ctx, session); err != nil {
 			t.Fatal(err)
 		}
-		for range 2 {
+		for i := range 2 {
 			req := httptest.NewRequestWithContext(ctx, "GET", "/", nil)
 			req.SetPathValue("id", f.task.ID)
 			rec := httptest.NewRecorder()
@@ -164,6 +164,15 @@ func TestSSHRefreshCounts(t *testing.T) {
 			}
 			if (usageNumber(detail.Turns[0].Usage, "context_tokens") == 50) != tc.exists {
 				t.Fatal("wrong occupancy")
+			}
+			// A cold detail read samples the transcript independently of
+			// the viewer. The subsequent panel read should hit that sample.
+			if i == 0 {
+				cold := [3]int32{counts.handshakes.Load(), counts.sessions.Load(), counts.commands.Load()}
+				t.Logf("detail only, exists=%v, handshake/session/exec=%v", tc.exists, cold)
+				if cold != [3]int32{1, 1, 1} {
+					t.Fatalf("unexpected detail reads: %v", cold)
+				}
 			}
 			data, err := s.loadAgentContext(ctx, agentContextKey{task: f.task.ID, agent: "main"})
 			if err != nil {

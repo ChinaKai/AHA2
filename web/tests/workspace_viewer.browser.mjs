@@ -562,6 +562,7 @@ try {
   assert.match(await builder.textContent(), /Degraded · Remote/);
   for (const [name, reason] of [["Synced copy", /read-only copy/], ["Failed checkout", /check failed/], ["Unreachable checkout", /unavailable/]]) {
     const choice = picker.getByRole("link", {name: new RegExp(name)});
+    if (name === "Unreachable checkout") await choice.click();
     await choice.getByText(reason).waitFor();
     assert.equal(await choice.isDisabled(), true);
     assert.equal(await choice.getAttribute("href"), null);

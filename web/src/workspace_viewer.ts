@@ -1582,5 +1582,17 @@ export function mountWorkspaceViewer(host: HTMLElement, copyText: (value: string
     data => { workspaces = data.workspaces || []; renderHeader(); },
     () => {},
   );
-  window.setInterval(() => { void refresh({poll: true}); }, 10_000);
+  const timer = window.setInterval(() => {
+    if (!root.isConnected) stop();
+    else void refresh({poll: true});
+  }, 10_000);
+  function stop(event?: PageTransitionEvent): void {
+    if (event?.persisted) return;
+    window.clearInterval(timer);
+    window.removeEventListener("pagehide", stop);
+    statusRequest?.abort();
+    contentRequest?.abort();
+    treeSession.abort();
+  }
+  window.addEventListener("pagehide", stop);
 }

@@ -25,9 +25,10 @@ func RunnerForOperation(item domain.Workspace) (Runner, func()) {
 // Keep at most one idle connection. A command owns its client exclusively,
 // so closing it on cancellation cannot interrupt a concurrent command.
 type sshOperation struct {
-	mu     sync.Mutex
-	idle   *ssh.Client
-	closed bool
+	mu            sync.Mutex
+	idle          *ssh.Client
+	closed        bool
+	singleSession bool
 }
 
 func (op *sshOperation) close() {
@@ -44,7 +45,7 @@ func (op *sshOperation) close() {
 func (op *sshOperation) release(client *ssh.Client, healthy bool) {
 	if op != nil && healthy {
 		op.mu.Lock()
-		if !op.closed && op.idle == nil {
+		if !op.closed && !op.singleSession && op.idle == nil {
 			op.idle = client
 			op.mu.Unlock()
 			return
@@ -75,7 +76,20 @@ func (runner *SSHRunner) openCommandSession(ctx context.Context) (*ssh.Client, *
 			}
 			_ = client.Close()
 			var refused *ssh.OpenChannelError
-			if ctx.Err() != nil || errors.As(err, &refused) {
+			if errors.As(err, &refused) {
+				// A server may limit sessions per transport or still be
+				// releasing the previous slot. Use fresh connections for
+				// the rest of this operation, including concurrent returns.
+				op.mu.Lock()
+				op.singleSession = true
+				idle := op.idle
+				op.idle = nil
+				op.mu.Unlock()
+				if idle != nil {
+					_ = idle.Close()
+				}
+			}
+			if err := ctx.Err(); err != nil {
 				return nil, nil, err
 			}
 		}
