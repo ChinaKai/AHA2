@@ -800,6 +800,13 @@ type viewerSSHCounts struct {
 
 func countedViewerSSHFixture(t *testing.T, counts *viewerSSHCounts) *workspace.SSHRunner {
 	t.Helper()
+	return loopbackSSHFixture(t, counts, "127.0.0.1", "")
+}
+
+// A private working directory lets two SSH endpoints serve the same logical
+// path from separate filesystems and run the Agent API helper over stdio.
+func loopbackSSHFixture(t *testing.T, counts *viewerSSHCounts, bind, dir string) *workspace.SSHRunner {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -816,7 +823,7 @@ func countedViewerSSHFixture(t *testing.T, counts *viewerSSHCounts) *workspace.S
 		return nil, nil
 	}}
 	config.AddHostKey(signer)
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	listener, err := net.Listen("tcp4", bind+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -859,13 +866,20 @@ func countedViewerSSHFixture(t *testing.T, counts *viewerSSHCounts) *workspace.S
 						defer channel.Close()
 						for request := range requests {
 							var payload struct{ Command string }
-							if request.Type != "exec" || ssh.Unmarshal(request.Payload, &payload) != nil || payload.Command != "sh -s" {
+							if request.Type != "exec" || ssh.Unmarshal(request.Payload, &payload) != nil || (dir == "" && payload.Command != "sh -s") {
 								_ = request.Reply(false, nil)
 								continue
 							}
 							_ = request.Reply(true, nil)
 							counts.commands.Add(1)
-							cmd := exec.CommandContext(ctx, "sh", "-s")
+							var cmd *exec.Cmd
+							if dir == "" {
+								cmd = exec.CommandContext(ctx, "sh", "-s")
+							} else {
+								cmd = exec.CommandContext(ctx, "sh", "-c", payload.Command)
+								cmd.Dir = dir
+								cmd.Env = []string{"HOME=" + os.Getenv("HOME"), "PATH=" + os.Getenv("PATH"), "GIT_CEILING_DIRECTORIES=" + filepath.Dir(dir)}
+							}
 							cmd.Stdin, cmd.Stdout, cmd.Stderr = channel, channel, channel.Stderr()
 							err := cmd.Run()
 							status := uint32(0)

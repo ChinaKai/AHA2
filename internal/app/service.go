@@ -516,6 +516,7 @@ func (s *Service) SetTaskAgentCreateHook(hook func()) {
 }
 
 type sharedContextState struct {
+	root  string
 	scope string
 	refs  int
 }
@@ -2716,35 +2717,52 @@ func (s *Service) materializeSharedContext(
 		return func() {}, nil
 	}
 	s.sharedContextMu.Lock()
-	state, ok := s.sharedContexts[root]
+	defer s.sharedContextMu.Unlock()
 	scope := sharedContextScope(workspace, root)
-	if ok && state.refs == 0 && (state.scope != scope || s.latestShared[state.scope] != root) {
-		delete(s.sharedContexts, root)
-		state, ok = nil, false
+	key := root
+	if workspace.Transport == "ssh" {
+		key = scope + "\x00" + root
 	}
-	if !ok {
-		if err := workspacepkg.MaterializeContext(ctx, workspace, workDir, root, files); err != nil {
-			s.sharedContextMu.Unlock()
+	state := s.sharedContexts[key]
+	if state != nil && state.refs == 0 && (state.scope != scope || s.latestShared[scope] != root) {
+		delete(s.sharedContexts, key)
+		state = nil
+	}
+	reuse := state != nil
+	if reuse && workspace.Transport == "ssh" {
+		// A previous Turn's lease does not prove the files still exist.
+		var err error
+		reuse, err = workspacepkg.CheckSSHSharedContext(ctx, workspace, root, files, state.refs > 0)
+		if err != nil {
 			return nil, err
 		}
-		state = &sharedContextState{scope: scope}
-		s.sharedContexts[root] = state
+	}
+	if !reuse {
+		if err := workspacepkg.MaterializeContext(ctx, workspace, workDir, root, files); err != nil {
+			return nil, err
+		}
+		if state == nil {
+			state = &sharedContextState{scope: scope, root: root}
+			s.sharedContexts[key] = state
+		}
 	}
 	state.refs++
+	// When the latest SSH root is unchanged, use the acquisition round
+	// trip for verification. Release still prunes obsolete snapshots.
+	prune := workspace.Transport != "ssh" || s.latestShared[scope] != root
 	s.latestShared[scope] = root
-	if err := s.pruneSharedContextsLocked(ctx, workspace, workDir, scope, root); err == nil {
-		s.dropPrunedSharedContextsLocked(scope)
+	if prune {
+		if err := s.pruneSharedContextsLocked(ctx, workspace, workDir, scope, root); err == nil {
+			s.dropPrunedSharedContextsLocked(scope)
+		}
 	}
-	s.sharedContextMu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			s.sharedContextMu.Lock()
 			defer s.sharedContextMu.Unlock()
-			if current := s.sharedContexts[root]; current != nil && current.refs > 0 {
-				current.refs--
-			}
+			state.refs--
 			latest := s.latestShared[scope]
 			if latest == "" {
 				return
@@ -2773,6 +2791,13 @@ func sharedContextScope(workspace domain.Workspace, root string) string {
 	if workspacepkg.IsWindowsWorkspace(workspace) {
 		root = strings.ToLower(root)
 	}
+	if workspace.Transport == "ssh" {
+		port := workspace.SSHPort
+		if port == 0 {
+			port = 22
+		}
+		return fmt.Sprintf("ssh\x00%s\x00%d\x00%s\x00%s", workspace.SSHHost, port, workspace.SSHUser, root)
+	}
 	return workspace.Transport + "\x00" + root
 }
 
@@ -2784,9 +2809,9 @@ func (s *Service) pruneSharedContextsLocked(
 	currentRoot string,
 ) error {
 	keep := make([]string, 0, len(s.sharedContexts)+1)
-	for root, state := range s.sharedContexts {
+	for _, state := range s.sharedContexts {
 		if state.scope == scope && state.refs > 0 {
-			keep = append(keep, root)
+			keep = append(keep, state.root)
 		}
 	}
 	if latest := s.latestShared[scope]; latest != "" {
@@ -2797,9 +2822,9 @@ func (s *Service) pruneSharedContextsLocked(
 
 func (s *Service) dropPrunedSharedContextsLocked(scope string) {
 	latest := s.latestShared[scope]
-	for root, state := range s.sharedContexts {
-		if state.scope == scope && state.refs == 0 && root != latest {
-			delete(s.sharedContexts, root)
+	for key, state := range s.sharedContexts {
+		if state.scope == scope && state.refs == 0 && state.root != latest {
+			delete(s.sharedContexts, key)
 		}
 	}
 }

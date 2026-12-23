@@ -80,6 +80,101 @@ func MaterializeContext(
 	return nil
 }
 
+// CheckSSHSharedContext checks all expected paths in one command. Only a
+// confirmed absence allows a reset. Recreating a lost directory is safe even
+// with live leases, but resetting a partial tree would remove their other files.
+func CheckSSHSharedContext(ctx context.Context, item domain.Workspace, root string, files map[string]string, inUse bool) (bool, error) {
+	root = cleanContextPath(item, root)
+	if _, _, err := sharedContextLocation(item, root); err != nil {
+		return false, err
+	}
+	var names strings.Builder
+	for file := range files {
+		name, ok := strings.CutPrefix(cleanContextPath(item, file), root+"/")
+		if !ok || name == "" || strings.ContainsAny(name, "\r\n\x00") {
+			return false, fmt.Errorf("invalid shared context path: %s", file)
+		}
+		names.WriteString(name)
+		names.WriteByte('\n')
+	}
+	cmd := Command{
+		Executable: "sh",
+		Args:       []string{"-c", checkSharedScript, "aha-context-check", root, fmt.Sprint(len(files))},
+		Stdin:      names.String(),
+		Timeout:    30 * time.Second,
+	}
+	if IsWindowsWorkspace(item) {
+		cmd.Executable = "powershell.exe"
+		cmd.Args = PowerShellScriptArgs(fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$root = %s
+if (-not (Test-Path -LiteralPath $root)) { 'missing'; exit 0 }
+if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw 'Invalid snapshot directory' }
+$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
+$count = 0
+while ($null -ne ($name = $reader.ReadLine())) {
+  $file = Join-Path $root $name
+  if (-not (Test-Path -LiteralPath $file)) { 'partial'; exit 0 }
+  [IO.File]::OpenRead($file).Dispose()
+  $count++
+}
+if ($count -ne %d) { throw 'Incomplete path list' }
+'ready'`, psQuote(root), len(files)))
+	}
+	result, err := RunnerFor(item).Run(ctx, cmd, nil)
+	if err != nil {
+		return false, fmt.Errorf("check SSH shared context: %w", err)
+	}
+	if result.ExitCode != 0 {
+		return false, fmt.Errorf("check SSH shared context: %s", remoteCommandDetail(result))
+	}
+	switch strings.TrimSpace(result.Stdout) {
+	case "ready":
+		return true, nil
+	case "missing":
+		return false, nil
+	case "partial":
+		if inUse {
+			return false, errors.New("cannot reset an incomplete shared context still in use")
+		}
+		return false, nil
+	default:
+		return false, errors.New("unexpected SSH shared context check response")
+	}
+}
+
+const checkSharedScript = `set -eu
+# A failed lookup below an inaccessible parent is not evidence of absence.
+missing() {
+  p=$1
+  while [ ! -e "$p" ]; do
+    [ ! -L "$p" ] || exit 1
+    case "$p" in
+      */*) p=${p%/*}; p=${p:-/} ;;
+      *) p=. ;;
+    esac
+  done
+  [ -d "$p" ] && [ -x "$p" ] || exit 1
+  echo "$2"
+  exit 0
+}
+[ -e "$1" ] || missing "$1" missing
+[ -d "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] || exit 1
+# Read in bulk. Split only on newlines, with glob expansion disabled.
+names=$(cat)
+set -f
+IFS='
+'
+count=0
+for name in $names; do
+  file=$1/$name
+  [ -e "$file" ] || missing "$file" partial
+  [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+  : < "$file"
+  count=$((count+1))
+done
+[ "$count" -eq "$2" ] || exit 1
+echo ready`
+
 // PruneSharedContexts removes obsolete immutable shared Context snapshots next
 // to currentRoot. The boundary is deliberately narrower than .aha2-context:
 // only direct children of the same Task directory whose names match the
