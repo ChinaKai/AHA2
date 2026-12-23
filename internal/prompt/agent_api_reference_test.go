@@ -52,16 +52,14 @@ func TestAgentAPIReferenceTellsTheAgentToUseTheVariable(t *testing.T) {
 		t.Fatal("the agent-api reference is missing from the shared manifest")
 	}
 
-	if !strings.Contains(reference, "AHA2_AGENT_API_URL") {
-		t.Fatal("reference does not name the environment variable the agent must use")
-	}
-	// The stale-address failure this prevents: a lone literal presented as the API.
 	if strings.Contains(reference, "exposes a Task-scoped API at http") {
 		t.Fatal("reference still presents one fixed address as authoritative")
 	}
-	// The literal still renders, but only as a hint alongside the variable.
-	if !strings.Contains(reference, "http://127.0.0.1:8766") {
-		t.Fatal("the literal hint address stopped rendering")
+	if strings.Contains(reference, input.AgentAPIURL) {
+		t.Fatal("shared reference contains a Turn-specific address")
+	}
+	if !strings.Contains(reference, "$AHA2_AGENT_API_URL/api/v1/agent/capabilities") {
+		t.Fatal("HTTP fallback example must resolve the address at call time")
 	}
 	if !strings.Contains(reference, "stale") {
 		t.Fatal("reference does not warn that an earlier address may be stale")

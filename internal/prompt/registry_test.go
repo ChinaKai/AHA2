@@ -633,8 +633,16 @@ func TestSharedSnapshotChangesWithSharedContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	input.ProjectKnowledge = append([]domain.KnowledgeEntry(nil), input.ProjectKnowledge...)
-	input.ProjectKnowledge[1].Body = "Updated detail body"
 	input.ProjectKnowledge[1].Revision++
+	revised, err := engine.Build(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.SharedRoot == revised.SharedRoot {
+		t.Fatal("knowledge revision alone must invalidate the snapshot")
+	}
+	first = revised
+	input.ProjectKnowledge[1].Body = "Updated detail body"
 	second, err := engine.Build(ctx, input)
 	if err != nil {
 		t.Fatal(err)
@@ -656,14 +664,30 @@ func TestSharedSnapshotChangesWithSharedContent(t *testing.T) {
 	if first.SharedRoot == second.SharedRoot {
 		t.Fatalf("Skill change reused immutable snapshot root: %s", first.SharedRoot)
 	}
+
+	// Changing the reachable address preserves the entire shared manifest.
+	// Losing HTTP access must still change both the reference and upload guidance.
 	first = second
 	input.AgentAPIURL = "http://127.0.0.1:9876"
 	second, err = engine.Build(ctx, input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.SharedRoot == second.SharedRoot {
-		t.Fatalf("Agent API URL change reused immutable snapshot root: %s", first.SharedRoot)
+	if first.SharedRoot != second.SharedRoot || !reflect.DeepEqual(first.SharedManifest, second.SharedManifest) {
+		t.Fatal("changing only the proxy port invalidated the shared snapshot")
+	}
+	input.AgentAPIURL = ""
+	withoutHTTP, err := engine.Build(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withoutHTTP.SharedRoot == second.SharedRoot {
+		t.Fatal("removing HTTP access reused the shared snapshot")
+	}
+	for _, item := range withoutHTTP.SharedManifest {
+		if item.ID == "agent-api" || strings.Contains(item.Content, "POST /api/v1/agent/turn/attachments") {
+			t.Fatalf("HTTP fallback remained in %s", item.ID)
+		}
 	}
 }
 
@@ -694,8 +718,20 @@ func TestSharedSnapshotFollowsAvailableSharedResources(t *testing.T) {
 			t.Fatalf("disabled knowledge remained in shared snapshot: %s", item.ID)
 		}
 	}
-	input.AgentAPIURL = ""
 	input.Skills = nil
+	withoutSkills, err := engine.Build(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SharedRoot == withoutSkills.SharedRoot || strings.Contains(withoutSkills.EffectivePrompt, "shared-skill") {
+		t.Fatal("removed Skill remained available in the next Turn")
+	}
+	for _, item := range withoutSkills.SharedManifest {
+		if strings.HasPrefix(item.ID, "skill-") {
+			t.Fatalf("removed Skill remained in the shared snapshot: %s", item.ID)
+		}
+	}
+	input.AgentAPIURL = ""
 	result, err = engine.Build(ctx, input)
 	if err != nil {
 		t.Fatal(err)

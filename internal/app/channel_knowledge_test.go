@@ -3,13 +3,17 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/knowledgevault"
+	"github.com/ChinaKai/AHA2/internal/prompt"
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -344,6 +348,85 @@ func TestChannelGroupKnowledgeReadsOnlyTheSelectedWorkspaceProject(t *testing.T)
 	}
 	if entries := groupEntries(t, fixture, otherGroup); len(entries) != 0 {
 		t.Fatalf("another group's access leaked into an unconfigured group: %#v", entries)
+	}
+}
+
+func TestSharedSnapshotAfterGroupKnowledgeRevocation(t *testing.T) {
+	f := newChannelKnowledgeFixture(t)
+	const chat = "oc_snapshot"
+	conversation := groupConversation(t, f, chat)
+	setGroupAccess(t, f, chat, "workspace-channel-legacy", true)
+	ws := domain.Workspace{Transport: "native", RootPath: t.TempDir()}
+	build := func(task, turn, address string) prompt.BuildResult {
+		t.Helper()
+		result, err := f.service.prompts.Build(f.ctx, prompt.BuildInput{
+			Workspace: ws, Task: domain.Task{ID: task}, CurrentTurnID: turn,
+			Agent: domain.TaskAgent{AgentID: "main", Role: "main"}, AgentAPIURL: address,
+			KnowledgeEnabled: true, ProjectKnowledge: groupEntries(t, f, conversation),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	acquire := func(result prompt.BuildResult) func() {
+		t.Helper()
+		files := make(map[string]string, len(result.SharedManifest))
+		for _, item := range result.SharedManifest {
+			files[item.Path] = item.Content
+		}
+		release, err := f.service.materializeSharedContext(f.ctx, ws, ws.RootPath, result.SharedRoot, files)
+		if err != nil {
+			t.Errorf("acquiring shared snapshot: %v", err)
+			return func() {}
+		}
+		return release
+	}
+
+	// Two overlapping Turns can share one directory, but another Task with
+	// identical content must retain an independent copy.
+	first := build("task-a", "one", "http://127.0.0.1:41001")
+	second := build("task-a", "two", "http://127.0.0.1:41002")
+	other := build("task-b", "three", "http://127.0.0.1:41003")
+	if first.SharedRoot != second.SharedRoot || first.SharedRoot == other.SharedRoot {
+		t.Fatal("snapshot sharing did not follow Task boundaries")
+	}
+	var wg sync.WaitGroup
+	var releaseFirst, releaseSecond, releaseOther func()
+	wg.Go(func() { releaseFirst = acquire(first) })
+	wg.Go(func() { releaseSecond = acquire(second) })
+	wg.Go(func() { releaseOther = acquire(other) })
+	wg.Wait()
+	defer releaseOther()
+
+	setGroupAccess(t, f, chat, "workspace-channel-legacy", false)
+	revoked := build("task-a", "four", "http://127.0.0.1:41002")
+	if revoked.SharedRoot == first.SharedRoot || strings.Contains(revoked.EffectivePrompt, first.SharedRoot) {
+		t.Fatal("new Turn still points to the previously authorized snapshot")
+	}
+	for _, item := range revoked.SharedManifest {
+		if strings.Contains(item.Content, "legacy-readable") || strings.Contains(item.Content, "still legacy") {
+			t.Fatalf("revoked knowledge survived in %s", item.ID)
+		}
+	}
+	releaseRevoked := acquire(revoked)
+	defer releaseRevoked()
+	note := func(root string) string { return filepath.Join(root, "knowledge", "project", "legacy-readable.md") }
+	if _, err := os.Stat(note(revoked.SharedRoot)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("revoked note in new snapshot: %v", err)
+	}
+	releaseFirst()
+	for _, root := range []string{first.SharedRoot, other.SharedRoot} {
+		if _, err := os.Stat(note(root)); err != nil {
+			t.Fatalf("active snapshot lost its note: %v", err)
+		}
+	}
+	releaseSecond()
+	if _, err := os.Stat(first.SharedRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old snapshot survived its last reference: %v", err)
+	}
+	if _, err := os.Stat(note(other.SharedRoot)); err != nil {
+		t.Fatalf("cleanup removed the other Task's note: %v", err)
 	}
 }
 
