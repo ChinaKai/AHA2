@@ -178,7 +178,8 @@ func (s *Service) ReadWorkspaceViewerTarget(ctx context.Context, taskID, workspa
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	s.loadWorkspaceSSHPassword(&item)
-	runner := workspace.RunnerFor(item)
+	runner, closeRunner := workspace.RunnerForOperation(item)
+	defer closeRunner()
 	var metadata workspace.GitCheckoutMetadata
 	if task.Isolation == "worktree" && root != item.RootPath {
 		metadata, err = workspace.CheckGitCheckoutMetadata(ctx, runner, item.RootPath, root)

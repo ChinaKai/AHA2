@@ -112,7 +112,8 @@ func EnsureAgentProxyHelper(ctx context.Context, item domain.Workspace, workDir,
 	if IsWindowsWorkspace(item) {
 		return AgentProxyHelper{}, fmt.Errorf("Agent API stdio 代理暂不支持 Windows 工作区")
 	}
-	runner := RunnerFor(item)
+	runner, closeRunner := RunnerForOperation(item)
+	defer closeRunner()
 	if override := strings.TrimSpace(os.Getenv(agentProxyHelperOverride)); override != "" {
 		source, err := agentProxyExecSource(override)
 		if err != nil {
@@ -163,12 +164,18 @@ func ensureAgentProxy(ctx context.Context, item domain.Workspace, runner Runner,
 			note: "共享目录不可用，改用本 Task 的 scratch 目录（随 Task 收尾清理）",
 		})
 	}
-	if tempDir, tempErr := agentProxyTempDirectory(ctx, runner); tempErr == nil {
-		candidates = append(candidates, candidate{dir: tempDir, note: "工作区目录不可用，改用工作区临时目录"})
-	}
+	// Resolve the host's temporary directory only if both preferred locations fail.
+	candidates = append(candidates, candidate{note: "工作区目录不可用，改用工作区临时目录"})
 
 	var failures []string
 	for _, entry := range candidates {
+		if entry.dir == "" {
+			dir, err := agentProxyTempDirectory(ctx, runner)
+			if err != nil {
+				break
+			}
+			entry.dir = dir
+		}
 		helperPath, err := ensureAgentProxyAt(ctx, runner, entry.dir, targetName, source, manifest)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s：%v", entry.dir, err))

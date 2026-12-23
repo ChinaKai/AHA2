@@ -35,6 +35,7 @@ type SSHRunner struct {
 	Platform         string
 	KnownHostsPaths  []string
 	PrivateKeyPaths  []string
+	operation        *sshOperation
 	platformMu       sync.Mutex
 	detectedPlatform string
 }
@@ -63,11 +64,10 @@ func (runner *SSHRunner) Run(parent context.Context, command Command, onLine Lin
 	if command.ReverseForward != nil {
 		return runner.runWithReverseForward(ctx, command, platform, onLine)
 	}
-	return runner.runConnected(ctx, command, platform, onLine)
-}
-
-// runConnected runs the command on its own SSH connection.
-func (runner *SSHRunner) runConnected(ctx context.Context, command Command, platform string, onLine LineHandler) (Result, error) {
+	// Keep streaming backends on their own connection.
+	if command.Input == nil {
+		return runner.execCommand(ctx, nil, command, platform, onLine)
+	}
 	client, err := runner.dial(ctx)
 	if err != nil {
 		return Result{}, err
@@ -215,9 +215,23 @@ printf '%s' "$body"`
 	return verifyAHA2HealthPayload(result.Stdout)
 }
 
-// execCommand builds the transport-specific invocation and runs it on an
-// established connection.
-func (runner *SSHRunner) execCommand(ctx context.Context, client *ssh.Client, command Command, platform string, onLine LineHandler) (Result, error) {
+// A supplied client belongs to the streaming command or reverse forward.
+// Otherwise obtain an exclusive session before creating a process mark.
+func (runner *SSHRunner) execCommand(ctx context.Context, client *ssh.Client, command Command, platform string, onLine LineHandler) (_ Result, retErr error) {
+	var session *ssh.Session
+	var err error
+	if client == nil {
+		client, session, err = runner.openCommandSession(ctx)
+		if err == nil {
+			defer func() { runner.operation.release(client, retErr == nil && ctx.Err() == nil) }()
+		}
+	} else {
+		session, err = openSSHSession(ctx, client)
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	defer session.Close()
 	if isWindowsPlatform(platform) {
 		// The PowerShell bootstrap reads a length-prefixed metadata frame and
 		// then copies the rest of its stdin to the child, so a running command
@@ -226,7 +240,7 @@ func (runner *SSHRunner) execCommand(ctx context.Context, client *ssh.Client, co
 		if err != nil {
 			return Result{}, err
 		}
-		return runner.execOnClient(ctx, client, windowsBootstrapCommand(), payload, command.Input, command.OutputLimit, onLine, command.StdoutLineLimit)
+		return runSSHSession(ctx, client, session, windowsBootstrapCommand(), payload, command.Input, command.OutputLimit, onLine, nil, command.StdoutLineLimit)
 	}
 	// Tag the remote tree so an interrupt or timeout can end it; closing the
 	// connection alone leaves the remote processes running.
@@ -246,14 +260,14 @@ func (runner *SSHRunner) execCommand(ctx context.Context, client *ssh.Client, co
 		if err != nil {
 			return Result{}, err
 		}
-		result, runErr := runner.execOnClientWithCancel(ctx, client, streamBootstrapCommand(), metadata+command.Stdin, command.Input, command.OutputLimit, onLine, onCancel, command.StdoutLineLimit)
+		result, runErr := runSSHSession(ctx, client, session, streamBootstrapCommand(), metadata+command.Stdin, command.Input, command.OutputLimit, onLine, onCancel, command.StdoutLineLimit)
 		return runner.finishPOSIXRun(result, runErr, mark)
 	}
 	script, err := remoteScript(command)
 	if err != nil {
 		return Result{}, err
 	}
-	result, runErr := runner.execOnClientWithCancel(ctx, client, "sh -s", script, nil, command.OutputLimit, onLine, onCancel, command.StdoutLineLimit)
+	result, runErr := runSSHSession(ctx, client, session, "sh -s", script, nil, command.OutputLimit, onLine, onCancel, command.StdoutLineLimit)
 	return runner.finishPOSIXRun(result, runErr, mark)
 }
 
@@ -311,23 +325,20 @@ func (runner *SSHRunner) dial(ctx context.Context) (*ssh.Client, error) {
 	return runner.connect(ctx, net.JoinHostPort(runner.Host, strconv.Itoa(port)))
 }
 
-func (runner *SSHRunner) runRaw(parent context.Context, remoteCommand, stdin string, timeout time.Duration, outputLimit int, onLine LineHandler) (Result, error) {
-	port := runner.Port
-	if port == 0 {
-		port = 22
-	}
+func (runner *SSHRunner) runRaw(parent context.Context, remoteCommand, stdin string, timeout time.Duration, outputLimit int, onLine LineHandler) (_ Result, retErr error) {
 	ctx := parent
 	cancel := func() {}
 	if timeout > 0 {
 		ctx, cancel = context.WithTimeout(parent, timeout)
 	}
 	defer cancel()
-	client, err := runner.connect(ctx, net.JoinHostPort(runner.Host, strconv.Itoa(port)))
+	client, session, err := runner.openCommandSession(ctx)
 	if err != nil {
 		return Result{}, err
 	}
-	defer client.Close()
-	return runner.execOnClient(ctx, client, remoteCommand, stdin, nil, outputLimit, onLine, 0)
+	defer func() { runner.operation.release(client, retErr == nil && ctx.Err() == nil) }()
+	defer session.Close()
+	return runSSHSession(ctx, client, session, remoteCommand, stdin, nil, outputLimit, onLine, nil, 0)
 }
 
 // runScriptWithStdin runs script through `sh -c` with arguments, feeding the
@@ -336,18 +347,14 @@ func (runner *SSHRunner) runRaw(parent context.Context, remoteCommand, stdin str
 // It exists for transfers that must stay out of the command line: the helper
 // binary is tens of megabytes, and embedding it in the script (the ordinary
 // command path) would base64 it into an argument list.
-func (runner *SSHRunner) runScriptWithStdin(ctx context.Context, script string, args []string, input io.Reader, timeout time.Duration, outputLimit int) (Result, error) {
+func (runner *SSHRunner) runScriptWithStdin(ctx context.Context, script string, args []string, input io.Reader, timeout time.Duration, outputLimit int) (_ Result, retErr error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	client, err := runner.dial(ctx)
+	client, session, err := runner.openCommandSession(ctx)
 	if err != nil {
 		return Result{}, err
 	}
-	defer client.Close()
-	session, err := client.NewSession()
-	if err != nil {
-		return Result{}, err
-	}
+	defer func() { runner.operation.release(client, retErr == nil && ctx.Err() == nil) }()
 	defer session.Close()
 	session.Stdin = input
 	stdoutPipe, err := session.StdoutPipe()
@@ -373,6 +380,11 @@ func (runner *SSHRunner) runScriptWithStdin(ctx context.Context, script string, 
 	var runErr error
 	select {
 	case runErr = <-done:
+		// A refused exec can leave the output pipes open indefinitely.
+		var exitErr *ssh.ExitError
+		if runErr != nil && !errors.As(runErr, &exitErr) {
+			_ = client.Close()
+		}
 	case <-ctx.Done():
 		_ = client.Close()
 		runErr = <-done
@@ -393,31 +405,18 @@ func (runner *SSHRunner) runScriptWithStdin(ctx context.Context, script string, 
 	return result, runErr
 }
 
-// execOnClient runs one command over an already-established connection. Splitting
-// it out lets a caller reuse the same connection for a reverse forward, whose
-// lifetime must match the command's.
-func (runner *SSHRunner) execOnClient(ctx context.Context, client *ssh.Client, remoteCommand, stdin string, input <-chan string, outputLimit int, onLine LineHandler, stdoutLineLimit int) (Result, error) {
-	return runner.execOnClientWithCancel(ctx, client, remoteCommand, stdin, input, outputLimit, onLine, nil, stdoutLineLimit)
-}
-
-// execOnClientWithCancel is execOnClient with a hook that runs when the context
-// ends while the command is still running, before the connection is closed.
-func (runner *SSHRunner) execOnClientWithCancel(ctx context.Context, client *ssh.Client, remoteCommand, stdin string, input <-chan string, outputLimit int, onLine LineHandler, onCancel func() bool, stdoutLineLimit int) (Result, error) {
+// runSSHSession sends exactly one exec request. The cancellation hook may
+// open a second channel on this command's still-exclusive connection.
+func runSSHSession(ctx context.Context, client *ssh.Client, session *ssh.Session, remoteCommand, stdin string, input <-chan string, outputLimit int, onLine LineHandler, onCancel func() bool, stdoutLineLimit int) (Result, error) {
+	// Building a large stdin payload can outlast the deadline after the
+	// session was opened. Do not start a command already cancelled.
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	readContext, stopOutput := context.WithCancel(ctx)
 	defer stopOutput()
 	start := time.Now()
-	// NewSession has no context parameter. Bound channel creation too,
-	// including when a recovery probe reaches a half-open SSH connection.
-	stopOpening := context.AfterFunc(ctx, func() { _ = client.Close() })
-	session, err := client.NewSession()
-	stopOpening()
-	if err != nil {
-		if ctx.Err() != nil {
-			return Result{}, ctx.Err()
-		}
-		return Result{}, err
-	}
-	defer session.Close()
+	var err error
 	var stdinPipe io.WriteCloser
 	if input == nil {
 		session.Stdin = strings.NewReader(stdin)
@@ -463,6 +462,11 @@ func (runner *SSHRunner) execOnClientWithCancel(ctx context.Context, client *ssh
 	var treeStopped bool
 	select {
 	case runErr = <-done:
+		// A refused exec can leave the output pipes open indefinitely.
+		var exitErr *ssh.ExitError
+		if runErr != nil && !errors.As(runErr, &exitErr) {
+			_ = client.Close()
+		}
 	case <-readContext.Done():
 		if onCancel != nil {
 			treeStopped = onCancel()

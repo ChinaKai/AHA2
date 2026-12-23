@@ -34,7 +34,12 @@ func TestSSHScanFailureCallsCancelBeforeClosingConnection(t *testing.T) {
 	defer client.Close()
 	calls := 0
 	var hookError error
-	_, err = runner.execOnClientWithCancel(ctx, client, "synthetic", "", make(chan string), 512, nil, func() bool {
+	session, err := openSSHSession(ctx, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	_, err = runSSHSession(ctx, client, session, "synthetic", "", make(chan string), 512, nil, func() bool {
 		calls++
 		// ssh.DiscardRequests replies false to this probe. A nil transport error
 		// proves the hook ran while the same authenticated connection was alive.

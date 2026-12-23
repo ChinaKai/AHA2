@@ -181,6 +181,7 @@ type Server struct {
 	systemCachedAt           time.Time
 	systemCache              map[string]any
 	runtimeContextCache      runtimeContextCache
+	sshTranscripts           sshTranscriptCache
 	knowledgeVault           *knowledgevault.Manager
 	knowledgeVaultSync       *knowledgevault.Syncer
 	// revealPath opens a vault path in the host file manager. It is nil in

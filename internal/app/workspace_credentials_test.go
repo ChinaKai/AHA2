@@ -28,7 +28,8 @@ func TestSSHPasswordWorktreeAndWorkspaceEntrypoints(t *testing.T) {
 		t.Skip("Git is unavailable")
 	}
 	fixture, project, item, root := petGitFixture(t)
-	sshRunner := viewerSSHFixture(t)
+	var counts viewerSSHCounts
+	sshRunner := countedViewerSSHFixture(t, &counts)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv(workspace.ClaudeCodeOAuthTokenEnv, "")
@@ -53,10 +54,32 @@ func TestSSHPasswordWorktreeAndWorkspaceEntrypoints(t *testing.T) {
 	if err := fixture.service.secrets.PutMany(map[string]string{item.SSHCredentialRef: sshRunner.Password}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("viewer", func(t *testing.T) {
+		if _, err := exec.LookPath("python3"); err != nil {
+			t.Skip("POSIX viewer requires python3")
+		}
+		var version string
+		for _, summary := range []bool{false, true} {
+			val, err := fixture.service.ReadWorkspaceViewerTarget(fixture.ctx, "", item.ID, WorkspaceViewerRequest{View: "state", Summary: summary})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := val.(viewerState)
+			if !state.IsGit || state.Version == "" || summary && state.Version != version {
+				t.Fatal("state and summary disagree")
+			}
+			version = state.Version
+			counts.checkOperation(t, fmt.Sprintf("viewer summary=%t", summary))
+		}
+	})
+
 	var passwordReceived string
 	fixture.service.SetWorkspacePreparer(workspacePreparerFunc(func(ctx context.Context, ws domain.Workspace, id, target, branch, isolation, dir string) (PreparedWorkspace, error) {
 		passwordReceived = ws.SSHPassword
 		prepared, err := workspace.PrepareTaskWorkspace(ctx, ws, id, target, branch, isolation, dir)
+		if err == nil {
+			counts.checkOperation(t, "prepare")
+		}
 		return PreparedWorkspace(prepared), err
 	}))
 	input := CreateTaskInput{
@@ -96,9 +119,17 @@ func TestSSHPasswordWorktreeAndWorkspaceEntrypoints(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			other, err := fixture.database.CreateAttachment(fixture.ctx, task.ID, "second.txt", "text/plain", []byte("second"), fixture.createdAt)
+			if err != nil {
+				t.Fatal(err)
+			}
 			paths, _ := fixture.service.materializeLiveInboxAttachments(fixture.ctx, task, []domain.AgentInboxItem{
-				{Payload: map[string]any{"attachments": []domain.Attachment{attachment}}},
+				{Payload: map[string]any{"attachments": []domain.Attachment{attachment, other}}},
 			})
+			counts.checkOperation(t, "live inbox attachments")
+			if paths[other.ID] == "" {
+				t.Fatal("second attachment missing")
+			}
 			materialized, err := os.ReadFile(filepath.Join(task.TaskWorkspacePath, filepath.FromSlash(paths[attachment.ID])))
 			if err != nil || string(materialized) != string(content) {
 				t.Fatalf("live Inbox attachment missing from the SSH worktree: %v", err)
@@ -112,6 +143,7 @@ func TestSSHPasswordWorktreeAndWorkspaceEntrypoints(t *testing.T) {
 			if err != nil || !finalized.WorktreeRemoved || !finalized.BranchDeleted {
 				t.Fatalf("password-authenticated worktree finalization = %+v, %v", finalized, err)
 			}
+			counts.checkOperation(t, "finalize unchanged worktree")
 		})
 	}
 

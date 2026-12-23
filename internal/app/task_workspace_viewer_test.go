@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -790,6 +791,15 @@ func TestWorkspaceViewerOverSSH(t *testing.T) {
 
 func viewerSSHFixture(t *testing.T) *workspace.SSHRunner {
 	t.Helper()
+	return countedViewerSSHFixture(t, new(viewerSSHCounts))
+}
+
+type viewerSSHCounts struct {
+	handshakes, sessions, commands atomic.Int32
+}
+
+func countedViewerSSHFixture(t *testing.T, counts *viewerSSHCounts) *workspace.SSHRunner {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -833,6 +843,7 @@ func viewerSSHFixture(t *testing.T) *workspace.SSHRunner {
 				if err != nil {
 					return
 				}
+				counts.handshakes.Add(1)
 				go ssh.DiscardRequests(requests)
 				for peer := range channels {
 					if peer.ChannelType() != "session" {
@@ -844,6 +855,7 @@ func viewerSSHFixture(t *testing.T) *workspace.SSHRunner {
 						continue
 					}
 					go func() {
+						counts.sessions.Add(1)
 						defer channel.Close()
 						for request := range requests {
 							var payload struct{ Command string }
@@ -852,6 +864,7 @@ func viewerSSHFixture(t *testing.T) *workspace.SSHRunner {
 								continue
 							}
 							_ = request.Reply(true, nil)
+							counts.commands.Add(1)
 							cmd := exec.CommandContext(ctx, "sh", "-s")
 							cmd.Stdin, cmd.Stdout, cmd.Stderr = channel, channel, channel.Stderr()
 							err := cmd.Run()
@@ -869,4 +882,13 @@ func viewerSSHFixture(t *testing.T) *workspace.SSHRunner {
 	}()
 	return &workspace.SSHRunner{Host: host, Port: port, User: "viewer", Auth: "password", Password: password,
 		Platform: "linux/amd64", KnownHostsPaths: []string{pin}, PrivateKeyPaths: []string{pin}}
+}
+
+func (c *viewerSSHCounts) checkOperation(t *testing.T, name string) {
+	t.Helper()
+	h, s, n := c.handshakes.Swap(0), c.sessions.Swap(0), c.commands.Swap(0)
+	t.Logf("%s handshake/session/exec=%d/%d/%d", name, h, s, n)
+	if h != 1 || s != n || n < 2 {
+		t.Errorf("%s should run multiple commands over one connection", name)
+	}
 }

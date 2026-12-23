@@ -1191,9 +1191,15 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 	active := activeContextSession(sessions)
 	metrics := contextMetrics(latest, sessions, active)
 	if active.ID != "" {
-		size, exists := backendSessionArtifactSize(
-			ctx, active.BackendSession, workspace, taskRuntimeWorkDir(task, workspace),
-		)
+		var size int64
+		var exists bool
+		dir := taskRuntimeWorkDir(task, workspace)
+		if usesSSH(workspace) {
+			value := s.readSSHTranscript(ctx, workspace, dir, active.BackendSession, latest)
+			size, exists = value.size, value.exists
+		} else {
+			size, exists = backendSessionArtifactSize(ctx, active.BackendSession, workspace, dir)
+		}
 		metrics["session_size_bytes"] = size
 		metrics["session_exists"] = exists
 	}
@@ -1602,7 +1608,10 @@ func (s *Server) applyCodexRuntimeContext(ctx context.Context, turns []domain.Tu
 		sample, cached := samples[session.ID]
 		if !cached && !missing[session.ID] {
 			var found bool
-			if session.Backend == "claude" {
+			if usesSSH(workspace) {
+				sample = s.readSSHTranscript(ctx, workspace, taskRuntimeWorkDir(task, workspace), session, *turn).sample
+				found = sample.InputTokens > 0
+			} else if session.Backend == "claude" {
 				sample, found = claudeRuntimeContext(
 					ctx, session, workspace, taskRuntimeWorkDir(task, workspace), &s.runtimeContextCache,
 				)

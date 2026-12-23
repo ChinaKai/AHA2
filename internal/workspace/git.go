@@ -25,13 +25,17 @@ func PrepareTaskWorkspace(ctx context.Context, item domain.Workspace, taskID, ta
 	if isolation != "worktree" {
 		return PreparedTaskWorkspace{Path: item.RootPath}, nil
 	}
-	return prepareGitWorktree(ctx, item, RunnerFor(item), taskID, targetBranch, taskBranch, worktreeDir, "")
+	runner, closeRunner := RunnerForOperation(item)
+	defer closeRunner()
+	return prepareGitWorktree(ctx, item, runner, taskID, targetBranch, taskBranch, worktreeDir, "")
 }
 
 // PrepareTaskWorkspaceAtBase starts a new task branch at a previously resolved
 // commit. targetBranch still identifies the branch used to finalize the task.
 func PrepareTaskWorkspaceAtBase(ctx context.Context, item domain.Workspace, taskID, targetBranch, taskBranch, worktreeDir, baseCommit string) (PreparedTaskWorkspace, error) {
-	return prepareGitWorktree(ctx, item, RunnerFor(item), taskID, targetBranch, taskBranch, worktreeDir, baseCommit)
+	runner, closeRunner := RunnerForOperation(item)
+	defer closeRunner()
+	return prepareGitWorktree(ctx, item, runner, taskID, targetBranch, taskBranch, worktreeDir, baseCommit)
 }
 
 func prepareGitWorktree(ctx context.Context, item domain.Workspace, runner Runner, taskID, targetBranch, taskBranch, worktreeDir, baseCommit string) (PreparedTaskWorkspace, error) {
@@ -159,7 +163,8 @@ func ResolveWorktreeBase(ctx context.Context, item domain.Workspace, ref string)
 	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsRune(ref, 0) {
 		return "", fmt.Errorf("invalid base_ref")
 	}
-	runner := RunnerFor(item)
+	runner, closeRunner := RunnerForOperation(item)
+	defer closeRunner()
 	gitArgs := worktreeGitArgs(item, runner)
 	valid, err := runner.Run(ctx, Command{
 		Executable: "git", Args: append(gitArgs, "check-ref-format", "--allow-onelevel", ref),

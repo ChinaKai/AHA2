@@ -159,7 +159,7 @@ func TestWriteLiveAttachmentNative(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	content := []byte{0x89, 'P', 'N', 'G', 0x00, 0x01}
-	if err := writeLiveAttachment(context.Background(), domain.Workspace{Transport: "native", RootPath: root}, root,
+	if err := writeLiveAttachment(context.Background(), domain.Workspace{Transport: "native", RootPath: root}, nil, root,
 		".aha2-context/live-attachments/attachment-1/screen.png", content); err != nil {
 		t.Fatal(err)
 	}

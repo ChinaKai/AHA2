@@ -80,7 +80,9 @@ func (detector Detector) Detect(ctx context.Context, item domain.Workspace) (dom
 	if item.Transport == "ssh" {
 		item.Platform = ""
 	}
-	return detector.detectWithRunner(ctx, item, RunnerFor(item))
+	runner, closeRunner := RunnerForOperation(item)
+	defer closeRunner()
+	return detector.detectWithRunner(ctx, item, runner)
 }
 
 func (detector Detector) detectWithRunner(ctx context.Context, item domain.Workspace, runner Runner) (domain.Workspace, error) {

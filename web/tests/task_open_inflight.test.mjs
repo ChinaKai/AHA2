@@ -27,3 +27,8 @@ test("a connected event stream stops fallback polling", () => {
   // that never connects is covered by the 2s refresh.
   assert.match(main, /if \(taskFallbackTimer !== null\) return;/);
 });
+
+test("runtime refresh stops fetching a previously opened context panel after it closes", () => {
+  const refresh = main.slice(main.indexOf("async function refreshTaskRuntime("));
+  assert.match(refresh, /if \(state\.taskTool === "context" && state\.taskContext\) \{\s*const context = await api\.agentContext\(taskID, agentID\);/);
+});

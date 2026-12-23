@@ -4251,7 +4251,7 @@ async function refreshTaskRuntime(taskID: string): Promise<void> {
   // failed context read must not leave a terminal Turn ticking in the DOM.
   if (changed) updateTaskLiveRegions();
   let panelsChanged = false;
-  if (state.taskContext) {
+  if (state.taskTool === "context" && state.taskContext) {
     const context = await api.agentContext(taskID, agentID);
     if (!current()) return;
     state.taskContext = context;

@@ -22,8 +22,8 @@ const runtimeContextScanLines = 4000
 // runtimeContextCacheTTL bounds how long a transcript sample may be served
 // without re-reading the file. Appends touch mtime/size and bypass the TTL
 // immediately, so the TTL only matters for scans that found nothing (for
-// example while a session is still starting). Remote runners are not cached:
-// validating their file identity would cost another round-trip.
+// example while a session is still starting). SSH uses a separate, bounded cache for
+// both occupancy and file size, since checking mtime would require a login.
 const runtimeContextCacheTTL = 5 * time.Second
 
 type runtimeContextSample struct {
@@ -346,6 +346,23 @@ func backendSessionArtifactSizeFromRunner(
 	runner workspace.Runner,
 	workDir, root, isolatedRoot, sessionID string,
 ) (int64, bool) {
+	command := sessionArtifactCommand(runner, workDir, root, isolatedRoot, sessionID, false)
+	result, err := runner.Run(ctx, command, nil)
+	if err != nil || result.ExitCode != 0 {
+		return 0, false
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(result.Stdout), 10, 64)
+	return size, err == nil
+}
+
+func sessionArtifactCommand(runner workspace.Runner, workDir, root, isolatedRoot, sessionID string, includeTail bool) workspace.Command {
+	posixRead := `wc -c < "$file"`
+	windowsRead := `[Console]::Out.Write($file.Length)`
+	if includeTail {
+		posixRead += ` && tail -n 4000 "$file"`
+		windowsRead = `[Console]::Out.WriteLine($file.Length)
+Get-Content -LiteralPath $file.FullName -Tail 4000`
+	}
 	// $2 is the isolated per-session directory, empty when there is none. The
 	// default directory comes second so a native-source session, which keeps the
 	// operator's own config, is still found.
@@ -356,11 +373,10 @@ func backendSessionArtifactSizeFromRunner(
 			`root="$1"; case "$root" in ` +
 				`"__HOME_CODEX__") root="$HOME/.codex/sessions" ;; ` +
 				`"__HOME_CLAUDE__") root="$HOME/.claude/projects" ;; esac; ` +
-				`dirs="$2"; [ -n "$2" ] || dirs="$root"; [ -d "$root" ] && dirs="$dirs
-$root"; ` +
-				`file=$(printf '%s\n' "$dirs" | while read -r dir; do ` +
-				`[ -n "$dir" ] && find "$dir" -type f -name "*$3*.jsonl" 2>/dev/null | head -n 1; done | head -n 1); ` +
-				`[ -n "$file" ] || exit 1; wc -c < "$file"`,
+				`file=$(for dir in "$2" "$root"; do [ -n "$dir" ] || continue; ` +
+				`found=$(find "$dir" -type f -name "*$3*.jsonl" 2>/dev/null | head -n 1); ` +
+				`if [ -n "$found" ]; then printf %s "$found"; break; fi; done); ` +
+				`[ -n "$file" ] || exit 1; ` + posixRead,
 			"aha2-session-file", root, isolatedRoot, sessionID,
 		},
 		Dir: workDir, Timeout: 20 * time.Second,
@@ -368,7 +384,11 @@ $root"; ` +
 	if workspace.IsWindowsRunner(runner) {
 		command = workspace.Command{
 			Executable: "powershell.exe",
-			Args: []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `param([string]$Root, [string]$Isolated, [string]$Session)
+			// Keep paths and IDs out of PowerShell's -Command expression.
+			Env: map[string]string{"AHA2_TRANSCRIPT_ROOT": root, "AHA2_TRANSCRIPT_ISOLATED": isolatedRoot, "AHA2_TRANSCRIPT_SESSION": sessionID},
+			Args: workspace.PowerShellScriptArgs(`$Root = $env:AHA2_TRANSCRIPT_ROOT
+$Isolated = $env:AHA2_TRANSCRIPT_ISOLATED
+$Session = $env:AHA2_TRANSCRIPT_SESSION
 if ($Root -eq '__HOME_CODEX__') { $Root = Join-Path $HOME '.codex\sessions' }
 if ($Root -eq '__HOME_CLAUDE__') { $Root = Join-Path $HOME '.claude\projects' }
 $roots = @()
@@ -380,16 +400,11 @@ foreach ($candidate in $roots) {
   if ($file) { break }
 }
 if (-not $file) { exit 1 }
-[Console]::Out.Write($file.Length)`, root, isolatedRoot, sessionID},
+` + windowsRead),
 			Dir: workDir, Timeout: 20 * time.Second,
 		}
 	}
-	result, err := runner.Run(ctx, command, nil)
-	if err != nil || result.ExitCode != 0 {
-		return 0, false
-	}
-	size, err := strconv.ParseInt(strings.TrimSpace(result.Stdout), 10, 64)
-	return size, err == nil
+	return command
 }
 
 // runningOnWindows reports whether this process is the Windows build, which is

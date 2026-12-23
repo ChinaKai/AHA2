@@ -86,7 +86,8 @@ func (s *Service) PetFinalizeTaskWorktree(ctx context.Context, taskID string) (_
 	}
 	s.loadWorkspaceSSHPassword(&item)
 	defer func() { retErr = redactWorkspaceSSHError(item, retErr) }()
-	runner := workspace.RunnerFor(item)
+	runner, closeRunner := workspace.RunnerForOperation(item)
+	defer closeRunner()
 	if gitLongPathConfigRequired(item) {
 		// Git for Windows only descends past MAX_PATH when core.longpaths is
 		// enabled. Without it, status can report a clean tree while missing

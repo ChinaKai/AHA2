@@ -3426,7 +3426,8 @@ func previousTurnForAgent(current domain.Turn, turns []domain.Turn) domain.Turn 
 // id, so the isolated CODEX_HOME of that session identifies the writer without
 // touching the operator's own Codex processes.
 func (s *Service) stopLeftoverBackendWriter(ctx context.Context, task domain.Task, workspace domain.Workspace, query workspacepkg.WriterQuery) error {
-	runner := workspacepkg.RunnerFor(workspace)
+	runner, closeRunner := workspacepkg.RunnerForOperation(workspace)
+	defer closeRunner()
 	pids, err := workspacepkg.FindWriterPIDs(ctx, runner, query)
 	if err != nil {
 		return err

@@ -210,9 +210,12 @@ func (s *Service) materializeLiveInboxAttachments(
 		promptpkg.MaxInlineAttachmentBytesPerTurn,
 		func(item domain.Attachment) ([]byte, error) { return s.store.AttachmentContent(item) },
 	)
-	if len(decisions) > 0 {
-		s.loadWorkspaceSSHPassword(&workspace)
+	if len(decisions) == 0 {
+		return paths, omitted
 	}
+	s.loadWorkspaceSSHPassword(&workspace)
+	runner, closeRunner := workspacepkg.RunnerForOperation(workspace)
+	defer closeRunner()
 	for index, attachment := range attachments {
 		decision := decisions[index]
 		if decision.Err != nil {
@@ -228,7 +231,7 @@ func (s *Service) materializeLiveInboxAttachments(
 			continue
 		}
 		relative := pathpkg.Join(".aha2-context", "live-attachments", attachment.ID, liveAttachmentName(attachment.Name))
-		if err := writeLiveAttachment(ctx, workspace, workDir, relative, decision.Content); err != nil {
+		if err := writeLiveAttachment(ctx, workspace, runner, workDir, relative, decision.Content); err != nil {
 			continue
 		}
 		paths[attachment.ID] = relative
@@ -236,7 +239,7 @@ func (s *Service) materializeLiveInboxAttachments(
 	return paths, omitted
 }
 
-func writeLiveAttachment(ctx context.Context, workspace domain.Workspace, workDir, relative string, content []byte) error {
+func writeLiveAttachment(ctx context.Context, workspace domain.Workspace, runner workspacepkg.Runner, workDir, relative string, content []byte) error {
 	if workspace.Transport == "native" {
 		target := filepath.Join(workDir, filepath.FromSlash(relative))
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
@@ -245,7 +248,7 @@ func writeLiveAttachment(ctx context.Context, workspace domain.Workspace, workDi
 		return os.WriteFile(target, content, 0o600)
 	}
 	target := workspacepkg.JoinRemotePath(workspace, workDir, filepath.ToSlash(relative))
-	return workspacepkg.WriteRemoteTextFile(ctx, workspacepkg.RunnerFor(workspace), target, string(content))
+	return workspacepkg.WriteRemoteTextFile(ctx, runner, target, string(content))
 }
 
 func liveAttachmentName(name string) string {

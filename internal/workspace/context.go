@@ -48,7 +48,9 @@ func MaterializeContext(
 		}
 		return nil
 	}
-	runner := retryRemoteContextRunner(item, RunnerFor(item))
+	runner, closeRunner := RunnerForOperation(item)
+	defer closeRunner()
+	runner = retryRemoteContextRunner(item, runner)
 	if err := ensureRemoteContextIgnored(ctx, item, workDir, runner); err != nil {
 		return err
 	}
@@ -480,7 +482,9 @@ func ensureContextIgnored(ctx context.Context, item domain.Workspace, workDir st
 		}
 		return nil
 	}
-	return ensureRemoteContextIgnored(ctx, item, workDir, RunnerFor(item))
+	runner, closeRunner := RunnerForOperation(item)
+	defer closeRunner()
+	return ensureRemoteContextIgnored(ctx, item, workDir, runner)
 }
 
 func ensureRemoteContextIgnored(ctx context.Context, item domain.Workspace, workDir string, runner Runner) error {
