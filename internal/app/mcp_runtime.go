@@ -294,6 +294,7 @@ func HardwareMCPToolIsRead(name string) bool {
 // read/write subset like the core and knowledge domains.
 var collabMCPToolNames = []string{
 	"collab_batch_submit", "collab_batch_wait", "collab_agent_config", "collab_runtime_options",
+	"collab_message",
 }
 
 // CollabMCPToolNames is the exact allowlist for a collab MCP client. It is

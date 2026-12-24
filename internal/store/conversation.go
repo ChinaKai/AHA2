@@ -131,6 +131,9 @@ func (s *Store) CreateAgentTurn(ctx context.Context, item domain.Turn) (domain.T
 			)`, item.ID, timeString(item.QueuedAt), item.ParentTurnID, item.AgentID, item.ParentTurnID); err != nil {
 			return domain.Turn{}, err
 		}
+		if err := carryMainSteeringTx(ctx, tx, item); err != nil {
+			return domain.Turn{}, err
+		}
 	}
 	if err := copyChannelTopicForRetry(ctx, tx, item); err != nil {
 		return domain.Turn{}, err

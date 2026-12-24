@@ -3855,6 +3855,7 @@ async function openTask(taskID: string, preview?: Task): Promise<void> {
     } else if (state.taskTool === "context" && detail.task.status !== "draft") {
       void api.agentContext(taskID, "main").then(context => {
         if (version !== taskOpenVersion || !state.selectedTask || state.selectedTask.task.id !== taskID || state.taskTool !== "context") return;
+        if (state.selectedTaskAgent !== "main") return;
         state.taskContext = context;
         render();
       }).catch(error => {
@@ -3924,6 +3925,15 @@ async function loadTaskChannelDestination(taskID: string, version: number): Prom
   }
 }
 
+// A context answer belongs to the Task and Agent it was asked for. A slower
+// one must not show that Agent's live inbox under the Agent selected since.
+async function loadTaskContext(taskID: string, agentID: string): Promise<boolean> {
+  const context = await api.agentContext(taskID, agentID);
+  if (state.selectedTask?.task.id !== taskID || state.selectedTaskAgent !== agentID) return false;
+  state.taskContext = context;
+  return true;
+}
+
 async function selectTaskAgent(agentID: string): Promise<void> {
   if (!state.selectedTask || !state.selectedTask.agents.some(agent => agent.agent_id === agentID) || agentID === state.selectedTaskAgent) return;
   const taskID = state.selectedTask.task.id;
@@ -3942,9 +3952,8 @@ async function selectTaskAgent(agentID: string): Promise<void> {
   state.taskContext = null;
   if (state.taskTool === "context") {
     const version = conversationVersion;
-    const context = await api.agentContext(taskID, agentID);
+    await loadTaskContext(taskID, agentID);
     if (version !== conversationVersion) return;
-    state.taskContext = context;
   }
   requestConversationBottom();
 }
@@ -9794,7 +9803,7 @@ function bindTaskToolbar(): void {
     state.taskContext = null;
     render();
     try {
-      state.taskContext = await api.agentContext(state.selectedTask.task.id, state.selectedTaskAgent);
+      await loadTaskContext(state.selectedTask.task.id, state.selectedTaskAgent);
     } catch (error) {
       setMessage("error", error instanceof Error ? error.message : String(error));
     }
@@ -9912,7 +9921,7 @@ function bindSessionActions(): void {
     void runWithFeedback(button, action === "compact" ? "压缩中" : "重置中", async () => {
       const changed = await executeAgentSessionAction(api, state.selectedTask!.task.id, state.selectedTaskAgent, action);
       if (!changed) return;
-      state.taskContext = await api.agentContext(state.selectedTask!.task.id, state.selectedTaskAgent);
+      await loadTaskContext(state.selectedTask!.task.id, state.selectedTaskAgent);
       await refreshTaskRuntime(state.selectedTask!.task.id);
       const content = document.querySelector<HTMLElement>("#task-tool-panel-body");
       if (content) {

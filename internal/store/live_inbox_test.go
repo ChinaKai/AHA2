@@ -112,7 +112,7 @@ func TestClaimAckLiveInbox(t *testing.T) {
 	task, round, turn := liveInboxTestTurn(t, database)
 	first := insertLiveInboxItem(t, database, task, round, "first")
 	second := insertLiveInboxItem(t, database, task, round, "second")
-	snapshot, err := database.MainLiveInboxSnapshot(ctx, task.ID)
+	snapshot, err := database.AgentLiveInboxSnapshot(ctx, task.ID, "main")
 	if err != nil || snapshot.Count != 2 || snapshot.TurnStatus != "running" || len(snapshot.Items) != 2 {
 		t.Fatalf("live inbox snapshot = %+v, %v", snapshot, err)
 	}
@@ -357,14 +357,14 @@ func TestPetWakeLiveInboxAndNextTurn(t *testing.T) {
 	if _, err := database.AckLiveInboxForTurn(ctx, pet.ID, "main", turn.ID, []string{status.ID}, true, now); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := database.MainLiveInboxSnapshot(ctx, pet.ID)
+	preview, err := database.AgentLiveInboxSnapshot(ctx, pet.ID, "main")
 	if err != nil || preview.Count != 3 || preview.Items[1].DeferReason != "autonomous_wake" || preview.Items[2].DeferReason != "source_not_live" {
 		t.Fatalf("running pet snapshot=%+v, err=%v", preview, err)
 	}
 	if _, err := database.db.ExecContext(ctx, `UPDATE turns SET backend_finished_at=? WHERE id=?`, timeString(now), turn.ID); err != nil {
 		t.Fatal(err)
 	}
-	preview, err = database.MainLiveInboxSnapshot(ctx, pet.ID)
+	preview, err = database.AgentLiveInboxSnapshot(ctx, pet.ID, "main")
 	if err != nil || preview.TurnStatus != "finalizing" || preview.Count != 3 || preview.Items[0].WakeKind != domain.PetWakeApprovalResult ||
 		preview.Items[0].Status != "claimed_in_turn" || preview.Items[1].DeferReason != "turn_finalizing" {
 		t.Fatalf("finalizing snapshot=%+v, err=%v", preview, err)
@@ -403,7 +403,7 @@ func TestLiveInboxSnapshotLimitsAndSanitizes(t *testing.T) {
 	for range 20 {
 		insertLiveInboxItem(t, database, task, round, "pending note")
 	}
-	preview, err := database.MainLiveInboxSnapshot(t.Context(), task.ID)
+	preview, err := database.AgentLiveInboxSnapshot(t.Context(), task.ID, "main")
 	if err != nil || preview.Count != 23 || len(preview.Items) != 20 || preview.OldestAt == "" ||
 		preview.Items[0].Preview != "一 二 三 四" || preview.Items[1].Preview != "" || preview.Items[2].Preview != strings.Repeat("测", 119)+"…" {
 		t.Fatalf("snapshot scope, size or preview incorrect: %+v, %v", preview, err)

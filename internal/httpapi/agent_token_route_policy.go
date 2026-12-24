@@ -59,6 +59,7 @@ var agentTokenRoutePolicies = map[string]agentTokenRoutePolicy{
 	"POST /api/v1/agent/collab/mcp":                                              {Domain: "collaboration", Access: agentRouteTools, Mode: agentRouteMCP},
 	"POST /api/v1/agent/collaboration/batches":                                   {Domain: "collaboration", Access: agentRouteWrite, Mode: agentRouteBusiness},
 	"POST /api/v1/agent/collaboration/batches/{batch}/wait":                      {Domain: "collaboration", Access: agentRouteWrite, Mode: agentRouteBusiness},
+	"POST /api/v1/agent/collaboration/messages":                                  {Domain: "collaboration", Access: agentRouteWrite, Mode: agentRouteBusiness},
 	"POST /api/v1/agent/core/mcp":                                                {Domain: "turn", Access: agentRouteTools, Mode: agentRouteMCP},
 	"POST /api/v1/agent/desktop/actions":                                         {Domain: "desktop", Access: agentRouteWrite, Mode: agentRouteResource},
 	"POST /api/v1/agent/desktop/control":                                         {Domain: "desktop", Access: agentRouteWrite, Mode: agentRouteResource},

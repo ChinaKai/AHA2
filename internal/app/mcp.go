@@ -255,6 +255,7 @@ func (s *Service) collabMCPDetail() domain.MCPServer {
 		"collab_batch_wait":      "按批次读取子 Agent 结果和完成状态。Main 也可以用 inbox_wait 领取终态结果，两个入口各用自己的游标。",
 		"collab_agent_config":    "仅 Main 可修改当前 Task 内已有且空闲的子 Agent 的模型和推理设置。",
 		"collab_runtime_options": "只读：列出当前 Task 各 Agent 的运行配置、可选模型，以及 Codex / Agy / Claude 托管账号的 ID、显示名、状态和配额摘要，不含任何凭据。",
+		"collab_message":         "仅 Main：向本轮仍在执行的子 Agent 发送中途纠偏或补充，经其实时 Inbox 投递；不新建批次或 Turn，子 Agent 收尾或结束后拒绝。",
 	}
 	tools := make([]domain.MCPTool, 0, len(collabMCPToolNames))
 	for _, name := range collabMCPToolNames {
@@ -262,7 +263,7 @@ func (s *Service) collabMCPDetail() domain.MCPServer {
 	}
 	return domain.MCPServer{
 		ID: collabMCPName, Name: "协作（内置）",
-		Description: "Task 为自动协作模式且当前由 Main 执行时注入，不看消息来自 Web 还是渠道；提供批次提交与等待、子 Agent 选模型和账号，只读 Agent 与单 Agent 模式均不注入。",
+		Description: "Task 为自动协作模式且当前由 Main 执行时注入，不看消息来自 Web 还是渠道；提供批次提交与等待、中途消息、子 Agent 选模型和账号，只读 Agent 与单 Agent 模式均不注入。",
 		Transport:   "builtin", Enabled: true, Builtin: true, AutoInject: true, Health: "ok",
 		Tools: tools, CreatedAt: now, UpdatedAt: now,
 	}

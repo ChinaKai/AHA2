@@ -1078,8 +1078,8 @@ func (s *Store) AckLiveInboxForTurn(
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE agent_inbox
-			SET status=CASE WHEN `+cancelledLiveNoteSQL+` THEN 'cancelled' ELSE 'pending' END,
-			    processed_at=CASE WHEN `+cancelledLiveNoteSQL+` THEN ? ELSE processed_at END,
+			SET status=CASE WHEN `+cancelledLiveNoteSQL+` OR `+orphanSteeringSQL+` THEN 'cancelled' ELSE 'pending' END,
+			    processed_at=CASE WHEN `+cancelledLiveNoteSQL+` OR `+orphanSteeringSQL+` THEN ? ELSE processed_at END,
 			    batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',recovery_attempts=recovery_attempts+1
 			WHERE id=? AND status='claimed_in_turn'`,
 			timeString(at), id,

@@ -44,7 +44,7 @@ var residentPromptBudget = map[string]int{
 	// private chat renders well under half of it and no Turn renders all of it.
 	"channel-external-channel":       6800,
 	"protocol-knowledge":             1800,
-	"policy-auto":                    850,
+	"policy-auto":                    900,
 	"identity-channel-digital-human": 1300,
 	"identity-channel-assistant":     1050,
 	// The identity owns invariants; the command directory lives in aha_capabilities.

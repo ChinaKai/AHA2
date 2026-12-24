@@ -67,7 +67,7 @@ func TestLiveCollaborationAndBatchWaitShareDelivery(t *testing.T) {
 		if err != nil || !blocked || sequence <= previous {
 			t.Fatalf("gate before claim: sequence=%d previous=%d blocked=%t err=%v", sequence, previous, blocked, err)
 		}
-		preview, err := database.MainLiveInboxSnapshot(ctx, task.ID)
+		preview, err := database.AgentLiveInboxSnapshot(ctx, task.ID, "main")
 		if err != nil || len(preview.Items) != 1 || preview.Items[0].SourceKind != kind || preview.Items[0].DeferReason != "" {
 			t.Fatalf("preview: %#v err=%v", preview, err)
 		}

@@ -745,6 +745,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/agent/knowledge/feedback", s.withAgentCapability(http.HandlerFunc(s.submitAgentKnowledgeFeedbackEntry)))
 	mux.Handle("POST /api/v1/agent/knowledge/{knowledge}/feedback", s.withAgentCapability(http.HandlerFunc(s.submitAgentKnowledgeFeedback)))
 	mux.Handle("POST /api/v1/agent/collaboration/batches", s.withAgentCapability(http.HandlerFunc(s.submitAgentCollaboration)))
+	mux.Handle("POST /api/v1/agent/collaboration/messages", s.withAgentCapability(http.HandlerFunc(s.sendAgentSteering)))
 	mux.Handle(waitAgentCollaborationRoute, s.withAgentCapability(http.HandlerFunc(s.waitAgentCollaboration)))
 	mux.Handle("GET /api/v1/agent/skills", s.withAgentCapability(http.HandlerFunc(s.agentSkills)))
 	mux.Handle("POST /api/v1/agent/skills", s.withAgentCapability(http.HandlerFunc(s.createAgentSkill)))

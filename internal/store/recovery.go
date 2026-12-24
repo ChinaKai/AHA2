@@ -39,12 +39,13 @@ const cancelledLiveNoteSQL = `source_kind='pet_wake' AND status='claimed_in_turn
 // is the batch fallback. Standalone results use the ordinary Main inbox.
 const requeueLiveInboxFields = `
 	SET status=CASE WHEN ` + cancelledLiveNoteSQL + ` THEN 'cancelled'
+	WHEN ` + orphanSteeringSQL + ` THEN 'cancelled'
 	WHEN source_kind IN (` + liveInboxResultSources + `) AND EXISTS (
 		SELECT 1 FROM collaboration_events event
 		WHERE event.batch_id=json_extract(agent_inbox.payload_json,'$.batch_id')
 		  AND event.child_turn_id=agent_inbox.source_turn_id
 	) THEN 'pending_collaboration' ELSE 'pending' END,
-	processed_at=CASE WHEN ` + cancelledLiveNoteSQL + ` THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE processed_at END,
+	processed_at=CASE WHEN ` + cancelledLiveNoteSQL + ` OR ` + orphanSteeringSQL + ` THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE processed_at END,
 	batch_id='',claimed_at='',delivered_turn_id='',delivered_at='',
 	recovery_attempts=recovery_attempts+1`
 
@@ -209,6 +210,11 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 			return RecoveryResult{}, fmt.Errorf("recover turn usage: %w", err)
 		}
 	}
+	// Steering is bound to the Turn just interrupted and is never replayed.
+	if _, err := tx.ExecContext(ctx, `UPDATE agent_inbox SET status='cancelled',processed_at=?
+		WHERE status='pending' AND `+orphanSteeringSQL, finishedAt); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recover main steering: %w", err)
+	}
 	requeueResult, err := tx.ExecContext(ctx, `
 		UPDATE agent_inbox
 		SET status='pending',batch_id='',claimed_at='',recovery_attempts=recovery_attempts+1
@@ -244,13 +250,14 @@ func (s *Store) RecoverInterrupted(ctx context.Context, now time.Time) (Recovery
 		  ) OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`) AND delivered_turn_id IN (
 			-- A crash can happen after the Turn ends but before its inbox sweep.
 			SELECT id FROM turns WHERE agent_id='main' AND status IN ('succeeded','failed','interrupted','blocked')
-		  )) OR (status='claimed_in_turn' AND source_kind=? AND delivered_turn_id IN (
-			-- The same crash leaves a pet notification claimed for a Turn
+		  )) OR (status='claimed_in_turn' AND source_kind IN (?,?) AND delivered_turn_id IN (
+			-- The same crash leaves a pet notification or Main's steering
+			-- claimed for a Turn
 			-- that ended without receiving it. Nothing else returns it, and
 			-- a watched Task's note may have no inspection item to repeat it.
 			SELECT id FROM turns WHERE status IN ('succeeded','failed','interrupted','blocked')
 		  ))) RETURNING status`,
-		domain.TurnInterrupted, finishedAt, domain.PetWakeSourceKind,
+		domain.TurnInterrupted, finishedAt, domain.PetWakeSourceKind, domain.MainSteeringSourceKind,
 	))
 	if err != nil {
 		return RecoveryResult{}, fmt.Errorf("recover live inbox: %w", err)

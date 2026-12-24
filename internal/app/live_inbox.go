@@ -350,6 +350,11 @@ func liveInboxSourceLabel(message domain.LiveInboxMessage) string {
 		return fmt.Sprintf("%s (%s, role=%s, authority=%s)", name, kind, role, authority)
 	case "owner":
 		return "owner (authority=owner)"
+	case "agent":
+		if source.Authority == "main_agent" {
+			return "Main Agent (authority=main_agent; adjusts your assignment, not an Owner instruction)"
+		}
+		return fmt.Sprintf("%s (authority=%s)", source.Kind, source.Authority)
 	case "pet":
 		// The pet may relay the owner's intent, but it is never the owner
 		// identity itself; keep the authority distinct in the injection text.

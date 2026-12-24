@@ -1114,6 +1114,10 @@ func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancel
 	if err != nil || len(items) == 0 {
 		return domain.Turn{}, false, "", err
 	}
+	items, err = s.withoutAgentSteering(ctx, taskID, agentID, items)
+	if err != nil || len(items) == 0 {
+		return domain.Turn{}, false, "", err
+	}
 	// A pending assignment whose member is already linked to a child Turn was
 	// claimed before a restart and requeued by recovery. Reconcile it before
 	// the active-Turn check so an active child Turn keeps its assignment and a
@@ -1456,6 +1460,10 @@ func (s *Service) routeAgentOutcome(ctx context.Context, task domain.Task, turn 
 		}
 	}
 	content = fmt.Sprintf("%s [%s, attempt %d]\n%s", turn.AgentID, turn.Status, turn.Attempt, content)
+	content, noteErr := s.store.UndeliveredSteeringNote(ctx, turn, content)
+	if noteErr != nil {
+		log.Printf("read undelivered steering for turn %s: %v", turn.ID, noteErr)
+	}
 	batchID, inserted, batchErr := s.store.RecordCollaborationResult(ctx, turn, string(turn.Status), content)
 	if batchErr != nil {
 		log.Printf("route collaboration result for turn %s: %v", turn.ID, batchErr)

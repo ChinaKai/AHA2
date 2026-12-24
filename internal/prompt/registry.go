@@ -346,14 +346,14 @@ func NewEngine(repository Repository) *Engine {
 var builtinTemplates = []domain.PromptTemplate{
 	{ID: "core.default", Name: "AHA Core", Layer: "core", Description: "所有 Agent 共用的安全、Workspace 与 AHA 编排边界", Editable: true, Required: true, Version: 5},
 	{ID: "role.main", Name: "Main Agent", Layer: "role", Description: "Main 的规划、整合和最终交付职责", Editable: true, Required: true, Version: 9},
-	{ID: "role.sub", Name: "Sub Agent", Layer: "role", Description: "Sub 的聚焦执行和隔离职责", Editable: true, Required: true, Version: 2},
+	{ID: "role.sub", Name: "Sub Agent", Layer: "role", Description: "Sub 的聚焦执行和隔离职责", Editable: true, Required: true, Version: 3},
 	{ID: "identity.task-agent", Name: "Task Agent Identity", Layer: "identity", Description: "代码与项目任务场景身份", Editable: true, Required: false, Version: 2},
 	{ID: "identity.channel-assistant", Name: "Channel Assistant Identity", Layer: "identity", Description: "Owner 私聊渠道助手身份", Editable: true, Required: false, Version: 2},
 	{ID: "identity.channel-digital-human", Name: "Channel Digital Human Identity", Layer: "identity", Description: "受限群聊电子人身份", Editable: true, Required: false, Version: 3},
 	{ID: "identity.pet-task", Name: "Pet Task Identity", Layer: "identity", Description: "宠物 Task 的电子分身定位、owner-delegate 权限和 core/worklog 路径", Editable: true, Required: false, Version: 15},
 	{ID: "channel.web", Name: "AHA Web Channel", Layer: "channel", Description: "Web 渠道消息行为", Editable: true, Required: false, Version: 2},
 	{ID: "channel.external-channel", Name: "External Channel", Layer: "channel", Description: "外部渠道消息行为", Editable: true, Required: false, Version: 9},
-	{ID: "policy.auto", Name: "Auto Collaboration", Layer: "policy", Description: "AHA 自动协作策略", Editable: true, Required: false, Version: 2},
+	{ID: "policy.auto", Name: "Auto Collaboration", Layer: "policy", Description: "AHA 自动协作策略", Editable: true, Required: false, Version: 3},
 	{ID: "policy.single", Name: "Single Agent", Layer: "policy", Description: "单 Agent 策略", Editable: true, Required: false, Version: 2},
 	{ID: "protocol.knowledge", Name: "Knowledge Protocol", Layer: "protocol", Description: "按 index 渐进读取知识并形成反馈与修订闭环", Editable: true, Required: false, Version: 3},
 	{ID: "protocol.agent-api", Name: "Agent Control API Protocol", Layer: "protocol", Description: "Agent API 的权限、进度与输出边界", Editable: true, Required: true, Version: 5},
@@ -370,7 +370,7 @@ var builtinTemplates = []domain.PromptTemplate{
 	{ID: "section.available-context", Name: "Available Context Section", Layer: "section", Description: "可用上下文入口列表段落", Editable: true, Required: true, Version: 3},
 	{ID: "section.current-inbox", Name: "Current Inbox Section", Layer: "section", Description: "当前 Inbox Batch 段落", Editable: true, Required: true, Version: 1},
 	{ID: "section.inbox-batch-content", Name: "Inbox Batch Content", Layer: "section", Description: "Inbox 消息、渠道来源、引用上下文和附件引用的内容模板", Editable: true, Required: true, Version: 4},
-	{ID: "resource.agent-api", Name: "Agent API Reference File", Layer: "resource", Description: "Agent API 的 HTTP 参考；内置 MCP 工具不覆盖时查阅", Editable: false, Required: true, Version: 20},
+	{ID: "resource.agent-api", Name: "Agent API Reference File", Layer: "resource", Description: "Agent API 的 HTTP 参考；内置 MCP 工具不覆盖时查阅", Editable: false, Required: true, Version: 21},
 	{ID: "resource.attachment-protocol", Name: "Attachment Protocol File", Layer: "resource", Description: "只读参考模板；附件上传、绑定与回执规程", Editable: false, Required: true, Version: 1},
 	{ID: "resource.group-permissions", Name: "Group Permission Rules File", Layer: "resource", Description: "只读参考模板；群聊 task_route 的 Owner 权限申请规则", Editable: false, Required: false, Version: 2},
 }
@@ -437,6 +437,12 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"15a896edb0860c04e4fd1be9ff14749aef3fb33ce644e4eb88d19601a06979c7": true,
 	},
 	"role.sub": {
+		// v2, before mid-Turn Owner constraints had to be reported to Main
+		// (en, zh-CN; LF and CRLF).
+		"8a6cce374c0bb4770453f903a86048fd7543e6186b6829e3cca7edbbea935cf9": true,
+		"328743a40dbf7d9b57f8214c0129fe90b4ed1e8290b1896ed461ee65336d5e22": true,
+		"2c9d2b009572407bccaf1b7037577972331731dc97f909ff6cf9d761bf9c862b": true,
+		"3d393b4ec0aa318d21ae5b69ffd84c0a309a42765deb1ea63969ee52a3c2a62f": true,
 		"388229947d72bbd80f97bd93a316e88bf8425b13a0d1845b66089c54d20a0d5f": true,
 		"05cfc5eb0815fde5b4ce67beea783dc3621faf239dd2817fa06d3652421af14c": true,
 		// The builtins before the prompt rewrite that explains the system, gives
@@ -617,6 +623,11 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"bdbc00660e7c4ec48e22e583f2b4368095ac343e6e1ec87c71c3fd61ff1dc7c4": true,
 	},
 	"policy.auto": {
+		// v2, before collab_message (en, zh-CN; LF and CRLF).
+		"add84df07feb52dd5e82f3de7b32bbef69ee3f196e6549c3efdcf0ba73cf0e96": true,
+		"e5e57c1e6421669055ef0c5f5eff3ae7d06008c18613e8a36e1cbae1a1a6310a": true,
+		"cea345456e242f248e90e62a1d5bb0935e22f9cf5940c32be7c96a807301996b": true,
+		"d3f79840a3e01a17ff34e0fe1ae4adb40d70f75b4a9e8f09f6dfc6ed6789d446": true,
 		// The builtins before the prompt rewrite that explains the system, gives
 		// each rule its reason, and moves the per-Turn sections last (en, zh-CN;
 		// LF and CRLF).

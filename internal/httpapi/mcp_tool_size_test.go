@@ -57,7 +57,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		"aha2_hardware":  {10, []string{"hardware_adb_exec", "hardware_exec", "hardware_file_materialize", "hardware_file_push"}},
 		"aha2_mail":      {6, []string{"mail_send"}},
 		"aha2_channel":   {9, []string{"channel_reply", "channel_outreach", "channel_doc_write"}},
-		"aha2_collab":    {4, []string{"collab_batch_submit", "collab_agent_config", "collab_runtime_options"}},
+		"aha2_collab":    {5, []string{"collab_batch_submit", "collab_agent_config", "collab_runtime_options", "collab_message"}},
 		"aha2_pet": {56, []string{
 			"aha_capabilities", "aha_create_task", "aha_task_config",
 			"aha_hardware_resource", "aha_request_code_review",

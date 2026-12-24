@@ -304,6 +304,10 @@ func recordRecoveredCollaborationResultTx(
 		}
 	}
 	content = fmt.Sprintf("%s [%s, attempt %d]\n%s", turn.AgentID, turn.Status, turn.Attempt, content)
+	content, err := undeliveredSteeringNote(ctx, tx, turn, content)
+	if err != nil {
+		return false, err
+	}
 	return recordCollaborationResultTx(ctx, tx, turn, batchID, string(turn.Status), content, true, historyOnly, now)
 }
 

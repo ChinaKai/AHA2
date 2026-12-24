@@ -66,8 +66,39 @@ func TestTaskContextLiveInboxProjection(t *testing.T) {
 		strings.Contains(string(body), "test-only-sensitive") || strings.Contains(string(body), "payload-should-not-appear") {
 		t.Fatalf("unexpected context projection: %+v", snapshot)
 	}
-	if code, body := get(fixture.client, "/agents/helper/context"); code != http.StatusOK || strings.Contains(string(body), `"live_inbox"`) {
-		t.Fatalf("helper context exposed main inbox (status=%d)", code)
+	// Each Agent reads its own queue, and only its own.
+	if _, err := fixture.database.EnqueueAgentRoute(ctx, domain.AgentInboxItem{
+		ID: domain.NewID("inbox"), TaskID: task.ID, RoundID: round.ID, TargetAgentID: "helper", SourceKind: "assignment",
+		Content: "helper only assignment", Status: "pending", CreatedAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/agents/helper/context", "/context?agent_id=helper"} {
+		code, body := get(fixture.client, path)
+		if err := json.Unmarshal(body, &result); err != nil || code != http.StatusOK {
+			t.Fatalf("%s status=%d, err=%v", path, code, err)
+		}
+		helper := result.Context.LiveInbox
+		if helper.Count != 1 || len(helper.Items) != 1 || helper.Items[0].Preview != "helper only assignment" ||
+			helper.Items[0].SourceKind != "assignment" || helper.TurnStatus != "idle" || strings.Contains(string(body), "line one line two") {
+			t.Fatalf("%s projection: %+v", path, helper)
+		}
+		if code, body := get(http.DefaultClient, path); code != http.StatusUnauthorized || strings.Contains(string(body), "helper only") {
+			t.Fatalf("unauthenticated %s exposed inbox (status=%d)", path, code)
+		}
+	}
+	for _, path := range []string{"/context?agent_id=main", "/agents/main/context"} {
+		code, body := get(fixture.client, path)
+		if err := json.Unmarshal(body, &result); err != nil || code != http.StatusOK ||
+			result.Context.LiveInbox.Count != 2 || strings.Contains(string(body), "helper only") {
+			t.Fatalf("%s status=%d, err=%v: %+v", path, code, err, result.Context.LiveInbox)
+		}
+	}
+	// An id that is not an Agent of this Task has no queue to show.
+	for _, path := range []string{"/context?agent_id=stranger", "/agents/stranger/context"} {
+		if code, body := get(fixture.client, path); strings.Contains(string(body), `"live_inbox"`) {
+			t.Fatalf("%s exposed an inbox (status=%d): %s", path, code, body)
+		}
 	}
 	if code, body := get(http.DefaultClient, "/context"); code != http.StatusUnauthorized || strings.Contains(string(body), `"live_inbox"`) {
 		t.Fatalf("unauthenticated context exposed inbox (status=%d)", code)

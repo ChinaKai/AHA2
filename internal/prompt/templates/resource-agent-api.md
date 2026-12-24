@@ -13,7 +13,7 @@ AHA exposes one Task-scoped control plane two ways, behind the same server-side 
 | --- | --- | --- |
 | `aha2_core` | `inbox_wait`, `progress`, `memory_update`, `attachment_upload`, `attachment_bind`, `task_get`, `task_list`, `task_message`, `capabilities` | Turn state |
 | `aha2_knowledge` | `knowledge_list`, `knowledge_get`, `knowledge_guide`, `knowledge_submit`, `knowledge_feedback`, `skill_list`, `skill_get` | Knowledge and Skills |
-| `aha2_collab` | `collab_batch_submit`, `collab_batch_wait`, `collab_agent_config`, `collab_runtime_options` | Collaboration batches, sub-agent model and managed-account selection |
+| `aha2_collab` | `collab_batch_submit`, `collab_batch_wait`, `collab_agent_config`, `collab_runtime_options`, `collab_message` | Collaboration batches, mid-Turn messages to a sub-agent, sub-agent model and managed-account selection |
 | `aha2_channel` | `channel_reply`, `channel_reply_decision`, `channel_request_permission`, `channel_contacts`, `channel_outreach`, `channel_revoke_topic_wake` | Receipt-bound replies, Owner Web outreach, and topic wake control |
 
 Which servers a Turn receives depends on the Task. A Sub Agent or a read-only Turn sees only the read tools. Use `attachment_upload` for a file already in the Task workspace. Direct multipart uploads, creating Tasks, and creating or updating Skills use HTTP. When the Owner asks in this Web Turn to post a message or files to one of the Task's groups, use `aha2_channel.channel_outreach`. The HTTP channel message endpoint is only for coordination with `purpose=blocker`.
@@ -132,6 +132,14 @@ The dispatch response includes `batch_id`. Sub results are not injected into a r
 ```
 
 `POST /api/v1/agent/collaboration/batches/{batch}/wait` long-polls server-side for up to 30 seconds. Process returned `results`, retain its batch `next_cursor`, and call again while `complete=false`. Main can reassign a sub-agent in the same Turn after reading its outcome with `collab_batch_wait`, or after confirming it with the next `inbox_wait` using the separate inbox cursor. If a wait times out with pending agents, continue useful work or wait again. `main_followup` remains an accepted compatibility alias for `integration_instructions`.
+
+Main can correct or add to a sub-agent's open Turn with `POST /api/v1/agent/collaboration/messages` (`collab_message`):
+
+```json
+{"agent_id":"sub-001","message":"..."}
+```
+
+It reaches that Turn of the current round (queued, preparing, starting or running) through the sub-agent's live inbox and creates no batch or Turn. HTTP 409 `sub_turn_finalizing` or `sub_turn_inactive` means the Turn can no longer take it; dispatch a new assignment if the work is still needed. Accepted does not mean read: if the Turn ends first the message is cancelled and the sub-agent's result says so.
 
 If Main ends with unfinished work or unconfirmed outcomes, AHA wakes it for outstanding results and briefly coalesces near-simultaneous completions. Process the supplied results, continue polling every open batch from its supplied cursor, and give the final answer after all batches are complete.
 

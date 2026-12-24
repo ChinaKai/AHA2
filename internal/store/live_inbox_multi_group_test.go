@@ -61,7 +61,7 @@ func TestLiveInboxHostedGroupKeepsOneSource(t *testing.T) {
 	if len(items) != 2 || !claimed[sameSource] || !claimed[web] {
 		t.Fatalf("claimed=%v (same=%s web=%s)", claimed, sameSource, web)
 	}
-	snapshot, err := database.MainLiveInboxSnapshot(ctx, task.ID)
+	snapshot, err := database.AgentLiveInboxSnapshot(ctx, task.ID, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestLiveInboxRoutedSourcesShareOneTurn(t *testing.T) {
 			if len(items) != 1 || items[0].ID != b1Again {
 				t.Fatalf("claim after A1/T1 ended=%+v", items)
 			}
-			snapshot, err := f.database.MainLiveInboxSnapshot(f.ctx, f.taskOne.ID)
+			snapshot, err := f.database.AgentLiveInboxSnapshot(f.ctx, f.taskOne.ID, "main")
 			if err != nil {
 				t.Fatal(err)
 			}

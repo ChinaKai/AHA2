@@ -1442,6 +1442,11 @@ func (s *Store) finishTurn(ctx context.Context, item domain.Turn, from domain.Tu
 	if err := writeTurn(ctx, tx, item, from); err != nil {
 		return err
 	}
+	if item.Status.Terminal() && agentID != "main" {
+		if err := cancelTurnSteeringTx(ctx, tx, item.ID, time.Now().UTC()); err != nil {
+			return err
+		}
+	}
 	if reply != nil {
 		if item.Status != domain.TurnSucceeded || item.Result == "" || item.TaskID != taskID || item.AgentID != agentID {
 			return fmt.Errorf("invalid pending Turn reply")

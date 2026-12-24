@@ -387,7 +387,7 @@ func TestFeishuLiveInboxAnchorsOwnerTurn(t *testing.T) {
 	if err != nil || len(items) != 1 || items[0].ID != first.ID {
 		t.Fatalf("first claim=%+v, err=%v", items, err)
 	}
-	snapshot, err := database.MainLiveInboxSnapshot(ctx, task.ID)
+	snapshot, err := database.AgentLiveInboxSnapshot(ctx, task.ID, "main")
 	if err != nil || snapshot.Count != 3 || snapshot.Items[0].Status != "claimed_in_turn" || snapshot.Items[0].ClaimedAt == "" ||
 		snapshot.Items[1].DeferReason != "channel_topic_mismatch" || snapshot.Items[2].DeferReason != "" {
 		t.Fatalf("channel snapshot=%+v, err=%v", snapshot, err)
@@ -415,7 +415,7 @@ func TestFeishuLiveInboxAnchorsOwnerTurn(t *testing.T) {
 	if err != nil || len(items) != 0 {
 		t.Fatalf("claim after end=%+v, err=%v", items, err)
 	}
-	snapshot, err = database.MainLiveInboxSnapshot(ctx, task.ID)
+	snapshot, err = database.AgentLiveInboxSnapshot(ctx, task.ID, "main")
 	if err != nil || snapshot.Count != 3 || snapshot.Items[2].Preview != afterEnd.Content || snapshot.Items[2].DeferReason != "channel_topic_ended" {
 		t.Fatalf("snapshot after end=%+v, err=%v", snapshot, err)
 	}
@@ -432,7 +432,7 @@ func TestFeishuLiveInboxAnchorsOwnerTurn(t *testing.T) {
 		t.Fatalf("rebind=%+v, err=%v", rebound, err)
 	}
 	otherRoute := enqueue("other-route", "thread", task.ID, firstConversation)
-	snapshot, err = database.MainLiveInboxSnapshot(ctx, task.ID)
+	snapshot, err = database.AgentLiveInboxSnapshot(ctx, task.ID, "main")
 	if err != nil || snapshot.Count != 4 || snapshot.Items[3].Preview != otherRoute.Content || snapshot.Items[3].DeferReason != "channel_topic_mismatch" {
 		t.Fatalf("snapshot after rebind=%+v, err=%v", snapshot, err)
 	}

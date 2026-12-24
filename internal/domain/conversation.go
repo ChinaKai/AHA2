@@ -107,6 +107,10 @@ type TaskAgent struct {
 	ModelSlot *TaskModelSlot `json:"model_slot,omitempty"`
 }
 
+// MainSteeringSourceKind is a short mid-Turn message from Main to a sub-agent's
+// open Turn. It carries Main's collaboration authority, never the Owner's.
+const MainSteeringSourceKind = "main_steering"
+
 type AgentInboxItem struct {
 	Sequence      int64          `json:"sequence"`
 	ID            string         `json:"id"`

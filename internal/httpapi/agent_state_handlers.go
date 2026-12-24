@@ -523,6 +523,27 @@ func (s *Server) submitAgentCollaboration(writer http.ResponseWriter, request *h
 	writeJSON(writer, http.StatusAccepted, map[string]any{"ok": true, "batch_id": batchID, "created_agents": created})
 }
 
+func (s *Server) sendAgentSteering(writer http.ResponseWriter, request *http.Request) {
+	claims, _ := agentClaimsFromContext(request.Context())
+	var payload app.AgentSteeringInput
+	if err := decodeJSON(request, &payload); err != nil {
+		writeErrorDetail(writer, http.StatusBadRequest, "invalid_arguments", err.Error())
+		return
+	}
+	result, err := s.app.SendAgentSteering(request.Context(), claims, payload)
+	if err != nil {
+		writeAgentControlError(writer, err)
+		return
+	}
+	s.audit(request, "agent.collaboration.message", "turn", claims.TurnID, map[string]any{
+		"agent_id": result.AgentID, "target_turn_id": result.TurnID,
+	})
+	writeJSON(writer, http.StatusAccepted, map[string]any{
+		"ok": true, "message_id": result.MessageID, "agent_id": result.AgentID,
+		"turn_id": result.TurnID, "turn_status": result.TurnStatus,
+	})
+}
+
 func (s *Server) waitAgentCollaboration(writer http.ResponseWriter, request *http.Request) {
 	claims, _ := agentClaimsFromContext(request.Context())
 	var payload struct {
@@ -681,6 +702,10 @@ func writeAgentSkillWriteError(writer http.ResponseWriter, err error) {
 
 func writeAgentControlError(writer http.ResponseWriter, err error) {
 	if writeChannelRouteError(writer, "agent_channel", err) {
+		return
+	}
+	if coded, ok := app.IsAgentSteeringError(err); ok {
+		writeJSON(writer, coded.Status, map[string]any{"ok": false, "error": coded.Code, "message": coded.Message})
 		return
 	}
 	switch {

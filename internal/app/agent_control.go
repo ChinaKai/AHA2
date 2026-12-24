@@ -171,6 +171,11 @@ func liveInboxMessage(item domain.AgentInboxItem) domain.LiveInboxMessage {
 		result.Source = domain.LiveInboxSource{Kind: "agent", Authority: "sub_agent", AgentID: item.SourceAgentID}
 		return result
 	}
+	if item.SourceKind == domain.MainSteeringSourceKind {
+		// Main coordinates this sub-agent; it cannot speak with Owner authority.
+		result.Source = domain.LiveInboxSource{Kind: "agent", Authority: "main_agent", AgentID: item.SourceAgentID}
+		return result
+	}
 	if item.SourceKind == domain.PetWakeSourceKind {
 		result.Source = domain.LiveInboxSource{Kind: "aha", Authority: "system_notification", AgentID: item.SourceAgentID}
 		return result

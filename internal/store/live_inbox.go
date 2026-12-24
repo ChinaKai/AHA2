@@ -187,6 +187,14 @@ func (eligibility *liveInboxEligibility) deferReason(ctx context.Context, tx *sq
 		return "", nil
 	case "peer_task_message":
 		return "", nil
+	case domain.MainSteeringSourceKind:
+		if item.TargetAgentID == "main" {
+			break
+		}
+		if stringValue(item.Payload["target_turn_id"]) != eligibility.turn.id {
+			return "turn_mismatch", nil
+		}
+		return "", nil
 	case "agent_result", "agent_error":
 		if item.TargetAgentID != "main" {
 			break
@@ -380,6 +388,9 @@ func (s *Store) claimLiveInbox(ctx context.Context, taskID, agentID, roundID, tu
 func liveInboxCandidates(ctx context.Context, tx *sql.Tx, taskID, agentID string, turn liveInboxTurn, after int64, wait bool) ([]domain.AgentInboxItem, error) {
 	sources := `'owner_message','peer_task_message','channel_group_message'`
 	statuses := `'pending'`
+	if agentID != "main" {
+		sources += `,'` + domain.MainSteeringSourceKind + `'`
+	}
 	if wait && agentID == "main" {
 		// pet_wake: claimLiveInbox keeps only the pet's status notes.
 		sources += `,` + liveInboxResultSources + `,'pet_wake'`
@@ -436,8 +447,8 @@ type LiveInboxPreviewItem struct {
 	DeferReason string `json:"defer_reason"`
 }
 
-func (s *Store) MainLiveInboxSnapshot(ctx context.Context, taskID string) (LiveInboxSnapshot, error) {
-	const agentID = "main"
+// AgentLiveInboxSnapshot is the read-only view of what waits for one Agent.
+func (s *Store) AgentLiveInboxSnapshot(ctx context.Context, taskID, agentID string) (LiveInboxSnapshot, error) {
 	snapshot := LiveInboxSnapshot{Items: []LiveInboxPreviewItem{}}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

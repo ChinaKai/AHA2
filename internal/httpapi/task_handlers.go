@@ -1100,8 +1100,13 @@ func (s *Server) conversationForAgent(writer http.ResponseWriter, request *http.
 	writeJSON(writer, http.StatusOK, result)
 }
 
+// taskContext serves Main unless ?agent_id= selects another Agent.
 func (s *Server) taskContext(writer http.ResponseWriter, request *http.Request) {
-	s.contextForAgent(writer, request, "main")
+	agentID := strings.TrimSpace(request.URL.Query().Get("agent_id"))
+	if agentID == "" {
+		agentID = "main"
+	}
+	s.contextForAgent(writer, request, agentID)
 }
 
 func (s *Server) agentContext(writer http.ResponseWriter, request *http.Request) {
@@ -1215,8 +1220,17 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 		"prompt_chars": latest.PromptChars, "context_window": latest.ContextWindow,
 		"usage": contextUsage, "context_percent": contextPercent, "metrics": metrics,
 	}
-	if agentID == "main" {
-		liveInbox, err := s.store.MainLiveInboxSnapshot(ctx, taskID)
+	// Every Agent of the Task has its own live inbox; an unknown ID has none.
+	known := agentID == "main"
+	if !known {
+		if _, err := s.store.TaskAgent(ctx, taskID, agentID); err == nil {
+			known = true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	if known {
+		liveInbox, err := s.store.AgentLiveInboxSnapshot(ctx, taskID, agentID)
 		if err != nil {
 			return nil, err
 		}

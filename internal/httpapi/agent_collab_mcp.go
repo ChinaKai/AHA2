@@ -229,6 +229,22 @@ func (s *Server) callAgentCollabMCPTool(writer http.ResponseWriter, request *htt
 		}
 		respondJSON(result)
 
+	case "collab_message":
+		var args app.AgentSteeringInput
+		if err := decodeCoreToolArguments(input.Arguments, &args); err != nil {
+			auditResult = "invalid"
+			invalidToolError("collab_message accepts only agent_id and message")
+			return
+		}
+		result, err := s.app.SendAgentSteering(request.Context(), claims, args)
+		if err != nil {
+			auditResult = "error"
+			fail(err)
+			return
+		}
+		auditData["target_turn_id"] = result.TurnID
+		respondJSON(result)
+
 	case "collab_runtime_options":
 		var args struct {
 			Backend string `json:"backend"`
@@ -318,6 +334,9 @@ func (s *Server) callAgentCollabMCPTool(writer http.ResponseWriter, request *htt
 // collabMCPErrorCode produces a stable machine classification plus a safe
 // message. No assignment text, batch result body or store error is included.
 func collabMCPErrorCode(err error) (string, string) {
+	if coded, ok := app.IsAgentSteeringError(err); ok {
+		return coded.Code, coded.Message
+	}
 	switch {
 	case errors.Is(err, app.ErrAgentCallForbidden):
 		return "agent_operation_forbidden", "agent operation is forbidden"
@@ -418,6 +437,14 @@ func agentCollabMCPTools() []mcpTool {
 			InputSchema: object(map[string]any{
 				"backend": map[string]any{"type": "string", "description": "Only models of this backend."},
 			}),
+		},
+		{
+			Name:        "collab_message",
+			Description: "Main sends a short correction or addition to a sub-agent whose Turn is still open in this round, via its live inbox. No new batch or Turn. Refused once that Turn is finalizing or finished. Queued is not yet read: the sub's result says if it was not delivered.",
+			InputSchema: object(map[string]any{
+				"agent_id": map[string]any{"type": "string", "minLength": 1},
+				"message":  map[string]any{"type": "string", "minLength": 1, "maxLength": 4000},
+			}, "agent_id", "message"),
 		},
 	}
 }
