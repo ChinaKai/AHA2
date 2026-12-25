@@ -4560,6 +4560,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateTaskDeleteJobs(ctx); err != nil {
 		return fmt.Errorf("apply schema v214 task delete jobs and cascade indexes: %w", err)
 	}
+	if err := s.migrateTaskUsageVersions(ctx); err != nil {
+		return fmt.Errorf("apply schema v215 task usage versions: %w", err)
+	}
 	return nil
 }
 

@@ -178,6 +178,7 @@ func TestBackendSessionUsageTerminalWrites(t *testing.T) {
 			}
 			assertUsage := func(id, status string, total float64, sequence int) {
 				t.Helper()
+				checkTaskUsageReads(t, db, task.ID)
 				rows, err := db.ListSessionUsageForAgent(ctx, task.ID, first.AgentID)
 				if err != nil {
 					t.Fatal(err)
@@ -292,6 +293,7 @@ func TestBackendSessionUsageResetSupersedeAndRecovery(t *testing.T) {
 	}
 	totals := func() map[string]float64 {
 		t.Helper()
+		checkTaskUsageReads(t, db, task.ID)
 		sessions, err := db.ListSessionUsageForAgent(ctx, task.ID, turn.AgentID)
 		if err != nil {
 			t.Fatal(err)

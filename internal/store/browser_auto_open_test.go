@@ -107,7 +107,7 @@ func TestBrowserTaskAutoOpenMigrationFromV207(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.ExecContext(ctx, `
+	if _, err := st.db.ExecContext(ctx, dropTaskUsageVersionsSQL()+`
 		DROP TRIGGER task_event_parent;
 		DROP TRIGGER task_delete_events;
 		DROP INDEX idx_feishu_group_message;
