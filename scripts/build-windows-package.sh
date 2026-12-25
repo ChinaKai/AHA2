@@ -43,6 +43,8 @@ Environment overrides:
   AHA2_NODE_RUNTIME_CACHE    directory for the official archive (SHA-256 checked)
   AHA2_NODE_EXE              cached node.exe; must match the pinned version hash
   AHA2_NODE_LICENSE          license file to pair with AHA2_NODE_EXE
+  AHA2_ROSLYN_CSC, AHA2_NET48_REFS  optional absolute paths to SDK csc.dll and
+                  .NET Framework 4.8 references for non-Windows cross-builds
   AHA2_OSSLSIGNCODE          osslsigncode binary for real signature verification
   AHA2_NODE_SIGNATURE_POLICY warn (default) or require when no verifier exists
 EOF
@@ -251,7 +253,15 @@ cp -a -- "$build_dir/web/dist/." "$build_dir/internal/webassets/dist/"
 printf '==> Build Windows server\n'
 (
   cd "$build_dir"
-  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$go_bin" build -buildvcs=false -trimpath \
+  desktop_flags=()
+  if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* || -n "${AHA2_ROSLYN_CSC:-}${AHA2_NET48_REFS:-}" ]]; then
+    printf '==> Precompile Windows desktop helper\n'
+    bash scripts/build-desktop-helper.sh
+    desktop_flags=(-tags=desktop_precompiled)
+  else
+    printf '==> Cross-build without .NET references, using on-demand desktop compilation\n'
+  fi
+  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$go_bin" build "${desktop_flags[@]}" -buildvcs=false -trimpath \
     -ldflags="-s -w -X main.version=$version -X main.webVersion=$web_version" \
     -o "$server_exe" ./cmd/aha
 )

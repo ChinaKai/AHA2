@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"os"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -41,5 +42,28 @@ func TestNativeEncodedCommand(t *testing.T) {
 	}
 	if len(encodeNativeCommand(nativeBootstrap)) > 24000 {
 		t.Fatal("bootstrap approaches Windows command-line size limit")
+	}
+}
+
+// Start the real bootstrap and verify framing without calling a desktop
+// operation. Run in a disposable package build tree with desktop_precompiled
+// to exercise the embedded assembly, or without the tag for the source path.
+func TestNativeReadOnlyBootstrap(t *testing.T) {
+	if os.Getenv("AHA_NATIVE_BOOTSTRAP_TEST") != "1" {
+		t.Skip("opt-in, handshake and invalid operation only")
+	}
+	_, pool := nativeTestPool(t, nativeWorkerIdle)
+	ctx, cancel := context.WithTimeout(context.Background(), operationTTL)
+	defer cancel()
+	started := time.Now()
+	w, err := pool.start(ctx, standardWorkerSource, "capture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.stop()
+	t.Logf("precompiled=%t setup=%v", len(pool.image) > 0, time.Since(started))
+	got, err := w.exchange(ctx, []byte(`{"id":1,"request":{"operation":"fixture_unknown"}}`), 1)
+	if err != nil || string(got) != `{"ok":false,"error":"invalid_request"}` {
+		t.Fatal("unexpected protocol response", err)
 	}
 }
