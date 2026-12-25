@@ -211,6 +211,11 @@ func (s *Service) vaultProjectNames(ctx context.Context) map[string]string {
 		log.Printf("list projects for vault display names: %v", err)
 		return result
 	}
+	return vaultDisplayNames(projects)
+}
+
+func vaultDisplayNames(projects []domain.Project) map[string]string {
+	result := make(map[string]string, len(projects))
 	for _, project := range projects {
 		if name := strings.TrimSpace(project.Name); name != "" {
 			result[project.ID] = name
@@ -226,7 +231,16 @@ func (s *Service) VaultLibraries(ctx context.Context) (knowledgevault.LibraryLis
 	if s == nil || s.knowledgeVault == nil {
 		return knowledgevault.LibraryList{}, knowledgevault.ErrDisabled
 	}
-	names := s.vaultProjectNames(ctx)
+	var projects []domain.Project
+	if s.store != nil {
+		items, err := s.store.ListProjects(ctx)
+		if err != nil {
+			log.Printf("list projects for vault display names and infrastructure knowledge filter: %v", err)
+			return knowledgevault.LibraryList{}, err
+		}
+		projects = items
+	}
+	names := vaultDisplayNames(projects)
 	var result knowledgevault.LibraryList
 	err := s.knowledgeVault.WithReader(func(reader *knowledgevault.Reader) error {
 		result = reader.Libraries(ctx)
@@ -239,28 +253,14 @@ func (s *Service) VaultLibraries(ctx context.Context) (knowledgevault.LibraryLis
 	// Channel hosts and the pet's system project do not own knowledge spaces.
 	// A leftover non-empty space may still be mapped in the manifest until the
 	// owner moves its files, but it must never be offered as a knowledge source.
-	removeInfrastructureLibraries(&result, s.infrastructureProjectIDs(ctx))
-	return result, nil
-}
-
-// infrastructureProjectIDs lists the projects AHA2 manages itself. They are
-// visible as projects but have no project knowledge space.
-func (s *Service) infrastructureProjectIDs(ctx context.Context) map[string]bool {
-	result := map[string]bool{}
-	if s == nil || s.store == nil {
-		return result
-	}
-	projects, err := s.store.ListProjects(ctx)
-	if err != nil {
-		log.Printf("list projects for infrastructure knowledge filter: %v", err)
-		return result
-	}
+	infrastructure := map[string]bool{}
 	for _, project := range projects {
 		if domain.IsSystemManagedProject(project) {
-			result[project.ID] = true
+			infrastructure[project.ID] = true
 		}
 	}
-	return result
+	removeInfrastructureLibraries(&result, infrastructure)
+	return result, ctx.Err()
 }
 
 // removeInfrastructureLibraries drops every project-kind library that belongs

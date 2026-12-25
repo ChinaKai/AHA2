@@ -566,6 +566,7 @@ function installTreeStyles(): void {
 }
 
 export interface KnowledgeVaultContext {
+  onSkillsChanged?: () => void;
   render: () => void;
   setMessage: (kind: "notice" | "error", message: string) => void;
   /** Speaks a transient notice without re-rendering the page. */
@@ -832,6 +833,7 @@ export function resetKnowledgeVaultPage(): void {
   }
   treeRequest++;
   recentRequest++;
+  previewRequest++;
   inboxRequest++;
   healthRequest++;
   skillsRequest++;
@@ -1773,11 +1775,14 @@ async function loadFile(path: string): Promise<void> {
 }
 
 async function loadOpenInfo(): Promise<void> {
+  const page = state;
   try {
     const payload = await api.knowledgeVaultOpenInfo();
+    if (page !== state) return;
     state.openAvailable = Boolean(payload.open_available);
     if (payload.vault_path && !state.vaultPath) state.vaultPath = payload.vault_path;
   } catch {
+    if (page !== state) return;
     state.openAvailable = false;
   }
   rerender();
@@ -2777,19 +2782,22 @@ function applyLibraries(payload: KnowledgeVaultLibraries): void {
 // which blocked state this instance is in (upgrade awaiting migration vs a
 // plain disabled vault). A failure only costs the more specific copy.
 async function loadBlockedReadiness(): Promise<void> {
+  const page = state;
   try {
     const result = await api.knowledgeVaultSettings();
-    state.blockedStatus = result.settings?.readiness?.status || "";
+    page.blockedStatus = result.settings?.readiness?.status || "";
   } catch {
-    state.blockedStatus = "";
+    page.blockedStatus = "";
   }
 }
 
 async function loadLibraries(): Promise<boolean> {
+  const page = state;
   state.loading = "loading";
   rerender();
   try {
     const payload = await api.knowledgeVaultLibraries();
+    if (page !== state) return false;
     applyLibraries(payload);
     state.initialized = true;
     state.loading = "ready";
@@ -2800,6 +2808,7 @@ async function loadLibraries(): Promise<boolean> {
       state.blocked = true;
       state.blockedStatus = "needs_rebuild";
       await loadBlockedReadiness();
+      if (page !== state) return false;
       if (!state.blockedStatus || state.blockedStatus === "ready") state.blockedStatus = "needs_rebuild";
       rerender();
       return false;
@@ -2807,6 +2816,7 @@ async function loadLibraries(): Promise<boolean> {
     rerender();
     return true;
   } catch (error) {
+    if (page !== state) return false;
     const detail = error as {code?: string; status?: number} | null;
     if (detail?.code === "knowledge_vault_disabled" || detail?.status === 404) {
       state.blocked = true;
@@ -2814,6 +2824,7 @@ async function loadLibraries(): Promise<boolean> {
       state.loading = "ready";
       state.error = "";
       await loadBlockedReadiness();
+      if (page !== state) return false;
       rerender();
       return false;
     }
@@ -2897,6 +2908,7 @@ function recoverMissingVaultDocument(): void {
 
 async function loadDoc(id: string, force = false, legacy = false): Promise<void> {
   if (!id) return;
+  const page = state;
   if (id !== VAULT_GUIDE_ID) state.filesMode = false;
   state.file = null;
   // Any route into the reader dismisses the in-page preview first.
@@ -2917,11 +2929,11 @@ async function loadDoc(id: string, force = false, legacy = false): Promise<void>
   rerender();
   try {
     const doc = legacy ? await loadLegacyDoc(id) : (await api.knowledgeVaultDoc(id)).doc;
-    if (state.selectedID !== id || state.legacyDoc !== legacy) return;
+    if (page !== state || state.selectedID !== id || state.legacyDoc !== legacy) return;
     state.doc = doc;
     state.docState = "ready";
   } catch (error) {
-    if (state.selectedID !== id || state.legacyDoc !== legacy) return;
+    if (page !== state || state.selectedID !== id || state.legacyDoc !== legacy) return;
     if (isVaultDocumentMissing(error) || (legacy && (error as {code?: string})?.code === "knowledge_not_found")) {
       recoverMissingVaultDocument();
       return;
@@ -3108,6 +3120,7 @@ async function loadSkills(force = false): Promise<void> {
     const payload: KnowledgeVaultSkills = await api.knowledgeVaultSkills();
     if (ticket !== skillsRequest) return;
     state.skills = payload.skills || [];
+    activeContext.onSkillsChanged?.();
     state.skillRuntimeRead = Boolean(payload.runtime_read);
     state.skillsState = "ready";
   } catch (error) {
@@ -3150,10 +3163,13 @@ async function setSkillAutoAttach(key: string, enabled: boolean): Promise<void> 
       return;
     }
   }
+  const page = state;
   state.skillBusy = key;
   rerender();
   try {
     const response = await api.updateKnowledgeVaultSkillAutoAttach(key, enabled, confirmGlobal);
+    if (state !== page) return;
+    activeContext.onSkillsChanged?.();
     const index = state.skills.findIndex(item => item.key === key);
     if (index >= 0) {
       // Keep the catalog-only fields (project_bound, unavailable_reason) and
@@ -3171,10 +3187,12 @@ async function setSkillAutoAttach(key: string, enabled: boolean): Promise<void> 
       activeContext.setMessage("notice", kt(enabled ? "kv.skillAutoEnabled" : "kv.skillAutoDisabled", {name: skill.name}));
     }
   } catch (error) {
-    activeContext.setMessage("error", vaultSkillErrorText(error));
+    if (state === page) activeContext.setMessage("error", vaultSkillErrorText(error));
   } finally {
-    state.skillBusy = "";
-    rerender();
+    if (state === page) {
+      state.skillBusy = "";
+      rerender();
+    }
   }
 }
 
@@ -3600,7 +3618,9 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
   bindHash();
   if (!binding) {
     binding = true;
+    const page = state;
     void loadLibraries().then(ok => {
+      if (page !== state) return;
       const parsed = parseDocHash(window.location.hash);
       if (!ok) {
         if (state.blocked && parsed?.id === VAULT_GUIDE_ID) enterDoc(parsed.id);
@@ -3916,6 +3936,7 @@ export function __getKnowledgeVaultStateForTest(): VaultState {
 export const __setVaultAutoSyncForTest = setVaultAutoSync;
 export const __loadVaultSettingsForTest = loadVaultSettings;
 export const __loadVaultGitStatusForTest = loadVaultGitStatus;
+export const __loadLibrariesForTest = loadLibraries;
 export const __loadTreeForTest = loadTree;
 export const __loadRecentForTest = loadRecent;
 export const __loadInboxForTest = loadInbox;

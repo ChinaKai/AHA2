@@ -111,7 +111,9 @@ func (s *Service) VaultSkillCatalog(ctx context.Context, projectID string) (Vaul
 		}
 		sort.Strings(result.BoundProjectIDs)
 		projectBound := projectID != "" && strings.TrimSpace(manifest.Projects[projectID]) != ""
-		response, err := reader.Skills(ctx)
+		response, err := reader.SkillsMatching(ctx, func(scope, id string) bool {
+			return projectID == "" || petCatalog || scope != "project" || id == projectID
+		})
 		if err != nil {
 			return err
 		}

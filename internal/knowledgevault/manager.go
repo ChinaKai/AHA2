@@ -228,8 +228,15 @@ func (m *Manager) clearLegacyGuideIndexRowsLocked(ctx context.Context) {
 
 // WithReader runs fn under the read lock. The Reader must never escape fn.
 func (m *Manager) WithReader(fn func(*Reader) error) error {
+	started := time.Now()
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	acquired := time.Now()
+	defer func() {
+		m.mu.RUnlock()
+		if time.Since(started) >= time.Second {
+			log.Printf("slow vault read: lock_wait_ms=%d read_ms=%d", acquired.Sub(started).Milliseconds(), time.Since(acquired).Milliseconds())
+		}
+	}()
 	if !m.enabled {
 		return ErrDisabled
 	}
@@ -253,7 +260,7 @@ func (m *Manager) Recent(ctx context.Context, projectID string, limit int, inclu
 	if err != nil {
 		return RecentResponse{}, err
 	}
-	return snapshot.recentFromEntries(ctx, entries, projectID, limit, includeUnchanged), nil
+	return snapshot.recentFromEntries(ctx, entries, projectID, limit, includeUnchanged)
 }
 
 // Status is safe in both switch states. When enabled it reports the live

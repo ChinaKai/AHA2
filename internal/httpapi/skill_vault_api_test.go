@@ -37,6 +37,25 @@ func TestSkillsListOnlyVaultPackages(t *testing.T) {
 			t.Fatalf("legacy skill leaked into the vault-only list: %#v", item)
 		}
 	}
+	for query, want := range map[string]int{
+		"scope=global": 1, "project_id=project_pet&enabled=1": 1,
+		"scope=global&project_id=project_pet": 0, "project_id=missing": 0,
+	} {
+		response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/skills?"+query, nil, "")
+		var payload struct {
+			Skills []domain.Skill `json:"skills"`
+		}
+		decodeResponse(t, response, &payload)
+		if response.StatusCode != http.StatusOK || len(payload.Skills) != want {
+			t.Fatalf("%s: status=%d count=%d", query, response.StatusCode, len(payload.Skills))
+		}
+		for _, skill := range payload.Skills {
+			if skill.Instructions == "" || len(skill.Files) == 0 || skill.UpdatedAt.IsZero() || skill.Version != 1 {
+				t.Fatalf("%s: package metadata missing", query)
+			}
+		}
+	}
+
 }
 
 func TestKnowledgeVaultRootLibrariesAPI(t *testing.T) {

@@ -9,6 +9,7 @@ const {agyOfficialModelOptions, runtimeAccountPayload, runtimeBackendChoices} = 
 const {
   agentConfigChanged,
   agentConfigSnapshot,
+  agentSkillPatch,
   agentConfigSummary,
   defaultAgentEffort,
   effortLevelsForBackend,
@@ -171,6 +172,18 @@ test("the detail dialog keeps the shared copy and reports selected Skills and MC
   assert.match(html, /data-advanced-summary>技能 1 · MCP 1 · Fast 关</);
   assert.match(html, /<button type="button" data-close>取消<\/button>/);
   assert.match(html, /<button class="primary" value="default">保存 Agent 配置<\/button>/);
+});
+
+test("unchanged Agent settings omit skill_ids even with empty or partial controls", () => {
+  assert.deepEqual(agentSkillPatch(["beta"], [], []), {});
+  assert.deepEqual(agentSkillPatch(["hidden", "beta"], ["alpha", "beta"], ["beta"]), {});
+  assert.deepEqual(agentSkillPatch(["beta", "alpha"], ["alpha", "beta"], ["alpha", "beta"]), {});
+});
+
+test("skill edits preserve uneditable bindings and distinguish an intentional clear", () => {
+  assert.deepEqual(agentSkillPatch(["beta"], ["alpha", "beta"], []), {skill_ids: []});
+  assert.deepEqual(agentSkillPatch(["hidden", "beta"], ["alpha", "beta"], []), {skill_ids: ["hidden"]});
+  assert.deepEqual(agentSkillPatch(["hidden", "beta"], ["alpha", "beta"], ["alpha"]), {skill_ids: ["hidden", "alpha"]});
 });
 
 test("summary, snapshot and dirty comparison are stable and ignore identity fields", () => {

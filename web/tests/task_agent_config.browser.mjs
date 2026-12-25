@@ -80,6 +80,8 @@ const MCP = {
 };
 
 const bootstrap = `
+const skillCase = new URLSearchParams(location.search).get("skillCase");
+window.__skillReads = 0;
 window.__patches = [];
 window.__creates = [];
 window.__takeovers = [];
@@ -116,11 +118,12 @@ const detail = () => ({
   task: {...TASK},
   turns: sessionStorage.getItem("fixture.running")
     ? [{id: "turn-running", task_id: TASK.id, agent_id: "main", sequence: 1, status: "running"}] : [],
-  agents: [{...AGENT}],
+  agents: skillCase === "worker" ? [{...AGENT}, {...AGENT, agent_id: "worker", role: "worker", inherit_main: true}] : [{...AGENT}],
   latest_round: null,
   hardware: [],
   memory: {},
 });
+const secondTask = {...TASK, id: "t-second", code: "task-002", title: "Second task", skill_ids: ["vault-skill:global:alpha"]};
 window.fetch = async (input, init = {}) => {
   const url = new URL(typeof input === "string" ? input : input.url, location.origin);
   const path = url.pathname;
@@ -128,7 +131,7 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: sessionStorage.getItem("fixture.language") || "zh-CN"}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: true}, messages: [], models: [], tools: []});
-  if (path === "/api/v1/tasks" && method === "GET") return json({tasks: [TASK], has_more: false, counts: {}});
+  if (path === "/api/v1/tasks" && method === "GET") return json({tasks: skillCase === "switch" ? [TASK, secondTask] : [TASK], has_more: false, counts: {}});
   if (path === "/api/v1/tasks" && method === "POST") {
     window.__creates.push(JSON.parse(init.body || "{}"));
     return json({task: {...TASK, status: "draft"}});
@@ -153,7 +156,32 @@ window.fetch = async (input, init = {}) => {
     return json({ok: true});
   }
   if (path === "/api/v1/skills") return json({skills: SKILLS});
-  if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["project-1"], skills: VAULT_SKILLS});
+  if (path === "/api/v1/knowledge-vault/libraries") return json({enabled: true, vault_ready: true, index_ready: true, libraries: [{id: "global", kind: "global", name: "Global", count: 1}], projects: []});
+  if (path === "/api/v1/knowledge-vault/tree") return json({nodes: [], index_ready: true});
+  if (path === "/api/v1/knowledge-vault/recent" || path === "/api/v1/knowledge-vault/inbox") return json({items: [], counts: [], index_ready: true});
+  if (path === "/api/v1/knowledge-vault/health") return json({spaces: [], pending_items: []});
+  if (path === "/api/v1/knowledge-vault/skills") {
+    window.__skillReads++;
+    if (window.__failSkills) {
+      window.__failSkills = false;
+      return json({error: "catalog_failure"}, 500);
+    }
+    if (skillCase === "invalidate" && window.__skillReads === 1) {
+      await new Promise(resolve => { window.__releaseVault = resolve; });
+    } else if ((skillCase === "invalidate" && window.__skillReads === 2) ||
+        (window.__skillReads === 1 && ["slow", "switch", "worker", "logout"].includes(skillCase))) {
+      await new Promise(resolve => { window.__releaseSkills = resolve; });
+    }
+    if (skillCase === "disabled") return json({error: "knowledge_vault_disabled"}, 404);
+    const skills = skillCase === "hidden" ? VAULT_SKILLS.slice(0, 1) : VAULT_SKILLS;
+    return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["project-1"], skills});
+  }
+  if (path === "/api/v1/tasks/t-second" && method === "GET") return json({...detail(), task: secondTask, agents: [{...AGENT, task_id: secondTask.id}]});
+  if (path === "/api/v1/tasks/t-second/channel-routes") return json({destinations: [], route: null, contacts: [], members: []});
+  if (method === "PATCH" && ["/api/v1/tasks/t-second", "/api/v1/tasks/t-second/agents/main", "/api/v1/tasks/t-active/agents/worker"].includes(path)) {
+    window.__patches.push({method, path, body: JSON.parse(init.body)});
+    return json(path.includes("/agents/") ? {agent: AGENT} : {task: secondTask});
+  }
   if (path === "/api/v1/mcp-servers") return json({servers: [MCP]});
   if (path === "/api/v1/models") return json({models: [{id: "model-1", display_name: "Stub model", provider_id: "provider-1", source: "provider", backend: "codex", wire_model: "stub", default_env_group_id: "env-1", created_at: new Date().toISOString(), updated_at: new Date().toISOString()}]});
   if (path === "/api/v1/providers") return json({providers: [{id: "provider-1", name: "Provider", auth_style: "none"}]});
@@ -187,7 +215,7 @@ window.fetch = async (input, init = {}) => {
   return json({});
 };
 window.EventSource = class { constructor() {} close() {} addEventListener() {} };
-sessionStorage.setItem("aha2.navigation", JSON.stringify(TASK.read_only
+sessionStorage.setItem("aha2.navigation", JSON.stringify(TASK.read_only || (skillCase && !["palette", "retry"].includes(skillCase))
   ? {view: "tasks", taskID: TASK.id, task: TASK, agentID: "main"}
   : {view: "tasks"}));
 `;
@@ -211,6 +239,120 @@ const server = createServer(async (request, response) => {
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${server.address().port}`;
+// Exercise the real dialog and inspect both PATCH bodies. Task PATCH treats an
+// absent skill_ids as "leave unchanged" and [] as an explicit removal.
+async function verifySkillSaves(browser) {
+  for (const scenario of ["palette", "slow", "retry", "invalidate", "switch", "worker", "logout", "hidden", "disabled", "clear"]) {
+    const page = await browser.newPage({viewport: {width: 1280, height: 1000}});
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    try {
+      const route = scenario === "invalidate" ? "#knowledge" : "";
+      await page.goto(url + "?skillCase=" + scenario + route, {waitUntil: "networkidle"});
+      const fromPalette = async title => {
+        await page.keyboard.press("Control+k");
+        await page.fill("#command-palette-input", title);
+        await page.locator(".command-palette-option").filter({hasText: title}).first().click();
+        await page.locator(".task-title-text").filter({hasText: title}).waitFor();
+      };
+      const saved = () => page.evaluate(() => window.__patches);
+      const open = () => page.locator('[data-agent-config="main"]').click();
+      const dialog = page.locator("#agent-config-dialog[open]");
+      const release = (key = "__releaseSkills") => page.evaluate(async key => {
+        window[key]();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, key);
+      if (["palette", "retry", "invalidate"].includes(scenario)) {
+        if (!route) await page.evaluate(() => document.querySelector('[data-view="knowledge"]').click());
+        await page.locator('[data-kv-tab-button="skills"]').click();
+        if (scenario === "invalidate") await page.waitForFunction(() => !!window.__releaseVault);
+        else await page.locator("[data-kv-skill-card]").first().waitFor();
+        await fromPalette(TASK.title);
+        if (scenario === "retry") await page.evaluate(() => { window.__failSkills = true; });
+      }
+      const reads = await page.evaluate(() => window.__skillReads);
+      await open();
+      if (scenario === "invalidate") {
+        // The Skills tab finishes after leaving it and invalidates the
+        // pending task catalog without changing the selected task or agent.
+        await page.waitForFunction(() => !!window.__releaseSkills);
+        await release("__releaseVault");
+        await release();
+        assert.equal(await dialog.count(), 0, "an invalidated catalog opened the dialog");
+        assert.deepEqual(await saved(), []);
+        await open();
+      }
+      if (scenario === "retry") {
+        await page.locator(".banner.error").filter({hasText: "技能目录加载失败"}).waitFor();
+        assert.equal(await dialog.count(), 0);
+        assert.deepEqual(await saved(), []);
+        await open();
+      }
+      if (["slow", "switch", "worker", "logout"].includes(scenario)) {
+        assert.equal(await dialog.count(), 0, "main opened before the catalog arrived");
+        assert.equal(await page.evaluate(() => window.__skillReads), 1, "main must join the pending catalog");
+        if (scenario === "switch") {
+          await fromPalette("Second task");
+          await release();
+          assert.equal(await dialog.count(), 0, "a late response opened the other Task's dialog");
+          assert.deepEqual(await saved(), []);
+          await open();
+        } else if (scenario === "logout") {
+          await page.evaluate(() => document.querySelector("#logout").click());
+          await page.locator("#auth-form").waitFor();
+          await release();
+          assert.equal(await dialog.count(), 0);
+          assert.deepEqual(await saved(), []);
+          continue;
+        } else if (scenario === "worker") {
+          await page.selectOption("#composer-agent", "worker");
+          await page.locator('[data-agent-config="worker"]').click();
+          await dialog.waitFor();
+          assert.equal(await dialog.locator('[name="skill_ids"]').count(), 0);
+          await dialog.locator("button.primary").click();
+          await page.waitForFunction(() => window.__patches.length > 0);
+          await release();
+          const patches = await saved();
+          assert.deepEqual(patches.map(call => call.path), ["/api/v1/tasks/t-active/agents/worker"]);
+          assert.equal(Object.hasOwn(patches[0].body, "skill_ids"), false);
+          await dialog.waitFor({state: "hidden"});
+          continue;
+        } else {
+          await release();
+        }
+      }
+      await dialog.waitFor();
+      const second = scenario === "switch";
+      const binding = second ? "vault-skill:global:alpha" : TASK.skill_ids[0];
+      const control = dialog.locator('input[name="skill_ids"][value="' + binding + '"]');
+      const beforeSave = await page.evaluate(() => window.__skillReads);
+      const checked = await control.count() > 0 && await control.isChecked();
+      await page.selectOption("#agent-config-effort", "medium");
+      if (scenario === "clear") {
+        await dialog.locator("#agent-config-skills-fold summary").click();
+        await control.uncheck();
+      }
+      await dialog.locator("button.primary").click();
+      await page.waitForFunction(() => window.__patches.length >= 2);
+      const patches = await saved();
+      const taskPath = "/api/v1/tasks/" + (second ? "t-second" : TASK.id);
+      assert.deepEqual(patches.map(call => call.path), [taskPath, taskPath + "/agents/main"]);
+      assert.equal(patches[1].body.reasoning_effort, "medium");
+      if (scenario === "clear") assert.deepEqual(patches[0].body.skill_ids, []);
+      else assert.equal(Object.hasOwn(patches[0].body, "skill_ids"), false,
+        scenario + ": untouched bindings were overwritten with " + JSON.stringify(patches[0].body.skill_ids));
+      assert.equal(checked, !["hidden", "disabled"].includes(scenario), scenario + ": incorrect bound option");
+      if (scenario === "palette") assert.equal(beforeSave - reads, 1);
+      if (scenario === "retry" || scenario === "invalidate") assert.equal(beforeSave - reads, 2);
+    } finally {
+      await page.close();
+      assert.deepEqual(errors, [], scenario);
+    }
+  }
+  console.log("Verified skill PATCH payloads after invalidation, delayed load, retry, task/agent switches, hidden bindings and clear");
+}
+
 let browser;
 try {
   if (useInstalledBrowser) {
@@ -219,6 +361,7 @@ try {
     const {default: binary} = await import(pathToFileURL(resolve(tools, "node_modules/@sparticuz/chromium/build/index.js")));
     browser = await chromium.launch({executablePath: await binary.executablePath(), args: binary.args, headless: true});
   }
+  await verifySkillSaves(browser);
   const page = await browser.newPage({viewport: {width: 1280, height: 1000}});
   const errors = [];
   page.on("pageerror", error => errors.push(error.stack || error.message));

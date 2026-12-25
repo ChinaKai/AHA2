@@ -200,6 +200,7 @@ window.fetch = async (input, init = {}) => {
       {id:"not-ready", project_id:"project-1", name:"Unavailable", root_path:"/error", transport:"native", health:"error"},
     ] : []),
     {id: "workspace-1", project_id: "project-1", name: "WS One", root_path: "/tmp/ws", transport: "native", health: "ready", read_only: false, capabilities: {codex: {status: "ready"}}}]});
+  if (path === "/api/v1/skills" || path === "/api/v1/knowledge-vault/skills") (window.skillRequests ??= []).push(path);
   if (path === "/api/v1/skills") return json({skills: SKILLS});
   if (path === "/api/v1/knowledge-vault/skills") return json({ok: true, enabled: true, index_ready: true, runtime_read: true, bound_project_ids: ["project-1"], skills: [
     {key: "vault-skill:global:alpha", id: "vs-alpha", slug: "alpha", name: "Alpha skill", scope: "global", library: "全局", description: "first", file_count: 1, files: ["SKILL.md"], relative_path: "skills/alpha", absolute_path: "/vault/skills/alpha", open_path: "/vault/skills/alpha", source: "vault", auto_attach: false, auto_attach_effective: false, auto_attach_confirmed: false, can_update: true, project_bound: true},
@@ -886,6 +887,7 @@ try {
   const skillsHeight = () => page.locator("#task-skills-fold").evaluate(node => node.getBoundingClientRect().height);
   const collapsedSkillsHeight = await skillsHeight();
   await page.locator("#task-skills-fold summary").click();
+  assert.deepEqual(await page.evaluate(() => window.skillRequests), ["/api/v1/knowledge-vault/skills"], "one catalog is sufficient for the task picker");
   // The vault skill is auto-enabled for this project, so the create panel
   // inherits it without the Owner opening the fold; it stays removable.
   const vaultSkill = page.locator('#task-skills-fold input[value="vault-skill:project:project-1:vault-review"]');

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -284,6 +285,7 @@ func onboardingPathSummary(path string) string {
 // lookup (for example a CLI installed or logged in after AHA started), so the
 // next pet save or Turn sees the new state without a restart.
 func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingView, error) {
+	started := time.Now()
 	dismissedAt, automatic, err := s.store.OnboardingVisibility(ctx)
 	if err != nil {
 		return OnboardingView{}, err
@@ -292,6 +294,7 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 		DismissedAt: dismissedAt, ShowAutomatically: automatic,
 		BackendCLI: map[string]bool{}, Models: []OnboardingModel{}, Workspaces: []domain.Workspace{}, Projects: []OnboardingProject{},
 	}
+	probeStart := time.Now()
 	clis := make([]onboardingCLI, len(onboardingBackends))
 	var wait sync.WaitGroup
 	for index, backend := range onboardingBackends {
@@ -302,6 +305,12 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 		}()
 	}
 	wait.Wait()
+	probesDone := time.Now()
+	defer func() {
+		if time.Since(started) >= time.Second {
+			log.Printf("slow onboarding: visibility_ms=%d cli_ms=%d remaining_ms=%d recheck=%t", probeStart.Sub(started).Milliseconds(), probesDone.Sub(probeStart).Milliseconds(), time.Since(probesDone).Milliseconds(), len(refresh) > 0 && refresh[0])
+		}
+	}()
 	installed := map[string]bool{}
 	for index, backend := range onboardingBackends {
 		installed[backend.id] = clis[index].path != ""
@@ -310,8 +319,22 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 	if len(refresh) > 0 && refresh[0] {
 		s.refreshOnboardingProbes(ctx, installed)
 	}
-	host := s.onboardingHostWorkspace(ctx)
-	sources, err := s.onboardingSources(ctx, host, installed)
+	// Read once after any explicit recheck. Host selection, project type
+	// and workspace eligibility must describe the same set of rows.
+	workspaces, err := s.store.ListWorkspaces(ctx, "")
+	if err != nil {
+		return OnboardingView{}, err
+	}
+	projects, err := s.store.ListProjects(ctx)
+	if err != nil {
+		return OnboardingView{}, err
+	}
+	models, err := s.store.ListModels(ctx)
+	if err != nil {
+		return OnboardingView{}, err
+	}
+	host := onboardingHostWorkspace(workspaces)
+	sources, err := s.onboardingSources(ctx, host, installed, models)
 	if err != nil {
 		return OnboardingView{}, err
 	}
@@ -337,10 +360,6 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 	// usable when pet_supported, whatever the AHA host has installed.
 	view.RecommendedPet = recommendOnboardingSource(sources, func(source OnboardingSource) bool { return source.PetSupported })
 	view.HostOS = runtime.GOOS
-	models, err := s.store.ListModels(ctx)
-	if err != nil {
-		return OnboardingView{}, err
-	}
 	for _, model := range models {
 		switch model.Backend {
 		case "codex", "claude", "dsh":
@@ -349,11 +368,8 @@ func (s *Service) Onboarding(ctx context.Context, refresh ...bool) (OnboardingVi
 			}
 		}
 	}
-	view.Workspaces, view.Projects, err = s.onboardingWorkspaces(ctx)
-	if err != nil {
-		return OnboardingView{}, err
-	}
-	view.WorkspaceSources, view.WorkspaceGit, view.WorkspaceChecks = s.onboardingWorkspaceSources(ctx, view.Workspaces, sources, installed)
+	view.Workspaces, view.Projects = onboardingWorkspaces(workspaces, projects)
+	view.WorkspaceSources, view.WorkspaceGit, view.WorkspaceChecks = onboardingWorkspaceSources(view.Workspaces, view.Projects, sources, installed)
 	_, gitErr := s.onboardingLookPathBinary("git")
 	view.StarterGit = gitErr == nil
 	view.Proxy = s.onboardingProxy(ctx)
@@ -386,16 +402,12 @@ func onboardingProviderModel(model domain.Model) bool {
 // onboardingHostWorkspace is the Workspace whose saved probe describes the AHA
 // host's own CLI logins: the pet workspace when present, otherwise the most
 // recently detected local folder.
-func (s *Service) onboardingHostWorkspace(ctx context.Context) domain.Workspace {
-	if workspace, err := s.store.Workspace(ctx, petWorkspaceID); err == nil && workspace.LastDetectedAt.After(time.Time{}) {
-		return workspace
-	}
-	workspaces, err := s.store.ListWorkspaces(ctx, "")
-	if err != nil {
-		return domain.Workspace{}
-	}
+func onboardingHostWorkspace(workspaces []domain.Workspace) domain.Workspace {
 	var best domain.Workspace
 	for _, workspace := range workspaces {
+		if workspace.ID == petWorkspaceID && workspace.LastDetectedAt.After(time.Time{}) {
+			return workspace
+		}
 		if onboardingLocalWorkspace(workspace) && workspace.LastDetectedAt.After(best.LastDetectedAt) {
 			best = workspace
 		}
@@ -447,7 +459,7 @@ func (s *Service) onboardingPetRuntimeWorkspace(ctx context.Context) (domain.Wor
 	return workspace, err
 }
 
-func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, installed map[string]bool) ([]OnboardingSource, error) {
+func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, installed map[string]bool, models []domain.Model) ([]OnboardingSource, error) {
 	sources := []OnboardingSource{}
 	// The pet runs agy in its own workspace and checks the model against that
 	// workspace's probe (resolvePetRuntimeSelection → checkPetAgyModel). A
@@ -563,10 +575,6 @@ func (s *Service) onboardingSources(ctx context.Context, host domain.Workspace, 
 			AgyAccountID: account.ID, WireModel: "default",
 			Label: emptyAs(strings.TrimSpace(account.Label), account.Email),
 		}, s.agyAccountAvailable(ctx, account.ID) == nil, "account_unavailable")
-	}
-	models, err := s.store.ListModels(ctx)
-	if err != nil {
-		return nil, err
 	}
 	for _, model := range models {
 		if !onboardingProviderModel(model) || strings.TrimSpace(model.ProviderID) == "" {
@@ -815,15 +823,7 @@ func (s *Service) redetectOnboardingWorkspace(ctx context.Context, workspace dom
 	return detected
 }
 
-func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace, []OnboardingProject, error) {
-	workspaces, err := s.store.ListWorkspaces(ctx, "")
-	if err != nil {
-		return nil, nil, err
-	}
-	projects, err := s.store.ListProjects(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
+func onboardingWorkspaces(workspaces []domain.Workspace, projects []domain.Project) ([]domain.Workspace, []OnboardingProject) {
 	userProjects := make(map[string]bool, len(projects))
 	for _, project := range projects {
 		userProjects[project.ID] = !domain.IsSystemManagedProject(project) && project.ProjectType != "knowledge" &&
@@ -852,7 +852,7 @@ func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace,
 		}
 	}
 	slices.SortStableFunc(owned, func(a, b OnboardingProject) int { return b.CreatedAt.Compare(a.CreatedAt) })
-	return append(local, remote...), owned, nil
+	return append(local, remote...), owned
 }
 
 // onboardingWorkspaceSources decides per workspace which sources can run
@@ -861,16 +861,20 @@ func (s *Service) onboardingWorkspaces(ctx context.Context) ([]domain.Workspace,
 // the CLI and a host-login source. Only a probe that ran and found the CLI
 // ready counts: a workspace never detected (health unknown, no probe) is
 // not usable yet, and checks says what to do about it.
-func (s *Service) onboardingWorkspaceSources(ctx context.Context, workspaces []domain.Workspace, sources []OnboardingSource, installed map[string]bool) (map[string][]string, map[string]bool, map[string]string) {
+func onboardingWorkspaceSources(workspaces []domain.Workspace, projects []OnboardingProject, sources []OnboardingSource, installed map[string]bool) (map[string][]string, map[string]bool, map[string]string) {
 	usable := make(map[string][]string, len(workspaces))
+	projectGit := make(map[string]bool, len(projects))
+	for _, project := range projects {
+		projectGit[project.ID] = project.ProjectType == "git"
+	}
 	git := make(map[string]bool, len(workspaces))
 	checks := map[string]string{}
 	for _, workspace := range workspaces {
 		local := onboardingLocalWorkspace(workspace)
 		if local {
 			git[workspace.ID] = onboardingIsGitRoot(workspace.RootPath)
-		} else if project, err := s.store.Project(ctx, workspace.ProjectID); err == nil {
-			git[workspace.ID] = project.ProjectType == "git"
+		} else {
+			git[workspace.ID] = projectGit[workspace.ProjectID]
 		}
 		keys := []string{}
 		for _, source := range sources {
