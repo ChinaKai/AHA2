@@ -68,7 +68,7 @@ Add-Type -TypeDefinition $setup.source -ReferencedAssemblies @(
 	if err := json.Unmarshal(output, &result); err != nil {
 		t.Fatalf("invalid fixture output: %v", err)
 	}
-	if !result.OK || !result.FocusUnchanged || len(result.Cases) != 13 {
+	if !result.OK || !result.FocusUnchanged || len(result.Cases) != 17 {
 		t.Fatalf("unexpected owned-window result: %+v", result)
 	}
 	t.Logf("owned picker cases=%d, foreground unchanged; no user-window enumeration or input", len(result.Cases))
@@ -117,6 +117,21 @@ namespace AHADesktop {
             try {
                 IntPtr normal = PickerMake(owned, 0, Normal, 320, 220, "Picker fixture", IntPtr.Zero, true);
                 PickerExpect(cases, normal, true, "normal");
+                string id = InspectPickerWindow(normal).ID;
+                if (Resolve(id).Handle != normal) throw new Exception("picker_identity");
+                // Keep the very same HWND; independently replace PID, birth,
+                // thread or class. None is allowed to resolve the old grant.
+                for (int part = 0; part < 4; part++) {
+                    string[] pieces = id.Split('.');
+                    pieces[part] = "0";
+                    try {
+                        Resolve(string.Join(".", pieces));
+                        throw new Exception("picker_reused_handle");
+                    } catch (NativeFailure error) {
+                        if (error.Code != "stale_target") throw;
+                    }
+                    cases.Add("reused_" + part);
+                }
                 PickerExpect(cases, PickerMake(owned, 0, Normal, 320, 220, "", IntPtr.Zero, true), true, "untitled");
                 PickerExpect(cases, PickerMake(owned, 0, Popup, 320, 220, "", IntPtr.Zero, true), true, "borderless");
                 PickerExpect(cases, PickerMake(owned, 0x80, Normal, 320, 220, "Tool", IntPtr.Zero, true), false, "tool");

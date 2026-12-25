@@ -150,9 +150,10 @@ try {
     return canvas.toDataURL().split(",")[1];
   });
   await page.waitForFunction(() => document.querySelector("#desktop-image").naturalWidth === 800);
+  assert.equal(targetReads, 0, "the first live frame does not need the hidden picker");
   const showDesktopPicker = async () => {
     if (!await page.locator("#desktop-display-target").isVisible()) await page.click("#desktop-change-target");
-    await page.waitForSelector("#desktop-window");
+    await page.waitForSelector("#desktop-window:enabled");
   };
   const choice = (kind, id) => JSON.stringify({kind, id});
   const assertControlRows = async () => {
@@ -240,7 +241,7 @@ try {
   assert.equal(await page.locator("[data-desktop-mode]").count(), 0, "the removed sharing-mode switch is still rendered");
   targets.desktop_switch_supported = false;
   await page.click("#desktop-refresh");
-  await page.waitForFunction(() => document.querySelector("#desktop-share").disabled);
+  await page.waitForFunction(() => !document.querySelector("#desktop-window").disabled && document.querySelector("#desktop-share").disabled);
   assert.equal(await remoteOption.evaluate(node => node.disabled), true, JSON.stringify(await page.evaluate(() => ({
     options: document.querySelector("#desktop-window").innerHTML,
   }))));

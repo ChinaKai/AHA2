@@ -8,6 +8,8 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 public class AHASharedFixture : Form {
+    [DllImport("user32.dll", EntryPoint = "GetClassLongW")] static extern uint GetWindowClassField(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr CreateWindowEx(int exStyle, string cls, string title, int style,
         int x, int y, int width, int height, IntPtr parent, IntPtr id, IntPtr instance, IntPtr param);
@@ -50,8 +52,10 @@ public class AHASharedFixture : Form {
             nativeButton = CreateWindowEx(0, "Button", "Native Invoke", 0x50000000, 20, 280, 150, 28, Handle,
                 new IntPtr(402), IntPtr.Zero, IntPtr.Zero);
             using (var self = Process.GetCurrentProcess()) {
+                uint pid;
                 var id = self.Id.ToString("x") + "." + self.StartTime.ToUniversalTime().ToFileTimeUtc().ToString("x")
-                    + "." + Handle.ToInt64().ToString("x");
+                    + "." + GetWindowThreadProcessId(Handle, out pid).ToString("x") + "." +
+                    GetWindowClassField(Handle, -32).ToString("x") + "." + Handle.ToInt64().ToString("x");
                 Console.WriteLine("{\"id\":\"" + id + "\",\"title\":\"AHA shared control test fixture\",\"process\":\"powershell\"}");
                 Console.Out.Flush();
             }

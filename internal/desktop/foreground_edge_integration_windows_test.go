@@ -28,7 +28,7 @@ func ownEdgeWindowFinder() func(map[uint32]bool, string) (Window, bool) {
 	var titlePart string
 	callback := windows.NewCallback(func(hwnd, _ uintptr) uintptr {
 		var owner uint32
-		user32.NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&owner)))
+		thread, _, _ := user32.NewProc("GetWindowThreadProcessId").Call(hwnd, uintptr(unsafe.Pointer(&owner)))
 		if !owned[owner] {
 			return 1
 		}
@@ -52,7 +52,8 @@ func ownEdgeWindowFinder() func(map[uint32]bool, string) (Window, bool) {
 			return 1
 		}
 		birth := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
-		found = Window{ID: fmt.Sprintf("%x.%x.%x", owner, birth, hwnd), Title: title, Process: "msedge", Kind: "window"}
+		atom, _, _ := user32.NewProc("GetClassLongW").Call(hwnd, ^uintptr(31)) // GCW_ATOM
+		found = Window{ID: fmt.Sprintf("%x.%x.%x.%x.%x", owner, birth, thread, uint32(atom), hwnd), Title: title, Process: "msedge", Kind: "window"}
 		return 0
 	})
 	return func(pids map[uint32]bool, title string) (Window, bool) {

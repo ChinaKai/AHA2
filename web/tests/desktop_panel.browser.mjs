@@ -63,7 +63,7 @@ try {
   const showDesktopPicker = async () => {
     if (await page.locator("#desktop-operations-popover").isVisible()) await page.keyboard.press("Escape");
     if (!await page.locator("#desktop-display-target").isVisible()) await page.click("#desktop-change-target");
-    await page.waitForSelector("#desktop-window");
+    await page.waitForSelector("#desktop-window:enabled");
   };
   const openPopover = async name => {
     if (!await page.locator(`#desktop-${name}-popover`).isVisible()) await page.click(`[data-desktop-popover="${name}"]`);

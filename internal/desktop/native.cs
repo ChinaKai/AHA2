@@ -38,6 +38,7 @@ namespace AHADesktop {
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
         [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+        [DllImport("user32.dll", EntryPoint = "GetClassLongW")] static extern uint GetWindowClassField(IntPtr hwnd, int index);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder text, int max);
@@ -56,6 +57,11 @@ namespace AHADesktop {
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUIInfo info);
+        [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+        [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(uint pid, out uint session);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref uint length);
         [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out Times created, out Times exited, out Times kernel, out Times user);
@@ -109,7 +115,7 @@ namespace AHADesktop {
         sealed class Target {
             public IntPtr Handle;
             public uint PID;
-            public uint Thread;
+            public uint Thread, ClassAtom;
             public string ID;
             public Dictionary<string, object> Window;
             public bool IncludeOffscreen = false;
@@ -129,45 +135,69 @@ namespace AHADesktop {
             if (!IsWindow(hwnd) || GetAncestor(hwnd, 2) != hwnd) Fail("stale_target");
             return InspectWindowProcessIdentity(hwnd, true);
         }
+        // Query the already pinned process directly. Process.SessionId and
+        // ProcessName on .NET Framework can build system-wide process snapshots.
+        static string ImageName(IntPtr handle) {
+            uint size = 512;
+            var path = new StringBuilder((int)size);
+            if (!QueryFullProcessImageName(handle, 0, path, ref size)) {
+                if (Marshal.GetLastWin32Error() != 122) Fail("target_process_unavailable");
+                size = 32768;
+                path = new StringBuilder((int)size);
+                if (!QueryFullProcessImageName(handle, 0, path, ref size)) Fail("target_process_unavailable");
+            }
+            return Bounded(Path.GetFileNameWithoutExtension(path.ToString()));
+        }
+        static void CheckWindowOwner(IntPtr hwnd, uint pid, uint thread, uint atom) {
+            uint actual;
+            if (GetWindowThreadProcessId(hwnd, out actual) != thread || actual != pid ||
+                atom == 0 || GetWindowClassField(hwnd, -32) != atom) Fail("stale_target");
+        }
         static Target InspectWindowProcessIdentity(IntPtr hwnd, bool describeWindow) {
             if (!IsWindow(hwnd)) Fail("stale_target");
             uint pid;
             uint thread = GetWindowThreadProcessId(hwnd, out pid);
-            if (pid == 0 || thread == 0) Fail("stale_target");
-            using (Process process = Process.GetProcessById((int)pid))
-            using (Process self = Process.GetCurrentProcess()) {
-                if (process.SessionId != self.SessionId || self.SessionId == 0) Fail("target_foreign_session");
-                IntPtr handle = OpenProcess(0x1000, false, pid);
-                if (handle == IntPtr.Zero) Fail("target_process_unavailable");
+            uint atom = GetWindowClassField(hwnd, -32); // GCW_ATOM
+            if (pid == 0 || thread == 0 || atom == 0) Fail("stale_target");
+            IntPtr handle = OpenProcess(0x1000, false, pid);
+            if (handle == IntPtr.Zero) Fail("target_process_unavailable");
+            try {
+                uint session, ownSession;
+                if (!ProcessIdToSessionId(pid, out session) || !ProcessIdToSessionId(GetCurrentProcessId(), out ownSession) ||
+                    session != ownSession || ownSession == 0) Fail("target_foreign_session");
+                Times created, exited, kernel, user;
+                if (!GetProcessTimes(handle, out created, out exited, out kernel, out user)) Fail("stale_target");
+                IntPtr token;
+                if (!OpenProcessToken(handle, 8, out token)) Fail("target_token_unavailable");
                 try {
-                    Times created, exited, kernel, user;
-                    if (!GetProcessTimes(handle, out created, out exited, out kernel, out user)) Fail("stale_target");
-                    IntPtr token;
-                    if (!OpenProcessToken(handle, 8, out token)) Fail("target_token_unavailable");
-                    try {
-                        using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) {
-                            string owner;
-                            int targetIntegrity, ownIntegrity;
-                            try {
-                                owner = TokenSID(token, 1);
-                                targetIntegrity = Integrity(token);
-                                ownIntegrity = Integrity(identity.Token);
-                            } catch (NativeFailure) {
-                                Fail("target_token_unavailable"); return null;
-                            }
-                            if (owner != identity.User.Value) Fail("target_foreign_user");
-                            if (targetIntegrity > ownIntegrity) Fail("elevated_target");
+                    using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) {
+                        string owner;
+                        int targetIntegrity, ownIntegrity;
+                        try {
+                            owner = TokenSID(token, 1);
+                            targetIntegrity = Integrity(token);
+                            ownIntegrity = Integrity(identity.Token);
+                        } catch (NativeFailure) {
+                            Fail("target_token_unavailable"); return null;
                         }
-                    } finally { CloseHandle(token); }
-                    ulong birth = ((ulong)created.High << 32) | created.Low;
-                    string id = pid.ToString("x", CultureInfo.InvariantCulture) + "." +
-                        birth.ToString("x", CultureInfo.InvariantCulture) + "." + hwnd.ToInt64().ToString("x", CultureInfo.InvariantCulture);
-                    var title = new StringBuilder(2049);
-                    if (describeWindow) GetWindowText(hwnd, title, title.Capacity);
-                    return new Target { Handle = hwnd, PID = pid, Thread = thread, ID = id,
-                        Window = Obj("id", id, "title", title.ToString(), "process", Bounded(process.ProcessName)) };
-                } finally { CloseHandle(handle); }
-            }
+                        if (owner != identity.User.Value) Fail("target_foreign_user");
+                        if (targetIntegrity > ownIntegrity) Fail("elevated_target");
+                    }
+                } finally { CloseHandle(token); }
+                ulong birth = ((ulong)created.High << 32) | created.Low;
+                string id = pid.ToString("x", CultureInfo.InvariantCulture) + "." +
+                    birth.ToString("x", CultureInfo.InvariantCulture) + "." + thread.ToString("x", CultureInfo.InvariantCulture) + "." +
+                    atom.ToString("x", CultureInfo.InvariantCulture) + "." + hwnd.ToInt64().ToString("x", CultureInfo.InvariantCulture);
+                string name = ImageName(handle);
+                var title = new StringBuilder(2049);
+                CheckWindowOwner(hwnd, pid, thread, atom);
+                if (describeWindow) GetWindowText(hwnd, title, title.Capacity);
+                CheckWindowOwner(hwnd, pid, thread, atom);
+                uint exitCode;
+                if (!GetExitCodeProcess(handle, out exitCode) || exitCode != 259) Fail("stale_target");
+                return new Target { Handle = hwnd, PID = pid, Thread = thread, ClassAtom = atom, ID = id,
+                    Window = Obj("id", id, "title", title.ToString(), "process", name) };
+            } finally { CloseHandle(handle); }
         }
         // Picker eligibility is deliberately separate from an existing grant's
         // identity checks: minimizing or changing styles must not revoke a grant.
@@ -175,30 +205,33 @@ namespace AHADesktop {
             return InspectPickerWindow(hwnd, 0);
         }
         static Target InspectPickerWindow(IntPtr hwnd, int allowedCloaking) {
-            Target target = InspectVisualWindow(hwnd, allowedCloaking);
-            if (hwnd == GetShellWindow()) Fail("unsupported_target");
+            if (!PickerCandidate(hwnd)) Fail("unsupported_target");
+            return InspectVisualWindow(hwnd, allowedCloaking);
+        }
+        static bool PickerCandidate(IntPtr hwnd) {
+            if (!IsWindowVisible(hwnd) || GetAncestor(hwnd, 2) != hwnd) return false;
+            if (hwnd == GetShellWindow()) return false;
             int extended = GetWindowLong(hwnd, -20);
             const int ToolWindow = 0x00000080, NoActivate = 0x08000000, AppWindow = 0x00040000;
             if ((extended & (ToolWindow | NoActivate)) != 0 && (extended & AppWindow) == 0)
-                Fail("unsupported_target");
+                return false;
             Rect bounds;
             if (IsIconic(hwnd)) {
                 var placement = new WindowPlacement();
                 placement.Length = (uint)Marshal.SizeOf(typeof(WindowPlacement));
-                if (!GetWindowPlacement(hwnd, ref placement)) Fail("unsupported_target");
+                if (!GetWindowPlacement(hwnd, ref placement)) return false;
                 bounds = placement.NormalPosition;
             } else if (!GetClientRect(hwnd, out bounds)) {
-                Fail("unsupported_target");
-                return null;
+                return false;
             }
-            if (bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top) Fail("unsupported_target");
-            return target;
+            if (bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top) return false;
+            return true;
         }
         static IntPtr WindowHandle(string id) {
             string[] parts = id.Split('.');
             long hwnd;
-            if (parts.Length != 3 || id.Length > 128 ||
-                !long.TryParse(parts[2], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out hwnd)) {
+            if (parts.Length != 5 || id.Length > 128 ||
+                !long.TryParse(parts[4], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out hwnd)) {
                 Fail("stale_target"); return IntPtr.Zero;
             }
             return new IntPtr(hwnd);

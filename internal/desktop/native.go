@@ -39,18 +39,20 @@ type nativeRequest struct {
 }
 
 type nativeResponse struct {
-	PixelHash   string      `json:"pixel_hash"`
-	Unchanged   bool        `json:"unchanged"`
-	OK          bool        `json:"ok"`
-	Error       string      `json:"error"`
-	Windows     []Window    `json:"windows"`
-	Window      Window      `json:"window"`
-	Observation Observation `json:"observation"`
-	Targets     Targets     `json:"targets"`
+	PixelHash    string       `json:"pixel_hash"`
+	Unchanged    bool         `json:"unchanged"`
+	OK           bool         `json:"ok"`
+	Error        string       `json:"error"`
+	Windows      []Window     `json:"windows"`
+	Window       Window       `json:"window"`
+	Observation  Observation  `json:"observation"`
+	TargetTiming targetTiming `json:"target_timing"`
+	Targets      Targets      `json:"targets"`
 }
 
 type nativeProvider struct {
 	run          func(context.Context, []byte) ([]byte, error)
+	targetQueue  captureQueue
 	reason       string
 	mu           sync.Mutex
 	closeWorkers func() error

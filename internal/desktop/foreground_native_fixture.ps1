@@ -15,6 +15,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 public class AHAForegroundFixture : Form {
+    [DllImport("user32.dll", EntryPoint = "GetClassLongW")] static extern uint GetWindowClassField(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out R rect);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -152,8 +154,10 @@ public class AHAForegroundFixture : Form {
     }
     static object Window(Form window) {
         using (var self = Process.GetCurrentProcess()) {
+            uint pid;
             string id = self.Id.ToString("x") + "." + self.StartTime.ToUniversalTime().ToFileTimeUtc().ToString("x") +
-                "." + window.Handle.ToInt64().ToString("x");
+                "." + GetWindowThreadProcessId(window.Handle, out pid).ToString("x") + "." +
+                GetWindowClassField(window.Handle, -32).ToString("x") + "." + window.Handle.ToInt64().ToString("x");
             return new { id = id, title = window.Text, process = "powershell", kind = "window" };
         }
     }

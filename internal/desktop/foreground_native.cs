@@ -69,8 +69,8 @@ namespace AHADesktop {
                 var name = new StringBuilder(256);
                 if (!GetUserObjectInformation(desktop, 2, name, name.Capacity * 2, out needed) ||
                     !name.ToString().Equals("Default", StringComparison.OrdinalIgnoreCase)) Fail("secure_desktop");
-                using (var self = Process.GetCurrentProcess())
-                    if (self.SessionId == 0) Fail("secure_desktop");
+                uint session;
+                if (!ProcessIdToSessionId(GetCurrentProcessId(), out session) || session == 0) Fail("secure_desktop");
             } finally { CloseDesktop(desktop); }
         }
         static Target ForegroundTarget() {
@@ -452,7 +452,10 @@ namespace AHADesktop {
                 ShowWindowAsync(target.Handle, 9);
                 for (int i = 0; i < 10 && IsIconic(target.Handle); i++) Thread.Sleep(30);
             }
-            if (GetForegroundWindow() != target.Handle) SetForegroundWindow(target.Handle);
+            if (GetForegroundWindow() != target.Handle) {
+                RevalidateTarget(target);
+                SetForegroundWindow(target.Handle);
+            }
             for (int i = 0; i < 10 && GetForegroundWindow() != target.Handle; i++) Thread.Sleep(30);
             if (GetForegroundWindow() != target.Handle && !IsIconic(target.Handle)) {
                 // Explicit foreground consent permits a real modifier tap. Windows
@@ -464,6 +467,7 @@ namespace AHADesktop {
                 // activation, otherwise ALT-up can put the new window in menu mode.
                 Thread.Sleep(100);
                 InputDesktopGuard();
+                RevalidateTarget(target);
                 SetForegroundWindow(target.Handle);
                 for (int i = 0; i < 10 && GetForegroundWindow() != target.Handle; i++) Thread.Sleep(30);
             }
@@ -479,6 +483,7 @@ namespace AHADesktop {
             IdleInput();
             // Raise without changing topmost state or weakening foreground-lock
             // policy, then use an ordinary click on a verified caption area.
+            RevalidateTarget(target);
             SetWindowPos(target.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0013);
             Thread.Sleep(50);
             Rect bounds;

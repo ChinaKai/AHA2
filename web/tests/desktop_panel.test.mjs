@@ -205,6 +205,8 @@ test("transient capture or enumeration contention preserves the displayed frame 
     }
     captureFailure = "";
     windowFailure = "desktop_busy";
+    h.panel.querySelector("#desktop-change-target").fire("click");
+    await flush();
     h.panel.querySelector("#desktop-refresh").fire("click");
     await flush();
     assert.equal(h.panel.querySelector("#desktop-focus").disabled, false);
@@ -277,7 +279,8 @@ test("sharing confirms joint access once and never transfers exclusive control",
     h.panel.querySelector("#desktop-share").fire("click");
     await flush();
     assert.deepEqual(h.calls.find(call => call.url.endsWith("/session")).payload, {target: {kind: "window", window_id: sharedWindow.id}, mode: "foreground", confirm_foreground: true, confirm_shared: true});
-    assert.equal(h.panel.querySelector("#desktop-share").disabled, false);
+    assert.equal(h.panel.querySelector("#desktop-display-target").hidden, true);
+    assert.equal(h.panel.querySelector("#desktop-share").disabled, true);
     assert.match(confirmation, /Main Agent 和 Owner 共同查看并操作/);
     assert.ok(!h.calls.some(call => call.url.endsWith("/control")));
     assert.match(h.panel.querySelector("#desktop-status").textContent, /共同控制/);
@@ -1436,7 +1439,9 @@ test("target metadata groups and explicit monitor selection produce direct owner
   try {
     h.bind();
     await flush();
-    assert.ok(h.calls.some(call => call.url.endsWith("/targets")));
+    h.panel.querySelector("#desktop-change-target").fire("click");
+    await flush();
+    assert.equal(h.calls.filter(call => call.url.endsWith("/targets")).length, 1);
     assert.ok(!h.calls.some(call => call.url.endsWith("/windows")));
     const chooser = h.panel.querySelector("#desktop-window");
     assert.match(chooser.innerHTML, /optgroup label="已有桌面"/);
@@ -1480,6 +1485,8 @@ test("stop cancels pending target switch and a late success cannot re-enable old
   try {
     h.bind();
     await flush();
+    h.panel.querySelector("#desktop-change-target").fire("click");
+    await flush();
     const chooser = h.panel.querySelector("#desktop-window");
     chooser.value = JSON.stringify({kind: "window", id: "other-window"});
     chooser.fire("change");
@@ -1510,6 +1517,8 @@ test("failed selection refreshes revoked status, and unsupported desktop switchi
   });
   try {
     h.bind();
+    await flush();
+    h.panel.querySelector("#desktop-change-target").fire("click");
     await flush();
     h.panel.querySelector("#desktop-new-desktop").fire("click");
     assert.ok(!h.calls.some(call => call.payload));
@@ -1580,6 +1589,8 @@ test("native target errors and desktop_reason use exact codes without adding pre
     });
     try {
       h.bind();
+      await flush();
+      h.panel.querySelector("#desktop-change-target").fire("click");
       await flush();
       assert.match(h.panel.querySelector("#desktop-target-reason").textContent, message);
       h.panel.querySelector("#desktop-focus").fire("click");
@@ -3145,4 +3156,143 @@ test("only unsent valid wheel input survives a refused upgrade, without replayin
       }
     } finally { Date.now = now; fixture.close(); }
   }
+});
+
+test("a live session gets its first frame before the picker, and keeps polling during a slow enumeration", async () => {
+  const pending = deferred();
+  const h = harness("picker-frame", ({url}) => {
+    if (url.endsWith("/targets")) return pending.promise;
+    if (url.includes("/observation?")) return {observation: foregroundObservation()};
+    return {status: {...foregroundStatus(foregroundSession()), targets_supported: true}};
+  });
+  try {
+    h.bind();
+    await flush();
+    assert.equal(h.calls.filter(c => c.url.endsWith("/targets")).length, 0);
+    assert.equal(h.calls.filter(c => c.url.includes("/observation?")).length, 1);
+    const change = h.panel.querySelector("#desktop-change-target");
+    change.fire("click");
+    h.tick();
+    await flush();
+    assert.equal(h.calls.filter(c => c.url.includes("/observation?")).length, 2);
+    const list = h.calls.filter(c => c.url.endsWith("/targets"));
+    assert.equal(list.length, 1);
+    change.fire("click");
+    assert.equal(list[0].options.signal.aborted, true);
+    pending.resolve({targets: sharedTargets});
+    await flush();
+    assert.doesNotMatch(h.panel.querySelector("#desktop-window").innerHTML, /editor.exe/);
+  } finally { h.close(); }
+});
+
+test("refresh bursts get one fresh list, removed targets cannot be shared, errors can be retried", async () => {
+  const pending = deferred();
+  const responses = [pending.promise, {targets: sharedTargets}, {targets: {...sharedTargets, windows: []}},
+    new Error("list failed"), {targets: sharedTargets}];
+  const h = harness("picker-refresh", ({url}) => {
+    if (!url.endsWith("/targets")) return {status: {...foregroundStatus(null), targets_supported: true}};
+    const next = responses.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  });
+  try {
+    h.bind();
+    await flush();
+    const refresh = () => h.panel.querySelector("#desktop-refresh").fire("click");
+    const chooser = h.panel.querySelector("#desktop-window");
+    for (let i = 0; i < 8; i++) { refresh(); h.tick(); await flush(); }
+    assert.equal(responses.length, 4);
+    pending.resolve({targets: {...sharedTargets, windows: []}});
+    await flush();
+    assert.equal(responses.length, 3);
+    assert.match(chooser.innerHTML, /editor.exe/);
+    chooser.value = JSON.stringify({kind: "window", id: sharedWindow.id});
+    chooser.fire("change");
+    assert.equal(h.panel.querySelector("#desktop-share").disabled, false);
+    refresh();
+    await flush();
+    assert.equal(chooser.value, "");
+    h.panel.querySelector("#desktop-share").fire("click");
+    assert.ok(!h.calls.some(c => c.payload));
+    refresh();
+    await flush();
+    h.tick();
+    await flush();
+    assert.equal(h.panel.querySelector("#desktop-target-reason").textContent, "list failed");
+    refresh();
+    await flush();
+    assert.match(chooser.innerHTML, /editor.exe/);
+    assert.equal(responses.length, 0);
+  } finally { h.close(); }
+});
+
+test("task, app and browser transitions abort the picker and discard even late same-task replies", async () => {
+  const lists = [];
+  const h = harness("picker-A", ({url, options}) => {
+    if (url.endsWith("/targets")) {
+      const d = deferred();
+      lists.push({...d, signal: options.signal});
+      return d.promise;
+    }
+    if (url.endsWith("/apps")) return {instances: []};
+    if (url.endsWith("/browser")) return {browser: {profiles: [], grants: [], tabs: []}};
+    return {status: {...foregroundStatus(null), targets_supported: true}};
+  });
+  try {
+    h.bind();
+    await flush();
+    h.changeTask("picker-B");
+    await flush();
+    h.changeTask("picker-A");
+    await flush();
+    const apps = h.panel.querySelector(".task-apps");
+    apps.querySelector = () => new Node();
+    apps.closest = () => h.panel;
+    for (const index of [2, 1]) {
+      h.panel.surfaces[index].fire("click");
+      await flush();
+      h.panel.surfaces[0].fire("click");
+      await flush();
+    }
+    assert.equal(lists.length, 5);
+    lists.pop().resolve({targets: sharedTargets});
+    await flush();
+    for (const old of lists) {
+      assert.equal(old.signal.aborted, true);
+      old.resolve({targets: {...sharedTargets, windows: [{...sharedWindow, title: "private-old"}]}});
+    }
+    await flush();
+    const chooser = h.panel.querySelector("#desktop-window");
+    assert.match(chooser.innerHTML, /editor.exe/);
+    assert.doesNotMatch(chooser.innerHTML, /private-old/);
+  } finally { h.close(); }
+});
+
+test("denial and a read-only remount remove window metadata even on the same root", async () => {
+  let denied = false;
+  const h = harness("picker-private", ({url}) => {
+    if (url.endsWith("/targets")) {
+      if (denied) throw Object.assign(new Error("denied"), {status: 403});
+      return {targets: sharedTargets};
+    }
+    return {status: {...foregroundStatus(null), targets_supported: true}};
+  });
+  try {
+    h.bind();
+    await flush();
+    const chooser = h.panel.querySelector("#desktop-window");
+    assert.match(chooser.innerHTML, /editor.exe/);
+    denied = true;
+    h.panel.querySelector("#desktop-refresh").fire("click");
+    await flush();
+    assert.doesNotMatch(chooser.innerHTML, /editor.exe/);
+    assert.equal(chooser.disabled, true);
+    denied = false;
+    h.panel.querySelector("#desktop-refresh").fire("click");
+    await flush();
+    assert.match(chooser.innerHTML, /editor.exe/);
+    h.bind({task: {id: "picker-private", read_only: true}});
+    assert.doesNotMatch(chooser.innerHTML, /editor.exe/);
+    assert.equal(chooser.dataset.options, undefined);
+  } finally { h.close(); }
 });

@@ -141,6 +141,8 @@ interface Binding {
   mouseOpen: boolean; mouseDrag: MouseControlDrag | null; mouseSuppressClick: boolean;
   pointerQueue: PointerQueue; pointerDrag: PointerDrag | null; pointerLocalAt: number;
   mousePadPointers: Map<number, {x: number; y: number}>; mousePadGesture: TouchGesture | null;
+  targetRead?: AbortController;
+  targetError?: string;
   refreshWindows: boolean;
   viewID: string; socket: WebSocket | null; socketKey: string; socketGeneration: number;
   changes: boolean; socketReady: boolean; socketTimer: number; retries: number; retryAt: number; retryKey: string;
@@ -490,7 +492,7 @@ export function renderDesktopPanel(detail: TaskDetail, _header = ""): string {
     <div id="task-tool-panel-body" class="desktop-body">
       <p id="desktop-error" class="desktop-error desktop-alert" role="alert" hidden></p>
       <section class="task-apps" aria-label="${taskAppLabel()}" hidden></section>
-      <section id="desktop-display-target" class="desktop-picker" aria-label="${tr("桌面/窗口")}">
+      <section id="desktop-display-target" tabindex="-1" class="desktop-picker" aria-label="${tr("桌面/窗口")}">
         <div class="desktop-toolbar">
           <label class="desktop-window-label">${tr("桌面/窗口")}<select id="desktop-window" disabled><option value="">${tr("正在加载目标...")}</option></select></label>
           <button type="button" id="desktop-refresh" class="icon-button" title="${tr("刷新目标与画面")}" aria-label="${tr("刷新目标与画面")}">${icon("refresh")}</button>
@@ -755,7 +757,7 @@ function updateDOM(binding: Binding): void {
     if (node && node.textContent !== value) node.textContent = value;
   };
   const canShare = state.status?.foreground_supported === true && state.status?.shared_control_supported === true
-    && (!session || session.controller === "shared") && !state.denied && !state.busy && !session?.switching;
+    && state.windowsLoaded && !binding.targetRead && (!session || session.controller === "shared") && !state.denied && !state.busy && !session?.switching;
   const chooser = root.querySelector<HTMLSelectElement>("#desktop-window")!;
   const choiceValue = (kind: string, id: string) => JSON.stringify({kind, id});
   const options = `<option value="">${tr("选择已有桌面或窗口")}</option>`
@@ -768,7 +770,7 @@ function updateDOM(binding: Binding): void {
   // Native select menus close even on redundant disabled/value writes.
   // Disabled selects may receive pointerdown without a later focus/blur pair.
   if (chooser.disabled) binding.chooserActive = false;
-  const chooserInteracting = !chooser.disabled && (binding.chooserActive || document.activeElement === chooser);
+  const chooserInteracting = state.windowsLoaded && !chooser.disabled && (binding.chooserActive || document.activeElement === chooser);
   if (!chooserInteracting) {
     if (chooser.dataset.options !== options) {
       chooser.innerHTML = options;
@@ -818,14 +820,15 @@ function updateDOM(binding: Binding): void {
   const monitor = root.querySelector<HTMLSelectElement>("#desktop-monitor")!;
   const monitorOptions = state.targets?.monitors.map((item, index) => `<option value="${escapeHTML(item.id)}">${escapeHTML(desktopMonitorLabel(item, index))}</option>`).join("")
     || `<option value="">${t("desktop.monitorPrimary")}</option>`;
-  if (document.activeElement !== monitor) {
+  if (!state.windowsLoaded || document.activeElement !== monitor) {
     if (monitor.dataset.options !== monitorOptions) { monitor.innerHTML = monitorOptions; monitor.dataset.options = monitorOptions; }
     if (monitor.value !== state.monitorID) monitor.value = state.monitorID;
     monitor.disabled = !canShare || !state.targets?.monitors.length;
   }
   root.querySelector<HTMLButtonElement>("#desktop-new-desktop")!.disabled = !canShare
     || Boolean(state.targets && !state.targets.desktop_switch_supported);
-  text("#desktop-target-reason", errorMessages[state.targets?.desktop_reason || ""] || state.targets?.desktop_reason || "");
+  text("#desktop-target-reason", binding.targetRead ? tr("正在加载目标...") :
+    binding.targetError || errorMessages[state.targets?.desktop_reason || ""] || state.targets?.desktop_reason || "");
   const showEmptyTarget = !session && !state.browserMode;
   const emptyStage = root.querySelector<HTMLElement>("#desktop-empty-stage");
   if (emptyStage) {
@@ -1134,6 +1137,9 @@ function notifyDesktopSharedControl(binding: Binding): void {
 
 function setStatus(binding: Binding, status: Status): void {
   const old = binding.state.status?.session;
+  if (old?.id !== status.session?.id || old?.revision !== status.session?.revision ||
+      binding.state.status?.targets_supported !== status.targets_supported || status.session?.switching ||
+      !(status.supported || status.foreground_supported)) clearTargets(binding);
   if (old?.id !== status.session?.id) {
     binding.state.popover = "";
     binding.changingTarget = false;
@@ -1165,6 +1171,8 @@ function streamFailure(binding: Binding, message: string, terminal = false): voi
   binding.state.transport = terminal ? "视频流未授权" : "HTTP 预览（视频流中断）";
   if (terminal) {
     binding.retries = 3;
+    pauseObservation(binding);
+    clearTargets(binding);
     binding.state.denied = true;
     binding.state.error = message;
   } else if (message && !keepHTTP) {
@@ -1441,6 +1449,7 @@ function fail(binding: Binding, error: unknown, announce = false): void {
   const controlConflict = ["desktop_owner_control", "desktop_agent_control", "desktop_claim_required"].includes(typed.code || "");
   if (controlConflict) state.error = "控制权已变化，正在重新读取";
   if (typed.status === 401 || (typed.status === 403 && !controlConflict)) state.denied = true;
+  if (state.denied || typed.status === 404) clearTargets(binding);
   if (state.denied && binding.socket) closeStream(binding);
   clearImage(binding);
   if (announce) {
@@ -1480,8 +1489,91 @@ async function request<T>(binding: Binding, suffix: string, signal: AbortSignal,
   return api.request<T>(path, options);
 }
 
+function clearTargets(binding: Binding): void {
+  binding.targetRead?.abort();
+  binding.targetRead = undefined;
+  binding.refreshWindows = false;
+  binding.targetError = "";
+  binding.chooserActive = false;
+  resetTargetList(binding.state);
+}
+
+function resetTargetList(state: PanelState): void {
+  state.windowsLoaded = false;
+  state.windows = [];
+  state.targets = null;
+  state.targetKind = "new-desktop";
+  state.windowID = state.desktopID = state.monitorID = "";
+}
+
+// Enumeration has its own lifetime. A slow picker must never own the preview
+// read slot, and input/preview traffic must not restart an enumeration.
+async function loadTargets(binding: Binding, refresh = false): Promise<void> {
+  const {state} = binding;
+  const session = state.status?.session;
+  if (!current(binding) || document.hidden || state.remote || state.denied || state.appMode || state.browserMode ||
+      !(state.status?.supported || state.status?.foreground_supported) || session?.switching ||
+      (session && !expired(session) && !binding.changingTarget)) return;
+  if (binding.targetRead) {
+    // One trailing read covers every explicit refresh during the same request.
+    if (refresh) binding.refreshWindows = true;
+    return;
+  }
+  if (!refresh && (state.windowsLoaded || binding.targetError)) return;
+  const controller = new AbortController();
+  binding.targetRead = controller;
+  binding.targetError = "";
+  const valid = () => current(binding) && binding.targetRead === controller && !controller.signal.aborted;
+  updateDOM(binding);
+  try {
+    const result = state.status.targets_supported
+      ? await request<{targets: Targets}>(binding, "/targets", controller.signal)
+      : await request<{windows: SharedWindow[]}>(binding, "/windows", controller.signal);
+    if (!valid() || binding.refreshWindows) return;
+    state.targets = "targets" in result ? result.targets : null;
+    state.windows = ("targets" in result ? result.targets.windows : result.windows) || [];
+    const monitors = state.targets?.monitors || [];
+    if (!monitors.some(item => item.id === state.monitorID)) {
+      state.monitorID = monitors.find(item => item.primary)?.id || monitors[0]?.id || "";
+    }
+    if ((state.targetKind === "window" && !state.windows.some(item => item.id === state.windowID)) ||
+        (state.targetKind === "desktop" && !state.targets?.desktops.some(item => item.id === state.desktopID))) {
+      state.targetKind = "new-desktop";
+      state.windowID = state.desktopID = "";
+    }
+    state.windowsLoaded = true;
+  } catch (error) {
+    if (!valid()) return;
+    const {code, status} = error as {code?: string; status?: number};
+    if (status === 401 || status === 403) {
+      pauseObservation(binding);
+      fail(binding, error);
+      updateDOM(binding);
+      return;
+    }
+    resetTargetList(state);
+    // Busy is retried by the next regular poll. Other errors stay visible
+    // until the owner retries, without revoking an unrelated live preview.
+    if (code !== "desktop_busy" && code !== "desktop_frame_superseded") {
+      binding.targetError = errorMessages[code || ""] || (error instanceof Error ? error.message : String(error));
+    }
+  } finally {
+    if (valid()) {
+      binding.targetRead = undefined;
+      if (binding.refreshWindows) {
+        binding.refreshWindows = false;
+        void loadTargets(binding, true);
+      } else {
+        updateDOM(binding);
+        if (state.windowsLoaded && document.activeElement === binding.root.querySelector("#desktop-display-target")) {
+          binding.root.querySelector<HTMLSelectElement>("#desktop-window")!.focus({preventScroll: true});
+        }
+      }
+    }
+  }
+}
+
 async function poll(binding: Binding, windows = false, feedback = false, afterAction = ""): Promise<void> {
-  if (windows) binding.refreshWindows = true;
   if (!current(binding) || binding.state.remote || (binding.state.denied && !windows) || binding.read ||
       (binding.write && !afterAction)) return;
   if (document.hidden) { schedule(binding); return; }
@@ -1490,7 +1582,6 @@ async function poll(binding: Binding, windows = false, feedback = false, afterAc
   const epoch = binding.epoch;
   const valid = () => current(binding) && !controller.signal.aborted && binding.epoch === epoch;
   const {state} = binding;
-  let readingWindows = false;
   let previewStarted: number | undefined;
   state.loading = true;
   updateDOM(binding);
@@ -1510,27 +1601,7 @@ async function poll(binding: Binding, windows = false, feedback = false, afterAc
       if (binding.socket) closeStream(binding);
       return;
     }
-    if (!feedback && (state.status?.supported || state.status?.foreground_supported) && (binding.refreshWindows || !state.windowsLoaded)) {
-      binding.refreshWindows = false;
-      readingWindows = true;
-      const result = state.status?.targets_supported
-        ? await request<{targets: Targets}>(binding, "/targets", controller.signal)
-        : await request<{windows: SharedWindow[]}>(binding, "/windows", controller.signal);
-      readingWindows = false;
-      if (!valid()) return;
-      // Switching surfaces can cancel the first list. Only a completed
-      // enumeration satisfies the next visit to the desktop picker.
-      state.windowsLoaded = true;
-      if ("targets" in result) {
-        state.targets = result.targets;
-        state.windows = result.targets.windows || [];
-        if (!state.monitorID) state.monitorID = result.targets.monitors.find(item => item.primary)?.id || result.targets.monitors[0]?.id || "";
-      } else state.windows = result.windows || [];
-      if (!binding.chooserActive && state.targetKind === "window" && !state.windows.some(item => item.id === state.windowID)) {
-        state.windowID = "";
-        state.targetKind = "new-desktop";
-      }
-    }
+    if (!feedback) void loadTargets(binding);
     const session = state.status?.session;
     const streaming = feedback ? Boolean(binding.socket) : ensureStream(binding);
     // A previous 409 can wake the idle poll during wheel coalescing.
@@ -1603,10 +1674,8 @@ async function poll(binding: Binding, windows = false, feedback = false, afterAc
       if (code === "desktop_busy" || code === "desktop_frame_superseded") {
         // Capture contention is not an input failure. Preserve the displayed
         // frame and its original expiry while the next poll obtains a new one.
-        if (readingWindows) binding.refreshWindows = true;
         state.error = state.actionError;
       } else {
-        if (readingWindows) state.windowsLoaded = true; // Retry permanent errors only on explicit refresh.
         fail(binding, error);
       }
     }
@@ -1734,7 +1803,10 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
   const {state} = binding;
   window.clearTimeout(binding.timer);
   clearFeedbackWait(binding);
-  if (suffix !== "/actions") binding.epoch++;
+  if (suffix !== "/actions") {
+    binding.epoch++;
+    clearTargets(binding);
+  }
   const kind = suffix === "/actions" ? (payload as {kind: InputKind}).kind : null;
   if (!binding.previewRead || binding.read !== binding.previewRead || (kind !== "scroll" && kind !== "move")) {
     binding.read?.abort();
@@ -1817,7 +1889,6 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
     if (suffix === "/switch") {
       binding.changingTarget = false;
       state.sessionNote = "";
-      state.windowsLoaded = false;
     }
     if (suffix === "/stop") state.sessionNote = "共享已停止";
     if (suffix === "/actions") state.dirty = false;
@@ -1853,7 +1924,7 @@ async function mutate(binding: Binding, suffix: string, payload: object, busy: s
       // Retain operation errors until the next scheduled status refresh.
       if (suffix === "/switch" && state.error) void poll(binding);
       else if (state.error) schedule(binding);
-      else if (confirmed && binding.socketReady && !binding.refreshWindows) schedule(binding);
+      else if (confirmed && binding.socketReady) schedule(binding);
       else void poll(binding);
     }
   }
@@ -2491,7 +2562,7 @@ function shareTarget(binding: Binding, createDesktop = false): void {
   if (!current(binding) || binding.state.remote) return;
   const {state} = binding;
   const supported = state.status?.foreground_supported;
-  if (!supported || state.status?.shared_control_supported !== true || state.denied || state.busy || state.status?.session?.switching
+  if (!state.windowsLoaded || binding.targetRead || !supported || state.status?.shared_control_supported !== true || state.denied || state.busy || state.status?.session?.switching
     || (state.status?.session && state.status.session.controller !== "shared")) return;
   const target: TargetSelection = createDesktop ? {kind: "new-desktop"}
     : state.targetKind === "desktop" ? {kind: "desktop", desktop_id: state.desktopID}
@@ -2585,6 +2656,7 @@ function setSurface(binding: Binding, surface: string, manual = true): void {
   if (manual) state.modeManual = true;
   const changed = state.browserMode !== (surface === "browser") || state.appMode !== (surface === "apps");
   if (!changed) return;
+  clearTargets(binding);
   state.browserMode = surface === "browser";
   state.appMode = surface === "apps";
   if (!state.appMode && binding.apps) {
@@ -2610,7 +2682,7 @@ function setSurface(binding: Binding, surface: string, manual = true): void {
     binding.retries = 0;
     binding.retryAt = 0;
     updateDOM(binding);
-    void poll(binding, !state.windowsLoaded);
+    void poll(binding, true);
   }
 }
 
@@ -2762,13 +2834,18 @@ export function bindDesktopPanel(
   const changeTarget = root.querySelector<HTMLButtonElement>("#desktop-change-target")!;
   listen(binding, changeTarget, "click", () => {
     binding.changingTarget = !binding.changingTarget;
+    if (binding.changingTarget) void loadTargets(binding);
+    else clearTargets(binding);
     updateDOM(binding);
-    if (binding.changingTarget) root.querySelector<HTMLSelectElement>("#desktop-window")!.focus({preventScroll: true});
+    if (binding.changingTarget) {
+      root.querySelector<HTMLElement>(state.windowsLoaded ? "#desktop-window" : "#desktop-display-target")!.focus({preventScroll: true});
+    }
   });
   listen(binding, root.querySelector("#desktop-display-target"), "keydown", event => {
     if (event.key !== "Escape" || !binding.changingTarget) return;
     event.stopPropagation();
     binding.changingTarget = false;
+    clearTargets(binding);
     updateDOM(binding);
     changeTarget.focus({preventScroll: true});
   });
@@ -3040,6 +3117,7 @@ export function bindDesktopPanel(
     if (state.targets?.monitors.some(item => item.id === id)) state.monitorID = id;
   });
   listen(binding, root.querySelector("#desktop-refresh"), "click", () => {
+    if (!state.denied) void loadTargets(binding, true);
     state.denied = false;
     void poll(binding, true);
   });
@@ -3075,6 +3153,7 @@ export function bindDesktopPanel(
   const visibility = () => {
     window.clearTimeout(binding.timer);
     if (document.hidden) {
+      clearTargets(binding);
       pauseObservation(binding);
       if (binding.write) {
         state.actionError = "页面已隐藏，上一项操作结果未确认，请检查目标状态";
@@ -3114,6 +3193,15 @@ export function stopDesktopPanel(): void {
   if (!binding) return;
   binding.browserProbe?.abort();
   binding.browserProbe = null;
+  clearTargets(binding);
+  // A read-only remount can reuse the same root without running updateDOM.
+  for (const selector of ["#desktop-window", "#desktop-monitor"]) {
+    const menu = binding.root.querySelector<HTMLSelectElement>(selector);
+    if (menu) {
+      menu.innerHTML = "";
+      delete menu.dataset.options;
+    }
+  }
   binding.apps?.dispose();
   disposeBrowserPanel(binding);
   for (const remove of binding.listeners.splice(0)) remove();

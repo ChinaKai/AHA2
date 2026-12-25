@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,7 @@ type nativeWorkerPool struct {
 	executable string
 	systemDir  string
 	idle       time.Duration
+	picker     nativeWorkerLane
 	capture    nativeWorkerLane
 	action     nativeWorkerLane
 }
@@ -120,7 +122,9 @@ func (pool *nativeWorkerPool) run(ctx context.Context, packet []byte) ([]byte, e
 	var lane *nativeWorkerLane
 	laneName := "capture"
 	switch decoded.Request.Operation {
-	case "windows", "observe", "foreground_observe", "foreground_preview", "targets":
+	case "targets":
+		lane = &pool.picker
+	case "windows", "observe", "foreground_observe", "foreground_preview":
 		lane = &pool.capture
 	case "act", "foreground_act", "foreground_new_desktop", "target_select":
 		lane, laneName = &pool.action, "action"
@@ -144,6 +148,19 @@ func (pool *nativeWorkerPool) run(ctx context.Context, packet []byte) ([]byte, e
 		source += "\n" + foregroundNativeSource
 	}
 	source += "\n" + nativePreviewSource + "\n" + nativeWorkerSource
+	// The picker runs the same read-only protocol as capture. After sharing,
+	// move its idle process (including sequence space) to the first cold
+	// capture, but never wait for a listing or preempt a live preview.
+	if lane == &pool.capture && lane.worker == nil && pool.picker.mu.TryLock() {
+		if w := pool.picker.worker; w != nil && w.source == source {
+			if w.idle != nil {
+				w.idle.Stop()
+			}
+			lane.worker, lane.nextID = w, pool.picker.nextID
+			pool.picker.worker = nil
+		}
+		pool.picker.mu.Unlock()
+	}
 	if lane.worker != nil && lane.worker.source != source {
 		lane.worker.stop()
 		lane.worker = nil
@@ -157,13 +174,30 @@ func (pool *nativeWorkerPool) run(ctx context.Context, packet []byte) ([]byte, e
 		}
 	}
 	if lane.worker == nil {
-		worker, err := pool.start(ctx, source, laneName)
+		startCtx := ctx
+		if lane == &pool.picker {
+			// Only the fixed Add-Type setup can survive a task switch. The
+			// enumeration itself always uses the original request context.
+			var cancel context.CancelFunc
+			startCtx, cancel = context.WithTimeout(pool.ctx, operationTTL)
+			defer cancel()
+		}
+		started := time.Now()
+		worker, err := pool.start(startCtx, source, laneName)
+		if lane == &pool.picker {
+			slog.Info("desktop targets startup", "setup_ms", time.Since(started).Milliseconds(),
+				"failed", err != nil, "caller_gone", ctx.Err() != nil)
+		}
 		if err != nil {
 			return nil, err
 		}
 		lane.worker = worker
 	}
 	worker := lane.worker
+	if lane == &pool.picker && ctx.Err() != nil {
+		pool.armIdle(lane, worker)
+		return nil, ctx.Err()
+	}
 	if worker.idle != nil {
 		worker.idle.Stop()
 	}
@@ -193,6 +227,14 @@ func (pool *nativeWorkerPool) run(ctx context.Context, packet []byte) ([]byte, e
 		}
 		return nil, err
 	}
+	pool.armIdle(lane, worker)
+	return result, nil
+}
+
+func (pool *nativeWorkerPool) armIdle(lane *nativeWorkerLane, worker *nativeResident) {
+	if worker.idle != nil {
+		worker.idle.Stop()
+	}
 	worker.lastUsed = time.Now()
 	worker.idle = time.AfterFunc(pool.idle, func() {
 		lane.mu.Lock()
@@ -202,7 +244,6 @@ func (pool *nativeWorkerPool) run(ctx context.Context, packet []byte) ([]byte, e
 			lane.worker = nil
 		}
 	})
-	return result, nil
 }
 
 func (pool *nativeWorkerPool) start(ctx context.Context, source, lane string) (*nativeResident, error) {
@@ -332,7 +373,7 @@ func (worker *nativeResident) stop() {
 
 func (pool *nativeWorkerPool) close() error {
 	pool.cancel()
-	for _, lane := range []*nativeWorkerLane{&pool.capture, &pool.action} {
+	for _, lane := range []*nativeWorkerLane{&pool.capture, &pool.action, &pool.picker} {
 		lane.mu.Lock()
 		if lane.worker != nil {
 			lane.worker.stop()

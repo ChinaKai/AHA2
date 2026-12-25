@@ -53,11 +53,15 @@ func (m *Manager) Targets(ctx context.Context) (Targets, error) {
 	defer cancel()
 	provider, supported := m.provider.(TargetProvider)
 	if supported {
-		release, err := m.captureQueue.acquire(ctx, true)
-		if err != nil {
-			return result, err
+		// Only the Windows provider has an independent, bounded picker lane.
+		// Keep serializing other providers with their capture work.
+		if _, native := provider.(*nativeProvider); !native {
+			release, err := m.captureQueue.acquire(ctx, true)
+			if err != nil {
+				return result, err
+			}
+			defer release()
 		}
-		defer release()
 		if supported, _ := m.support(); !supported {
 			return result, failure("unsupported")
 		}
@@ -67,6 +71,9 @@ func (m *Manager) Targets(ctx context.Context) (Targets, error) {
 		}
 		if err := ctx.Err(); err != nil {
 			return result, err
+		}
+		if m.closed.Load() {
+			return result, failure("unsupported")
 		}
 		if len(value.Windows) > 512 || len(value.Monitors) > 64 || len(value.Desktops) > 128 {
 			return result, failure("target_limit")

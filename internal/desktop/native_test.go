@@ -33,7 +33,7 @@ func TestNativeSourceHasNoPhysicalInputFallback(t *testing.T) {
 			t.Errorf("native helper contains forbidden API %q", forbidden)
 		}
 	}
-	for _, required := range []string{"IsPassword", "GetProcessTimes", "TokenSID", "process.SessionId", "PrintWindow", "focus.Check()"} {
+	for _, required := range []string{"IsPassword", "GetProcessTimes", "TokenSID", "ProcessIdToSessionId(pid, out session)", "PrintWindow", "focus.Check()"} {
 		if !strings.Contains(nativeSource, required) {
 			t.Errorf("missing native guard %q", required)
 		}

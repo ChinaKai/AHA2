@@ -73,7 +73,7 @@ try {
   const page = await browser.newPage({viewport: {width: 1440, height: 1000}});
   const showDesktopPicker = async () => {
     if (!await page.locator("#desktop-display-target").isVisible()) await page.click("#desktop-change-target");
-    await page.waitForSelector("#desktop-window");
+    await page.waitForSelector("#desktop-window:enabled");
   };
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));

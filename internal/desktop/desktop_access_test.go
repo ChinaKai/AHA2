@@ -60,7 +60,9 @@ func TestDesktopCaptureRetainsTrustAndSeparatesVisualInputEligibility(t *testing
 			t.Errorf("missing desktop trust/input boundary %s", guard)
 		}
 	}
-	for _, guard := range []string{"process.SessionId != self.SessionId", "owner != identity.User.Value",
+	for _, guard := range []string{"!ProcessIdToSessionId(pid, out session)", "!ProcessIdToSessionId(GetCurrentProcessId(), out ownSession)",
+		"session != ownSession || ownSession == 0", "CheckWindowOwner(hwnd, pid, thread, atom)",
+		"thread.ToString(\"x\", CultureInfo.InvariantCulture)", "atom.ToString(\"x\", CultureInfo.InvariantCulture)", "owner != identity.User.Value",
 		"targetIntegrity > ownIntegrity", "target_token_unavailable", "GetProcessTimes(handle"} {
 		if !strings.Contains(nativeSource, guard) {
 			t.Errorf("lost identity guard %s", guard)
@@ -97,7 +99,7 @@ func TestReadOnlyDesktopFrameCannotAuthorizeInput(t *testing.T) {
 }
 
 func TestCrossDesktopEnumerationNeverSwitchesOrRelaxesAppCloaking(t *testing.T) {
-	start := strings.Index(nativeTargetsSource, "static object EnumerateTargets()")
+	start := strings.Index(nativeTargetsSource, "static object EnumerateTargets(out object timing)")
 	end := strings.Index(nativeTargetsSource, "static void SwitchVirtualDesktop")
 	if start < 0 || end <= start || strings.Contains(nativeTargetsSource[start:end], "SwitchVirtualDesktop(") {
 		t.Fatal("enumeration may switch desktop")

@@ -132,30 +132,43 @@ namespace AHADesktop {
             } catch { }
             return "Desktop " + (index + 1).ToString(CultureInfo.InvariantCulture);
         }
-        static bool TryWindowDesktop(IntPtr hwnd, out Guid desktop, out bool current) {
-            desktop = Guid.Empty;
-            current = false;
-            object instance = null;
-            try {
-                instance = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A")));
-                var manager = (IVirtualDesktopManager)instance;
-                return manager.IsWindowOnCurrentVirtualDesktop(hwnd, out current) == 0 &&
-                    manager.GetWindowDesktopId(hwnd, out desktop) == 0 && desktop != Guid.Empty;
-            } catch { return false; }
-            finally { if (instance != null && Marshal.IsComObject(instance)) Marshal.ReleaseComObject(instance); }
+        // Keep COM scoped to one enumeration on the calling STA. Never
+        // retain the membership answers between windows or requests.
+        sealed class DesktopLookup : IDisposable {
+            object instance;
+            public DesktopLookup() {
+                try { instance = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A"))); }
+                catch { instance = null; }
+            }
+            public bool Locate(IntPtr hwnd, out Guid desktop, out bool current) {
+                desktop = Guid.Empty;
+                current = false;
+                if (instance == null) return false;
+                try {
+                    var manager = (IVirtualDesktopManager)instance;
+                    return manager.IsWindowOnCurrentVirtualDesktop(hwnd, out current) == 0 &&
+                        manager.GetWindowDesktopId(hwnd, out desktop) == 0 && desktop != Guid.Empty;
+                } catch { return false; }
+            }
+            public void Dispose() {
+                if (instance != null && Marshal.IsComObject(instance)) Marshal.ReleaseComObject(instance);
+            }
         }
-        static void DescribeWindowDesktop(Target target, Guid desktop, List<Guid> known, bool other) {
+        static bool TryWindowDesktop(IntPtr hwnd, out Guid desktop, out bool current) {
+            using (var lookup = new DesktopLookup()) return lookup.Locate(hwnd, out desktop, out current);
+        }
+        static void DescribeWindowDesktop(Target target, Guid desktop, List<Guid> known, bool other, List<string> names = null) {
             target.Window["kind"] = "window";
             if (desktop == Guid.Empty) return;
             target.Window["desktop_id"] = desktop.ToString("D");
             int index = known.IndexOf(desktop);
-            if (index >= 0) target.Window["desktop_name"] = DesktopName(desktop, index);
+            if (index >= 0) target.Window["desktop_name"] = names == null ? DesktopName(desktop, index) : names[index];
             target.Window["other_desktop"] = other;
         }
-        static Target InspectTargetWindow(IntPtr hwnd, Guid active, List<Guid> known) {
+        static Target InspectTargetWindow(IntPtr hwnd, Guid active, List<Guid> known, DesktopLookup lookup, List<string> names) {
             Guid desktop;
             bool current;
-            if (!TryWindowDesktop(hwnd, out desktop, out current)) {
+            if (!lookup.Locate(hwnd, out desktop, out current)) {
                 Target local = InspectPickerWindow(hwnd);
                 local.Window["kind"] = "window";
                 return local;
@@ -168,15 +181,18 @@ namespace AHADesktop {
             Target target = InspectPickerWindow(hwnd, other ? 2 : 0);
             Guid after;
             bool stillCurrent;
-            if (!TryWindowDesktop(hwnd, out after, out stillCurrent) || after != desktop || stillCurrent != current)
+            if (!lookup.Locate(hwnd, out after, out stillCurrent) || after != desktop || stillCurrent != current)
                 Fail("desktop_changed");
-            DescribeWindowDesktop(target, current ? active : desktop, known, other);
+            DescribeWindowDesktop(target, current ? active : desktop, known, other, names);
             return target;
         }
-        static object EnumerateTargets() {
+        static object EnumerateTargets(out object timing) {
+            var clock = Stopwatch.StartNew();
             var monitors = new List<object>();
             foreach (var monitor in PhysicalMonitors()) monitors.Add(monitor.Describe());
+            long monitorsMS = clock.ElapsedMilliseconds;
             var desktops = new List<object>();
+            var names = new List<string>();
             string reason = "";
             bool switching = false;
             Guid active = Guid.Empty;
@@ -186,8 +202,10 @@ namespace AHADesktop {
                 List<Guid> ids = VerifiedDesktopOrder(out current);
                 active = current;
                 known = ids;
-                for (int i = 0; i < ids.Count; i++)
-                    desktops.Add(Obj("id", ids[i].ToString("D"), "name", DesktopName(ids[i], i), "current", ids[i] == current));
+                for (int i = 0; i < ids.Count; i++) {
+                    names.Add(DesktopName(ids[i], i));
+                    desktops.Add(Obj("id", ids[i].ToString("D"), "name", names[i], "current", ids[i] == current));
+                }
                 switching = true;
             } catch (NativeFailure error) {
                 reason = error.Code;
@@ -195,19 +213,33 @@ namespace AHADesktop {
                     Guid current = CurrentVirtualDesktop();
                     active = current;
                     known.Add(current);
+                    names.Add("Current desktop");
                     desktops.Add(Obj("id", current.ToString("D"), "name", "Current desktop", "current", true));
                 } catch { }
             } catch { reason = "desktop_enumeration_unavailable"; }
+            long desktopsMS = clock.ElapsedMilliseconds;
             var windows = new List<object>();
-            EnumWindows(delegate(IntPtr hwnd, IntPtr unused) {
-                if (windows.Count >= 512) return false;
-                try {
-                    var window = InspectTargetWindow(hwnd, active, known).Window;
-                    window["kind"] = "window";
-                    windows.Add(window);
-                } catch { }
-                return true;
-            }, IntPtr.Zero);
+            int visited = 0, candidates = 0;
+            using (var lookup = new DesktopLookup()) {
+                bool complete = EnumWindows(delegate(IntPtr hwnd, IntPtr unused) {
+                    if (windows.Count >= 512) return false;
+                    visited++;
+                    try {
+                        if (!PickerCandidate(hwnd)) return true;
+                        candidates++;
+                        Target target = InspectTargetWindow(hwnd, active, known, lookup, names);
+                        CheckWindowOwner(hwnd, target.PID, target.Thread, target.ClassAtom);
+                        windows.Add(target.Window);
+                    } catch (NativeFailure) { } // Ineligible or closed during inspection.
+                    catch { return false; } // Report unexpected failures outside the native callback.
+                    return true;
+                }, IntPtr.Zero);
+                if (!complete && windows.Count < 512) Fail("desktop_enumeration_unavailable");
+            }
+            InputDesktopGuard();
+            if (active != Guid.Empty && CurrentVirtualDesktop() != active) Fail("desktop_changed");
+            timing = Obj("monitors_ms", monitorsMS, "desktops_ms", desktopsMS - monitorsMS,
+                "windows_ms", clock.ElapsedMilliseconds - desktopsMS, "visited", visited, "candidates", candidates);
             return Obj("windows", windows, "monitors", monitors, "desktops", desktops,
                 "desktop_switch_supported", switching, "desktop_reason", reason);
         }
@@ -253,14 +285,16 @@ namespace AHADesktop {
                     Target local = Resolve(window);
                     Guid after;
                     bool stillCurrent;
-                    if (located && (!TryWindowDesktop(hwnd, out after, out stillCurrent) || !stillCurrent))
+                    if (located && (!TryWindowDesktop(hwnd, out after, out stillCurrent) || !stillCurrent || after != belonging))
                         Fail("desktop_changed");
+                    CheckWindowOwner(hwnd, local.PID, local.Thread, local.ClassAtom);
                     local.Window["kind"] = "window";
                     return local.Window;
                 }
                 Guid active;
                 List<Guid> known = VerifiedDesktopOrder(out active);
-                Target candidate = InspectTargetWindow(hwnd, active, known);
+                Target candidate;
+                using (var lookup = new DesktopLookup()) candidate = InspectTargetWindow(hwnd, active, known, lookup, null);
                 if (candidate.ID != window || !known.Contains(belonging)) Fail("stale_target");
                 if (Text(candidate.Window, "desktop_id") != belonging.ToString("D") ||
                     CurrentVirtualDesktop() != active) Fail("desktop_changed");
@@ -306,7 +340,11 @@ namespace AHADesktop {
                 InputDesktopGuard();
                 var request = JSON.Deserialize<Dictionary<string, object>>(requestJSON);
                 string operation = Text(request, "operation");
-                if (operation == "targets") return JSON.Serialize(Obj("ok", true, "targets", EnumerateTargets()));
+                if (operation == "targets") {
+                    object timing;
+                    object targets = EnumerateTargets(out timing);
+                    return JSON.Serialize(Obj("ok", true, "targets", targets, "target_timing", timing));
+                }
                 if (operation == "target_select") {
                     var selection = request["selection"] as Dictionary<string, object>;
                     if (selection == null) Fail("invalid_request");
