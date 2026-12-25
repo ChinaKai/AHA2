@@ -47,6 +47,14 @@ Environment overrides:
                   .NET Framework 4.8 references for non-Windows cross-builds
   AHA2_OSSLSIGNCODE          osslsigncode binary for real signature verification
   AHA2_NODE_SIGNATURE_POLICY warn (default) or require when no verifier exists
+
+Linux x86_64 desktop precompilation without dotnet on PATH:
+  Put both official archives below in $HOME/.cache/aha2-desktop-helper/
+  (requires sha512sum, tar and unzip). The builder checks pinned hashes offline.
+  https://dotnetcli.blob.core.windows.net/dotnet/Sdk/8.0.408/dotnet-sdk-8.0.408-linux-x64.tar.gz
+  https://api.nuget.org/v3-flatcontainer/microsoft.netframework.referenceassemblies.net48/1.0.3/microsoft.netframework.referenceassemblies.net48.1.0.3.nupkg
+  Explicit paths override the cache. Incomplete configuration fails the build.
+  With neither paths nor cache directory, the helper compiles at runtime.
 EOF
 }
 
@@ -211,6 +219,13 @@ printf 'Go: %s (%s)\n' "$go_bin" "$go_version"
 
 rm -f -- "$server_exe" "$tray_exe" "$feishu_exe" "$manifest_path"
 
+desktop_flags=()
+(cd "$build_dir" && bash scripts/build-desktop-helper.sh --if-available)
+if [[ -f "$build_dir/internal/desktop/native_readonly.dll" ]]; then
+  printf '==> Embedding precompiled Windows desktop helper\n'
+  desktop_flags=(-tags=desktop_precompiled)
+fi
+
 assert_pe() {
   local file="$1"
   [[ -f "$file" ]] || { printf 'Package artifact is missing: %s\n' "$file" >&2; exit 1; }
@@ -253,14 +268,6 @@ cp -a -- "$build_dir/web/dist/." "$build_dir/internal/webassets/dist/"
 printf '==> Build Windows server\n'
 (
   cd "$build_dir"
-  desktop_flags=()
-  if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* || -n "${AHA2_ROSLYN_CSC:-}${AHA2_NET48_REFS:-}" ]]; then
-    printf '==> Precompile Windows desktop helper\n'
-    bash scripts/build-desktop-helper.sh
-    desktop_flags=(-tags=desktop_precompiled)
-  else
-    printf '==> Cross-build without .NET references, using on-demand desktop compilation\n'
-  fi
   CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$go_bin" build "${desktop_flags[@]}" -buildvcs=false -trimpath \
     -ldflags="-s -w -X main.version=$version -X main.webVersion=$web_version" \
     -o "$server_exe" ./cmd/aha
