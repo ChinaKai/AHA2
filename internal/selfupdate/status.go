@@ -19,6 +19,16 @@ import (
 
 const statusLimit = 64 << 10
 
+var (
+	errStatusChanged = fmt.Errorf("%w: status.json changed since last read", ErrBusy)
+	errInvalidStatus = errors.New("invalid self-update status")
+)
+
+type failedUpdate struct {
+	detail  string
+	cleanup bool
+}
+
 type savedStatus struct {
 	Status
 	JobID string `json:"job_id,omitempty"`
@@ -43,46 +53,62 @@ func readStatusFile(filename string) ([]byte, error) {
 		return nil, fmt.Errorf("read self-update status %s: %w", filename, err)
 	}
 	if len(body) > statusLimit {
-		return nil, fmt.Errorf("self-update file %s exceeds %d bytes", filename, statusLimit)
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", errInvalidStatus, filename, statusLimit)
 	}
 	return body, nil
 }
 
-func (s *Service) restore() error {
+// Read the initial revision only until we have a validated snapshot. After
+// that, taking another writer's bytes as our own would defeat the comparison.
+func (s *Service) loadStatusLocked() error {
 	body, err := readStatusFile(filepath.Join(s.root, "status.json"))
 	if err != nil || body == nil {
 		return err
 	}
 	var saved savedStatus
 	if err := json.Unmarshal(body, &saved); err != nil {
-		return fmt.Errorf("read self-update status: %w", err)
+		return fmt.Errorf("%w: read status.json: %w", errInvalidStatus, err)
 	}
 	if saved.JobID != "" {
 		id, err := hex.DecodeString(saved.JobID)
 		if err != nil || len(id) != 12 || !validTag(saved.TargetVersion) {
-			return errors.New("invalid self-update job in status.json")
+			return fmt.Errorf("%w: invalid job in status.json", errInvalidStatus)
 		}
 	} else if running(saved.State) {
-		return errors.New("missing self-update job in status.json")
+		return fmt.Errorf("%w: missing job in status.json", errInvalidStatus)
+	}
+	switch saved.State {
+	case Idle, Failed, Succeeded, Checking, Downloading, Verifying, Installing, Restarting:
+	default:
+		return fmt.Errorf("%w: unknown state in status.json", errInvalidStatus)
 	}
 	s.status, s.jobID, s.persisted = saved.Status, saved.JobID, body
-	switch saved.State {
-	case Idle, Failed, Succeeded:
-	case Checking, Downloading, Verifying:
-		s.setTerminalLocked(Failed, "升级失败", "上次升级在下载或校验时被服务重启中断，请重试。")
-		if saved.JobID != "" && s.statusErr == nil {
-			s.cleanJob(s.jobDir(saved.TargetVersion, saved.JobID))
-		}
-	case Installing, Restarting:
-		s.reconcileLocked()
-	default:
-		return errors.New("unknown self-update state in status.json")
-	}
-	return s.statusErr
+	return nil
 }
 
 func (s *Service) reconcileLocked() {
-	if s.statusErr != nil || (s.status.State != Installing && s.status.State != Restarting) {
+	if errors.Is(s.statusErr, errStatusChanged) || errors.Is(s.statusErr, errInvalidStatus) {
+		return
+	}
+	// Each caller gets one bounded attempt. Re-evaluate receipts before
+	// retrying success: an installer failure may have arrived meanwhile.
+	s.statusErr = nil
+	if s.restorePending {
+		if s.statusErr = s.loadStatusLocked(); s.statusErr != nil {
+			return
+		}
+		s.restorePending = false
+		switch s.status.State {
+		case Checking, Downloading, Verifying:
+			s.commitFailureLocked(failedUpdate{detail: "上次升级在下载或校验时被服务重启中断，请重试。", cleanup: true})
+			return
+		}
+	}
+	if s.pendingFailure != nil {
+		s.commitFailureLocked(*s.pendingFailure)
+		return
+	}
+	if s.status.State != Installing && s.status.State != Restarting {
 		return
 	}
 	receipt := filepath.Join(s.root, "logs", s.jobID+".result")
@@ -96,26 +122,25 @@ func (s *Service) reconcileLocked() {
 			if message == "" {
 				message = "安装器返回了空结果。"
 			}
-			s.setTerminalLocked(Failed, "升级失败", message)
+			s.commitFailureLocked(failedUpdate{detail: message})
 			return
 		}
 	}
 	if order, ok := compareVersions(s.config.Version, s.status.TargetVersion); ok && order >= 0 {
-		s.setTerminalLocked(Succeeded, "新版本已上线", "")
+		next := s.status
+		next.State, next.Message, next.Error = Succeeded, "新版本已上线", ""
+		s.statusErr = s.commitLocked(next)
 		return
 	}
 	// A successful installer must still be followed by the new server.
 	if data != nil {
 		if info, err := os.Stat(receipt); err == nil && time.Since(info.ModTime()) >= 2*time.Minute {
-			s.setTerminalLocked(Failed, "升级失败", "安装器已退出，但服务没有以目标版本恢复。")
+			s.commitFailureLocked(failedUpdate{detail: "安装器已退出，但服务没有以目标版本恢复。"})
 			return
 		}
 	}
 	if updated := s.status.UpdatedAt; updated != nil && time.Since(*updated) > installTimeout+2*time.Minute && !s.workerActive {
-		s.setTerminalLocked(Failed, "升级失败", "等待安装器或目标版本启动超时。")
-		if s.statusErr == nil {
-			s.cleanJob(s.jobDir(s.status.TargetVersion, s.jobID))
-		}
+		s.commitFailureLocked(failedUpdate{detail: "等待安装器或目标版本启动超时。", cleanup: true})
 		return
 	}
 	if _, err := os.Stat(receipt + ".started"); err == nil && s.status.State != Restarting {
@@ -125,14 +150,22 @@ func (s *Service) reconcileLocked() {
 	}
 }
 
-func (s *Service) setTerminalLocked(state, message, detail string) {
+// A failed launcher need not leave a receipt. Keep its exact result until
+// committed, without publishing it or allowing a new job in the meantime.
+func (s *Service) commitFailureLocked(failure failedUpdate) {
 	next := s.status
-	next.State, next.Message, next.Error = state, message, detail
+	next.State, next.Message, next.Error = Failed, "升级失败", failure.detail
 	s.statusErr = s.commitLocked(next)
+	if s.statusErr != nil {
+		s.pendingFailure = &failure
+		return
+	}
+	s.pendingFailure = nil
+	if failure.cleanup && s.jobID != "" {
+		s.cleanJob(s.jobDir(next.TargetVersion, s.jobID))
+	}
 }
 
-// A failed transition must not become a successful snapshot or permit a
-// second install. Surface the error until a fresh restore reads durable state.
 func (s *Service) commitLocked(next Status) error {
 	now := time.Now().UTC()
 	next.UpdatedAt = &now
@@ -163,7 +196,12 @@ func (s *Service) persist(status Status, id string) (err error) {
 	// The server owns the data directory lock. Use a separate, short lock
 	// under self-update for the entire comparison and replacement, including
 	// retries. A late worker must still own the exact revision it read.
-	lock, err := instancelock.Acquire(s.root)
+	var lock *instancelock.Lock
+	err = statusIO(func() error {
+		var lockErr error
+		lock, lockErr = instancelock.Acquire(s.root)
+		return lockErr
+	})
 	if errors.Is(err, instancelock.ErrHeld) {
 		return fmt.Errorf("%w: %w", ErrBusy, err)
 	}
@@ -176,7 +214,7 @@ func (s *Service) persist(status Status, id string) (err error) {
 		return err
 	}
 	if (current == nil) != (s.persisted == nil) || !bytes.Equal(current, s.persisted) {
-		return fmt.Errorf("%w: status.json changed since last read", ErrBusy)
+		return errStatusChanged
 	}
 	if err := writeAtomicWithReplace(filename, body, func(src, dst string) error {
 		return statusIO(func() error { return os.Rename(src, dst) })
@@ -188,27 +226,33 @@ func (s *Service) persist(status Status, id string) (err error) {
 }
 
 func statusIO(op func() error) error {
-	if runtime.GOOS == "windows" {
-		return retryWindowsStatusIO(op)
-	}
-	return op()
+	return retryStatusOperation(op, runtime.GOOS == "windows")
 }
 
 // Win32 ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION
-// can all come from short-lived handles. Errno values are Windows-only here.
-func retryWindowsStatusIO(op func() error) error {
+// can all come from short-lived handles. Do not interpret Unix errno as Win32.
+func transientStatusError(err error, windows bool) bool {
 	const (
 		accessDenied     = syscall.Errno(5)
 		sharingViolation = syscall.Errno(32)
 		lockViolation    = syscall.Errno(33)
 	)
+	if errors.Is(err, instancelock.ErrHeld) {
+		return true
+	}
+	return windows && (errors.Is(err, accessDenied) || errors.Is(err, sharingViolation) || errors.Is(err, lockViolation))
+}
+
+// Only acquisition and individual file operations use backoff. A changed
+// revision is detected after acquisition and never enters this retry loop.
+func retryStatusOperation(op func() error, windows bool) error {
 	for attempt := 1; ; attempt++ {
 		err := op()
-		if err == nil || !(errors.Is(err, accessDenied) || errors.Is(err, sharingViolation) || errors.Is(err, lockViolation)) {
+		if err == nil || !transientStatusError(err, windows) {
 			return err
 		}
 		if attempt == 6 {
-			return fmt.Errorf("Windows self-update status after %d attempts (check file sharing and access): %w", attempt, err)
+			return fmt.Errorf("self-update status after %d attempts (check file sharing and access): %w", attempt, err)
 		}
 		time.Sleep(5 * time.Millisecond << (attempt - 1))
 	}

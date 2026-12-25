@@ -88,14 +88,16 @@ type Service struct {
 	installer     installer
 	runtimeReason string
 
-	mu           sync.Mutex
-	status       Status
-	jobID        string
-	persisted    []byte
-	statusErr    error
-	workerActive bool
-	release      release
-	checkedAt    time.Time
+	mu             sync.Mutex
+	status         Status
+	jobID          string
+	persisted      []byte
+	statusErr      error
+	restorePending bool
+	pendingFailure *failedUpdate
+	workerActive   bool
+	release        release
+	checkedAt      time.Time
 	// Concurrent checks share the in-flight request. It is created only by
 	// owner requests and never by a timer.
 	check *releaseCheck
@@ -110,6 +112,8 @@ type releaseCheck struct {
 	err  error
 }
 
+// New returns a usable service alongside a startup I/O error so subsequent
+// Snapshot or Apply calls can recover. Invalid data cannot be mounted.
 func New(config Config) (*Service, error) {
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	var install installer
@@ -126,7 +130,12 @@ func New(config Config) (*Service, error) {
 		root: filepath.Join(config.DataDir, "self-update"), status: Status{State: Idle},
 		source: github{api: "https://api.github.com", web: "https://github.com", client: config.Client},
 	}
-	return s, s.restore()
+	s.restorePending = true
+	s.reconcileLocked()
+	if errors.Is(s.statusErr, errInvalidStatus) {
+		return nil, s.statusErr
+	}
+	return s, s.statusErr
 }
 
 func (s *Service) count(ctx context.Context) (int, error) {
@@ -349,8 +358,8 @@ func (s *Service) runUpgrade(rel release, a asset, id, logPath string, confirm b
 		return
 	}
 	s.workerActive = false
-	if err != nil && s.statusErr == nil && running(s.status.State) {
-		s.setTerminalLocked(Failed, "升级失败", err.Error())
+	if err != nil && s.pendingFailure == nil && running(s.status.State) && !errors.Is(s.statusErr, errStatusChanged) {
+		s.commitFailureLocked(failedUpdate{detail: err.Error()})
 	}
 }
 
@@ -368,13 +377,21 @@ func (s *Service) prepareUpgrade(rel release, a asset, id, dir, logPath string, 
 		if progressErr != nil || s.jobID != id || s.status.State != Downloading {
 			return
 		}
-		s.status.DownloadedBytes, s.status.TotalBytes = n, total
-		if time.Since(lastWrite) >= time.Second {
-			lastWrite = time.Now()
-			progressErr = s.commitLocked(s.status)
-			if progressErr != nil {
-				cancel()
+		next := s.status
+		next.DownloadedBytes, next.TotalBytes = n, total
+		if time.Since(lastWrite) < time.Second {
+			s.status = next
+			return
+		}
+		lastWrite = time.Now()
+		if err := s.commitLocked(next); err != nil {
+			// A blocked progress sample is logged by persist. The mandatory
+			// Verifying and Installing transitions still have to commit.
+			if transientStatusError(err, runtime.GOOS == "windows") {
+				return
 			}
+			progressErr = err
+			cancel()
 		}
 	}, func() error {
 		if progressErr != nil {

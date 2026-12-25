@@ -135,7 +135,7 @@ func TestStatusLateWriter(t *testing.T) {
 	if err := fresh.persist(next, nextID); err != nil {
 		t.Fatal(err)
 	}
-	late.setTerminalLocked(Failed, "升级失败", "old job")
+	late.commitFailureLocked(failedUpdate{detail: "old job"})
 	if !errors.Is(late.statusErr, ErrBusy) || diskStatus(t, path).JobID != nextID {
 		t.Fatalf("late failure overwrote new job: %v", late.statusErr)
 	}
@@ -226,13 +226,13 @@ func TestWindowsStatusRetryPolicy(t *testing.T) {
 			}
 			calls := 0
 			err := writeAtomicWithReplace(path, []byte("next"), func(src, dst string) error {
-				return retryWindowsStatusIO(func() error {
+				return retryStatusOperation(func() error {
 					calls++
 					if calls <= tc.failures {
 						return &os.LinkError{Op: "rename", Old: src, New: dst, Err: tc.code}
 					}
 					return os.Rename(src, dst)
-				})
+				}, true)
 			})
 			want := "next"
 			if tc.failures >= tc.want {
@@ -257,7 +257,11 @@ func TestWindowsStatusRetryPolicy(t *testing.T) {
 func TestConcurrentServicesLaunchOnce(t *testing.T) {
 	cfg := Config{Version: oldTag, DataDir: t.TempDir()}
 	body := "synthetic installer"
-	source := newGithubFixture(t, &githubFixture{body: body, shaBody: fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(body)), installerName)})
+	arrived, proceed := make(chan struct{}, 2), make(chan struct{})
+	source := newGithubFixture(t, &githubFixture{
+		body: body, shaBody: fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(body)), installerName),
+		releaseHook: func() { arrived <- struct{}{}; <-proceed },
+	})
 	var launches atomic.Int32
 	var services []*Service
 	for range 2 {
@@ -272,15 +276,37 @@ func TestConcurrentServicesLaunchOnce(t *testing.T) {
 		})
 		services = append(services, s)
 	}
-	if _, err := services[0].Apply(t.Context(), newTag, true); err != nil {
-		t.Fatal(err)
+	// Both calls must reach discovery before either can claim the job.
+	type result struct {
+		s   *Service
+		err error
 	}
-	waitForState(t, services[0], Restarting)
-	if _, err := services[1].Apply(t.Context(), newTag, true); !errors.Is(err, ErrBusy) {
-		t.Fatalf("second apply = %v", err)
+	results := make(chan result, 2)
+	for _, s := range services {
+		go func() {
+			_, err := s.Apply(t.Context(), newTag, true)
+			results <- result{s, err}
+		}()
 	}
-	got := diskStatus(t, filepath.Join(services[0].root, "status.json"))
-	if launches.Load() != 1 || got.State != Restarting || got.JobID != services[0].jobID {
+	for range services {
+		select {
+		case <-arrived:
+		case <-time.After(4 * time.Second):
+			close(proceed)
+			t.Fatal("Apply calls did not overlap")
+		}
+	}
+	close(proceed)
+	first, second := <-results, <-results
+	if first.err != nil {
+		first, second = second, first
+	}
+	if first.err != nil || !errors.Is(second.err, ErrBusy) {
+		t.Fatalf("concurrent Apply = %v, %v", first.err, second.err)
+	}
+	waitForState(t, first.s, Restarting)
+	got := diskStatus(t, filepath.Join(first.s.root, "status.json"))
+	if launches.Load() != 1 || got.State != Restarting || got.JobID != first.s.jobID {
 		t.Fatalf("launched %d, disk=%+v", launches.Load(), got)
 	}
 }
