@@ -121,9 +121,12 @@ func (m *Manager) StartAutoIndex(ctx context.Context, interval time.Duration) {
 	// Establish the baseline before returning so a caller that edits the vault
 	// immediately after StartAutoIndex still produces a change tick.
 	m.mu.Lock()
-	baseline, _ := autoIndexSnapshot(m.config.VaultPath)
 	m.autoIndexedPaths = map[string]string{}
 	m.mu.Unlock()
+	// Serialize the baseline with local writes, but let other readers in.
+	m.mu.RLock()
+	baseline, _ := autoIndexSnapshot(m.config.VaultPath)
+	m.mu.RUnlock()
 	go func() {
 		defer close(done)
 		var rebuilds sync.WaitGroup
@@ -150,22 +153,38 @@ func (m *Manager) StartAutoIndex(ctx context.Context, interval time.Duration) {
 				m.recordAutoIndexError(fmt.Errorf("scan vault: %w", err))
 				continue
 			}
-			m.mu.Lock()
-			if generation != m.autoIndexGeneration {
-				// The scan may have seen a move partway through its local
-				// filesystem transaction. Compare again on the next tick.
-				m.mu.Unlock()
-				continue
+			if accepted, external := m.compareAutoIndex(generation, baseline, snapshot); accepted {
+				baseline = snapshot
+				if external {
+					m.enqueueAutoIndex(runCtx, &rebuilds)
+				}
 			}
-			external := m.autoIndexExternalChange(baseline, snapshot)
-			baseline = snapshot
-			clear(m.autoIndexedPaths)
-			if external {
-				m.enqueueAutoIndex(runCtx, &rebuilds)
-			}
-			m.mu.Unlock()
 		}
 	}()
+}
+
+// AutoCommit holds a read lock while staging. Even a pending writer
+// would block subsequent WithReader calls behind Git. An idle poll has
+// nothing to publish under the write lock.
+func (m *Manager) compareAutoIndex(generation uint64, before, after map[string]autoIndexStamp) (accepted, external bool) {
+	m.mu.RLock()
+	if generation != m.autoIndexGeneration {
+		// The scan crossed a local write. Keep the old baseline.
+		m.mu.RUnlock()
+		return false, false
+	}
+	external = m.autoIndexExternalChange(before, after)
+	clearLocal := len(m.autoIndexedPaths) != 0
+	m.mu.RUnlock()
+	if clearLocal {
+		m.mu.Lock()
+		// Never discard writes that arrived after the comparison.
+		if generation == m.autoIndexGeneration {
+			clear(m.autoIndexedPaths)
+		}
+		m.mu.Unlock()
+	}
+	return true, external
 }
 
 // autoIndexState is guarded by autoMu; it is separate from m.mu so Status can

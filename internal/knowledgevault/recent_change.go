@@ -56,9 +56,14 @@ type recentCommitTouch struct {
 	contentChanged bool
 }
 
+type recentHeadBlob struct {
+	hash    string
+	regular bool
+}
+
 type recentHistory struct {
 	head    string
-	blobs   map[string]string
+	blobs   map[string]recentHeadBlob
 	commits map[string]recentCommitTouch
 }
 
@@ -95,7 +100,7 @@ func (c *recentHistoryCache) load(ctx context.Context, git *Git, head string) (r
 	}
 	// Both commands read the same immutable object ID. Only the cache
 	// loader starts them, even when multiple feeds arrive together.
-	var blobs map[string]string
+	var blobs map[string]recentHeadBlob
 	var blobsOK bool
 	var tree sync.WaitGroup
 	tree.Go(func() { blobs, blobsOK = git.recentHeadBlobs(ctx, head) })
@@ -126,20 +131,27 @@ func (c *recentHistoryCache) load(ctx context.Context, git *Git, head string) (r
 // Only refresh the Git history when its HEAD changes. Hash dirty tracked
 // files to distinguish mode-only changes from content changes.
 func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCandidate) map[string]recentContentChange {
-	result := make(map[string]recentContentChange, len(candidates))
-	for _, candidate := range candidates {
-		result[candidate.path] = recentContentChange{kind: RecentChangeUnknown, changedAt: candidate.fallbackTime()}
-	}
-	if len(candidates) == 0 {
-		return result
+	return r.recentGit(ctx, len(candidates)).changes(ctx, candidates)
+}
+
+type recentGitView struct {
+	git      *Git
+	history  recentHistory
+	status   map[string]string
+	statusOK bool
+}
+
+func (r *Reader) recentGit(ctx context.Context, count int) recentGitView {
+	if count == 0 {
+		return recentGitView{}
 	}
 	git := &Git{vaultPath: r.config.VaultPath, timeout: gitCommandTimeout}
 	if !git.isRepository(ctx) {
-		return result
+		return recentGitView{}
 	}
 	head, err := git.command(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
 	if err != nil || !diffHashPattern.MatchString(head) {
-		return result
+		return recentGitView{}
 	}
 	cache := r.recentHistory
 	if cache == nil {
@@ -154,9 +166,37 @@ func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCa
 	status, statusOK := git.recentPorcelainStatus(ctx)
 	loading.Wait()
 	if !headOK || ctx.Err() != nil {
-		return result
+		return recentGitView{}
 	}
 
+	return recentGitView{git, history, status, statusOK}
+}
+
+// The mtime can affect neither filtering nor rank for a clean, committed
+// change. A clean no-diff row only needs its mtime when explicitly shown.
+func (v recentGitView) canDeferStat(path string, includeUnchanged bool) bool {
+	// A tracked symlink can be clean while its target has disappeared.
+	blob := v.history.blobs[path]
+	_, dirty := v.status[path]
+	commit, known := v.history.commits[path]
+	if !v.statusOK || !blob.regular || dirty || !known {
+		return false
+	}
+	if commit.hasParent && commit.contentChanged {
+		return !commit.committedAt.IsZero()
+	}
+	return !includeUnchanged
+}
+
+func (v recentGitView) changes(ctx context.Context, candidates []recentCandidate) map[string]recentContentChange {
+	result := make(map[string]recentContentChange, len(candidates))
+	if v.git == nil {
+		for _, candidate := range candidates {
+			result[candidate.path] = recentContentChange{kind: RecentChangeUnknown, changedAt: candidate.fallbackTime()}
+		}
+		return result
+	}
+	git, history, status, statusOK := v.git, v.history, v.status, v.statusOK
 	hashTargets := make([]recentCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		if _, tracked := history.blobs[candidate.path]; !tracked {
@@ -173,7 +213,7 @@ func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCa
 
 	for _, candidate := range candidates {
 		change := recentContentChange{kind: RecentChangeUnknown, changedAt: candidate.fallbackTime()}
-		headSHA, tracked := history.blobs[candidate.path]
+		blob, tracked := history.blobs[candidate.path]
 		code, inStatus := status[candidate.path]
 		hash, hashed := worktreeHashes[candidate.path]
 		commit, sawCommit := history.commits[candidate.path]
@@ -195,7 +235,7 @@ func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCa
 			// Status can report a mode-only change. The blob comparison decides
 			// whether there is an actual content diff to show.
 			switch {
-			case hashed && hash == headSHA:
+			case hashed && hash == blob.hash:
 				change.kind = RecentChangeNone
 			case hashed:
 				change.kind = RecentChangeUncommitted
@@ -208,7 +248,7 @@ func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCa
 		case !statusOK && (!hashesOK || !hashed):
 			// The hash batch could not compare this path.
 			change.kind = RecentChangeUnknown
-		case hashed && hash != headSHA:
+		case hashed && hash != blob.hash:
 			change.kind = RecentChangeUncommitted
 		case !sawCommit:
 			// Clean content but no commit record (shallow clone, merge-only
@@ -256,12 +296,12 @@ func (g *Git) recentPorcelainStatus(ctx context.Context) (map[string]string, boo
 }
 
 // recentHeadBlobs returns the HEAD-tree blob id for every tracked path.
-func (g *Git) recentHeadBlobs(ctx context.Context, head string) (map[string]string, bool) {
+func (g *Git) recentHeadBlobs(ctx context.Context, head string) (map[string]recentHeadBlob, bool) {
 	output, err := g.commandRaw(ctx, "ls-tree", "-r", "-z", head)
 	if err != nil {
-		return map[string]string{}, false
+		return map[string]recentHeadBlob{}, false
 	}
-	result := map[string]string{}
+	result := map[string]recentHeadBlob{}
 	for _, record := range strings.Split(output, "\x00") {
 		tree, relative, ok := strings.Cut(record, "\t")
 		if !ok {
@@ -271,7 +311,7 @@ func (g *Git) recentHeadBlobs(ctx context.Context, head string) (map[string]stri
 		if len(meta) < 3 || meta[1] != "blob" {
 			continue
 		}
-		result[relative] = meta[2]
+		result[relative] = recentHeadBlob{hash: meta[2], regular: meta[0] == "100644" || meta[0] == "100755"}
 	}
 	return result, true
 }

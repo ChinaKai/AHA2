@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,8 @@ import (
 // index. SetEnabled, Rebuild, Initialize and Close hold the write lock.
 type Manager struct {
 	mu          sync.RWMutex
+	recentMu    sync.Mutex
+	preparing   map[recentQuery]*recentBatch
 	config      Config
 	enabled     bool
 	source      string
@@ -246,21 +250,114 @@ func (m *Manager) WithReader(fn func(*Reader) error) error {
 	return fn(m.reader)
 }
 
-// Recent snapshots index rows under the reader lock. Filesystem and Git
-// checks then run without holding the lock or the index connection.
+type recentQuery struct {
+	projectID        string
+	limit            int
+	includeUnchanged bool
+}
+
+type recentBatch struct {
+	done   chan struct{}
+	result RecentResponse
+	err    error
+}
+
+// Recent only combines matching requests during index lookup and filtering.
+// Seal the batch before observing the filesystem or Git: an edit followed
+// by another request must never join a scan that already passed that file.
 func (m *Manager) Recent(ctx context.Context, projectID string, limit int, includeUnchanged bool) (RecentResponse, error) {
-	var snapshot Reader
-	var entries []IndexEntry
-	err := m.WithReader(func(reader *Reader) error {
-		snapshot = Reader{config: reader.config, manifest: reader.manifest, indexReady: reader.indexReady, recentHistory: reader.recentHistory}
-		var err error
-		entries, err = reader.recentEntries(ctx)
-		return err
-	})
-	if err != nil {
-		return RecentResponse{}, err
+	q := recentQuery{projectID, limit, includeUnchanged}
+	for {
+		if err := ctx.Err(); err != nil {
+			return RecentResponse{}, err
+		}
+		m.recentMu.Lock()
+		if batch := m.preparing[q]; batch != nil {
+			m.recentMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return RecentResponse{}, ctx.Err()
+			case <-batch.done:
+				// Only the initiating request lost its deadline.
+				if errors.Is(batch.err, context.Canceled) || errors.Is(batch.err, context.DeadlineExceeded) {
+					continue
+				}
+				if batch.err != nil {
+					return RecentResponse{}, batch.err
+				}
+				result := batch.result
+				result.Items = slices.Clone(result.Items)
+				return result, ctx.Err()
+			}
+		}
+		batch := &recentBatch{done: make(chan struct{})}
+		if m.preparing == nil {
+			m.preparing = make(map[recentQuery]*recentBatch)
+		}
+		m.preparing[q] = batch
+		m.recentMu.Unlock()
+
+		batch.result, batch.err = m.runRecent(ctx, q, func() {
+			m.recentMu.Lock()
+			delete(m.preparing, q)
+			m.recentMu.Unlock()
+		})
+		close(batch.done)
+		result := batch.result
+		result.Items = slices.Clone(result.Items)
+		return result, batch.err
 	}
-	return snapshot.recentFromEntries(ctx, entries, projectID, limit, includeUnchanged)
+}
+
+// Copy only immutable data under the lock. Recheck the reader and projection
+// after I/O so a concurrent switch, rebuild or write cannot publish old rows.
+func (m *Manager) runRecent(ctx context.Context, q recentQuery, seal func()) (RecentResponse, error) {
+	for {
+		var snapshot Reader
+		var entries []IndexEntry
+		var generation uint64
+		err := m.WithReader(func(reader *Reader) error {
+			snapshot = Reader{config: reader.config, manifest: reader.manifest, indexReady: reader.indexReady, recentHistory: reader.recentHistory}
+			generation = m.autoIndexGeneration
+			var err error
+			entries, err = reader.recentEntries(ctx)
+			return err
+		})
+		var selected []*IndexEntry
+		if err == nil {
+			selected, err = recentSelection(ctx, entries, q.projectID)
+		}
+		if seal != nil {
+			seal()
+			seal = nil
+		}
+		if err != nil {
+			return RecentResponse{}, err
+		}
+		result, err := snapshot.recentSelected(ctx, selected, q.limit, q.includeUnchanged)
+		if err != nil {
+			return RecentResponse{}, err
+		}
+		var current []IndexEntry
+		var same bool
+		err = m.WithReader(func(reader *Reader) error {
+			same = reader.recentHistory == snapshot.recentHistory && generation == m.autoIndexGeneration
+			if !same {
+				return nil
+			}
+			var err error
+			current, err = reader.recentEntries(ctx)
+			return err
+		})
+		if err != nil {
+			return RecentResponse{}, err
+		}
+		// Equal slices usually share storage. A reconnected SQLite reader
+		// can materialize identical rows at a different address.
+		if same && reflect.DeepEqual(entries, current) {
+			return result, ctx.Err()
+		}
+	}
 }
 
 // Status is safe in both switch states. When enabled it reports the live

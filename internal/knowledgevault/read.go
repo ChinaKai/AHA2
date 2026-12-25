@@ -836,7 +836,11 @@ func (r *Reader) Recent(ctx context.Context, projectID string, limit int, includ
 	if err != nil {
 		return RecentResponse{}, err
 	}
-	return r.recentFromEntries(ctx, entries, projectID, limit, includeUnchanged)
+	selected, err := recentSelection(ctx, entries, projectID)
+	if err != nil {
+		return RecentResponse{}, err
+	}
+	return r.recentSelected(ctx, selected, limit, includeUnchanged)
 }
 
 func (r *Reader) recentEntries(ctx context.Context) ([]IndexEntry, error) {
@@ -846,131 +850,161 @@ func (r *Reader) recentEntries(ctx context.Context) ([]IndexEntry, error) {
 	return r.index.entrySummaries(ctx)
 }
 
-func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, projectID string, limit int, includeUnchanged bool) (RecentResponse, error) {
+func recentSelection(ctx context.Context, entries []IndexEntry, projectID string) ([]*IndexEntry, error) {
+	selected := make([]*IndexEntry, 0, len(entries))
+	for i := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entry := &entries[i]
+		if (projectID == "" || entry.ProjectID == projectID) && !isReservedVaultPath(entry.Path) && ValidateRelativePath(entry.Path) == nil {
+			selected = append(selected, entry)
+		}
+	}
+	return selected, nil
+}
+
+func (r *Reader) recentSelected(ctx context.Context, entries []*IndexEntry, limit int, includeUnchanged bool) (RecentResponse, error) {
 	result := RecentResponse{Enabled: true, IndexReady: r.indexReady, Items: []RecentDocument{}}
-	if !r.indexReady {
+	if !r.indexReady || len(entries) == 0 {
 		return result, ctx.Err()
 	}
-	if limit <= 0 {
+	if limit <= 0 || limit > maxRecentDocuments {
 		limit = maxRecentDocuments
 	}
-	if limit > maxRecentDocuments {
-		limit = maxRecentDocuments
-	}
-	type recentRow struct {
-		doc       RecentDocument
-		candidate recentCandidate
-	}
-	rows := make([]recentRow, 0, len(entries))
-	candidates := make([]recentCandidate, 0, len(entries))
 	root, err := os.OpenRoot(r.config.VaultPath)
 	if err != nil {
 		return result, ctx.Err()
 	}
 	defer root.Close()
 	started := time.Now()
-	rootTitles := make(map[string]string)
+	view := r.recentGit(ctx, len(entries))
+	gitTime := time.Since(started)
+	deferred, dirs := view.deferredPaths(ctx, root, entries, includeUnchanged)
+	stats := 0
+	defer func() {
+		if elapsed := time.Since(started); elapsed >= time.Second {
+			log.Printf("slow vault recent: candidates=%d files_ms=%d git_ms=%d dirs=%d stats=%d", len(entries), (elapsed - gitTime).Milliseconds(), gitTime.Milliseconds(), dirs, stats)
+		}
+	}()
+
+	type row struct {
+		entry     *IndexEntry
+		candidate recentCandidate
+		change    recentContentChange
+	}
+	rows := make([]row, 0, len(entries))
+	candidates := make([]recentCandidate, 0, len(entries))
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return RecentResponse{}, err
 		}
-		if isReservedVaultPath(entry.Path) {
-			continue
-		}
-		if projectID != "" && entry.ProjectID != projectID {
-			continue
-		}
-		if err := ValidateRelativePath(entry.Path); err != nil {
-			continue
-		}
-		info, statErr := root.Stat(filepath.FromSlash(entry.Path))
-		if statErr != nil && !os.IsNotExist(statErr) || statErr == nil && !info.Mode().IsRegular() {
-			continue
-		}
-		var libraryID, libraryName string
-		if entry.Scope == "root" {
-			directory, _, _ := strings.Cut(entry.Path, "/")
-			libraryID = "root:" + directory
+		c := recentCandidate{path: entry.Path, updatedAt: parseRecentTime(entry.Updated), exists: true}
+		if !deferred[entry.Path] {
+			stats++
 			var ok bool
-			if libraryName, ok = rootTitles[directory]; !ok {
-				libraryName = rootLibraryTitle(r.config.VaultPath, directory)
-				rootTitles[directory] = libraryName
+			c.modifiedAt, c.exists, ok = recentStat(root, entry.Path)
+			if !ok {
+				continue
 			}
-		} else {
-			libraryID, libraryName = r.libraryForEntry(entry)
 		}
-		modified := entry.Updated
-		candidate := recentCandidate{path: entry.Path, updatedAt: parseRecentTime(entry.Updated)}
-		if statErr == nil {
-			candidate.exists = true
-			candidate.modifiedAt = info.ModTime()
-			modified = info.ModTime().UTC().Format(time.RFC3339Nano)
-		}
-		if modified == "" {
-			modified = entry.Updated
-		}
-		rows = append(rows, recentRow{
-			doc: RecentDocument{
-				ID: entry.ID, Title: entry.Title, Path: entry.Path, Type: entry.Type,
-				Status: entry.Status, Scope: entry.Scope, ProjectID: entry.ProjectID,
-				LibraryID: libraryID, Library: libraryName,
-				Updated: entry.Updated, ModifiedAt: modified,
-			},
-			candidate: candidate,
-		})
-		candidates = append(candidates, candidate)
+		candidates = append(candidates, c)
+		rows = append(rows, row{entry: entry, candidate: c})
 	}
-	filesDone := time.Now()
-	changes := r.recentContentChanges(ctx, candidates)
-	if time.Since(started) >= time.Second {
-		log.Printf("slow vault recent: candidates=%d files_ms=%d git_ms=%d", len(candidates), filesDone.Sub(started).Milliseconds(), time.Since(filesDone).Milliseconds())
-	}
+	hashStart := time.Now()
+	changes := view.changes(ctx, candidates)
+	gitTime += time.Since(hashStart)
 	if err := ctx.Err(); err != nil {
 		return RecentResponse{}, err
 	}
-	type sortedItem struct {
-		doc       RecentDocument
-		effective time.Time
-	}
-	sorted := make([]sortedItem, 0, len(rows))
-	for _, row := range rows {
-		change, ok := changes[row.candidate.path]
-		if !ok {
-			change = recentContentChange{kind: RecentChangeUnknown, changedAt: row.candidate.fallbackTime()}
-		}
-		if !includeUnchanged && !change.contentChanged() {
+	visible := rows[:0]
+	for _, item := range rows {
+		item.change = changes[item.entry.Path]
+		if !includeUnchanged && !item.change.contentChanged() {
 			continue
 		}
-		effective := change.changedAt
-		if effective.IsZero() {
-			effective = row.candidate.fallbackTime()
+		if item.change.changedAt.IsZero() {
+			item.change.changedAt = item.candidate.fallbackTime()
 		}
-		doc := row.doc
-		doc.ChangeKind = change.kind
-		doc.ContentChanged = change.contentChanged()
-		if !effective.IsZero() {
-			doc.ChangedAt = effective.UTC().Format(time.RFC3339Nano)
-		}
-		if change.hasLastCommit {
-			doc.LastCommitAt = change.lastCommit.UTC().Format(time.RFC3339Nano)
-		}
-		sorted = append(sorted, sortedItem{doc: doc, effective: effective})
+		visible = append(visible, item)
 	}
-	sort.SliceStable(sorted, func(left, right int) bool {
-		if !sorted[left].effective.Equal(sorted[right].effective) {
-			return sorted[left].effective.After(sorted[right].effective)
+	sortRows := func(items []row) {
+		sort.SliceStable(items, func(i, j int) bool {
+			left, right := items[i], items[j]
+			if !left.change.changedAt.Equal(right.change.changedAt) {
+				return left.change.changedAt.After(right.change.changedAt)
+			}
+			return left.entry.ID < right.entry.ID
+		})
+	}
+	sortRows(visible)
+	// Confirm enough rows to fill the page, skipping inaccessible files.
+	// A deletion since enumeration changes the ranking key. Include it in
+	// the final sort without counting it towards the confirmed page size.
+	page := visible[:0]
+	confirmed := 0
+	resort := false
+	for _, item := range visible {
+		if err := ctx.Err(); err != nil {
+			return RecentResponse{}, err
 		}
-		return sorted[left].doc.ID < sorted[right].doc.ID
-	})
-	if len(sorted) > limit {
-		sorted = sorted[:limit]
+		if deferred[item.entry.Path] {
+			stats++
+			c := &item.candidate
+			var ok bool
+			c.modifiedAt, c.exists, ok = recentStat(root, item.entry.Path)
+			if !ok {
+				continue
+			}
+			if !c.exists {
+				item.change.kind = RecentChangeUncommitted
+				item.change.changedAt = c.fallbackTime()
+				resort = true
+				page = append(page, item)
+				continue
+			}
+		}
+		page = append(page, item)
+		confirmed++
+		if confirmed == limit {
+			break
+		}
 	}
-	items := make([]RecentDocument, 0, len(sorted))
-	for _, item := range sorted {
-		items = append(items, item.doc)
+	if resort {
+		sortRows(page)
 	}
-
-	result.Items = items
+	rootTitles := make(map[string]string)
+	for _, item := range page[:min(limit, len(page))] {
+		entry, c := item.entry, item.candidate
+		doc := RecentDocument{
+			ID: entry.ID, Title: entry.Title, Path: entry.Path, Type: entry.Type,
+			Status: entry.Status, Scope: entry.Scope, ProjectID: entry.ProjectID,
+			Updated: entry.Updated, ModifiedAt: entry.Updated,
+			ChangeKind: item.change.kind, ContentChanged: item.change.contentChanged(),
+		}
+		if c.exists {
+			doc.ModifiedAt = c.modifiedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if !item.change.changedAt.IsZero() {
+			doc.ChangedAt = item.change.changedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if item.change.hasLastCommit {
+			doc.LastCommitAt = item.change.lastCommit.UTC().Format(time.RFC3339Nano)
+		}
+		if entry.Scope == "root" {
+			directory, _, _ := strings.Cut(entry.Path, "/")
+			doc.LibraryID = "root:" + directory
+			var ok bool
+			if doc.Library, ok = rootTitles[directory]; !ok {
+				raw, readErr := root.ReadFile(filepath.FromSlash(RootLibraryIndexRelative(directory)))
+				doc.Library = rootTitleFromIndex(directory, raw, readErr)
+				rootTitles[directory] = doc.Library
+			}
+		} else {
+			doc.LibraryID, doc.Library = r.libraryForEntry(*entry)
+		}
+		result.Items = append(result.Items, doc)
+	}
 	return result, ctx.Err()
 }
 
