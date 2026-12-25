@@ -60,7 +60,8 @@ export async function loadVaultTaskSkills(): Promise<VaultTaskSkillBundle> {
       boundProjects: vault.bound_project_ids || [],
       skills: vaultTaskSkillsFromCatalog(vault.skills || []),
     };
-  } catch {
+  } catch (error) {
+    if ((error as {status?: number})?.status !== 404) throw error;
     return {available: false, runtimeRead: false, indexReady: false, boundProjects: [], skills: []};
   }
 }

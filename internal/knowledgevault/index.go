@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"fmt"
 	"io/fs"
@@ -13,16 +14,38 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // Index is the rebuildable SQLite projection of the vault files. It is a
 // separate database; the existing knowledge_entries table is never touched.
 type Index struct {
-	db   *sql.DB
-	path string
+	db     *sql.DB
+	path   string
+	reader *readConnector
+}
+
+// PRAGMA data_version is local to a physical connection. The read-only pool
+// has one connection. Pin it across the version check and scan, and forget
+// the snapshot whenever database/sql opens a replacement.
+type readConnector struct {
+	dsn       string
+	driver    sqlite.Driver
+	summaries atomic.Pointer[summarySnapshot]
+}
+
+func (c *readConnector) Driver() driver.Driver { return &c.driver }
+func (c *readConnector) Connect(context.Context) (driver.Conn, error) {
+	c.summaries.Store(nil)
+	return c.driver.Open(c.dsn)
+}
+
+type summarySnapshot struct {
+	version int64
+	entries []IndexEntry
 }
 
 const indexSchema = `
@@ -1084,10 +1107,24 @@ func (i *Index) Entries(ctx context.Context, scope, projectID string) ([]IndexEn
 	return result, rows.Err()
 }
 
-// entrySummaries serves the activity page without loading document bodies or
-// parsing metadata that the feed and health calculations do not use.
+// entrySummaries shares immutable index metadata only. Filesystem state,
+// Git status, preferences and visibility are evaluated for each request.
 func (i *Index) entrySummaries(ctx context.Context) ([]IndexEntry, error) {
-	rows, err := i.db.QueryContext(ctx, `SELECT id,path,scope,project_id,type,title,status,is_index,archive,updated
+	conn, err := i.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	var version int64
+	if i.reader != nil {
+		if err := conn.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&version); err != nil {
+			return nil, err
+		}
+		if cached := i.reader.summaries.Load(); cached != nil && cached.version == version {
+			return cached.entries, nil
+		}
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT id,path,scope,project_id,type,title,status,is_index,archive,updated,prefix
 		FROM entries WHERE NOT `+legacyGuideIndexFilter+` ORDER BY prefix,path`)
 	if err != nil {
 		return nil, err
@@ -1097,12 +1134,21 @@ func (i *Index) entrySummaries(ctx context.Context) ([]IndexEntry, error) {
 	for rows.Next() {
 		var entry IndexEntry
 		if err := rows.Scan(&entry.ID, &entry.Path, &entry.Scope, &entry.ProjectID, &entry.Type, &entry.Title,
-			&entry.Status, &entry.IsIndex, &entry.Archive, &entry.Updated); err != nil {
+			&entry.Status, &entry.IsIndex, &entry.Archive, &entry.Updated, &entry.Prefix); err != nil {
 			return nil, err
 		}
 		entries = append(entries, entry)
 	}
-	return entries, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if i.reader != nil {
+		i.reader.summaries.Store(&summarySnapshot{version: version, entries: entries})
+	}
+	return entries, nil
 }
 
 func capWarnings(values []string, limit int) []string {

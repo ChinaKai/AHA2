@@ -677,13 +677,13 @@ func (s *Server) deleteProductLine(writer http.ResponseWriter, request *http.Req
 func (s *Server) listSkills(writer http.ResponseWriter, request *http.Request) {
 	// Skills are vault packages after the cutover. The legacy table is never
 	// listed here: the task picker and the read-only skills page share this response.
-	items, err := s.app.ListVaultSkills(request.Context())
+	scope := strings.TrimSpace(request.URL.Query().Get("scope"))
+	projectID := strings.TrimSpace(request.URL.Query().Get("project_id"))
+	items, err := s.app.ListVaultSkillsFor(request.Context(), scope, projectID)
 	if err != nil && !errors.Is(err, knowledgevault.ErrDisabled) {
 		writeError(writer, http.StatusInternalServerError, "list_skills_failed")
 		return
 	}
-	scope := strings.TrimSpace(request.URL.Query().Get("scope"))
-	projectID := strings.TrimSpace(request.URL.Query().Get("project_id"))
 	enabledOnly := request.URL.Query().Get("enabled") == "1"
 	result := make([]map[string]any, 0, len(items))
 	for _, item := range items {

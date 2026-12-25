@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -169,13 +168,20 @@ func (s *Service) DeleteVaultSkill(ctx context.Context, key string, allowGlobal 
 // shape so the read-only Web list and the task picker have one source. The
 // legacy table is neither read nor written.
 func (s *Service) ListVaultSkills(ctx context.Context) ([]domain.Skill, error) {
+	return s.ListVaultSkillsFor(ctx, "", "")
+}
+
+// ListVaultSkillsFor applies the list route's exact scope and project filters before scanning.
+func (s *Service) ListVaultSkillsFor(ctx context.Context, scope, projectID string) ([]domain.Skill, error) {
 	if s == nil || s.knowledgeVault == nil {
 		return []domain.Skill{}, nil
 	}
 	preferences := s.vaultSkillPreferences(ctx)
 	result := []domain.Skill{}
 	err := s.knowledgeVault.WithReader(func(reader *knowledgevault.Reader) error {
-		response, err := reader.Skills(ctx)
+		response, err := reader.SkillsMatching(ctx, func(kind, id string) bool {
+			return (scope == "" || scope == kind) && (projectID == "" || projectID == id)
+		})
 		if err != nil {
 			return err
 		}
@@ -350,10 +356,7 @@ func skillDescription(name, description, instructions string) string {
 }
 
 func vaultSkillToDomain(skill knowledgevault.SkillPackage, preference domain.VaultSkillPreference) domain.Skill {
-	modified := time.Time{}
-	if info, err := os.Stat(skill.OpenPath); err == nil {
-		modified = info.ModTime().UTC()
-	}
+	modified := skill.ModifiedAt
 	return domain.Skill{
 		ID: skill.Key, PackageSlug: skill.Slug, Scope: skill.Scope, ProjectID: skill.ProjectID,
 		Name: skill.Name, Description: skill.Description, Instructions: skill.Instructions,

@@ -540,8 +540,12 @@ try {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(url, {waitUntil: "networkidle"});
+  const libraryReads = () => page.evaluate(() => window.__vaultRequests.filter(path => path === "/api/v1/knowledge-vault/libraries").length);
+  const beforeKnowledge = await libraryReads();
   await page.evaluate(() => document.querySelector("[data-view=knowledge]")?.click());
   await page.waitForSelector(".knowledge-vault .kv-tab", {timeout: 15000});
+
+  assert.equal(await libraryReads() - beforeKnowledge, 1, "the route and page must not both fetch libraries");
 
   // Only knowledge and skills remain at the top level; recent and the inbox
   // moved into the activity page.

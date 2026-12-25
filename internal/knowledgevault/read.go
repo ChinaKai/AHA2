@@ -1,17 +1,21 @@
 package knowledgevault
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -81,17 +85,15 @@ func openReadOnlyIndex(ctx context.Context, indexPath string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", SQLiteFileDSN(absolute, "mode=ro&_pragma=busy_timeout(5000)"))
-	if err != nil {
-		return nil, err
-	}
+	connector := &readConnector{dsn: SQLiteFileDSN(absolute, "mode=ro&_pragma=busy_timeout(5000)")}
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Index{db: db, path: absolute}, nil
+	return &Index{db: db, path: absolute, reader: connector}, nil
 }
 
 func (r *Reader) Close() error {
@@ -135,27 +137,32 @@ func (r *Reader) SkillManifest(relative string) (string, error) {
 		return "", err
 	}
 	defer root.Close()
+	raw, _, err := readSkillManifest(root, relative)
+	return raw, err
+}
+
+func readSkillManifest(root *os.Root, relative string) (string, time.Time, error) {
 	name := filepath.Join(filepath.FromSlash(relative), "SKILL.md")
 	info, err := root.Lstat(name)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > maxSkillPackageFileSize {
-		return "", ErrSkillPackageNotFound
+		return "", time.Time{}, ErrSkillPackageNotFound
 	}
 	file, err := root.Open(name)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxSkillPackageFileSize+1))
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
-	if len(data) > maxSkillPackageFileSize || !utf8.Valid(data) || strings.ContainsRune(string(data), '\x00') {
-		return "", ErrSkillPackageNotFound
+	if len(data) > maxSkillPackageFileSize || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return "", time.Time{}, ErrSkillPackageNotFound
 	}
-	return string(data), nil
+	return string(data), info.ModTime().UTC(), nil
 }
 
 // SkillFiles reads a vault skill package relative to the vault root. Binary
@@ -272,7 +279,7 @@ func (r *Reader) Libraries(ctx context.Context) LibraryList {
 		return result
 	}
 
-	entries, err := r.index.Entries(ctx, "", "")
+	entries, err := r.index.entrySummaries(ctx)
 	if err != nil {
 		result.Warning = "index_read_failed"
 		return result
@@ -330,9 +337,7 @@ func (r *Reader) Libraries(ctx context.Context) LibraryList {
 		result.Orphans = orphans
 		result.Libraries = append(result.Libraries, Library{ID: "orphan", Kind: "orphan", Name: "未归类", Count: orphans})
 	}
-	if status, statusErr := r.index.Status(ctx); statusErr == nil {
-		result.RebuiltAt = status.RebuiltAt
-	}
+	_ = r.index.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='rebuilt_at'`).Scan(&result.RebuiltAt)
 	return result
 }
 
@@ -466,12 +471,15 @@ func (r *Reader) Tree(ctx context.Context, library, projectID string) (TreeResul
 		result.Warning = "index_missing"
 		return result, nil
 	}
-	entries, err := r.index.Entries(ctx, scope, scopedProjectID)
+	entries, err := r.index.entrySummaries(ctx)
 	if err != nil {
 		return result, err
 	}
 	filtered := make([]IndexEntry, 0, len(entries))
 	for _, entry := range entries {
+		if (scope != "" && entry.Scope != scope) || (scopedProjectID != "" && entry.ProjectID != scopedProjectID) {
+			continue
+		}
 		if isReservedVaultPath(entry.Path) {
 			continue
 		}
@@ -828,7 +836,7 @@ func (r *Reader) Recent(ctx context.Context, projectID string, limit int, includ
 	if err != nil {
 		return RecentResponse{}, err
 	}
-	return r.recentFromEntries(ctx, entries, projectID, limit, includeUnchanged), nil
+	return r.recentFromEntries(ctx, entries, projectID, limit, includeUnchanged)
 }
 
 func (r *Reader) recentEntries(ctx context.Context) ([]IndexEntry, error) {
@@ -838,10 +846,10 @@ func (r *Reader) recentEntries(ctx context.Context) ([]IndexEntry, error) {
 	return r.index.entrySummaries(ctx)
 }
 
-func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, projectID string, limit int, includeUnchanged bool) RecentResponse {
+func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, projectID string, limit int, includeUnchanged bool) (RecentResponse, error) {
 	result := RecentResponse{Enabled: true, IndexReady: r.indexReady, Items: []RecentDocument{}}
 	if !r.indexReady {
-		return result
+		return result, ctx.Err()
 	}
 	if limit <= 0 {
 		limit = maxRecentDocuments
@@ -857,10 +865,15 @@ func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, pr
 	candidates := make([]recentCandidate, 0, len(entries))
 	root, err := os.OpenRoot(r.config.VaultPath)
 	if err != nil {
-		return result
+		return result, ctx.Err()
 	}
 	defer root.Close()
+	started := time.Now()
+	rootTitles := make(map[string]string)
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return RecentResponse{}, err
+		}
 		if isReservedVaultPath(entry.Path) {
 			continue
 		}
@@ -874,7 +887,18 @@ func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, pr
 		if statErr != nil && !os.IsNotExist(statErr) || statErr == nil && !info.Mode().IsRegular() {
 			continue
 		}
-		libraryID, libraryName := r.libraryForEntry(entry)
+		var libraryID, libraryName string
+		if entry.Scope == "root" {
+			directory, _, _ := strings.Cut(entry.Path, "/")
+			libraryID = "root:" + directory
+			var ok bool
+			if libraryName, ok = rootTitles[directory]; !ok {
+				libraryName = rootLibraryTitle(r.config.VaultPath, directory)
+				rootTitles[directory] = libraryName
+			}
+		} else {
+			libraryID, libraryName = r.libraryForEntry(entry)
+		}
 		modified := entry.Updated
 		candidate := recentCandidate{path: entry.Path, updatedAt: parseRecentTime(entry.Updated)}
 		if statErr == nil {
@@ -896,7 +920,14 @@ func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, pr
 		})
 		candidates = append(candidates, candidate)
 	}
+	filesDone := time.Now()
 	changes := r.recentContentChanges(ctx, candidates)
+	if time.Since(started) >= time.Second {
+		log.Printf("slow vault recent: candidates=%d files_ms=%d git_ms=%d", len(candidates), filesDone.Sub(started).Milliseconds(), time.Since(filesDone).Milliseconds())
+	}
+	if err := ctx.Err(); err != nil {
+		return RecentResponse{}, err
+	}
 	type sortedItem struct {
 		doc       RecentDocument
 		effective time.Time
@@ -931,15 +962,16 @@ func (r *Reader) recentFromEntries(ctx context.Context, entries []IndexEntry, pr
 		}
 		return sorted[left].doc.ID < sorted[right].doc.ID
 	})
+	if len(sorted) > limit {
+		sorted = sorted[:limit]
+	}
 	items := make([]RecentDocument, 0, len(sorted))
 	for _, item := range sorted {
 		items = append(items, item.doc)
 	}
-	if len(items) > limit {
-		items = items[:limit]
-	}
+
 	result.Items = items
-	return result
+	return result, ctx.Err()
 }
 
 func parseRecentTime(value string) time.Time {
@@ -983,7 +1015,7 @@ func (r *Reader) HealthEntries(ctx context.Context) ([]IndexEntry, int, error) {
 			count++
 		}
 	}
-	return entries, count, nil
+	return slices.Clone(entries), count, nil
 }
 
 // Inbox lists active documents awaiting filing under an inbox/ directory.
@@ -1058,6 +1090,9 @@ type SkillPackage struct {
 	RelativePath string   `json:"relative_path"`
 	AbsolutePath string   `json:"absolute_path"`
 	OpenPath     string   `json:"open_path"`
+
+	// The catalog records the manifest timestamp during validation.
+	ModifiedAt time.Time `json:"-"`
 }
 
 type SkillsResponse struct {
@@ -1067,6 +1102,12 @@ type SkillsResponse struct {
 
 // Skills scans the flat skills/ area plus per-project skills/ placeholders.
 func (r *Reader) Skills(ctx context.Context) (SkillsResponse, error) {
+	return r.SkillsMatching(ctx, nil)
+}
+
+// SkillsMatching skips unrelated locations before opening their packages.
+// Always read the live manifests and file names, even for same-mtime edits.
+func (r *Reader) SkillsMatching(ctx context.Context, include func(scope, projectID string) bool) (SkillsResponse, error) {
 	result := SkillsResponse{Enabled: true, Skills: []SkillPackage{}}
 	if !r.vaultReady {
 		return result, nil
@@ -1090,12 +1131,23 @@ func (r *Reader) Skills(ctx context.Context) (SkillsResponse, error) {
 		locations = append(locations, location{relative: relative, scope: "archive", project: id, library: r.archiveName(id)})
 	}
 	sort.Slice(locations, func(left, right int) bool { return locations[left].relative < locations[right].relative })
+	if err := ctx.Err(); err != nil {
+		return SkillsResponse{}, err
+	}
+	root, err := os.OpenRoot(r.config.VaultPath)
+	if err != nil {
+		return SkillsResponse{}, err
+	}
+	defer root.Close()
+	var packages []location
 	for _, loc := range locations {
-		directory := filepath.Join(r.config.VaultPath, filepath.FromSlash(loc.relative))
-		if !IsInsideRoot(r.config.VaultPath, directory) {
+		if err := ctx.Err(); err != nil {
+			return SkillsResponse{}, err
+		}
+		if include != nil && !include(loc.scope, loc.project) {
 			continue
 		}
-		children, err := os.ReadDir(directory)
+		children, err := fs.ReadDir(root.FS(), loc.relative)
 		if err != nil {
 			continue
 		}
@@ -1103,10 +1155,31 @@ func (r *Reader) Skills(ctx context.Context) (SkillsResponse, error) {
 			if !child.IsDir() || strings.HasPrefix(child.Name(), ".") {
 				continue
 			}
-			skill, ok := r.skillPackage(path.Join(loc.relative, child.Name()), loc.scope, loc.project, loc.library)
-			if ok {
-				result.Skills = append(result.Skills, skill)
+			pkg := loc
+			pkg.relative = path.Join(loc.relative, child.Name())
+			packages = append(packages, pkg)
+		}
+	}
+	// Bound parallel filesystem work and join all readers before returning
+	// the manager's read lock. Each worker owns disjoint output slots.
+	found := make([]SkillPackage, len(packages))
+	workers := min(4, len(packages))
+	var wg sync.WaitGroup
+	for start := range workers {
+		wg.Go(func() {
+			for j := start; j < len(packages) && ctx.Err() == nil; j += workers {
+				loc := packages[j]
+				found[j] = r.skillPackage(ctx, root, loc.relative, loc.scope, loc.project, loc.library)
 			}
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return SkillsResponse{}, err
+	}
+	for _, skill := range found {
+		if skill.ID != "" {
+			result.Skills = append(result.Skills, skill)
 		}
 	}
 	sort.Slice(result.Skills, func(left, right int) bool {
@@ -1118,15 +1191,12 @@ func (r *Reader) Skills(ctx context.Context) (SkillsResponse, error) {
 	return result, nil
 }
 
-func (r *Reader) skillPackage(relative, scope, projectID, library string) (SkillPackage, bool) {
+func (r *Reader) skillPackage(ctx context.Context, root *os.Root, relative, scope, projectID, library string) SkillPackage {
 	directory := filepath.Join(r.config.VaultPath, filepath.FromSlash(relative))
-	if !IsInsideRoot(r.config.VaultPath, directory) {
-		return SkillPackage{}, false
-	}
 	skillPath := filepath.Join(directory, "SKILL.md")
-	raw, err := r.SkillManifest(relative)
+	raw, modified, err := readSkillManifest(root, relative)
 	if err != nil {
-		return SkillPackage{}, false
+		return SkillPackage{}
 	}
 	document := ParseDocument(raw)
 	name := strings.TrimSpace(document.Frontmatter.Title)
@@ -1148,7 +1218,10 @@ func (r *Reader) skillPackage(relative, scope, projectID, library string) (Skill
 	}
 	files := []string{}
 	fileCount := 0
-	_ = filepath.WalkDir(directory, func(filePath string, entry os.DirEntry, walkErr error) error {
+	_ = fs.WalkDir(root.FS(), relative, func(filePath string, entry os.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return nil
 		}
@@ -1161,8 +1234,8 @@ func (r *Reader) skillPackage(relative, scope, projectID, library string) (Skill
 		if entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		relativeFile, relErr := filepath.Rel(directory, filePath)
-		if relErr != nil || strings.HasPrefix(relativeFile, "..") {
+		relativeFile, ok := strings.CutPrefix(filePath, relative+"/")
+		if !ok || strings.HasPrefix(relativeFile, "..") {
 			return nil
 		}
 		fileCount++
@@ -1195,8 +1268,8 @@ func (r *Reader) skillPackage(relative, scope, projectID, library string) (Skill
 		Instructions: strings.TrimSpace(document.Body),
 		Version:      version, Enabled: enabled, Status: status,
 		FileCount: fileCount, Files: files, RelativePath: relative,
-		AbsolutePath: directory, OpenPath: skillPath,
-	}, true
+		AbsolutePath: directory, OpenPath: skillPath, ModifiedAt: modified,
+	}
 }
 
 // VaultSkillIDPrefix marks a Task skill id owned by the file vault instead of

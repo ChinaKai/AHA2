@@ -93,7 +93,12 @@ func (c *recentHistoryCache) load(ctx context.Context, git *Git, head string) (r
 		c.mu.Unlock()
 		break
 	}
-	blobs, blobsOK := git.recentHeadBlobs(ctx, head)
+	// Both commands read the same immutable object ID. Only the cache
+	// loader starts them, even when multiple feeds arrive together.
+	var blobs map[string]string
+	var blobsOK bool
+	var tree sync.WaitGroup
+	tree.Go(func() { blobs, blobsOK = git.recentHeadBlobs(ctx, head) })
 	revision := head
 	if prior.head != "" {
 		if _, err := git.command(ctx, "merge-base", "--is-ancestor", prior.head, head); err == nil {
@@ -101,6 +106,7 @@ func (c *recentHistoryCache) load(ctx context.Context, git *Git, head string) (r
 		}
 	}
 	commits, logOK := git.recentLastCommits(ctx, revision)
+	tree.Wait()
 	if logOK && revision != head {
 		newer := commits
 		commits = maps.Clone(prior.commits)
@@ -139,11 +145,17 @@ func (r *Reader) recentContentChanges(ctx context.Context, candidates []recentCa
 	if cache == nil {
 		cache = &recentHistoryCache{}
 	}
-	history, headOK := cache.load(ctx, git, head)
-	if !headOK {
+	// Working tree status is live per request and independent of the
+	// expensive history walk on a cold reader.
+	var history recentHistory
+	var headOK bool
+	var loading sync.WaitGroup
+	loading.Go(func() { history, headOK = cache.load(ctx, git, head) })
+	status, statusOK := git.recentPorcelainStatus(ctx)
+	loading.Wait()
+	if !headOK || ctx.Err() != nil {
 		return result
 	}
-	status, statusOK := git.recentPorcelainStatus(ctx)
 
 	hashTargets := make([]recentCandidate, 0, len(candidates))
 	for _, candidate := range candidates {

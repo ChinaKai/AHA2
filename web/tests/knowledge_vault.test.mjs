@@ -1729,3 +1729,22 @@ test("remote document actions keep the copy button and drop VSCode/Obsidian", ()
   assert.doesNotMatch(toolbar, /vscode:\/\/|obsidian:\/\//);
   assert.doesNotMatch(toolbar, /(?:title|aria-label)="[^"]*\/srv\//, "remote controls never leak local paths");
 });
+
+test("a vault switch discards pending library and recent responses", async t => {
+  reset();
+  const libraries = Promise.withResolvers();
+  const recent = Promise.withResolvers();
+  t.mock.method(api, "knowledgeVaultLibraries", () => libraries.promise);
+  t.mock.method(api, "knowledgeVaultRecent", () => recent.promise);
+  const loading = vault.__loadLibrariesForTest();
+  const reading = vault.__loadRecentForTest(true);
+  vault.resetKnowledgeVaultPage();
+  libraries.resolve({vault_ready: true, index_ready: true, libraries: [{id: "old"}]});
+  recent.resolve({index_ready: true, items: [{id: "old"}]});
+  assert.equal(await loading, false);
+  await reading;
+  const page = vault.__getKnowledgeVaultStateForTest();
+  assert.deepEqual(page.libraries, []);
+  assert.deepEqual(page.recent, []);
+  assert.equal(page.initialized, false);
+});

@@ -99,7 +99,6 @@ import type {
   NetworkSettings,
   KnowledgeProposal,
   KnowledgeReviewSettings,
-  KnowledgeVaultSettings,
   MailAccount,
   MailMessage,
   MailTemplate,
@@ -212,12 +211,9 @@ interface State extends ModelHealthState {
   knowledgeLibraries: KnowledgeLibrary[];
   knowledgeProposals: KnowledgeProposal[];
   knowledgeReviewSettings: KnowledgeReviewSettings;
-  // Phase 2 file-vault page. null means "not probed yet"; false keeps the old
-  // knowledge workspace and its API calls completely unchanged.
-  knowledgeVaultEnabled: boolean | null;
+  // Full package fallback when the task picker chunk cannot load.
   skills: Skill[];
-  // Vault packages are not rows in the legacy skills table. They are merged into
-  // the task picker only when runtime reads are on and the project is bound.
+  // The task picker uses the catalog's runtime gates and effective preferences.
   vaultSkills: Skill[];
   vaultSkillsOn: boolean;
   vaultSkillsRead: boolean;
@@ -340,7 +336,7 @@ type KnowledgeVaultSettingsModule = typeof import("./knowledge_vault_settings.js
 const knowledgeVaultSettingsPage = createLazyPage<KnowledgeVaultSettingsModule>("knowledge-vault-settings", () => import("./knowledge_vault_settings.js"), {onChange: () => render()});
 
 function knowledgeVaultSettingsContext(): Parameters<KnowledgeVaultSettingsModule["renderKnowledgeVaultSettingsPanel"]>[0] {
-  return {render, setMessage, onSettingsApplied: applyKnowledgeVaultSettings};
+  return {render, setMessage, onSettingsApplied: resetVaultData};
 }
 
 function renderKnowledgeVaultSettingsPanel(): string {
@@ -791,7 +787,6 @@ const state: State = {
   knowledgeLibraries: [],
   knowledgeProposals: [],
   knowledgeReviewSettings: {auto_approve: false},
-  knowledgeVaultEnabled: null,
   skills: [],
   vaultSkills: [],
   vaultSkillsOn: false,
@@ -2401,6 +2396,7 @@ function syncViewHash(): void {
 // Switching the top-level view is shared by the sidebar, the palette and the
 // mobile search entry so every path resets the same per-view state.
 function switchView(nextView: View): void {
+  if (nextView === "tasks" && state.view !== "tasks") invalidateTaskSkills();
   if (state.view === "tasks" && !state.selectedTask && !projectTaskVisit && nextView === "projects") parkedTaskScroll = window.scrollY;
   leaveProjectVisit();
   if (nextView !== "pet-workbench") closePetWorkbenchDialogs();
@@ -2457,6 +2453,7 @@ function taskCreationProjects(projects: Project[]): Project[] {
 type KnowledgeTriageDraft = import("./knowledge_vault.js").KnowledgeTriageDraft;
 
 async function showTaskCreateDialog(draft?: KnowledgeTriageDraft, workspace?: Workspace): Promise<boolean> {
+  await loadTaskSkills();
   const projectList = listPages.projects.hasMore
     ? (await api.projects().catch(() => ({projects: state.projects}))).projects
     : state.projects;
@@ -2788,7 +2785,7 @@ async function purgeArchivedChannelProject(project: Project): Promise<boolean> {
 }
 
 async function loadCoreData(force = false): Promise<void> {
-  void refreshOnboarding();
+  if (state.hydrating || force) void refreshOnboarding();
   await Promise.all([
     loadResource("projects", force, async () => {
       const result = await api.projects({limit: projectRefreshLimit()});
@@ -2812,55 +2809,75 @@ async function loadCoreData(force = false): Promise<void> {
   });
 }
 
-// The Phase 2 page is opt-in on the server: its data routes answer 404 while
-// the Phase 3 switch is off. Probe once and keep the legacy workspace path
-// (including all of its API calls) byte-for-byte unchanged when it is off.
-// The token invalidates a probe that was already in flight when the Owner
-// toggled the switch, so a slow stale answer cannot overwrite the new state.
-let knowledgeVaultProbe: Promise<boolean> | null = null;
-let knowledgeVaultProbeToken = 0;
-async function detectKnowledgeVault(force = false): Promise<boolean> {
-  if (!force && state.knowledgeVaultEnabled !== null) return state.knowledgeVaultEnabled;
-  if (knowledgeVaultProbe) return knowledgeVaultProbe;
-  const token = knowledgeVaultProbeToken;
-  knowledgeVaultProbe = api.knowledgeVaultLibraries()
-    .then(result => {
-      if (token !== knowledgeVaultProbeToken) return state.knowledgeVaultEnabled === true;
-      state.knowledgeVaultEnabled = result?.enabled === true;
-      projectKnowledgeCount = result?.index_ready && !result.warning
-        ? (result.libraries || []).reduce((total, library) =>
-          total + (library.kind === "global" || library.kind === "project" ? library.count : 0), 0)
-        : undefined;
-      return state.knowledgeVaultEnabled;
-    })
-    .catch(() => {
-      if (token === knowledgeVaultProbeToken) {
-        state.knowledgeVaultEnabled = false;
-        projectKnowledgeCount = undefined;
-      }
-      return state.knowledgeVaultEnabled === true;
-    })
-    .finally(() => {
-      if (token === knowledgeVaultProbeToken) knowledgeVaultProbe = null;
-    });
-  return knowledgeVaultProbe;
+// The vault route owns its library request. Only Projects needs this
+// independent count, and a slow response must not hold up navigation.
+let knowledgeVaultProbe: Promise<void> | null = null;
+function refreshProjectKnowledgeCount(): void {
+  if (knowledgeVaultProbe) return;
+  const request = api.knowledgeVaultLibraries().then(result => {
+    if (knowledgeVaultProbe !== request) return;
+    projectKnowledgeCount = result?.index_ready && !result.warning
+      ? (result.libraries || []).reduce((total, library) =>
+        total + (library.kind === "global" || library.kind === "project" ? library.count : 0), 0)
+      : undefined;
+  }).catch(() => {
+    if (knowledgeVaultProbe === request) projectKnowledgeCount = undefined;
+  }).finally(() => {
+    if (knowledgeVaultProbe !== request) return;
+    knowledgeVaultProbe = null;
+    if (state.view === "projects" && state.auth?.authenticated) render();
+  });
+  knowledgeVaultProbe = request;
 }
 
-function applyKnowledgeVaultSettings(settings: KnowledgeVaultSettings): void {
-  knowledgeVaultProbeToken++;
+function clearTaskSkills(): void {
+  state.skills = [];
+  state.vaultSkills = [];
+  state.vaultSkillsBound = [];
+  state.vaultSkillsOn = state.vaultSkillsRead = state.vaultSkillsIndex = false;
+}
+
+function invalidateTaskSkills(): void {
+  loadResource.invalidate("skills");
+  clearTaskSkills();
+}
+
+function resetVaultData(): void {
   knowledgeVaultProbe = null;
-  state.knowledgeVaultEnabled = settings.enabled;
   projectKnowledgeCount = undefined;
-  // Libraries, tree, documents and search all cached data from before the
-  // switch/rebuild; drop it so the next visit fetches the current generation.
+  invalidateTaskSkills();
   knowledgeVaultPage.loaded()?.resetKnowledgeVaultPage();
 }
 
-async function loadKnowledgeViewData(force = true): Promise<void> {
-  // The vault page loads its own libraries and renders the blocked state when
-  // the switch is off. Keep the shared probe warm for the channel/task source
-  // pickers, but never fetch the legacy workspace lists for this route.
-  await detectKnowledgeVault(force);
+function loadTaskSkills(force = false): Promise<void> {
+  return loadResource("skills", force, async current => {
+    // Only an unavailable chunk needs the full /skills fallback. Never
+    // replace a disabled catalog or a failed runtime check with that list.
+    const module = await import("./task_vault_skills.js").catch(() => null);
+    if (!current()) return;
+    try {
+      if (!module) {
+        const fallback = await api.skills();
+        if (!current()) return;
+        clearTaskSkills();
+        vaultTaskSkillsModule = null;
+        state.skills = fallback.skills || [];
+        return;
+      }
+      const vault = await module.loadVaultTaskSkills();
+      if (!current()) return;
+      vaultTaskSkillsModule = module;
+      state.vaultSkills = vault.skills;
+      state.vaultSkillsOn = vault.available;
+      state.vaultSkillsRead = vault.runtimeRead;
+      state.vaultSkillsIndex = vault.indexReady;
+      state.vaultSkillsBound = vault.boundProjects;
+    } catch (error) {
+      if (!current()) return;
+      clearTaskSkills();
+      throw error;
+    }
+  });
 }
 
 async function loadNextPage(kind: "projects" | "tasks" | "knowledge"): Promise<void> {
@@ -2914,7 +2931,7 @@ function loadMoreHTML(kind: "projects" | "tasks" | "knowledge"): string {
   return `<div class="list-load-more"><button type="button" data-load-more="${kind}" ${busy ? "disabled" : ""}>${busy ? `${icon("spinner", true)}加载中…` : "加载更多"}</button></div>`;
 }
 
-async function ensureViewData(view: View, force = false): Promise<void> {
+async function ensureViewData(view: View, force = false, prefetch = false): Promise<void> {
   const jobs: Promise<void>[] = [];
   if (["projects", "tasks", "channels", "knowledge"].includes(view)) jobs.push(loadCoreData(force));
   if (["models", "tasks", "channels"].includes(view)) {
@@ -2966,25 +2983,10 @@ async function ensureViewData(view: View, force = false): Promise<void> {
       state.mailMessages = (await api.mailMessages({status: state.mailFilterStatus, account_id: state.mailFilterAccount, limit: 100})).messages || [];
     }));
   }
-  if (view === "tasks") jobs.push(loadResource("skills", force, async () => {
-    state.skills = (await api.skills()).skills || [];
-    // Vault support is a lazy chunk: the mapping and copy are only needed on
-    // the Tasks view, and a disabled vault must leave legacy skills untouched.
-    // A stale cached index can miss the chunk, so degrade to legacy skills
-    // rather than failing the whole Tasks view.
-    try {
-      const module = await import("./task_vault_skills.js");
-      vaultTaskSkillsModule = module;
-      const vault = await module.loadVaultTaskSkills();
-      state.vaultSkills = vault.skills;
-      state.vaultSkillsOn = vault.available;
-      state.vaultSkillsRead = vault.runtimeRead;
-      state.vaultSkillsIndex = vault.indexReady;
-      state.vaultSkillsBound = vault.boundProjects;
-    } catch {
-      // A stale cached index can miss the chunk; legacy skills still load.
-    }
-  }));
+  if (view === "tasks") {
+    const skills = loadTaskSkills(force);
+    if (force) jobs.push(skills);
+  }
   if (view === "tasks" || view === "mcp") jobs.push(loadMCPServers(force));
   if (view === "channels") {
     jobs.push(loadResource("channels", force, async () => {
@@ -2993,8 +2995,7 @@ async function ensureViewData(view: View, force = false): Promise<void> {
       state.channelInstances = instances.instances || [];
     }));
   }
-  if (view === "knowledge") jobs.push(loadKnowledgeViewData(force));
-  if (view === "projects") jobs.push(detectKnowledgeVault(true).then(() => {}));
+  if (view === "projects" && !prefetch) refreshProjectKnowledgeCount();
   if (view === "tasks" && scopedTasks()) jobs.push(refreshTaskSearch());
   if (view === "proxy") jobs.push(loadResource("proxy", force, async () => {
     const result = await api.proxySettings();
@@ -3202,7 +3203,7 @@ function prefetchSecondaryData(): void {
     // also attribute unrelated loads that start while it is in flight.
     prefetchRequestTracking++;
     try {
-      void ensureViewData(state.view);
+      void ensureViewData(state.view, false, true);
     } finally {
       prefetchRequestTracking = Math.max(0, prefetchRequestTracking - 1);
     }
@@ -4193,6 +4194,7 @@ function endOwnerSession(): void {
   state.auth = {...state.auth!, authenticated: false};
   api.setCSRF();
   onboarding?.reset();
+  resetVaultData();
   state.selectedProject = null;
   authRecoveryOpen = false;
   closeGlobalEvents();
@@ -9955,7 +9957,7 @@ function bindTaskToolsAndPanels(): void {
   }
   if (state.taskTool === "channel" && state.selectedTask) bindTaskChannelPanel();
   if (state.view === "knowledge" && !state.selectedProject && !state.selectedTask) {
-    bindKnowledgeVaultPage({render, setMessage, announce: announceStatus, openDraft: openKnowledgeTriageDraft});
+    bindKnowledgeVaultPage({render, setMessage, announce: announceStatus, openDraft: openKnowledgeTriageDraft, onSkillsChanged: invalidateTaskSkills});
   }
   if (state.view === "mcp") bindMCPView();
   if (state.view === "advanced") bindLanguageSetting();
