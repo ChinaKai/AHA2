@@ -2,12 +2,14 @@ package httpapi
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -142,5 +144,62 @@ func TestMessageAcknowledgementAndContext(t *testing.T) {
 	messages, err = f.database.ListMessages(ctx, f.task.ID)
 	if err != nil || len(messages) != count+1 {
 		t.Fatalf("stored count=%d err=%v", len(messages), err)
+	}
+}
+
+// The two Web events share a commit, but a rejected event must not suppress
+// its sibling, publish a rolled-back sequence, or cause a second submission.
+func TestMessageAcknowledgementEventReplay(t *testing.T) {
+	for _, fail := range []string{"none", "round_started", "agent_message_queued"} {
+		t.Run(fail, func(t *testing.T) {
+			f := newTaskDetailFixture(t, false)
+			stopServiceTurns(t, f.app)
+			ctx := t.Context()
+			db, err := sql.Open("sqlite", f.database.DatabasePath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if fail != "none" {
+				if _, err := db.Exec(`CREATE TRIGGER refuse_event BEFORE INSERT ON events WHEN NEW.type='` + fail + `'
+					BEGIN SELECT RAISE(ABORT,'synthetic event failure'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := f.database.MaxEventSequence(ctx, f.task.ID)
+			stream, unsubscribe := f.app.Hub().Subscribe(f.task.ID)
+			defer unsubscribe()
+			turn, err := f.app.SubmitOwnerWebMessageWithAttachments(ctx, f.task.ID, "main", "once", nil)
+			if err != nil || turn.ID == "" {
+				t.Fatalf("submit: %v", err)
+			}
+			rows, err := f.database.EventsAfter(ctx, "task", f.task.ID, before, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, row := range rows {
+				switch row.Type {
+				case "round_started", "agent_message_queued", "turn_queued":
+					got = append(got, row.Type)
+					select {
+					case event := <-stream:
+						if event.ID != row.ID || event.Sequence != row.Sequence {
+							t.Fatal("hub order differs from durable replay")
+						}
+					default:
+						t.Fatalf("missing publication of %s", row.Type)
+					}
+				}
+			}
+			want := slices.DeleteFunc([]string{"round_started", "agent_message_queued", "turn_queued"}, func(kind string) bool { return kind == fail })
+			if !slices.Equal(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+			messages, err := f.database.ListMessages(ctx, f.task.ID)
+			if err != nil || len(messages) == 0 || messages[0].TurnID != turn.ID || messages[0].Content != "once" {
+				t.Fatal("missing message")
+			}
+		})
 	}
 }

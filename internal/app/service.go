@@ -1383,24 +1383,8 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 			result.AttachmentIDs = append(result.AttachmentIDs, item.ID)
 		}
 	}
-	if createdRound && inserted {
-		s.emit(ctx, task.ID, "round", round.ID, "round_started", map[string]any{
-			"round_id": round.ID, "round_sequence": round.Sequence,
-		})
-	}
 	if inserted {
-		source := "owner"
-		switch sourceKind {
-		case "pet_delegate_message":
-			source = "pet"
-		case domain.PetWakeSourceKind:
-			source = "aha"
-		case peerTaskMessageKind:
-			source = "peer_task"
-		}
-		s.emit(ctx, task.ID, "inbox", inbox.ID, "agent_message_queued", map[string]any{
-			"round_id": round.ID, "agent_id": agentID, "source": source, "inbox_sequence": inbox.Sequence,
-		})
+		s.emitQueuedMessage(ctx, task.ID, agentID, sourceKind, round, inbox, createdRound)
 	}
 	if inserted && sourceKind != domain.PetWakeSourceKind {
 		s.retryPetNotesAfterRecovery(ctx, task.ID, agentID)
@@ -1416,6 +1400,45 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 		result.Turn = turn
 	}
 	return result, nil
+}
+
+func (s *Service) emitQueuedMessage(ctx context.Context, taskID, agentID, sourceKind string, round domain.TaskRound, inbox domain.AgentInboxItem, createdRound bool) {
+	source := "owner"
+	switch sourceKind {
+	case "pet_delegate_message":
+		source = "pet"
+	case domain.PetWakeSourceKind:
+		source = "aha"
+	case peerTaskMessageKind:
+		source = "peer_task"
+	}
+	data := map[string]any{
+		"round_id": round.ID, "agent_id": agentID, "source": source, "inbox_sequence": inbox.Sequence,
+	}
+	if !createdRound {
+		s.emit(ctx, taskID, "inbox", inbox.ID, "agent_message_queued", data)
+		return
+	}
+	roundData := map[string]any{"round_id": round.ID, "round_sequence": round.Sequence}
+	if sourceKind == domain.OwnerWebMessageSource {
+		opened, roundProjection := s.taskEvent(taskID, "round", round.ID, "round_started", roundData)
+		queued, inboxProjection := s.taskEvent(taskID, "inbox", inbox.ID, "agent_message_queued", data)
+		if roundProjection == nil && inboxProjection == nil {
+			// Input is already durable. Zero sequences on a failed batch
+			// make publishCommittedEvent retry each write independently
+			// with its original ID before notifying the hub.
+			var err error
+			opened.Sequence, queued.Sequence, err = s.store.AppendEventPair(ctx, opened, queued)
+			if err != nil {
+				log.Printf("append Web inbox events %s/%s together failed, retrying separately: %v", opened.ID, queued.ID, err)
+			}
+			s.publishCommittedEvent(ctx, opened, nil)
+			s.publishCommittedEvent(ctx, queued, nil)
+			return
+		}
+	}
+	s.emit(ctx, taskID, "round", round.ID, "round_started", roundData)
+	s.emit(ctx, taskID, "inbox", inbox.ID, "agent_message_queued", data)
 }
 
 func (s *Service) InterruptTurn(ctx context.Context, turnID string) error {

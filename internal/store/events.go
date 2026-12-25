@@ -10,6 +10,28 @@ func (s *Store) AppendEvent(ctx context.Context, item domain.Event) (int64, erro
 	return appendEvent(ctx, s.db, item)
 }
 
+// AppendEventPair commits two ordered events without channel projections
+// with one durable write. Never expose rolled-back sequence numbers.
+func (s *Store) AppendEventPair(ctx context.Context, first, second domain.Event) (int64, int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	a, err := appendEvent(ctx, tx, first)
+	if err != nil {
+		return 0, 0, err
+	}
+	b, err := appendEvent(ctx, tx, second)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return a, b, nil
+}
+
 func appendEvent(ctx context.Context, db conversationExecer, item domain.Event) (int64, error) {
 	result, err := db.ExecContext(ctx, `
 		INSERT INTO events(id,aggregate_type,aggregate_id,type,data_json,occurred_at)
