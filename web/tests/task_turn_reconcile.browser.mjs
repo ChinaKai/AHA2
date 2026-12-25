@@ -159,10 +159,14 @@ function fixture({id, parallel, crossed, finished, agentLag, openDelay}) {
     }
     if (path.endsWith("/messages") && init.method === "POST") {
       f.posts.push({path, ...JSON.parse(init.body)});
-      f.turns = [f.turn(3)];
+      if (f.rejectSend) {
+        f.rejectSend = false;
+        return json({error: "submit_message_failed"}, {status: 400});
+      }
+      f.turns = [f.turn(2 + f.posts.length)];
       f.add("user_message", f.turns[0], f.posts.at(-1).content);
       f.cursor++;
-      return json({started: true, queued: false});
+      return f.respond("post", {started: true, queued: true});
     }
     return json({ok: true});
   };
@@ -259,6 +263,60 @@ test("a filtered terminal row and missed event recover under continuous heartbea
   assert.ok(await page.evaluate(() => fixture.pages.at(-1).categories.indexOf("update") < 0));
   await beats(page, 25);
   assert.deepEqual(await snapshot(page), done);
+});
+
+test("only the write locks the composer, even when two refreshes finish out of order", async t => {
+  const page = await open(t);
+  const input = page.locator("#message-form textarea");
+  const submit = () => page.evaluate(() => document.querySelector("#message-form").requestSubmit());
+  await page.evaluate(() => fixture.hold("detail"));
+  await input.fill("first");
+  await submit();
+  await page.clock.runFor(50);
+  assert.equal((await snapshot(page)).details, 2);
+  assert.equal(await input.isEnabled(), true);
+  assert.match((await snapshot(page)).hint, /已发送/);
+  await page.evaluate(() => {
+    fixture.finishDetail = fixture.release;
+    fixture.hold("post");
+  });
+  await input.fill("second");
+  await submit();
+  await page.clock.runFor(50);
+  await page.evaluate(() => fixture.finishDetail());
+  await page.clock.runFor(50);
+  assert.equal(await input.isDisabled(), true);
+  assert.doesNotMatch((await snapshot(page)).hint, /已发送/);
+  await submit();
+  assert.equal(await page.evaluate(() => fixture.posts.length), 2);
+  await page.evaluate(() => fixture.release());
+  await page.clock.runFor(300);
+  assert.equal(await input.isEnabled(), true);
+  assert.match((await snapshot(page)).summary, /Turn 4/);
+  assert.deepEqual(await page.evaluate(() => fixture.posts.map(item => item.content)), ["first", "second"]);
+  const text = await page.locator("#conversation-list").innerText();
+  assert.equal(text.match(/first/g)?.length, 1);
+  assert.equal(text.match(/second/g)?.length, 1);
+});
+
+test("a rejected send restores the draft and a slow refresh preserves the next draft", async t => {
+  const page = await open(t);
+  const input = page.locator("#message-form textarea");
+  await page.evaluate(() => { fixture.rejectSend = true; });
+  await input.fill("retry draft");
+  await input.press("Enter");
+  await page.clock.runFor(100);
+  assert.equal(await input.inputValue(), "retry draft");
+  assert.doesNotMatch((await snapshot(page)).hint, /已发送/);
+  await page.evaluate(() => fixture.hold("page"));
+  await input.press("Enter");
+  await page.clock.runFor(100);
+  assert.equal(await input.isEnabled(), true);
+  await input.fill("keep my next draft");
+  await page.evaluate(() => fixture.release());
+  await page.clock.runFor(300);
+  assert.equal(await input.inputValue(), "keep my next draft");
+  assert.equal((await page.locator("#conversation-list").innerText()).match(/retry draft/g)?.length, 1);
 });
 
 test("a late pre-send detail cannot restore an old turn after the next one starts", async t => {
