@@ -86,6 +86,10 @@ func RootLibraryIndexRelative(directory string) string {
 
 func rootLibraryTitle(vaultPath, directory string) string {
 	raw, err := os.ReadFile(filepath.Join(vaultPath, filepath.FromSlash(RootLibraryIndexRelative(directory))))
+	return rootTitleFromIndex(directory, raw, err)
+}
+
+func rootTitleFromIndex(directory string, raw []byte, err error) string {
 	if err == nil {
 		document := ParseDocument(string(raw))
 		if title := strings.TrimSpace(document.Frontmatter.Title); title != "" {
