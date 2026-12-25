@@ -91,6 +91,8 @@ type Service struct {
 	mu           sync.Mutex
 	status       Status
 	jobID        string
+	persisted    []byte
+	statusErr    error
 	workerActive bool
 	release      release
 	checkedAt    time.Time
@@ -142,6 +144,9 @@ func (s *Service) Snapshot(ctx context.Context) (View, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reconcileLocked()
+	if s.statusErr != nil {
+		return View{}, s.statusErr
+	}
 	return s.viewLocked(count), nil
 }
 
@@ -226,8 +231,12 @@ func (s *Service) Apply(ctx context.Context, target string, confirm bool) (View,
 	}
 	s.mu.Lock()
 	s.reconcileLocked()
+	statusErr := s.statusErr
 	busy := s.workerActive || running(s.status.State)
 	s.mu.Unlock()
+	if statusErr != nil {
+		return View{}, statusErr
+	}
 	if busy {
 		return View{}, ErrBusy
 	}
@@ -241,6 +250,9 @@ func (s *Service) Apply(ctx context.Context, target string, confirm bool) (View,
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.statusErr != nil {
+		return View{}, s.statusErr
+	}
 	if s.workerActive || running(s.status.State) {
 		return View{}, ErrBusy
 	}
@@ -333,8 +345,11 @@ func (s *Service) runUpgrade(rel release, a asset, id, logPath string, confirm b
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.jobID != id {
+		return
+	}
 	s.workerActive = false
-	if err != nil {
+	if err != nil && s.statusErr == nil && running(s.status.State) {
 		s.setTerminalLocked(Failed, "升级失败", err.Error())
 	}
 }
@@ -346,15 +361,30 @@ func (s *Service) prepareUpgrade(rel release, a asset, id, dir, logPath string, 
 	ctx, cancel := context.WithTimeout(context.Background(), downloadTimeout)
 	defer cancel()
 	var lastWrite time.Time
+	var progressErr error
 	filename, err := s.source.download(ctx, rel, a, dir, func(n, total int64) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if progressErr != nil || s.jobID != id || s.status.State != Downloading {
+			return
+		}
 		s.status.DownloadedBytes, s.status.TotalBytes = n, total
 		if time.Since(lastWrite) >= time.Second {
 			lastWrite = time.Now()
-			s.persistProgressLocked()
+			progressErr = s.commitLocked(s.status)
+			if progressErr != nil {
+				cancel()
+			}
 		}
-	}, func() error { return s.advance(Verifying, "正在校验 SHA-256") })
+	}, func() error {
+		if progressErr != nil {
+			return progressErr
+		}
+		return s.advance(id, Downloading, Verifying, "正在校验 SHA-256")
+	})
+	if progressErr != nil {
+		return progressErr
+	}
 	if err != nil {
 		return err
 	}
@@ -373,7 +403,7 @@ func (s *Service) prepareUpgrade(rel release, a asset, id, dir, logPath string, 
 		}
 		return fmt.Errorf("安装前检查运行中的任务：%w", err)
 	}
-	if err := s.advance(Installing, "正在启动独立安装器"); err != nil {
+	if err := s.advance(id, Verifying, Installing, "正在启动独立安装器"); err != nil {
 		return err
 	}
 	return s.installer.launch(installJob{
@@ -382,18 +412,15 @@ func (s *Service) prepareUpgrade(rel release, a asset, id, dir, logPath string, 
 	})
 }
 
-func (s *Service) advance(phase, message string) error {
+func (s *Service) advance(id, from, phase, message string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.jobID != id || s.status.State != from {
+		return ErrBusy
+	}
 	next := s.status
 	next.State, next.Message = phase, message
-	now := time.Now().UTC()
-	next.UpdatedAt = &now
-	if err := s.persist(next, s.jobID); err != nil {
-		return err
-	}
-	s.status = next
-	return nil
+	return s.commitLocked(next)
 }
 
 func appendLog(filename, message string) {

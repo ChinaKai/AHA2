@@ -1,33 +1,56 @@
 package selfupdate
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/instancelock"
 )
+
+const statusLimit = 64 << 10
 
 type savedStatus struct {
 	Status
 	JobID string `json:"job_id,omitempty"`
 }
 
-func (s *Service) restore() error {
-	filename := filepath.Join(s.root, "status.json")
-	file, err := os.Open(filename)
+// os.Open on Windows doesn't share delete access. Close this handle before
+// reconciliation or a compare-and-replace can block its own rename.
+func readStatusFile(filename string) ([]byte, error) {
+	var body []byte
+	err := statusIO(func() error {
+		file, err := os.Open(filename)
+		if err != nil {
+			return err
+		}
+		body, err = io.ReadAll(io.LimitReader(file, statusLimit+1))
+		return errors.Join(err, file.Close())
+	})
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("read self-update status %s: %w", filename, err)
 	}
-	defer file.Close()
-	body, err := readBounded(file, 64<<10)
-	if err != nil {
+	if len(body) > statusLimit {
+		return nil, fmt.Errorf("self-update file %s exceeds %d bytes", filename, statusLimit)
+	}
+	return body, nil
+}
+
+func (s *Service) restore() error {
+	body, err := readStatusFile(filepath.Join(s.root, "status.json"))
+	if err != nil || body == nil {
 		return err
 	}
 	var saved savedStatus
@@ -42,70 +65,153 @@ func (s *Service) restore() error {
 	} else if running(saved.State) {
 		return errors.New("missing self-update job in status.json")
 	}
-	s.status, s.jobID = saved.Status, saved.JobID
+	s.status, s.jobID, s.persisted = saved.Status, saved.JobID, body
 	switch saved.State {
 	case Idle, Failed, Succeeded:
 	case Checking, Downloading, Verifying:
-		if saved.JobID != "" {
+		s.setTerminalLocked(Failed, "升级失败", "上次升级在下载或校验时被服务重启中断，请重试。")
+		if saved.JobID != "" && s.statusErr == nil {
 			s.cleanJob(s.jobDir(saved.TargetVersion, saved.JobID))
 		}
-		s.setTerminalLocked(Failed, "升级失败", "上次升级在下载或校验时被服务重启中断，请重试。")
 	case Installing, Restarting:
 		s.reconcileLocked()
 	default:
 		return errors.New("unknown self-update state in status.json")
 	}
-	return nil
+	return s.statusErr
 }
 
 func (s *Service) reconcileLocked() {
-	if s.status.State != Installing && s.status.State != Restarting {
+	if s.statusErr != nil || (s.status.State != Installing && s.status.State != Restarting) {
 		return
+	}
+	receipt := filepath.Join(s.root, "logs", s.jobID+".result")
+	data, err := readStatusFile(receipt)
+	if err != nil {
+		s.statusErr = err
+		return
+	}
+	if data != nil {
+		if message := strings.TrimSpace(string(data)); message != "0" {
+			if message == "" {
+				message = "安装器返回了空结果。"
+			}
+			s.setTerminalLocked(Failed, "升级失败", message)
+			return
+		}
 	}
 	if order, ok := compareVersions(s.config.Version, s.status.TargetVersion); ok && order >= 0 {
 		s.setTerminalLocked(Succeeded, "新版本已上线", "")
 		return
 	}
-
-	receipt := filepath.Join(s.root, "logs", s.jobID+".result")
-	if data, err := os.ReadFile(receipt); err == nil {
-		message := strings.TrimSpace(string(data))
-		if message != "0" {
-			s.setTerminalLocked(Failed, "升级失败", message)
-			return
-		}
-		// A successful installer must still be followed by the new server.
+	// A successful installer must still be followed by the new server.
+	if data != nil {
 		if info, err := os.Stat(receipt); err == nil && time.Since(info.ModTime()) >= 2*time.Minute {
 			s.setTerminalLocked(Failed, "升级失败", "安装器已退出，但服务没有以目标版本恢复。")
 			return
 		}
 	}
 	if updated := s.status.UpdatedAt; updated != nil && time.Since(*updated) > installTimeout+2*time.Minute && !s.workerActive {
-		s.cleanJob(s.jobDir(s.status.TargetVersion, s.jobID))
 		s.setTerminalLocked(Failed, "升级失败", "等待安装器或目标版本启动超时。")
+		if s.statusErr == nil {
+			s.cleanJob(s.jobDir(s.status.TargetVersion, s.jobID))
+		}
 		return
 	}
 	if _, err := os.Stat(receipt + ".started"); err == nil && s.status.State != Restarting {
-		s.status.State, s.status.Message = Restarting, "AHA2 正在安装并重启"
-		s.persistProgressLocked()
+		next := s.status
+		next.State, next.Message = Restarting, "AHA2 正在安装并重启"
+		s.statusErr = s.commitLocked(next)
 	}
 }
 
 func (s *Service) setTerminalLocked(state, message, detail string) {
-	s.status.State, s.status.Message, s.status.Error = state, message, detail
-	s.persistProgressLocked()
+	next := s.status
+	next.State, next.Message, next.Error = state, message, detail
+	s.statusErr = s.commitLocked(next)
 }
 
-func (s *Service) persistProgressLocked() {
+// A failed transition must not become a successful snapshot or permit a
+// second install. Surface the error until a fresh restore reads durable state.
+func (s *Service) commitLocked(next Status) error {
 	now := time.Now().UTC()
-	s.status.UpdatedAt = &now
-	if err := s.persist(s.status, s.jobID); err != nil {
-		s.config.Logger.Error("persist self-update status", "error", err)
+	next.UpdatedAt = &now
+	if err := s.persist(next, s.jobID); err != nil {
+		return err
 	}
+	s.status = next
+	return nil
 }
 
-func (s *Service) persist(status Status, id string) error {
-	return writeJSONFile(filepath.Join(s.root, "status.json"), savedStatus{Status: status, JobID: id})
+func (s *Service) persist(status Status, id string) (err error) {
+	filename := filepath.Join(s.root, "status.json")
+	defer func() {
+		if err != nil {
+			s.config.Logger.Error("persist self-update status", "job_id", id, "state", status.State,
+				"target", status.TargetVersion, "path", filename, "error", err)
+		}
+	}()
+	body, err := json.Marshal(savedStatus{Status: status, JobID: id})
+	if err != nil {
+		return err
+	}
+	body = append(body, '\n')
+	if len(body) > statusLimit {
+		return fmt.Errorf("self-update status exceeds %d bytes", statusLimit)
+	}
+
+	// The server owns the data directory lock. Use a separate, short lock
+	// under self-update for the entire comparison and replacement, including
+	// retries. A late worker must still own the exact revision it read.
+	lock, err := instancelock.Acquire(s.root)
+	if errors.Is(err, instancelock.ErrHeld) {
+		return fmt.Errorf("%w: %w", ErrBusy, err)
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	current, err := readStatusFile(filename)
+	if err != nil {
+		return err
+	}
+	if (current == nil) != (s.persisted == nil) || !bytes.Equal(current, s.persisted) {
+		return fmt.Errorf("%w: status.json changed since last read", ErrBusy)
+	}
+	if err := writeAtomicWithReplace(filename, body, func(src, dst string) error {
+		return statusIO(func() error { return os.Rename(src, dst) })
+	}); err != nil {
+		return err
+	}
+	s.persisted = body
+	return nil
+}
+
+func statusIO(op func() error) error {
+	if runtime.GOOS == "windows" {
+		return retryWindowsStatusIO(op)
+	}
+	return op()
+}
+
+// Win32 ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION
+// can all come from short-lived handles. Errno values are Windows-only here.
+func retryWindowsStatusIO(op func() error) error {
+	const (
+		accessDenied     = syscall.Errno(5)
+		sharingViolation = syscall.Errno(32)
+		lockViolation    = syscall.Errno(33)
+	)
+	for attempt := 1; ; attempt++ {
+		err := op()
+		if err == nil || !(errors.Is(err, accessDenied) || errors.Is(err, sharingViolation) || errors.Is(err, lockViolation)) {
+			return err
+		}
+		if attempt == 6 {
+			return fmt.Errorf("Windows self-update status after %d attempts (check file sharing and access): %w", attempt, err)
+		}
+		time.Sleep(5 * time.Millisecond << (attempt - 1))
+	}
 }
 
 func writeJSONFile(filename string, value any) error {
@@ -117,20 +223,20 @@ func writeJSONFile(filename string, value any) error {
 }
 
 func writeAtomic(filename string, data []byte) error {
+	return writeAtomicWithReplace(filename, data, os.Rename)
+}
+
+func writeAtomicWithReplace(filename string, data []byte, replace func(string, string) error) error {
 	file, err := os.CreateTemp(filepath.Dir(filename), ".self-update-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
-	defer file.Close()
-	if _, err := file.Write(data); err != nil {
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	if err := file.Sync(); err != nil {
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), filename)
+	return replace(file.Name(), filename)
 }

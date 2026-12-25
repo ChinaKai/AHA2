@@ -317,8 +317,16 @@ func TestApplyConcurrencyAndReconciliation(t *testing.T) {
 		t.Fatalf("failed state = %+v", failed)
 	}
 
-	// Repeat the persisted handoff with a running version ahead of the target.
-	if err := service.persist(Status{State: Restarting, TargetVersion: newTag, FromVersion: oldTag}, job.id); err != nil {
+	// The old process cannot undo a newer failure, even for the same job.
+	if err := service.persist(service.status, job.id); !errors.Is(err, ErrBusy) {
+		t.Fatalf("late write = %v", err)
+	}
+	// Use a separate handoff to test a running version ahead of the target.
+	id, err := newJobID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.persist(Status{State: Restarting, TargetVersion: newTag, FromVersion: oldTag}, id); err != nil {
 		t.Fatal(err)
 	}
 	config.Version = "v0.5.101"
