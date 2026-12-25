@@ -181,7 +181,7 @@ GET /api/v1/settings/sync	httpapi	internal/httpapi/server.go	syncSettings	owner_
 GET /api/v1/settings/sync/conflicts	httpapi	internal/httpapi/server.go	syncConflicts	owner_session	v2:c649967d0a2a	pending	pending	pending	pending	pending
 GET /api/v1/settings/sync/preview	httpapi	internal/httpapi/server.go	syncPreview	owner_session	v2:410d27e57987	pending	pending	pending	pending	pending
 GET /api/v1/settings/sync/status	httpapi	internal/httpapi/server.go	syncStatus	owner_session	v2:f462edf3f2ce	pending	pending	pending	pending	pending
-GET /api/v1/skills	httpapi	internal/httpapi/server.go	listSkills	owner_session	v2:fce8b5eeed24	pending	pending	pending	pending	pending
+GET /api/v1/skills	httpapi	internal/httpapi/server.go	listSkills	owner_session	v2:6f78392382df	pending	pending	pending	pending	pending
 GET /api/v1/system	httpapi	internal/httpapi/server.go	systemInfo	owner_session	v2:e4c10bb55521	pending	pending	pending	pending	pending
 GET /api/v1/system/data	httpapi	internal/httpapi/server.go	dataInventory	owner_session	v2:8c5c77cfdf0d	pending	pending	pending	pending	pending
 GET /api/v1/system/data/backups	httpapi	internal/httpapi/server.go	previewBackupCleanup	owner_session	v2:79b1bc942ab0	pending	pending	pending	pending	pending

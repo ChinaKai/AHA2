@@ -149,10 +149,26 @@ async function fitsInside(locator, container) {
 }
 
 async function checkDesktopLayout(page, {split = false, collapsed = false} = {}) {
-  // Scroll the virtual list back to the first message before measuring its rows.
-  await page.locator(".messages").evaluate(node => { node.scrollTop = 0; });
-  await page.locator('[data-message-id="question"]').waitFor();
-  const layout = await page.evaluate(({split, collapsed}) => {
+  // A wheel gesture cancels the initial bottom pin. Setting scrollTop alone
+  // lets a pending pin evict the first rows between waiting and measuring.
+  const messages = page.locator(".messages");
+  await messages.hover();
+  const scrollHeight = await messages.evaluate(node => node.scrollHeight);
+  await page.mouse.wheel(0, -scrollHeight);
+  const snapshot = await page.waitForFunction(({split, collapsed}) => {
+    const list = document.querySelector(".messages");
+    const question = list?.querySelector('[data-message-id="question"]');
+    if (!question) return false;
+    // Replacing the top spacer can adjust scrollTop to preserve the anchor.
+    const viewport = list.getBoundingClientRect();
+    const first = question.getBoundingClientRect();
+    if (first.top < viewport.top || first.bottom > viewport.bottom) return false;
+    // Read the current virtual rows and measure them in the same frame.
+    const rows = ['[data-message-id="question"] .message-bubble', '[data-message-id="receipt"]'];
+    if (!split) rows.push('[data-message-id="answer"] .message-bubble');
+    const nodes = rows.map(selector => list.querySelector(selector));
+    if (!nodes.every(node => node?.checkVisibility({visibilityProperty: true})
+      && node.offsetWidth > 0 && node.offsetHeight > 0)) return false;
     const rect = selector => document.querySelector(selector).getBoundingClientRect();
     const workspace = rect(".workspace"), head = rect(".task-head"), grid = rect(".task-grid");
     const column = rect(".conversation"), messages = rect(".messages"), form = rect("#message-form");
@@ -168,17 +184,15 @@ async function checkDesktopLayout(page, {split = false, collapsed = false} = {})
     const left = rect(".composer-target-wrap").left, right = send.right;
     const inputGaps = [input.left - rect("#message-attachment-pick").right, send.left - input.right];
     gaps.push(rect(".conversation-filter-trigger").right - right);
-    const list = document.querySelector(".messages");
     const scrollbar = list.offsetWidth - list.clientWidth;
-    // The panel checks run after testConversation has collapsed the reply.
-    const rows = ['[data-message-id="question"] .message-bubble', '[data-message-id="receipt"]'];
-    if (!split) rows.push('[data-message-id="answer"] .message-bubble');
-    const rowGaps = rows.map(selector => {
-      const row = rect(selector);
-      return {selector, left: row.left - left, right: right - scrollbar - row.right};
+    const rowGaps = nodes.map((node, index) => {
+      const row = node.getBoundingClientRect();
+      return {selector: rows[index], left: row.left - left, right: right - scrollbar - row.right};
     });
     return {gaps, rowGaps, inputGaps, height: head.height, insets: [left - column.left, column.right - right]};
   }, {split, collapsed});
+  const layout = await snapshot.jsonValue();
+  await snapshot.dispose();
   assert.equal(layout.height, 60);
   assert.ok(layout.gaps.every(gap => Math.abs(gap) <= 1), JSON.stringify(layout));
   for (const row of layout.rowGaps) {

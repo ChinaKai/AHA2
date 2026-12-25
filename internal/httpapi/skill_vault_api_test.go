@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,6 +15,13 @@ import (
 
 func TestSkillsListOnlyVaultPackages(t *testing.T) {
 	manager := knowledgeVaultSkillManagerFixture(t)
+	disabled := filepath.Join(manager.Config().VaultPath, "projects", "pet", "skills", "disabled")
+	if err := os.MkdirAll(disabled, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disabled, "SKILL.md"), []byte("---\nname: Disabled\ndescription: Disabled skill\nenabled: false\n---\n# Disabled\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	server, client, _, database := knowledgeVaultServerAt(t, manager, t.TempDir())
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -37,25 +45,36 @@ func TestSkillsListOnlyVaultPackages(t *testing.T) {
 			t.Fatalf("legacy skill leaked into the vault-only list: %#v", item)
 		}
 	}
-	for query, want := range map[string]int{
-		"scope=global": 1, "project_id=project_pet&enabled=1": 1,
-		"scope=global&project_id=project_pet": 0, "project_id=missing": 0,
+	const global = "vault-skill:global:demo"
+	const project = "vault-skill:project:project_pet:pet-review"
+	const inactive = "vault-skill:project:project_pet:disabled"
+	for query, want := range map[string][]string{
+		"scope=global":                         {global},
+		"scope=project&project_id=project_pet": {inactive, project},
+		"project_id=project_pet&enabled=1":     {project},
+		"scope=global&project_id=project_pet":  {},
+		"project_id=missing":                   {},
 	} {
 		response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/skills?"+query, nil, "")
 		var payload struct {
 			Skills []domain.Skill `json:"skills"`
 		}
 		decodeResponse(t, response, &payload)
-		if response.StatusCode != http.StatusOK || len(payload.Skills) != want {
+		if response.StatusCode != http.StatusOK || len(payload.Skills) != len(want) {
 			t.Fatalf("%s: status=%d count=%d", query, response.StatusCode, len(payload.Skills))
 		}
+		var ids []string
 		for _, skill := range payload.Skills {
+			ids = append(ids, skill.ID)
 			if skill.Instructions == "" || len(skill.Files) == 0 || skill.UpdatedAt.IsZero() || skill.Version != 1 {
 				t.Fatalf("%s: package metadata missing", query)
 			}
 		}
+		slices.Sort(ids)
+		if !slices.Equal(ids, want) {
+			t.Fatalf("%s: got skills %v, want %v", query, ids, want)
+		}
 	}
-
 }
 
 func TestKnowledgeVaultRootLibrariesAPI(t *testing.T) {
