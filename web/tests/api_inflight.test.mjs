@@ -196,3 +196,33 @@ test("app summary, live list and scoped recovery use separate in-flight reads", 
   for (const call of calls) call.release();
   await Promise.all([summary, live, retry]);
 });
+
+test("leaving a task immediately aborts both reads without waiting for the deadline", async t => {
+  const signals = [];
+  t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  t.mock.method(globalThis, "fetch", (_, {signal}) => new Promise((resolve, reject) => {
+    signals.push(signal);
+    signal.addEventListener("abort", () => reject(signal.reason), {once: true});
+  }));
+  const reads = [api.task("leaving"), api.agentConversation("leaving", "main")];
+  api.resetTaskReads();
+  assert.deepEqual(signals.map(signal => signal.aborted), [true, true]);
+  for (const read of reads) await assert.rejects(read, {name: "AbortError"});
+});
+
+test("task deadline aborts fetch independently of a visit reset", async t => {
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", ms => {
+    assert.equal(ms, 15000);
+    return deadline.signal;
+  });
+  let received;
+  t.mock.method(globalThis, "fetch", (_, {signal}) => new Promise((resolve, reject) => {
+    received = signal;
+    signal.addEventListener("abort", () => reject(signal.reason), {once: true});
+  }));
+  const read = api.task("slow");
+  deadline.abort(new DOMException("deadline", "TimeoutError"));
+  assert.equal(received.aborted, true);
+  await assert.rejects(read, {name: "TimeoutError"});
+});

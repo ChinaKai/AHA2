@@ -3,6 +3,11 @@ export type LanguagePreference = "auto" | Locale;
 
 const zhCN: Record<string, string> = {
   "task.projectUnknown": "未知项目",
+  "task.openTimeout": "打开任务超时，请重试。",
+  "task.openFailed": "暂时无法加载任务，请重试。",
+  "task.refreshFailed": "刷新失败，仍显示上次加载的内容。",
+  "task.sessionLost": "无法继续访问任务，请重新登录。",
+  "task.unavailable": "任务或对话已不存在。",
   "task.tool.context": "上下文",
   "task.tool.memory": "任务记忆",
   "task.tool.short.workspace": "工作区",
@@ -1446,6 +1451,11 @@ const zhCN: Record<string, string> = {
 
 const enUS: Record<string, string> = {
   "task.projectUnknown": "Unknown project",
+  "task.openTimeout": "Opening the task timed out. Try again.",
+  "task.openFailed": "Could not load the task. Try again.",
+  "task.refreshFailed": "Refresh failed. Showing the last loaded content.",
+  "task.sessionLost": "Task access was lost. Sign in again.",
+  "task.unavailable": "The task or conversation no longer exists.",
   "task.tool.context": "Context",
   "task.tool.memory": "Task memory",
   "task.tool.short.workspace": "Files",

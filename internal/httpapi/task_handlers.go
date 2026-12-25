@@ -35,6 +35,7 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 	}
 	projectID := request.URL.Query().Get("project_id")
 	query := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("q")))
+	listStart := time.Now()
 	mirrors, _ := s.store.RemoteTaskMirrors(request.Context(), projectID)
 	var page listPage[domain.Task]
 	params := request.URL.Query()
@@ -141,6 +142,7 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
+	store.RecordReadTime(request.Context(), "list_page", listStart)
 	s.applyTaskTokenTotals(request.Context(), page.Items)
 	s.decorateChannelTasks(request.Context(), page.Items)
 	response := map[string]any{"ok": true}
@@ -161,6 +163,7 @@ func (s *Server) listTasks(writer http.ResponseWriter, request *http.Request) {
 	if counts, countsErr := s.store.TaskFacetCounts(request.Context()); countsErr == nil {
 		response["counts"] = map[string]any{"status": counts.Status, "project": counts.Project, "device": counts.Device}
 	}
+	defer store.RecordReadTime(request.Context(), "response", time.Now())
 	writeJSON(writer, http.StatusOK, response)
 }
 
@@ -802,14 +805,23 @@ func (s *Server) recordTaskDetailPanic(taskID, query string, recovered any) {
 }
 
 func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
+	started := time.Now()
 	taskID := request.PathValue("id")
 	// Capture the replay boundary before any snapshot reads. An event committed
 	// during assembly may be replayed, but cannot be hidden by an older Turn.
 	eventCursor := s.store.MaxEventSequence(request.Context(), taskID)
 	task, err := s.store.Task(request.Context(), taskID)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			writeError(writer, http.StatusServiceUnavailable, "task_unavailable")
+			return
+		}
 		mirror, mirrorErr := s.store.RemoteTaskDetailMirror(request.Context(), taskID)
 		if mirrorErr != nil {
+			if !errors.Is(mirrorErr, sql.ErrNoRows) {
+				writeError(writer, http.StatusServiceUnavailable, "task_unavailable")
+				return
+			}
 			writeError(writer, http.StatusNotFound, "task_not_found")
 			return
 		}
@@ -833,16 +845,18 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	ctx := request.Context()
-	// The round decides which turns belong to the detail, so that pair stays
-	// ordered. Everything else only depends on the task ID and runs
-	// concurrently: the transcript tail read in applyTurnContextUsage overlaps
-	// the remaining work instead of following it. store.Open exposes one SQLite
-	// connection, so statements still serialize; the overlap that matters is
-	// the file read against queued statements, and the shape stays correct if
-	// the pool is widened. Each query keeps the previous error tolerance
-	// (errors leave the zero value).
-	round, _ := s.store.LatestRound(ctx, taskID)
-	turns, _ := s.store.TurnsForRound(ctx, round.ID)
+	// Read the latest round before its turns. Independent sections overlap
+	// on WAL readers and can include optional transcript I/O.
+	round, err := s.store.LatestRound(ctx, taskID)
+	var turns []domain.Turn
+	if err == nil && round.ID != "" {
+		turns, err = s.store.TurnsForRound(ctx, round.ID)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(writer, http.StatusServiceUnavailable, "task_unavailable")
+		return
+	}
+	store.RecordReadTime(ctx, "snapshot", started)
 	var (
 		agents             []domain.TaskAgent
 		memory             domain.TaskMemory
@@ -858,6 +872,7 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 	query := func(name string, run func()) {
 		go func() {
 			defer pending.Done()
+			defer store.RecordReadTime(ctx, name, time.Now())
 			runTaskDetailQuery(taskID, name, s.recordTaskDetailPanic, run)
 		}()
 	}
@@ -865,7 +880,9 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 	query("TaskUsage", func() {
 		result, err := s.store.TaskUsage(ctx, taskID)
 		if err != nil {
-			slog.Warn("read task usage", "task_id", taskID, "error", err)
+			if ctx.Err() == nil {
+				slog.Warn("read task usage", "task_id", taskID, "error", err)
+			}
 			return
 		}
 		summary = &result
@@ -877,8 +894,14 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 	query("HardwareGroups", func() { hardwareGroups, _ = s.store.HardwareGroups(ctx, taskID) })
 	query("HardwareResources", func() { hardwareResources, _ = s.store.HardwareResources(ctx) })
 	query("TaskPermissionRequests", func() { permissionRequests, _ = s.app.TaskPermissionRequests(ctx, taskID, 50) })
-	query("applyTurnContextUsage", func() { s.applyTurnContextUsage(ctx, turns) })
+	query("applyTurnContextUsage", func() {
+		s.applyStoredTurnContextUsage(ctx, turns)
+		s.enrichDetailContext(ctx, turns, s.applyCodexRuntimeContext)
+	})
 	pending.Wait()
+	if ctx.Err() != nil {
+		return
+	}
 	now := time.Now().UTC()
 	applyRoundTiming(&round, now)
 	applyTurnTimings(turns, now)
@@ -890,6 +913,7 @@ func (s *Server) taskDetail(writer http.ResponseWriter, request *http.Request) {
 		task.TotalTokens = int64(summary.Total)
 		s.applyLiveThroughput(summary, turns, activity, now)
 	}
+	defer store.RecordReadTime(ctx, "response", time.Now())
 	writeJSON(writer, http.StatusOK, map[string]any{
 		"ok": true, "task": task, "latest_round": round, "turns": turns, "activity": activity, "agents": agents, "memory": compactTaskMemory(memory),
 		"usage_summary":       summary,
@@ -1050,6 +1074,10 @@ func (s *Server) conversationForAgent(writer http.ResponseWriter, request *http.
 		return
 	}
 	if _, err := s.store.Task(request.Context(), taskID); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			writeError(writer, http.StatusServiceUnavailable, "task_unavailable")
+			return
+		}
 		if len(categories) == 0 {
 			// "update" no longer includes reasoning rows; keep the historical
 			// no-filter default by naming thinking explicitly.
@@ -1065,13 +1093,22 @@ func (s *Server) conversationForAgent(writer http.ResponseWriter, request *http.
 			categories,
 		)
 		if pageErr != nil {
+			if !errors.Is(pageErr, sql.ErrNoRows) {
+				writeError(writer, http.StatusServiceUnavailable, "conversation_unavailable")
+				return
+			}
 			writeError(writer, http.StatusNotFound, "task_not_found")
 			return
 		}
 		writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "conversation": page})
 		return
 	}
-	if _, err := s.store.TaskAgent(request.Context(), taskID, agentID); err != nil {
+	latest, lastRead, err := s.store.ConversationReadPosition(request.Context(), taskID, agentID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			writeError(writer, http.StatusServiceUnavailable, "conversation_unavailable")
+			return
+		}
 		writeError(writer, http.StatusNotFound, "agent_not_found")
 		return
 	}
@@ -1095,8 +1132,21 @@ func (s *Server) conversationForAgent(writer http.ResponseWriter, request *http.
 		writeError(writer, http.StatusInternalServerError, "conversation_failed")
 		return
 	}
-	_ = s.store.MarkAgentConversationRead(request.Context(), taskID, agentID)
+	if request.Context().Err() != nil {
+		return
+	}
+	// Include items that arrived between reading the stream head and paging,
+	// excluding the separate owner-only inspection stream.
+	for _, item := range page.Items {
+		if item.StreamAgentID == agentID {
+			latest = max(latest, item.Sequence)
+		}
+	}
+	if latest > lastRead {
+		s.store.QueueConversationRead(taskID, agentID, latest)
+	}
 	result["conversation"] = page
+	defer store.RecordReadTime(request.Context(), "response", time.Now())
 	writeJSON(writer, http.StatusOK, result)
 }
 
@@ -1518,6 +1568,45 @@ func turnContextPercent(turn domain.Turn) float64 {
 }
 
 func (s *Server) applyTurnContextUsage(ctx context.Context, turns []domain.Turn) {
+	s.applyStoredTurnContextUsage(ctx, turns)
+	s.applyCodexRuntimeContext(ctx, turns)
+}
+
+// A detail has usable recorded usage even when a transcript is offline.
+// Network filesystem calls (including Windows UNC glob/stat) may ignore
+// cancellation. Bound both the wait and the number of outstanding probes.
+// Only an on-time result may change the response.
+func (s *Server) enrichDetailContext(ctx context.Context, turns []domain.Turn, load func(context.Context, []domain.Turn)) {
+	if len(turns) == 0 || ctx.Err() != nil {
+		return
+	}
+	s.detailTranscriptOnce.Do(func() { s.detailTranscriptSlots = make(chan struct{}, 4) })
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	select {
+	case s.detailTranscriptSlots <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	working := slices.Clone(turns)
+	for i := range working {
+		working[i].Usage = cloneUsage(working[i].Usage)
+	}
+	finished := make(chan struct{})
+	go func() {
+		defer func() { <-s.detailTranscriptSlots; close(finished) }()
+		runTaskDetailQuery(working[0].TaskID, "transcript", s.recordTaskDetailPanic, func() { load(ctx, working) })
+	}()
+	select {
+	case <-finished:
+		if ctx.Err() == nil {
+			copy(turns, working)
+		}
+	case <-ctx.Done():
+	}
+}
+
+func (s *Server) applyStoredTurnContextUsage(ctx context.Context, turns []domain.Turn) {
 	backends := map[string]string{}
 	for index := range turns {
 		turn := &turns[index]
@@ -1567,7 +1656,6 @@ func (s *Server) applyTurnContextUsage(ctx context.Context, turns []domain.Turn)
 		turn.Usage["context_tokens"] = contextTokens
 		delete(turn.Usage, "context_inconsistent")
 	}
-	s.applyCodexRuntimeContext(ctx, turns)
 }
 
 func (s *Server) applyCodexRuntimeContext(ctx context.Context, turns []domain.Turn) {
@@ -1578,20 +1666,17 @@ func (s *Server) applyCodexRuntimeContext(ctx context.Context, turns []domain.Tu
 	if err != nil {
 		return
 	}
-	workspace, err := s.runtimeWorkspace(ctx, task.WorkspaceID)
-	if err != nil {
+	sessions, err := s.store.ActiveBackendSessionsForTask(ctx, task.ID)
+	if err != nil || len(sessions) == 0 {
 		return
 	}
-	sessions, err := s.store.ListBackendSessionsForTask(ctx, task.ID)
+	workspace, err := s.runtimeWorkspace(ctx, task.WorkspaceID)
 	if err != nil {
 		return
 	}
 	byID := map[string]domain.BackendSession{}
 	byAgent := map[string]domain.BackendSession{}
 	for _, session := range sessions {
-		if session.Status != "active" {
-			continue
-		}
 		byID[session.ID] = session
 		byAgent[session.AgentID] = session
 	}
@@ -1602,9 +1687,13 @@ func (s *Server) applyCodexRuntimeContext(ctx context.Context, turns []domain.Tu
 			latest[turns[index].AgentID] = index
 		}
 	}
+	defer store.RecordReadTime(ctx, "transcript", time.Now())
 	samples := map[string]runtimeContextSample{}
 	missing := map[string]bool{}
 	for _, index := range latest {
+		if ctx.Err() != nil {
+			return
+		}
 		turn := &turns[index]
 		session, ok := byID[turn.BackendSessionID]
 		if !ok {

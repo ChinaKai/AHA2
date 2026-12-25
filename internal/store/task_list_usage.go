@@ -67,7 +67,12 @@ func (s *Store) TaskListTokenTotals(ctx context.Context, taskIDs []string) (map[
 	if len(taskIDs) == 0 {
 		return totals, nil
 	}
-	rows, err := s.queryWithIndexFallback(ctx, taskListUsageSQL, taskListUsageFallbackSQL, encodeJSON(taskIDs))
+	conn, release, err := s.acquireReader(ctx, "list_usage")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	rows, err := queryWithIndexFallback(ctx, conn, taskListUsageSQL, taskListUsageFallbackSQL, encodeJSON(taskIDs))
 	if err != nil {
 		return nil, err
 	}

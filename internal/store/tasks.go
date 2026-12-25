@@ -521,11 +521,17 @@ func isMissingIndexError(err error) bool {
 // the index must still produce the same rows. Any other error is returned
 // unchanged: fallback is deliberately narrower than "query failed".
 func (s *Store) queryWithIndexFallback(ctx context.Context, query, fallback string, args ...any) (*sql.Rows, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	return queryWithIndexFallback(ctx, s.db.reader, query, fallback, args...)
+}
+
+func queryWithIndexFallback(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, query, fallback string, args ...any) (*sql.Rows, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if !isMissingIndexError(err) {
 		return rows, err
 	}
-	return s.db.QueryContext(ctx, fallback, args...)
+	return db.QueryContext(ctx, fallback, args...)
 }
 
 // TaskFacetCounts reports how many Tasks carry each status, belong to each
@@ -1612,10 +1618,18 @@ func (s *Store) ListBackendSessionsForAgent(ctx context.Context, taskID, agentID
 }
 
 func (s *Store) ListBackendSessionsForTask(ctx context.Context, taskID string) ([]domain.BackendSession, error) {
+	return s.listTaskSessions(ctx, taskID, "")
+}
+
+func (s *Store) ActiveBackendSessionsForTask(ctx context.Context, taskID string) ([]domain.BackendSession, error) {
+	return s.listTaskSessions(ctx, taskID, " AND status='active'")
+}
+
+func (s *Store) listTaskSessions(ctx context.Context, taskID, filter string) ([]domain.BackendSession, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+backendSessionColumns+`
 		FROM backend_sessions
-		WHERE task_id=?
+		WHERE task_id=?`+filter+`
 		ORDER BY created_at`, taskID)
 	if err != nil {
 		return nil, err

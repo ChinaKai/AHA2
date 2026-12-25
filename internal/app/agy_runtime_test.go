@@ -240,11 +240,8 @@ func TestAgySoftDeleteKeepsTaskTurnAndSessionHistory(t *testing.T) {
 	turn := fixture.submit(t, task)
 	executor.awaitStart(t, "History")
 	waitForTurn(t, database, turn.ID, domain.TurnSucceeded)
-	if err := service.CompleteTask(ctx, task.ID); err != nil {
-		t.Fatal(err)
-	}
-	// The Turn goroutine publishes its terminal status just before its deferred
-	// unlock runs; wait for the lock instead of racing it.
+	// Turn success precedes round and task settlement. The account lock
+	// is released afterwards. Wait for it before completing the Task too.
 	waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
 	unlock, err := manager.LockAccount(waitCtx, account.ID)
 	cancelWait()
@@ -252,6 +249,9 @@ func TestAgySoftDeleteKeepsTaskTurnAndSessionHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock()
+	if err := service.CompleteTask(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := manager.Delete(ctx, account.ID); err != nil {
 		t.Fatalf("delete an account referenced by Task, Agent, Turn and session: %v", err)
 	}

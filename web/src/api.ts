@@ -199,6 +199,7 @@ class APIClient {
   // completion would otherwise join it and receive a snapshot the server may
   // have produced before the write committed.
   private readGeneration = 0;
+  private taskVisit = new AbortController();
 
   setCSRF(value?: string): void {
     this.csrf = value || "";
@@ -212,6 +213,8 @@ class APIClient {
   // not join a snapshot that belongs to the previous view.
   resetTaskReads(): void {
     this.readGeneration++;
+    this.taskVisit.abort();
+    this.taskVisit = new AbortController();
   }
 
   private readOnce<T>(path: string, timeoutMs = 15_000, visit?: AbortSignal): Promise<T> {
@@ -966,7 +969,7 @@ class APIClient {
   }
 
   task(id: string): Promise<TaskDetail> {
-    return this.readOnce(`/api/v1/tasks/${id}`);
+    return this.readOnce(`/api/v1/tasks/${id}`, 15_000, this.taskVisit.signal);
   }
 
   taskLifecycle(id: string, signal: AbortSignal): Promise<{ok: boolean; lifecycle: import("./types").TaskLifecycle}> {
@@ -988,7 +991,7 @@ class APIClient {
     if (options.after) query.set("after", String(options.after));
     if (options.limit) query.set("limit", String(options.limit));
     if (options.categories?.length) query.set("categories", options.categories.join(","));
-    return this.readOnce(`/api/v1/tasks/${id}/conversation?${query}`);
+    return this.readOnce(`/api/v1/tasks/${id}/conversation?${query}`, 15_000, this.taskVisit.signal);
   }
 
   agentConversation(
@@ -1001,7 +1004,7 @@ class APIClient {
     if (options.after) query.set("after", String(options.after));
     if (options.limit) query.set("limit", String(options.limit));
     if (options.categories?.length) query.set("categories", options.categories.join(","));
-    return this.readOnce(`/api/v1/tasks/${id}/agents/${encodeURIComponent(agentID)}/conversation?${query}`);
+    return this.readOnce(`/api/v1/tasks/${id}/agents/${encodeURIComponent(agentID)}/conversation?${query}`, 15_000, this.taskVisit.signal);
   }
 
   taskContext(id: string): Promise<TaskContextDetail> {

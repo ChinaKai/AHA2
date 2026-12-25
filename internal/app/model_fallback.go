@@ -192,7 +192,9 @@ type runtimeCandidate struct {
 func (s *Service) failoverPlanFor(ctx context.Context, task domain.Task) failoverPlan {
 	if task.ID == petTaskID {
 		var plan failoverPlan
-		assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
+		// A missing profile has no configured slots. Leave initialization to
+		// the assistant lifecycle, never to a task detail read.
+		assistant, err := s.store.OwnerAssistant(ctx, "assistant_default")
 		if err != nil {
 			return plan
 		}

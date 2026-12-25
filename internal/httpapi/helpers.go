@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/agentapi"
+	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 type sessionContextKey struct{}
@@ -94,7 +96,14 @@ func (s *Server) withOwnerSession(next http.Handler) http.Handler {
 			writeError(writer, http.StatusUnauthorized, "authentication_required")
 			return
 		}
+		started := time.Now()
 		session, err := s.auth.Authenticate(request.Context(), cookie.Value)
+		store.RecordReadTime(request.Context(), "auth", started)
+		if err != nil && !errors.Is(err, auth.ErrUnauthorized) {
+			// Fail closed, but do not revoke a valid browser session on read failure.
+			writeError(writer, http.StatusServiceUnavailable, "session_unavailable")
+			return
+		}
 		if err != nil {
 			clearSessionCookie(writer, s.secureCookie)
 			writeError(writer, http.StatusUnauthorized, "authentication_required")

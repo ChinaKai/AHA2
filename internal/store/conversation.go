@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
@@ -283,10 +285,29 @@ const (
 // FinalizeTurnReply atomically replaces backend stream placeholders with one durable reply.
 // Repeating the call updates the same records, while identical text from different Turns remains distinct.
 func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, item domain.ConversationItem) (domain.ConversationItem, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	started := time.Now()
+	conn, err := s.db.writer.Conn(ctx)
+	acquired := time.Now()
+	var locked time.Time
+	defer func() {
+		finished := time.Now()
+		if elapsed := finished.Sub(started); elapsed >= time.Second {
+			if locked.IsZero() {
+				locked = finished
+			}
+			slog.Warn("slow turn reply transaction", "duration", elapsed, "writer_acquire", acquired.Sub(started),
+				"begin", locked.Sub(acquired), "held", finished.Sub(locked), "canceled", ctx.Err() != nil)
+		}
+	}()
 	if err != nil {
 		return domain.ConversationItem{}, err
 	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.ConversationItem{}, err
+	}
+	locked = time.Now()
 	defer tx.Rollback()
 	item, err = finalizeTurnReplyTx(ctx, tx, message, item)
 	if err != nil {
@@ -719,7 +740,12 @@ func (s *Store) conversationPageForAgent(
 	// card is a small minority of a conversation, and joining every page row
 	// through json_extract made the common page pay for a feature it does not
 	// use.
-	rows, err := s.db.QueryContext(ctx, `
+	conn, release, err := s.acquireReader(ctx, "page")
+	if err != nil {
+		return domain.ConversationPage{}, err
+	}
+	defer release()
+	rows, err := conn.QueryContext(ctx, `
 		SELECT item.sequence,item.id,item.task_id,item.round_id,item.turn_id,item.agent_id,item.stream_agent_id,
 		       item.from_agent_id,item.to_agent_id,item.route_kind,item.category,item.kind,item.summary,
 		       item.payload_json,item.created_at
@@ -757,6 +783,8 @@ func (s *Store) conversationPageForAgent(
 	if err := rows.Close(); err != nil {
 		return domain.ConversationPage{}, err
 	}
+	release()
+
 	if len(deliveryIDs) > 0 {
 		states, err := s.channelDeliveryDisplayStates(ctx, deliveryIDs)
 		if err != nil {

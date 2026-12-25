@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/ChinaKai/AHA2/internal/store"
 )
 
 const slowRequestThreshold = time.Second
@@ -70,6 +72,12 @@ func slowRequestLogHandlerWithStats(logger *slog.Logger, threshold time.Duration
 		if stats != nil {
 			before = stats()
 		}
+		var timings *store.ReadTimings
+		if request.Method == http.MethodGet && (request.URL.Path == "/api/v1/tasks" || strings.HasPrefix(request.URL.Path, "/api/v1/tasks/") || request.URL.Path == "/api/v1/projects") {
+			ctx, spans := store.WithReadTimings(request.Context())
+			timings = spans
+			request = request.WithContext(ctx)
+		}
 		started := time.Now()
 		recorder := &statusResponseWriter{ResponseWriter: writer}
 		next.ServeHTTP(recorder, request)
@@ -96,8 +104,13 @@ func slowRequestLogHandlerWithStats(logger *slog.Logger, threshold time.Duration
 			return
 		}
 		after := stats()
+		var stages map[string]time.Duration
+		if timings != nil {
+			stages = timings.Durations()
+		}
 		logger.Warn(
 			"slow http request",
+			"stages", stages, "canceled", request.Context().Err() != nil,
 			"method", request.Method,
 			"path", request.URL.Path,
 			"status", status,

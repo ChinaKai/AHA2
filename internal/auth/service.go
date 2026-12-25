@@ -177,6 +177,9 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (domain.Ses
 		return domain.Session{}, ErrUnauthorized
 	}
 	session, err := s.repository.SessionByTokenHash(ctx, tokenHash(rawToken))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return domain.Session{}, fmt.Errorf("read session: %w", err)
+	}
 	if err != nil {
 		return domain.Session{}, ErrUnauthorized
 	}

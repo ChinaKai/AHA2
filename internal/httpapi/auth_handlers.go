@@ -28,6 +28,9 @@ func (s *Server) authStatus(writer http.ResponseWriter, request *http.Request) {
 			if owner, err := s.store.OwnerByID(request.Context(), session.OwnerID); err == nil {
 				result["username"] = owner.Username
 			}
+		} else if !errors.Is(err, auth.ErrUnauthorized) {
+			writeError(writer, http.StatusServiceUnavailable, "session_unavailable")
+			return
 		}
 	}
 	writeJSON(writer, http.StatusOK, result)

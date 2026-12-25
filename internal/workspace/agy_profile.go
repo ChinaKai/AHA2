@@ -28,26 +28,54 @@ type AgyProfile struct {
 	runner Runner
 }
 
+// Runner errors can contain stderr, paths or command input. Include only
+// the failed step and a recognized context error in a persisted Turn failure.
+func agyPreparationError(stage string, start time.Time, cause error) error {
+	for _, kind := range []error{context.DeadlineExceeded, context.Canceled} {
+		if errors.Is(cause, kind) {
+			return fmt.Errorf("%w (%s, %s): %w", ErrAgyProfilePrepare, stage, time.Since(start).Round(time.Millisecond), kind)
+		}
+	}
+	return fmt.Errorf("%w (%s, %s)", ErrAgyProfilePrepare, stage, time.Since(start).Round(time.Millisecond))
+}
+
+func agyProfileHome(ctx context.Context, runner Runner, windows bool) (string, error) {
+	// Never resolve a remote or WSL home on the control-plane host.
+	switch runner.(type) {
+	case LocalRunner, *LocalRunner:
+		return localAgyHome()
+	}
+	command := agyProfilePOSIXCommand(`printf '%s' "$HOME"`)
+	if windows {
+		command = agyProfileWindowsCommand(`[Console]::Write([Environment]::GetFolderPath('UserProfile'))`)
+	}
+	result, err := runner.Run(ctx, command, nil)
+	if err != nil || result.ExitCode != 0 {
+		return "", err
+	}
+	return strings.TrimRight(result.Stdout, "\r\n"), nil
+}
+
 // PrepareAgyProfile creates session state outside the checkout. This keeps
 // agent Git operations and read-only workspace fingerprints away from it.
 func PrepareAgyProfile(ctx context.Context, runner Runner, sessionID string, credential string) (AgyProfile, error) {
+	start := time.Now()
 	if !safeSessionID.MatchString(sessionID) {
-		return AgyProfile{}, ErrAgyProfilePrepare
+		return AgyProfile{}, agyPreparationError("session ID", start, nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return AgyProfile{}, agyPreparationError("before setup", start, err)
 	}
 	if ssh, ok := runner.(*SSHRunner); ok {
 		if _, err := ssh.ResolvePlatform(ctx); err != nil {
-			return AgyProfile{}, ErrAgyProfilePrepare
+			return AgyProfile{}, agyPreparationError("platform", start, err)
 		}
 	}
-	homeCommand := agyProfilePOSIXCommand(`printf '%s' "$HOME"`)
 	windows := IsWindowsRunner(runner)
-	if windows {
-		homeCommand = agyProfileWindowsCommand(`[Console]::Write([Environment]::GetFolderPath('UserProfile'))`)
-	}
-	result, err := runner.Run(ctx, homeCommand, nil)
-	home := strings.TrimRight(result.Stdout, "\r\n")
-	if err != nil || result.ExitCode != 0 || home == "" || strings.ContainsAny(home, "\r\n\x00") {
-		return AgyProfile{}, ErrAgyProfilePrepare
+	start = time.Now()
+	home, err := agyProfileHome(ctx, runner, windows)
+	if err != nil || home == "" || strings.ContainsAny(home, "\r\n\x00") {
+		return AgyProfile{}, agyPreparationError("home lookup", start, err)
 	}
 	join := func(root string, parts ...string) string { return path.Join(append([]string{root}, parts...)...) }
 	if windows {
@@ -61,10 +89,10 @@ func PrepareAgyProfile(ctx context.Context, runner Runner, sessionID string, cre
 	normalizedHome := strings.ReplaceAll(home, `\`, "/")
 	if windows {
 		if !remotePathIsAbs(domain.Workspace{Transport: "ssh", Platform: "windows"}, normalizedHome) {
-			return AgyProfile{}, ErrAgyProfilePrepare
+			return AgyProfile{}, agyPreparationError("home path", start, nil)
 		}
 	} else if !path.IsAbs(home) || path.Clean(home) == "/" {
-		return AgyProfile{}, ErrAgyProfilePrepare
+		return AgyProfile{}, agyPreparationError("home path", start, nil)
 	}
 	parent := join(home, agyProfileParent)
 	dir := join(parent, sessionID)
@@ -75,20 +103,15 @@ func PrepareAgyProfile(ctx context.Context, runner Runner, sessionID string, cre
 		command = agyProfileWindowsCommand(agyProfileEnsureWindows)
 		command.Env = map[string]string{"AHA2_AGY_PROFILE_PARENT": parent, "AHA2_AGY_PROFILE_DIR": dir, "AHA2_AGY_PROFILE_DATA": dataDir}
 	}
+	start = time.Now()
 	if result, err := runner.Run(ctx, command, nil); err != nil || result.ExitCode != 0 {
-		if windows {
-			// This command runs before the credential is passed to the file writer.
-			if err != nil {
-				return AgyProfile{}, fmt.Errorf("%w: set up Windows directories: %w", ErrAgyProfilePrepare, err)
-			}
-			return AgyProfile{}, fmt.Errorf("%w: set up Windows directories: %s", ErrAgyProfilePrepare, remoteCommandDetail(result))
-		}
-		return AgyProfile{}, ErrAgyProfilePrepare
+		return AgyProfile{}, agyPreparationError("directory setup", start, err)
 	}
+	start = time.Now()
 	if err := writeRemoteTextFileAtomic(ctx, runner, profile.token, credential, true); err != nil {
 		// A disconnected writer may have renamed the file before the runner
 		// reported failure. Return its handle so the caller can try cleanup.
-		return profile, ErrAgyProfilePrepare
+		return profile, agyPreparationError("atomic write", start, err)
 	}
 	return profile, nil
 }

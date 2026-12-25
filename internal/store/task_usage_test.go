@@ -18,6 +18,9 @@ func TestTaskUsageHistoryAndMissingSnapshot(t *testing.T) {
 			t.Errorf("missing covering read %s: %s", name, plan)
 		}
 	}
+	if !strings.Contains(plan, "idx_turns_token_usage (task_id=? AND sequence=?)") {
+		t.Fatalf("usage must seek one token projection per settled turn: %s", plan)
+	}
 	conn := rawConn(t, db)
 	_, err := conn.ExecContext(ctx, `
  INSERT INTO runtime_config_snapshots(id,workspace_id,backend,model_id,wire_model,env_group_id,env_group_revision,created_at)
@@ -75,6 +78,7 @@ func TestTaskUsageSnapshotAuthority(t *testing.T) {
 		{"failed retry", "codex", snapshot, []sample{{"succeeded", first}, {"failed", partial}, {"succeeded", retry}}, 3, 200},
 		{"old cumulative", "codex", snapshot, []sample{{"succeeded", first}, {"succeeded", cumulative}}, 2, 200},
 		{"partial history", "codex", snapshot, []sample{{"succeeded", retry}}, 1, 100},
+		{"malformed tail", "codex", "{}", []sample{{"succeeded", cumulative}, {"succeeded", "broken"}, {"failed", "{ }"}, {"failed", "[]"}}, 1, 200},
 		{"no snapshot", "codex", "{}", []sample{{"succeeded", first}, {"succeeded", cumulative}, {"running", partial}}, 2, 200},
 		{"snapshot only", "codex", snapshot, nil, 0, 0},
 		{"context only", "codex", snapshot, []sample{{"interrupted", contextOnly}}, 0, 0},

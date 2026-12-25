@@ -181,6 +181,8 @@ type Server struct {
 	systemCachedAt           time.Time
 	systemCache              map[string]any
 	runtimeContextCache      runtimeContextCache
+	detailTranscriptSlots    chan struct{}
+	detailTranscriptOnce     sync.Once
 	sshTranscripts           sshTranscriptCache
 	knowledgeVault           *knowledgevault.Manager
 	knowledgeVaultSync       *knowledgevault.Syncer

@@ -102,7 +102,12 @@ func (s *Store) CreateSession(ctx context.Context, session domain.Session) error
 func (s *Store) SessionByTokenHash(ctx context.Context, tokenHash string) (domain.Session, error) {
 	var session domain.Session
 	var createdAt, lastSeen, expiresAt, revokedAt string
-	err := s.db.QueryRowContext(
+	conn, release, err := s.acquireReader(ctx, "session")
+	if err != nil {
+		return domain.Session{}, err
+	}
+	defer release()
+	err = conn.QueryRowContext(
 		ctx,
 		`SELECT id, owner_id, token_hash, csrf_token, created_at, last_seen_at, expires_at, revoked_at
 		 FROM sessions WHERE token_hash = ?`,

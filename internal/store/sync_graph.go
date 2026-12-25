@@ -162,7 +162,7 @@ func (s *Store) RemoteConversationPageForAgent(
 		}
 	}
 	if mirror == nil {
-		return domain.ConversationPage{}, fmt.Errorf("remote task not found")
+		return domain.ConversationPage{}, fmt.Errorf("remote task not found: %w", sql.ErrNoRows)
 	}
 
 	baseWhere := []string{"owner_device_id=?", "task_id=?", "object_type='conversation'", "NOT (" + remoteStreamPlaceholder + ")"}

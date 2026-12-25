@@ -475,3 +475,74 @@ func TestRetryBusy(t *testing.T) {
 		t.Fatalf("cancellation must stop the backoff: err=%v attempts=%d", err, attempts)
 	}
 }
+
+func TestTaskUsageCancellationReleasesReader(t *testing.T) {
+	_, db := openTestPoolPair(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx, spans := WithReadTimings(ctx)
+	busy, err := db.db.reader.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	before := db.PoolStats()
+	result := make(chan error, 1)
+	go func() { _, err := db.TaskUsage(ctx, "sample"); result <- err }()
+	until := time.Now().Add(time.Second)
+	for db.PoolStats().WaitCount == before.WaitCount {
+		if time.Now().After(until) {
+			t.Fatal("query never waited for a reader")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("expected explicit cancellation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled query remained queued")
+	}
+	if spans.Durations()["usage_acquire"] <= 0 || spans.Durations()["usage_read"] != 0 {
+		t.Fatal("pool wait was charged to query execution")
+	}
+	busy.Close()
+	if _, err := db.TaskUsage(t.Context(), "sample"); err != nil || db.PoolStats().InUse != 0 {
+		t.Fatalf("reader not returned: %v", err)
+	}
+}
+
+func TestConversationReadQueueDrainsAndNeverRegresses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := createStoreTestTask(t, db)
+	ctx := t.Context()
+	var latest int64
+	for range 3 {
+		item, err := db.AddConversationItem(ctx, domain.ConversationItem{ID: domain.NewID("item"), TaskID: task.ID, AgentID: "main", Category: "chat", Kind: "user_message"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest = item.Sequence
+	}
+	for range 100 {
+		db.QueueConversationRead(task.ID, "main", latest)
+		db.QueueConversationRead(task.ID, "main", latest-1)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, read, err := reopened.ConversationReadPosition(ctx, task.ID, "main"); err != nil || read != latest {
+		t.Fatalf("read=%d want=%d: %v", read, latest, err)
+	}
+}

@@ -941,6 +941,9 @@ let taskRefreshDeadline = 0;
 let taskRefreshVersion = 0;
 let taskRefreshPending = false;
 let taskRefreshQueued = false;
+let taskOpenError = "";
+let taskRefreshFailures = 0;
+let taskRetryTimer: number | null = null;
 let conversationVersion = 0;
 let conversationLoading = false;
 let taskLivePending = false;
@@ -2536,6 +2539,7 @@ function commandPaletteAllItems(): CommandItem[] {
 }
 
 function openCommandPaletteProject(projectID: string): void {
+  cancelTaskOpen();
   if (state.view === "tasks" && !state.selectedTask && !projectTaskVisit) parkedTaskScroll = window.scrollY;
   leaveProjectVisit();
   const project = state.projects.find(item => item.id === projectID) || null;
@@ -3610,6 +3614,7 @@ function stopTaskToolPanels(): void {
 
 function cancelTaskOpen(): void {
   taskOpenVersion++;
+  taskOpenError = "";
   openingTaskID = "";
   state.taskDetailLoading = false;
 }
@@ -3632,7 +3637,9 @@ function closeTaskDetail(): void {
 }
 
 function showTaskLoading(task: Task): void {
+  stopTaskToolPanels();
   closeEvents();
+  taskOpenError = "";
   state.view = "tasks";
   state.selectedProject = null;
   state.selectedTask = {
@@ -3791,10 +3798,15 @@ async function openTask(taskID: string, preview?: Task): Promise<void> {
   const version = ++taskOpenVersion;
   openingTaskID = taskID;
   const summary = preview || taskListItems().find(task => task.id === taskID) || state.tasks.find(task => task.id === taskID);
-  if (summary) showTaskLoading(summary);
-  else resetTaskSharedControlState();
+  // Deep links and palette hits can precede the first list page.
+  showTaskLoading(summary || {
+    id: taskID, title: taskID, project_id: "", workspace_id: "", status: "",
+    original_request: "", current_goal: "", isolation: "inplace", collaboration_mode: "single",
+    max_agents: 1, knowledge_policy: "inherit", skill_ids: [], agent_capabilities: {},
+    total_tokens: 0, created_at: "", updated_at: "",
+  });
   try {
-    const attachmentDrop = taskAttachmentDropPage.load();
+    void taskAttachmentDropPage.load();
     // Read-only mirrors use the same filter state as local Tasks: the control
     // and the request must always name the same categories.
     const categories: ConversationCategory[] = selectedConversationCategories();
@@ -3802,8 +3814,8 @@ async function openTask(taskID: string, preview?: Task): Promise<void> {
       ? Promise.resolve(null)
       : api.agentConversation(taskID, "main", {limit: initialConversationPageSize, categories});
     // Either body can fail first. Observe both promises from the start.
-    const [detail, initialPage] = await Promise.all([api.task(taskID), pagePromise, attachmentDrop]);
-    if (!summary && version === taskOpenVersion) showTaskLoading(detail.task);
+    const [detail, initialPage] = await Promise.all([api.task(taskID), pagePromise]);
+    if (version !== taskOpenVersion) return;
     const page = summary?.status === "draft" && detail.task.status !== "draft"
       ? await api.agentConversation(taskID, "main", {limit: initialConversationPageSize, categories})
       : initialPage;
@@ -3863,12 +3875,12 @@ async function openTask(taskID: string, preview?: Task): Promise<void> {
       });
     }
   } catch (error) {
-    if (version === taskOpenVersion) {
-      state.selectedTask = null;
-      resetTaskSharedControlState();
-      state.taskDetailLoading = false;
-    }
-    throw error;
+    if (version !== taskOpenVersion) return;
+    if (handleTaskAccessError(error)) return;
+    if (!state.taskDetailLoading) throw error;
+    api.resetTaskReads();
+    taskOpenError = t(error instanceof Error && error.name === "TimeoutError" ? "task.openTimeout" : "task.openFailed");
+    render();
   } finally {
     if (version === taskOpenVersion) {
       openingTaskID = "";
@@ -3941,11 +3953,15 @@ async function selectTaskAgent(agentID: string): Promise<void> {
     text: state.taskDraft,
     attachments: currentAttachmentDrafts(),
   });
+  const previousAgent = state.selectedTaskAgent;
   state.selectedTaskAgent = agentID;
   state.taskDraft = readTaskDraft(state.taskDraftStore, taskID, agentID).text;
   persistTaskDrafts();
   composerDraftSyncPending = true;
-  if (!await reloadConversation()) return;
+  if (!await reloadConversation(() => {
+    state.selectedTaskAgent = previousAgent;
+    state.taskDraft = readTaskDraft(state.taskDraftStore, taskID, previousAgent).text;
+  })) return;
   resetConversationVirtualState();
   const agent = state.selectedTask.agents.find(item => item.agent_id === agentID);
   if (agent) agent.unread_count = 0;
@@ -4061,14 +4077,15 @@ function bindReopenTaskControls(): void {
   };
 }
 
-async function reloadConversation(): Promise<boolean> {
+async function reloadConversation(restore: () => void): Promise<boolean> {
   if (!state.selectedTask) return false;
   const taskID = state.selectedTask.task.id;
   const agentID = state.selectedTaskAgent;
   const version = ++conversationVersion;
   // An incremental read for the previous filter/Agent cannot advance this
   // page. Replay its refresh once the new page has established its cursor.
-  if (taskRefreshPending) taskRefreshQueued = true;
+  if (taskRefreshPending || taskRetryTimer !== null) taskRefreshQueued = true;
+  clearTaskRetry();
   taskRefreshVersion++;
   taskRefreshPending = false;
   conversationLoading = true;
@@ -4086,6 +4103,11 @@ async function reloadConversation(): Promise<boolean> {
     state.taskConversationLatest = page.conversation.latest_sequence || 0;
     if (hasTurnConflict(state.selectedTask, state.taskConversation)) scheduleTaskRefresh(taskID);
     return true;
+  } catch (error) {
+    if (version !== conversationVersion || handleTaskAccessError(error)) return false;
+    restore();
+    setMessage("error", t("task.openFailed"));
+    return false;
   } finally {
     if (version === conversationVersion) {
       conversationLoading = false;
@@ -4127,7 +4149,9 @@ function taskRuntimeSignature(detail: TaskDetail | null): string {
 let mailRefreshRequested = false;
 
 async function loadTaskMail(taskID: string): Promise<void> {
-  if (state.selectedTask?.task.id !== taskID && state.selectedTask) return;
+  const version = taskOpenVersion;
+  const current = () => version === taskOpenVersion && state.selectedTask?.task.id === taskID;
+  if (!current()) return;
   state.taskMailLoading = true;
   state.taskMailError = "";
   try {
@@ -4135,22 +4159,79 @@ async function loadTaskMail(taskID: string): Promise<void> {
       api.taskMail(taskID),
       api.mailAccounts().catch(() => null),
     ]);
-    if (state.selectedTask?.task.id !== taskID) return;
+    if (!current()) return;
     state.taskMailOptions = options;
     if (accounts) state.mailAccounts = accounts.accounts || [];
   } catch (error) {
-    state.taskMailError = error instanceof Error ? error.message : String(error);
+    if (current()) state.taskMailError = error instanceof Error ? error.message : String(error);
   } finally {
-    state.taskMailLoading = false;
-    if (state.selectedTask?.task.id === taskID) {
+    if (current()) {
+      state.taskMailLoading = false;
       syncTaskMailIndicator();
       render();
     }
   }
 }
 
+function clearOwnerTaskView(): void {
+  cancelTaskOpen();
+  stopTaskToolPanels();
+  closeEvents();
+  state.selectedTask = null;
+  state.taskConversation = [];
+  state.taskContext = null;
+  state.taskMailOptions = null;
+  state.taskChannelState = null;
+  state.taskDraft = "";
+  resetTaskSharedControlState();
+  clearTaskCardFocusReturn();
+  clearNavigationSnapshot();
+}
+
+function endOwnerSession(): void {
+  clearOwnerTaskView();
+  state.auth = {...state.auth!, authenticated: false};
+  api.setCSRF();
+  onboarding?.reset();
+  state.selectedProject = null;
+  authRecoveryOpen = false;
+  closeGlobalEvents();
+  stopUpdateBadge();
+}
+
+function handleTaskAccessError(error: unknown): boolean {
+  const status = (error as {status?: number} | null)?.status;
+  if (status === 404) {
+    clearOwnerTaskView();
+    // A focused editor or modal must not defer removal of an unavailable page.
+    app?.replaceChildren();
+    state.error = t("task.unavailable");
+    refreshListData();
+  } else if (status === 401 || status === 403) {
+    endOwnerSession();
+    state.error = t("task.sessionLost");
+  } else {
+    return false;
+  }
+  render();
+  return true;
+}
+
+function clearTaskRetry(): void {
+  if (taskRetryTimer !== null) window.clearTimeout(taskRetryTimer);
+  taskRetryTimer = null;
+}
+
+function syncRefreshWarning(): void {
+  const banner = document.querySelector<HTMLElement>("#task-refresh-warning");
+  if (!banner) return;
+  banner.hidden = !taskRefreshFailures;
+  const button = banner.querySelector("button");
+  if (button) button.disabled = taskRefreshPending;
+}
+
 async function refreshTaskRuntime(taskID: string): Promise<void> {
-  if (state.selectedTask?.task.id !== taskID) return;
+  if (state.taskDetailLoading || state.selectedTask?.task.id !== taskID) return;
   const version = taskOpenVersion;
   const agentID = state.selectedTaskAgent;
   if (conversationLoading) {
@@ -4165,7 +4246,9 @@ async function refreshTaskRuntime(taskID: string): Promise<void> {
   if (taskRefreshTimer !== null) window.clearTimeout(taskRefreshTimer);
   taskRefreshTimer = null;
   if (!taskRefreshPending) taskRefreshQueued = false;
+  clearTaskRetry();
   taskRefreshPending = true;
+  if (taskRefreshFailures) syncRefreshWarning();
   const previous = state.selectedTask;
   const previousStatus = previous.task.status;
   const previousSignature = taskRuntimeSignature(previous);
@@ -4181,15 +4264,25 @@ async function refreshTaskRuntime(taskID: string): Promise<void> {
       api.task(taskID),
       api.agentConversation(taskID, agentID, {after, limit: 100, categories: selectedConversationCategories()}),
     ]);
+    if (current()) taskRefreshFailures = 0;
   } catch (error) {
-    if (!current()) return;
+    if (!current() || handleTaskAccessError(error)) return;
     api.resetTaskReads();
-    // A heartbeat may immediately stop fallback after a failed read.
-    syncTaskClock(previous, "retry");
-    throw error;
+    taskRefreshQueued = false;
+    taskRefreshFailures++;
+    // Coalesce SSE, heartbeat checks and fallback behind one retry. A
+    // successful heartbeat does not mean the missed snapshot was recovered.
+    if (events) {
+      taskRetryTimer = window.setTimeout(() => {
+        taskRetryTimer = null;
+        if (current()) scheduleTaskRefresh(taskID);
+      }, Math.min(30_000, 500 * 2 ** Math.min(taskRefreshFailures - 1, 6)));
+    }
+    return;
   } finally {
     if (current()) {
       taskRefreshPending = false;
+      syncRefreshWarning();
       if (taskRefreshQueued) scheduleTaskRefresh(taskID);
     }
   }
@@ -6253,7 +6346,7 @@ function bindTaskBand(): void {
   document.querySelectorAll<HTMLElement>("[data-task-band-open]").forEach(button => {
     button.addEventListener("click", () => {
       const taskID = button.dataset.taskBandOpen || "";
-      if (!taskID || openingTaskID) return;
+      if (!taskID || openingTaskID === taskID) return;
       if (taskID === state.selectedTask?.task.id) {
         if (taskBandNarrow()) {
           state.taskBandNarrowOpen = false;
@@ -7001,13 +7094,13 @@ function runTaskClock(): void {
 
 // Healthy heartbeats carry no state. Bound silence for a running Turn,
 // without polling idle Tasks or competing with the disconnected fallback.
-function syncTaskClock(detail: TaskDetail, settlement: "arm" | "keep" | "retry" = "arm"): void {
+function syncTaskClock(detail: TaskDetail, settlement: "arm" | "keep" = "arm"): void {
   const running = hasActiveTaskTurn(detail);
   // afterTurnTerminal updates the Agent after publishing the Turn event.
   // A second mixed snapshot must neither cancel nor restart the one-shot check.
   const settling = events && !running && detail.turns?.length && (detail.latest_round?.status === "running"
     || detail.agents.some(agent => ["active", "running", "starting", "preparing"].includes(agent.status)));
-  if (settling && (settlement === "keep" || (settlement === "retry" && taskCheckTimer !== null))) return;
+  if (settling && settlement === "keep") return;
   if (taskCheckTimer !== null) window.clearTimeout(taskCheckTimer);
   taskCheckTimer = null;
   if (!events || !running) {
@@ -7023,7 +7116,7 @@ function syncTaskClock(detail: TaskDetail, settlement: "arm" | "keep" | "retry" 
     // An opening stream can cancel fallback before its first tick. Always
     // enqueue settlement, even if it has to follow an in-flight refresh.
     if (settling || (taskFallbackTimer === null && !taskRefreshPending)) scheduleTaskRefresh(detail.task.id);
-  }, running || settlement === "retry" ? 10_000 : 1_000);
+  }, running ? 10_000 : 1_000);
 }
 
 interface ConversationAnchor {
@@ -7660,6 +7753,12 @@ function completeAction(detail: TaskDetail): string {
 
 function taskDetailView(detail: TaskDetail): string {
   const loadingDetail = state.taskDetailLoading;
+  if (loadingDetail && taskOpenError) {
+    return shell(`<section class="task-screen">
+      <header class="task-head"><button id="back-tasks">←</button><div class="task-title-block"><h1><span class="task-code">${escapeHTML(detail.task.code || "")}</span><span class="task-title-text">${escapeHTML(detail.task.title)}</span></h1></div></header>
+      <div class="task-detail-loading" role="alert"><strong>${escapeHTML(taskOpenError)}</strong><button type="button" class="primary" id="retry-task-open">${t("common.retry")}</button></div>
+    </section>`, {taskShell: true, taskBand: taskBandHTML()});
+  }
   const {archivedReadOnly, remoteReadOnly, completed} = taskComposerFlags(detail);
   const draft = detail.task.status === "draft";
   const selectedAgent = detail.agents.find(item => item.agent_id === state.selectedTaskAgent);
@@ -7671,7 +7770,7 @@ function taskDetailView(detail: TaskDetail): string {
   const taskMeta = `${detail.task.project_id === "project_pet" ? t("pet.settings.pet") : project?.name || "-"} · ${workspace?.name || "-"} · ${formatTaskHeaderAgents(detail.task.collaboration_mode, agentCount, detail.task.max_agents)}`;
   const chat = `<section class="conversation${draft ? " is-draft" : ""}">
     ${archivedReadOnly ? `<div class="task-failure-banner remote-readonly"><strong>渠道归档只读</strong><span>该渠道实例已归档</span><small>历史内容可查看和导出，不能继续执行或修改</small></div>` : remoteReadOnly ? `<div class="task-failure-banner remote-readonly"><strong>其他设备的只读 Task</strong><span>所属设备：${escapeHTML(detail.task.owner_device_id || "未知")}</span><small>可查看同步历史，不能在本机执行或修改</small><div class="remote-readonly-actions"><button type="button" id="takeover-task">${icon("copy")}接管到本机</button><button type="button" class="danger" data-retire-remote-task="${detail.task.id}">${icon("close")}移除孤立任务</button></div></div>` : ""}
-    <div id="task-failure-slot">${taskFailureBannerHtml(detail)}</div>
+    <div><div id="task-refresh-warning" class="task-failure-banner" role="alert" ${taskRefreshFailures ? "" : "hidden"}><strong>${t("task.refreshFailed")}</strong><span></span><button type="button" ${taskRefreshPending ? "disabled" : ""}>${t("common.retry")}</button></div><div id="task-failure-slot">${taskFailureBannerHtml(detail)}</div></div>
     ${draft ? draftOverview(detail, workspace) : ""}
     <div class="conversation-stream">${renderConversationFilter(state.taskCategories, state.taskConversation.length)}<div class="messages" id="conversation-list">${loadingDetail ? `<div class="task-detail-loading" role="status">${icon("spinner", true)}<strong>正在打开任务</strong><small>加载最近 ${initialConversationPageSize} 条消息…</small></div>` : conversationListHtml()}</div><button type="button" id="conversation-new-messages" class="conversation-new-messages" hidden>${t("conversation.newMessagesFallback")}</button><button class="command-palette-fab task-search-fab" data-command-palette-open aria-label="${t("palette.search")}">${icon("search")}</button></div>
     <div id="agent-turn-slot">${renderAgentTurnCard(detail, state.taskRealtimeState, undefined, state.selectedTaskAgent, {conversationItems: state.taskConversation, canInterrupt: !taskComposerFlags(detail).readOnly})}</div>
@@ -7984,7 +8083,7 @@ function patchConversationList(
 
 function updateTaskLiveRegions(): void {
   const detail = state.selectedTask;
-  if (!detail) return;
+  if (!detail || state.taskDetailLoading) return;
   if (appPointerActive) {
     taskLivePending = true;
     return;
@@ -8485,7 +8584,7 @@ function bindTaskListControls(root: ParentNode = document): void {
     input.addEventListener("compositionend", update);
   });
   const openTaskFromCard = (taskID: string): void => {
-    if (!taskID || openingTaskID) return;
+    if (!taskID || openingTaskID === taskID) return;
     if (taskBatch) {
       root.querySelector<HTMLInputElement>(`[data-task-pick="${CSS.escape(taskID)}"]`)?.click();
       return;
@@ -8782,16 +8881,7 @@ function bindCommon(): void {
     const button = document.querySelector<HTMLElement>("#logout");
     void runWithFeedback(button, "退出中", async () => {
       await api.logout();
-      state.auth = {...state.auth!, authenticated: false};
-      onboarding?.reset();
-      state.selectedTask = null;
-      clearTaskCardFocusReturn();
-      state.selectedProject = null;
-      authRecoveryOpen = false;
-      clearNavigationSnapshot();
-      closeEvents();
-      closeGlobalEvents();
-      stopUpdateBadge();
+      endOwnerSession();
       render();
     });
   });
@@ -9387,6 +9477,12 @@ function bindCommon(): void {
     setMessage("notice", `${agentID} 配置已更新，下一个 Turn 生效`);
   });
   document.querySelector("#back-tasks")?.addEventListener("click", () => closeTaskDetail());
+  document.querySelector("#retry-task-open")?.addEventListener("click", () => {
+    if (!openingTaskID && taskOpenError && state.selectedTask) void openTask(state.selectedTask.task.id, state.selectedTask.task);
+  });
+  document.querySelector("#task-refresh-warning button")?.addEventListener("click", () => {
+    if (!taskRefreshPending && state.selectedTask) void refreshTaskRuntime(state.selectedTask.task.id);
+  });
   bindWorkspaceEntries();
   document.querySelector<HTMLFormElement>("#task-takeover-form")?.addEventListener("submit", event => {
     event.preventDefault();
@@ -9569,6 +9665,9 @@ function bindMessageAttachments(composer: HTMLFormElement): void {
   if (drop) {
     drop.bindTaskAttachmentDrop(composer, hint, blockedReason, upload, showError);
   } else {
+    void taskAttachmentDropPage.load().then(module => {
+      if (composer.isConnected) module?.bindTaskAttachmentDrop(composer, hint, blockedReason, upload, showError);
+    });
     // Keep the browser from navigating to the local file while Task detail loads
     // or if the optional drop module is unavailable.
     for (const type of ["dragover", "drop"] as const) {
@@ -9743,9 +9842,10 @@ function bindTaskToolbar(): void {
   });
   document.querySelectorAll<HTMLElement>("[data-conversation-category]").forEach(button => button.addEventListener("click", async () => {
     const category = button.dataset.conversationCategory as ConversationCategory;
+    const previous = {...state.taskCategories};
     state.taskCategories[category] = !state.taskCategories[category];
     if (!selectedConversationCategories().length) state.taskCategories.chat = true;
-    await reloadConversation();
+    await reloadConversation(() => { state.taskCategories = previous; });
     render();
   }));
   bindConversationLiveControls();
@@ -10141,7 +10241,7 @@ function updateRealtimeState(value: State["taskRealtimeState"]): void {
 }
 
 function scheduleTaskRefresh(taskID: string): void {
-  if (!events || state.selectedTask?.task.id !== taskID) return;
+  if (!events || state.selectedTask?.task.id !== taskID || taskRetryTimer !== null) return;
   if (taskRefreshPending || conversationLoading) {
     taskRefreshQueued = true;
     return;
@@ -10172,7 +10272,7 @@ function startTaskFallback(taskID: string, announce = true, immediate = true): v
   if (announce) updateRealtimeState("fallback");
   if (taskFallbackTimer !== null) return;
   const refresh = async () => {
-    if (state.selectedTask?.task.id !== taskID || taskRefreshPending || taskRefreshTimer !== null) return;
+    if (state.selectedTask?.task.id !== taskID || taskRefreshPending || taskRefreshTimer !== null || taskRetryTimer !== null) return;
     try {
       await refreshTaskRuntime(taskID);
     } catch {
@@ -10225,6 +10325,8 @@ async function loadOlderConversation(): Promise<void> {
     }
     const count = document.querySelector<HTMLElement>("#conversation-filter-loaded");
     if (count) count.textContent = `${state.taskConversation.length} 条已加载`;
+  } catch (error) {
+    if (version === conversationVersion && !handleTaskAccessError(error)) setMessage("error", t("task.openFailed"));
   } finally {
     if (version === conversationVersion) loadingOlderConversation = false;
   }
@@ -10394,6 +10496,8 @@ function openEvents(taskID: string, after = 0): void {
 }
 
 function closeEvents(): void {
+  clearTaskRetry();
+  taskRefreshFailures = 0;
   events?.close();
   events = null;
   taskRefreshVersion++;
@@ -10484,6 +10588,7 @@ function flushDeferredListRefresh(): void {
 // silently drop a pending refresh.
 async function performListRefresh(): Promise<void> {
   listRefreshInFlight = true;
+  const owner = state.auth;
   const requestedBandRevision = bandRevision;
   const deletionVersion = taskDeletionVersion;
   perfMetrics.listRefreshRequests++;
@@ -10524,7 +10629,10 @@ async function performListRefresh(): Promise<void> {
       if (taskListPointerActive || hasActiveTextEditor()) state.renderPending = true;
       else if (!patchTaskList()) render();
     }
-  } catch {
+  } catch (error) {
+    // A global read may be the first one to notice an expired session.
+    const status = (error as {status?: number} | null)?.status;
+    if (owner === state.auth && state.selectedTask && (status === 401 || status === 403)) handleTaskAccessError(error);
     // Transient failures are retried by a queued event or SSE reconnect.
   } finally {
     listRefreshInFlight = false;

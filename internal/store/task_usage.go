@@ -15,17 +15,20 @@ const taskUsageTimingIndex = `CREATE INDEX IF NOT EXISTS idx_turns_usage_timing
  ON turns(task_id,sequence,status,agent_id,started_at,first_event_at,backend_finished_at)
  WHERE status IN ('succeeded','failed','interrupted','blocked')`
 
+// Walk settled timings once, then seek the matching token row by the
+// unique pair. Go already discards malformed and empty objects. Avoid
+// parsing and serializing every JSON object in SQLite as well.
 const taskUsageSQL = `
  WITH history AS (
    SELECT t.id,d.agent_id,t.backend_session_id,t.sequence,d.status,t.usage_json,d.started_at,d.first_event_at,d.backend_finished_at,
           COALESCE(NULLIF(b.backend,''),r.backend,'') backend,
           COALESCE(NULLIF(r.model_id,''),b.model_id,'') model_id,r.wire_model
    FROM turns d INDEXED BY idx_turns_usage_timing
-   JOIN turns t INDEXED BY idx_turns_token_usage ON t.task_id=d.task_id AND t.sequence=d.sequence
+   CROSS JOIN turns t INDEXED BY idx_turns_token_usage ON t.task_id=d.task_id AND t.sequence=d.sequence
    LEFT JOIN runtime_config_snapshots r ON r.id=t.runtime_config_snapshot_id
    LEFT JOIN backend_sessions b ON b.task_id=t.task_id AND b.id=t.backend_session_id
    WHERE d.task_id=? AND d.status IN ('succeeded','failed','interrupted','blocked')
-     AND CASE WHEN json_valid(t.usage_json) THEN json_type(t.usage_json)='object' AND json(t.usage_json)<>'{}' ELSE 0 END
+     AND t.usage_json NOT IN ('','{}','null')
    UNION ALL
    SELECT '',b.agent_id,b.id,0,'',b.context_usage_json,'','','',b.backend,b.model_id,NULL
    FROM backend_sessions b WHERE b.task_id=? AND b.backend<>'dsh'
@@ -91,7 +94,12 @@ func (s *taskUsageSession) record(a *domain.TaskUsageAccumulator, turn domain.Tu
 
 // TaskUsage reads settled turns across all rounds and agents.
 func (s *Store) TaskUsage(ctx context.Context, taskID string) (domain.TaskUsageSummary, error) {
-	rows, err := s.queryWithIndexFallback(ctx, taskUsageSQL, taskUsageFallbackSQL, taskID, taskID)
+	conn, release, err := s.acquireReader(ctx, "usage")
+	if err != nil {
+		return domain.TaskUsageSummary{}, err
+	}
+	defer release()
+	rows, err := queryWithIndexFallback(ctx, conn, taskUsageSQL, taskUsageFallbackSQL, taskID, taskID)
 	if err != nil {
 		return domain.TaskUsageSummary{}, err
 	}

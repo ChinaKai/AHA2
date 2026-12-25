@@ -76,7 +76,8 @@ type Store struct {
 	legacyRootsMu   sync.RWMutex
 	legacyRootsGate func(projectID string) bool
 
-	databaseStats databaseStatsCache
+	databaseStats     databaseStatsCache
+	conversationReads conversationReadQueue
 
 	// hardwareIO holds terminal IO in append-only files under
 	// <data-dir>/hardware-io. The primary Store owns it; OpenSecondary shares
@@ -273,6 +274,7 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	s.conversationReads.close()
 	hardwareErr := s.closeHardwareIO()
 	return errors.Join(s.db.Close(), hardwareErr)
 }

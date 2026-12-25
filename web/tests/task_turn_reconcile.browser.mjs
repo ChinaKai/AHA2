@@ -123,6 +123,7 @@ function fixture({id, parallel, crossed, finished, agentLag, openDelay}) {
     if (path.endsWith("/channel-routes")) return json({destinations: [], members: [], contacts: []});
     const current = tasks.find(t => path === "/tasks/" + t.id);
     if (current) {
+      f.lastDetail = init.signal;
       f.details++;
       if (f.failReads > 0) {
         f.failReads--;
@@ -141,6 +142,8 @@ function fixture({id, parallel, crossed, finished, agentLag, openDelay}) {
         turns, agents, memory: {}, hardware: [], event_cursor: f.cursor, server_time_ms: Date.now()});
     }
     if (path.endsWith("/conversation")) {
+      f.lastPage = init.signal;
+      if (f.accessStatus) return json({}, {status: f.accessStatus});
       const agent = path.split("/").at(-2);
       const after = Number(params.get("after"));
       const categories = params.get("categories").split(",");
@@ -181,12 +184,14 @@ async function open(t, options = {}) {
       file.endsWith(".css") ? "text/css" : file.endsWith(".html") ? "text/html" : "application/octet-stream"});
   });
   const start = new Date("2026-01-01T00:00:00Z");
-  await page.clock.install({time: start});
-  await page.clock.pauseAt(new Date(+start + 1000));
+  if (!options.realTime) {
+    await page.clock.install({time: start});
+    await page.clock.pauseAt(new Date(+start + 1000));
+  }
   await page.addInitScript(fixture, {id: "example", ...options});
   await page.goto("http://fixture.test/");
   await page.waitForFunction(() => document.querySelector("#message-form textarea:enabled"), null, {timeout: 5000});
-  await page.clock.runFor(300);
+  if (!options.realTime) await page.clock.runFor(300);
   return page;
 }
 
@@ -499,7 +504,7 @@ test("a failed deadline read and failed fallback cannot disable the next check",
     fixture.failReads = 2;
     fixture.finish("interrupted");
   });
-  await beats(page, 11);
+  await beats(page, 13); // includes backoff and the trailing debounce
   assert.equal((await snapshot(page)).details, 3);
   await beats(page, 11);
   stopped(await snapshot(page));
@@ -631,7 +636,7 @@ for (const part of ["detail", "page"]) {
       fixture.timeouts = 2;
       fixture.finish();
     }, part);
-    await beats(page, 11);
+    await beats(page, 13); // includes backoff and the trailing debounce
     assert.equal(await page.evaluate(() => fixture.timeouts), 0);
     await beats(page, 11);
     const done = await snapshot(page);
@@ -660,20 +665,115 @@ test("a body timeout on the first settlement read still recovers after delayed o
   assert.deepEqual(await snapshot(page), done);
 });
 
-test("opening page body failure is handled while detail is pending and allows retry", async t => {
+for (const part of ["detail", "page"]) {
+  test(`opening ${part} timeout stays on the target, cancels its sibling and retries in place`, async t => {
+    const page = await open(t);
+    await page.evaluate(part => {
+      fixture.hold(part === "page" ? "detail" : "page");
+      fixture.timeoutPart = part;
+      fixture.timeouts = 1;
+      document.querySelector('[data-task-band-open="other"]').click();
+    }, part);
+    await page.clock.runFor(200);
+    assert.match(await page.locator(".task-detail-loading").innerText(), /超时/);
+    assert.equal(await page.locator(".task-head .task-title-text").innerText(), "other");
+    assert.equal(await page.evaluate(part => (part === "page" ? fixture.lastDetail : fixture.lastPage).aborted, part), true);
+    await page.clock.runFor(30000);
+    assert.equal(await page.evaluate(() => fixture.details), 2);
+    await page.evaluate(() => document.querySelector("#retry-task-open").click());
+    await page.clock.runFor(300);
+    await page.evaluate(() => fixture.release());
+    assert.match((await snapshot(page)).summary, /Turn 9.*1 active/);
+    assert.equal((await snapshot(page)).details, 3);
+  });
+}
+
+test("switch and back abort a pending open, even if the transport ignores cancellation", async t => {
+  const page = await open(t);
+  for (const target of ['[data-task-band-open="example"]', "#back-tasks"]) {
+    const aborted = await page.evaluate(target => {
+      fixture.hold("detail");
+      document.querySelector('[data-task-band-open="other"]').click();
+      const signal = fixture.lastDetail;
+      document.querySelector(target).click();
+      fixture.release();
+      return signal.aborted;
+    }, target);
+    assert.equal(aborted, true);
+    await page.clock.runFor(300);
+    if (target === "#back-tasks") assert.equal(await page.locator(".task-screen").count(), 0);
+    else assert.match((await snapshot(page)).summary, /Turn 1/);
+  }
+});
+
+test("a failed refresh preserves draft and messages, coalesces events and allows immediate retry", async t => {
   const page = await open(t);
   await page.evaluate(() => {
-    fixture.hold("detail");
-    fixture.timeoutPart = "page";
-    fixture.timeouts = 1;
+    const input = document.querySelector("#message-form textarea");
+    input.focus();
+    input.value = "draft after failure";
+    input.dispatchEvent(new Event("input", {bubbles:true}));
+    fixture.failReads = 1;
+    fixture.finish();
+    fixture.signal();
+  });
+  await page.clock.runFor(250);
+  assert.equal(await page.locator("#task-refresh-warning").isVisible(), true);
+  assert.match(await page.locator("#conversation-list").innerText(), /history 20/);
+  assert.equal((await snapshot(page)).draft, "draft after failure");
+  await page.evaluate(() => { for(let i=0;i<100;i++) fixture.signal("update", ++fixture.cursor); });
+  await page.clock.runFor(250);
+  assert.equal((await snapshot(page)).details, 2);
+  await page.evaluate(() => document.querySelector("#task-refresh-warning button").click());
+  await page.clock.runFor(500);
+  assert.equal((await snapshot(page)).details, 3);
+  assert.equal((await snapshot(page)).draft, "draft after failure");
+  assert.equal(await page.locator("#task-refresh-warning").isVisible(), false);
+  assert.match(await page.locator("#conversation-list").innerText(), /synthetic reply/);
+});
+
+for (const status of [401, 403, 404]) {
+  test(`a ${status} refresh hides old messages even with a focused editor`, async t => {
+    const page = await open(t);
+    await page.evaluate(status => {
+      document.querySelector("#message-form textarea").focus();
+      fixture.accessStatus = status;
+      fixture.signal("update", ++fixture.cursor);
+    }, status);
+    await page.clock.runFor(300);
+    assert.equal(await page.locator(".task-screen").count(), 0);
+    assert.equal(await page.locator("#message-form").count(), 0);
+    if (status !== 404) assert.equal(await page.locator("#auth-form").count(), 1);
+    await page.clock.runFor(30000);
+    assert.equal(await page.evaluate(() => fixture.details), 2);
+  });
+}
+
+test("a real fetch deadline aborts a pending detail without replaying a write", {timeout: 25000}, async t => {
+  const page = await open(t, {realTime: true});
+  // Use Chromium's native AbortSignal.timeout. No synthetic rejection, timer
+  // advancement, navigation or visit reset can trigger the first abort.
+  const reason = await page.evaluate(async () => {
+    const fetch = window.fetch;
+    let resolve;
+    const aborted = new Promise(done => { resolve = done; });
+    window.fetch = (path, init) => {
+      if (path !== "/api/v1/tasks/other") return fetch(path, init);
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => {
+        resolve(init.signal.reason.name);
+        reject(init.signal.reason);
+      }, {once:true}));
+    };
     document.querySelector('[data-task-band-open="other"]').click();
+    const result = await aborted;
+    window.fetch = fetch;
+    return result;
   });
-  await page.clock.runFor(200);
-  assert.match(await page.locator("body").innerText(), /body deadline/);
-  await page.evaluate(() => {
-    fixture.release();
-    document.querySelector('[data-task="other"] [data-task-open]').click();
-  });
-  await page.clock.runFor(300);
-  assert.match((await snapshot(page)).summary, /Turn 9.*1 active/);
+  assert.equal(reason, "TimeoutError");
+  await page.waitForSelector("#retry-task-open");
+  assert.match(await page.locator(".task-detail-loading").innerText(), /超时/);
+  await page.evaluate(() => document.querySelector("#retry-task-open").click());
+  await page.waitForSelector("#message-form textarea:enabled");
+  assert.match((await snapshot(page)).summary, /Turn 9/);
+  assert.equal(await page.evaluate(() => fixture.posts.length), 0);
 });

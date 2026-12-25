@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,6 +13,11 @@ import (
 )
 
 func (s *Store) EnsureOwnerAssistant(ctx context.Context, now time.Time) (domain.OwnerAssistant, error) {
+	// Called from the pet detail and background polling. Even an ignored
+	// INSERT queues behind every in-progress write on the sole writer.
+	if item, err := s.OwnerAssistant(ctx, "assistant_default"); !errors.Is(err, sql.ErrNoRows) {
+		return item, err
+	}
 	// Preserve stored preferences. A fresh assistant opts in only through
 	// Settings, with a fallback for a legacy Task whose assistant row is gone.
 	_, err := s.db.ExecContext(ctx, `
