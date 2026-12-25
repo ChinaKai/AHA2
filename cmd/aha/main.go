@@ -747,7 +747,9 @@ func runControlPlane(ctx context.Context, options serveOptions, ready func()) er
 	}
 	if err != nil {
 		logger.Error("initializing self-update", "error", err)
-	} else {
+	}
+	// Startup I/O contention can clear after the HTTP server starts.
+	if update != nil {
 		apiConfig.SystemUpdater = update
 	}
 	apiServer := httpapi.New(apiConfig)
