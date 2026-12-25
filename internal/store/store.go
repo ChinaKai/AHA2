@@ -77,6 +77,7 @@ type Store struct {
 	legacyRootsGate func(projectID string) bool
 
 	databaseStats     databaseStatsCache
+	usage             taskUsageCache
 	conversationReads conversationReadQueue
 
 	// hardwareIO holds terminal IO in append-only files under

@@ -16,7 +16,7 @@ func TestPetWorkbenchIndexesMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = legacy.Close() })
-	if _, err := legacy.db.ExecContext(ctx, `
+	if _, err := legacy.db.ExecContext(ctx, dropTaskUsageVersionsSQL()+`
 		DROP TRIGGER task_event_parent;
 		DROP TRIGGER task_delete_events;
 		DROP INDEX idx_conversation_pet_delegate;

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"maps"
 	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -67,12 +69,43 @@ func (s *Store) TaskListTokenTotals(ctx context.Context, taskIDs []string) (map[
 	if len(taskIDs) == 0 {
 		return totals, nil
 	}
-	conn, release, err := s.acquireReader(ctx, "list_usage")
+	tx, versions, release, err := s.usageReader(ctx, "list_usage", taskIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	rows, err := queryWithIndexFallback(ctx, conn, taskListUsageSQL, taskListUsageFallbackSQL, encodeJSON(taskIDs))
+	var missing []string
+	for _, id := range taskIDs {
+		if rev, ok := versions[id]; ok {
+			if total, hit := s.usage.list.get(id, rev); hit {
+				if total.present {
+					totals[id] = total.value
+				}
+				continue
+			}
+		}
+		missing = append(missing, id)
+	}
+	if len(missing) == 0 {
+		return totals, nil
+	}
+	fresh, err := readTaskListTotals(ctx, tx, missing)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range missing {
+		if rev, ok := versions[id]; ok {
+			value, present := fresh[id]
+			s.usage.list.put(id, rev, listTotal{value, present}, 4096)
+		}
+	}
+	maps.Copy(totals, fresh)
+	return totals, nil
+}
+
+func readTaskListTotals(ctx context.Context, tx *sql.Tx, taskIDs []string) (map[string]float64, error) {
+	totals := make(map[string]float64, len(taskIDs))
+	rows, err := queryWithIndexFallback(ctx, tx, taskListUsageSQL, taskListUsageFallbackSQL, encodeJSON(taskIDs))
 	if err != nil {
 		return nil, err
 	}

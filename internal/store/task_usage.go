@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
@@ -94,12 +95,26 @@ func (s *taskUsageSession) record(a *domain.TaskUsageAccumulator, turn domain.Tu
 
 // TaskUsage reads settled turns across all rounds and agents.
 func (s *Store) TaskUsage(ctx context.Context, taskID string) (domain.TaskUsageSummary, error) {
-	conn, release, err := s.acquireReader(ctx, "usage")
+	tx, versions, release, err := s.usageReader(ctx, "usage", []string{taskID})
 	if err != nil {
 		return domain.TaskUsageSummary{}, err
 	}
 	defer release()
-	rows, err := queryWithIndexFallback(ctx, conn, taskUsageSQL, taskUsageFallbackSQL, taskID, taskID)
+	rev, ok := versions[taskID]
+	if ok {
+		if summary, hit := s.usage.detail.get(taskID, rev); hit {
+			return cloneUsageSummary(summary), nil
+		}
+	}
+	summary, err := readTaskUsage(ctx, tx, taskID)
+	if err == nil && ok && cacheableUsageSummary(summary) {
+		s.usage.detail.put(taskID, rev, cloneUsageSummary(summary), 128)
+	}
+	return summary, err
+}
+
+func readTaskUsage(ctx context.Context, tx *sql.Tx, taskID string) (domain.TaskUsageSummary, error) {
+	rows, err := queryWithIndexFallback(ctx, tx, taskUsageSQL, taskUsageFallbackSQL, taskID, taskID)
 	if err != nil {
 		return domain.TaskUsageSummary{}, err
 	}
