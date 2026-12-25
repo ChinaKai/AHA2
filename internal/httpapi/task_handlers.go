@@ -1171,7 +1171,10 @@ func (s *Server) contextForAgent(writer http.ResponseWriter, request *http.Reque
 	ctx, cancel := context.WithTimeout(request.Context(), timeout)
 	defer cancel()
 	key := agentContextKey{task: request.PathValue("id"), agent: agentID}
+	started := time.Now()
 	data, err := s.agentContextReads.read(ctx, key, timeout, s.loadAgentContext)
+	store.RecordReadTime(ctx, "context_wait", started)
+	defer store.RecordReadTime(ctx, "response", time.Now())
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		writeError(writer, http.StatusGatewayTimeout, "context_timeout")
@@ -1187,6 +1190,9 @@ func (s *Server) contextForAgent(writer http.ResponseWriter, request *http.Reque
 }
 
 func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map[string]any, error) {
+	// All callers measure context_wait. Only the initiating request owns
+	// the stages of this shared load.
+	defer store.RecordReadTime(ctx, "context_load", time.Now())
 	taskID, agentID := key.task, key.agent
 	task, err := s.store.Task(ctx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1199,10 +1205,13 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 	if err != nil {
 		return nil, err
 	}
+	started := time.Now()
 	memory, err := app.TaskMemoryForRead(ctx, s.store, task, nil)
+	store.RecordReadTime(ctx, "memory", started)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	started = time.Now()
 	round, err := s.store.LatestRound(ctx, taskID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -1214,6 +1223,8 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 	now := time.Now().UTC()
 	applyRoundTiming(&round, now)
 	applyTurnTimings(turns, now)
+	store.RecordReadTime(ctx, "round_read", started)
+	started = time.Now()
 	s.applyTurnContextUsage(ctx, turns)
 	latest, err := s.store.LatestTurnForAgent(ctx, taskID, agentID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1224,10 +1235,14 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 		s.applyTurnContextUsage(ctx, latestTurns)
 		latest = latestTurns[0]
 	}
+	store.RecordReadTime(ctx, "turn_context", started)
+	started = time.Now()
 	sessions, err := s.store.ListSessionUsageForAgent(ctx, taskID, agentID)
+	store.RecordReadTime(ctx, "session_usage", started)
 	if err != nil {
 		return nil, err
 	}
+	started = time.Now()
 	workspace, err := s.runtimeWorkspace(ctx, task.WorkspaceID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -1258,6 +1273,7 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 		metrics["session_size_bytes"] = size
 		metrics["session_exists"] = exists
 	}
+	store.RecordReadTime(ctx, "session_metrics", started)
 	contextUsage := latest.Usage
 	contextPercent := turnContextPercent(latest)
 	if active, _ := metrics["session_active"].(bool); !active && latest.Status.Terminal() {
@@ -1280,7 +1296,9 @@ func (s *Server) loadAgentContext(ctx context.Context, key agentContextKey) (map
 		}
 	}
 	if known {
+		started = time.Now()
 		liveInbox, err := s.store.AgentLiveInboxSnapshot(ctx, taskID, agentID)
+		store.RecordReadTime(ctx, "live_inbox", started)
 		if err != nil {
 			return nil, err
 		}
@@ -1816,7 +1834,10 @@ func (s *Server) submitMessageForAgent(writer http.ResponseWriter, request *http
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
+	started := time.Now()
 	turn, err := s.app.SubmitOwnerWebMessageWithAttachments(request.Context(), request.PathValue("id"), agentID, payload.Content, payload.AttachmentIDs)
+	store.RecordReadTime(request.Context(), "submit", started)
+	defer store.RecordReadTime(request.Context(), "response", time.Now())
 	if err != nil {
 		status := http.StatusBadRequest
 		code := "submit_message_failed"

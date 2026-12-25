@@ -11,9 +11,11 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-const taskAgentColumns = `
+const taskAgentFields = `
 	a.task_id,a.agent_id,a.role,a.status,a.title,a.runtime_config_snapshot_id,a.inherit_main,
-	a.created_at,a.updated_at,
+	a.created_at,a.updated_at`
+
+const taskAgentColumns = taskAgentFields + `,
 	(SELECT COUNT(*) FROM conversation_items c
 	 WHERE c.task_id=a.task_id AND c.stream_agent_id=a.agent_id AND c.sequence>a.last_read_sequence)`
 
@@ -37,6 +39,14 @@ func (s *Store) TaskAgent(ctx context.Context, taskID, agentID string) (domain.T
 		WHERE a.task_id=? AND a.agent_id=?`,
 		taskID, agentID,
 	))
+}
+
+// SchedulingAgent omits the unread count. A send needs the current runtime
+// and title even if the Agent has a long unread conversation.
+func (s *Store) SchedulingAgent(ctx context.Context, taskID, agentID string) (domain.TaskAgent, error) {
+	return scanTaskAgent(s.db.QueryRowContext(ctx, `
+		SELECT `+taskAgentFields+`,0 FROM task_agents a
+		WHERE a.task_id=? AND a.agent_id=?`, taskID, agentID))
 }
 
 func (s *Store) ListTaskAgents(ctx context.Context, taskID string) ([]domain.TaskAgent, error) {
@@ -578,10 +588,13 @@ func (s *Store) enqueueUserMessage(
 	attachmentSource *TaskMessageAttachmentSource,
 	wake domain.PetWake, reviewHead string,
 ) (domain.TaskRound, domain.AgentInboxItem, bool, bool, bool, string, error) {
+	begin := time.Now()
 	tx, err := s.db.BeginTx(ctx, nil)
+	RecordReadTime(ctx, "enqueue_begin", begin)
 	if err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
+	begin = time.Now()
 	defer tx.Rollback()
 	if message.ClientRequestID != "" {
 		existing, found, lookupErr := localOwnerMessageByRequestID(ctx, tx, message.ClientRequestID)
@@ -769,6 +782,7 @@ func (s *Store) enqueueUserMessage(
 	if err := tx.Commit(); err != nil {
 		return domain.TaskRound{}, domain.AgentInboxItem{}, false, false, false, "", err
 	}
+	RecordReadTime(ctx, "enqueue_tx", begin)
 	s.reportActivation(ctx, message.TaskID, activatedFrom)
 	return round, inbox, createdRound, true, false, message.ID, nil
 }
@@ -1183,13 +1197,39 @@ func (s *Store) SubAgentFanInState(ctx context.Context, roundID string) (active 
 	return active, terminalUnrouted, err
 }
 
+// An idle Agent has no matching row. Walking idx_turns_agent backwards
+// would visit its entire history to prove that, including inside the claim
+// transaction. Walk only the partial index of active Turns across Rounds.
+// The index is unique per Round, so keep sequence ordering for recovery.
+const activeAgentTurns = ` FROM turns INDEXED BY idx_turns_one_active_agent
+	WHERE task_id=? AND agent_id=? AND status IN ('queued','preparing','starting','running','waiting')`
+const latestActiveAgentTurn = activeAgentTurns + ` ORDER BY sequence DESC LIMIT 1`
+const hasActiveAgentTurn = `SELECT EXISTS(SELECT 1` + activeAgentTurns + `)`
+
+func (s *Store) HasActiveTurnForAgent(ctx context.Context, taskID, agentID string) (bool, error) {
+	conn, release, err := s.acquireReader(ctx, "active")
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	var active bool
+	err = conn.QueryRowContext(ctx, hasActiveAgentTurn, taskID, agentID).Scan(&active)
+	return active, err
+}
+
 func (s *Store) ActiveTurnForAgent(ctx context.Context, taskID, agentID string) (domain.Turn, error) {
-	return scanTurn(s.db.QueryRowContext(ctx, `
-		SELECT `+turnColumns+` FROM turns
-		WHERE task_id=? AND agent_id=? AND status IN ('queued','preparing','starting','running','waiting')
-		ORDER BY sequence DESC LIMIT 1`,
-		taskID, agentID,
-	))
+	return scanTurn(s.db.QueryRowContext(ctx, `SELECT `+turnColumns+latestActiveAgentTurn, taskID, agentID))
+}
+
+// LatestTurnForScheduling reads only the generation and the input to the
+// image follow-up anchor. The previous prompt can span many overflow pages.
+func (s *Store) LatestTurnForScheduling(ctx context.Context, taskID, agentID string) (domain.Turn, error) {
+	var turn domain.Turn
+	err := s.db.QueryRowContext(ctx, `
+		SELECT generation,status,result FROM turns
+		WHERE task_id=? AND agent_id=? ORDER BY sequence DESC LIMIT 1`, taskID, agentID).
+		Scan(&turn.Generation, &turn.Status, &turn.Result)
+	return turn, err
 }
 
 func (s *Store) LatestTurnForAgent(ctx context.Context, taskID, agentID string) (domain.Turn, error) {
@@ -1235,10 +1275,13 @@ func (s *Store) ClaimInboxAndCreateTurn(
 	if len(items) == 0 || turn.InboxBatchID == "" {
 		return domain.Turn{}, nil, fmt.Errorf("inbox batch is required")
 	}
+	begin := time.Now()
 	tx, err := s.db.BeginTx(ctx, nil)
+	RecordReadTime(ctx, "claim_begin", begin)
 	if err != nil {
 		return domain.Turn{}, nil, err
 	}
+	defer RecordReadTime(ctx, "claim_tx", time.Now())
 	defer tx.Rollback()
 	// Status is read after BEGIN IMMEDIATE acquired the write lock. A concurrent
 	// CompleteTask/Cancel/Block therefore either commits before this check and
@@ -1263,15 +1306,11 @@ func (s *Store) ClaimInboxAndCreateTurn(
 	case domain.TaskCompleted, domain.TaskCancelled, domain.TaskBlocked:
 		return domain.Turn{}, nil, ErrTaskNotRunnable
 	}
-	var active int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM turns
-		WHERE task_id=? AND agent_id=? AND status IN ('queued','preparing','starting','running','waiting')`,
-		turn.TaskID, turn.AgentID,
-	).Scan(&active); err != nil {
+	var active bool
+	if err := tx.QueryRowContext(ctx, hasActiveAgentTurn, turn.TaskID, turn.AgentID).Scan(&active); err != nil {
 		return domain.Turn{}, nil, err
 	}
-	if active > 0 {
+	if active {
 		return domain.Turn{}, nil, ErrActiveTurn
 	}
 	items, topic, err := prepareChannelTopicTurn(ctx, tx, items, turn)

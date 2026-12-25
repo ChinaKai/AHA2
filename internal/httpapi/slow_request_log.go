@@ -73,7 +73,11 @@ func slowRequestLogHandlerWithStats(logger *slog.Logger, threshold time.Duration
 			before = stats()
 		}
 		var timings *store.ReadTimings
-		if request.Method == http.MethodGet && (request.URL.Path == "/api/v1/tasks" || strings.HasPrefix(request.URL.Path, "/api/v1/tasks/") || request.URL.Path == "/api/v1/projects") {
+		path := request.URL.Path
+		taskPath := strings.HasPrefix(path, "/api/v1/tasks/")
+		read := request.Method == http.MethodGet && (path == "/api/v1/tasks" || taskPath || path == "/api/v1/projects")
+		message := request.Method == http.MethodPost && taskPath && strings.HasSuffix(path, "/messages")
+		if read || message {
 			ctx, spans := store.WithReadTimings(request.Context())
 			timings = spans
 			request = request.WithContext(ctx)

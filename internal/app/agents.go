@@ -1075,7 +1075,10 @@ func (s *Service) scheduleAgent(ctx context.Context, taskID, agentID string) (do
 }
 
 func (s *Service) scheduleAgentLocked(ctx context.Context, taskID, agentID string) (domain.Turn, bool, error) {
+	wait := time.Now()
 	s.scheduleMu.Lock()
+	store.RecordReadTime(ctx, "schedule_wait", wait)
+	defer store.RecordReadTime(ctx, "schedule_hold", time.Now())
 	defer s.scheduleMu.Unlock()
 	// Leftovers of a closed Round can sit in front of input for a newer
 	// Round: a stopped Turn returns its unconfirmed live claim to the queue
@@ -1110,7 +1113,10 @@ func (s *Service) scheduleAgentLocked(ctx context.Context, taskID, agentID strin
 // cancelling a closed Round's leftovers or suppressing an invalid group head.
 // cancelledTwice guards against repeatedly cancelling the same closed Round.
 func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancelledTwice string) (domain.Turn, bool, string, error) {
+	begin := time.Now()
 	items, err := s.store.PendingAgentInbox(ctx, taskID, agentID)
+	store.RecordReadTime(ctx, "pending_read", begin)
+	begin = time.Now()
 	if err != nil || len(items) == 0 {
 		return domain.Turn{}, false, "", err
 	}
@@ -1132,12 +1138,13 @@ func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancel
 	if s.scheduleSnapshotHook != nil {
 		s.scheduleSnapshotHook()
 	}
-	if _, err := s.store.ActiveTurnForAgent(ctx, taskID, agentID); err == nil {
-		return domain.Turn{}, false, "", nil
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	store.RecordReadTime(ctx, "reconcile", begin)
+	active, err := s.store.HasActiveTurnForAgent(ctx, taskID, agentID)
+	if err != nil || active {
 		return domain.Turn{}, false, "", err
 	}
-	agent, err := s.store.TaskAgent(ctx, taskID, agentID)
+	begin = time.Now()
+	agent, err := s.store.SchedulingAgent(ctx, taskID, agentID)
 	if err != nil {
 		return domain.Turn{}, false, "", err
 	}
@@ -1159,7 +1166,7 @@ func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancel
 		}
 		return domain.Turn{}, false, items[0].ID, nil
 	}
-	latest, latestErr := s.store.LatestTurnForAgent(ctx, taskID, agentID)
+	latest, latestErr := s.store.LatestTurnForScheduling(ctx, taskID, agentID)
 	if latestErr != nil && !errors.Is(latestErr, sql.ErrNoRows) {
 		return domain.Turn{}, false, "", latestErr
 	}
@@ -1195,6 +1202,7 @@ func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancel
 		turn.Instruction = instruction + imageFollowupAnchor(turn, latest, claimed, language)
 		return turn, nil
 	}
+	store.RecordReadTime(ctx, "turn_prepare", begin)
 	var claimed []domain.AgentInboxItem
 	turn, claimed, err = s.store.ClaimInboxAndCreateTurn(ctx, turn, items, render)
 	if err != nil {
@@ -1218,10 +1226,14 @@ func (s *Service) scheduleAgentOnce(ctx context.Context, taskID, agentID, cancel
 		}
 		return domain.Turn{}, false, "", nil
 	}
+	begin = time.Now()
 	s.emitTurn(ctx, turn, "turn_queued", map[string]any{
 		"sequence": turn.Sequence, "inbox_batch_id": turn.InboxBatchID, "inbox_count": len(claimed),
 	})
+	store.RecordReadTime(ctx, "turn_event", begin)
+	begin = time.Now()
 	s.startTurn(turn)
+	store.RecordReadTime(ctx, "turn_dispatch", begin)
 	return turn, true, "", nil
 }
 

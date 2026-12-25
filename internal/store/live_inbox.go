@@ -19,12 +19,11 @@ type liveInboxTurn struct {
 
 func readLiveInboxTurn(ctx context.Context, tx *sql.Tx, taskID, agentID, turnID string) (liveInboxTurn, error) {
 	var turn liveInboxTurn
-	query := `SELECT id,round_id,inbox_batch_id,status,backend_finished_at FROM turns WHERE task_id=? AND agent_id=?`
+	const fields = `SELECT id,round_id,inbox_batch_id,status,backend_finished_at`
+	query := fields + latestActiveAgentTurn
 	args := []any{taskID, agentID}
-	if turnID == "" {
-		query += ` AND status IN ('queued','preparing','starting','running','waiting') ORDER BY sequence DESC LIMIT 1`
-	} else {
-		query += ` AND id=?`
+	if turnID != "" {
+		query = fields + ` FROM turns WHERE task_id=? AND agent_id=? AND id=?`
 		args = append(args, turnID)
 	}
 	err := tx.QueryRowContext(ctx, query, args...).Scan(&turn.id, &turn.roundID, &turn.batchID, &turn.status, &turn.backendFinishedAt)
@@ -447,10 +446,21 @@ type LiveInboxPreviewItem struct {
 	DeferReason string `json:"defer_reason"`
 }
 
+// Limit the ordered keys before reading payloads. An Agent with just one
+// pending item can have thousands of older processed items in sequence order.
+const liveInboxPending = ` FROM agent_inbox INDEXED BY idx_agent_inbox_pending
+	WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn','pending_collaboration')`
+const liveInboxPreviewSQL = `SELECT ` + inboxColumns + `,delivered_at,steered_at
+	FROM agent_inbox WHERE sequence IN (
+		SELECT sequence` + liveInboxPending + ` ORDER BY sequence LIMIT 20
+	) ORDER BY sequence`
+
 // AgentLiveInboxSnapshot is the read-only view of what waits for one Agent.
 func (s *Store) AgentLiveInboxSnapshot(ctx context.Context, taskID, agentID string) (LiveInboxSnapshot, error) {
 	snapshot := LiveInboxSnapshot{Items: []LiveInboxPreviewItem{}}
+	begin := time.Now()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	RecordReadTime(ctx, "live_begin", begin)
 	if err != nil {
 		return snapshot, err
 	}
@@ -460,17 +470,14 @@ func (s *Store) AgentLiveInboxSnapshot(ctx context.Context, taskID, agentID stri
 		return snapshot, err
 	}
 	snapshot.TurnStatus = turn.state()
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(rtrim(created_at,'Z')) || 'Z','')
-		FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn','pending_collaboration')`,
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(rtrim(created_at,'Z')) || 'Z','')`+liveInboxPending,
 		taskID, agentID).Scan(&snapshot.Count, &snapshot.OldestAt); err != nil {
 		return snapshot, err
 	}
 	if snapshot.Count == 0 {
 		return snapshot, tx.Commit()
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+inboxColumns+`,delivered_at,steered_at
-		FROM agent_inbox WHERE task_id=? AND target_agent_id=? AND status IN ('pending','claimed_in_turn','pending_collaboration')
-		ORDER BY sequence LIMIT 20`, taskID, agentID)
+	rows, err := tx.QueryContext(ctx, liveInboxPreviewSQL, taskID, agentID)
 	if err != nil {
 		return snapshot, err
 	}

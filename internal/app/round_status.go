@@ -69,7 +69,10 @@ func (s *Service) roundHasLocalTurn(turns []domain.Turn) bool {
 // even if enqueue subsequently fails. Ordinary live input still joins its
 // open Round. Startup reconstructs the same set from persisted Turns.
 func (s *Service) admitRoundInput(ctx context.Context, taskID string, enqueue func() error) error {
+	wait := time.Now()
 	s.settleMu.Lock()
+	store.RecordReadTime(ctx, "admission_wait", wait)
+	defer store.RecordReadTime(ctx, "admission_hold", time.Now())
 	defer s.settleMu.Unlock()
 	// Channels can accept input while ResumePending is still starting.
 	// Consult the same durable eligibility rule for this Task until the

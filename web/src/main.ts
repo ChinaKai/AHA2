@@ -9709,6 +9709,7 @@ function bindMessageComposer(): void {
     refreshMessageAttachmentDOM();
     persistNavigationState();
     let accepted = false;
+    let refreshAfterSend = false;
     try {
       const handled = attachments.length === 0 && await executeTaskSlashCommand(content);
       accepted = handled;
@@ -9717,9 +9718,9 @@ function bindMessageComposer(): void {
         accepted = true;
         if (state.selectedTask?.task.id === taskID && state.selectedTaskAgent === agentID) {
           if (!submission.started) setMessage("notice", `${agentID} 正在执行，消息已排队；输入 /interrupt 可中断当前 Round`);
-          await refreshTaskRuntime(taskID);
           requestConversationBottom();
           updateTaskLiveRegions();
+          refreshAfterSend = true;
         }
       }
       const menu = document.querySelector<HTMLElement>("#slash-command-menu");
@@ -9743,6 +9744,17 @@ function bindMessageComposer(): void {
     } finally {
       messageSubmitPending = false;
       refreshMessageAttachmentDOM();
+    }
+    // The write has settled. A slow detail or context read must not keep
+    // the composer locked, or unlock a later submission when it finishes.
+    if (!refreshAfterSend) return;
+    const textarea = document.querySelector<HTMLTextAreaElement>("#message-form textarea:enabled");
+    if (textarea && !textarea.value) textarea.placeholder = tr("已发送");
+    try {
+      await refreshTaskRuntime(taskID);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setMessage("error", `消息已发送，但刷新失败：${message}`);
     }
   });
   document.querySelector<HTMLTextAreaElement>("#message-form textarea")?.addEventListener("input", event => {

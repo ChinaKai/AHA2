@@ -1254,6 +1254,7 @@ type localOwnerMessageMeta struct {
 }
 
 func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, agentID, content string, attachmentIDs []string, channelReceiptID, channelReceiptLeaseID, channelConversationID string, channelProvenance map[string]any, sender, sourceKind string, channelContinuation bool, local *localOwnerMessageMeta, attachmentSource *store.TaskMessageAttachmentSource, wake domain.PetWake, reviewHead string) (submittedMessage, error) {
+	startedAt := time.Now()
 	content = strings.TrimSpace(content)
 	if content == "" && len(attachmentIDs) == 0 {
 		return submittedMessage{}, fmt.Errorf("message or attachment is required")
@@ -1278,7 +1279,7 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	if task.CollaborationMode == "single" && agentID != "main" {
 		return submittedMessage{}, fmt.Errorf("task is in single-agent mode")
 	}
-	agent, err := s.store.TaskAgent(ctx, taskID, agentID)
+	agent, err := s.store.SchedulingAgent(ctx, taskID, agentID)
 	if err != nil {
 		return submittedMessage{}, err
 	}
@@ -1336,6 +1337,7 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	var enqueuedMessageID string
 	// Only the enqueue belongs inside the close/admission boundary.
 	// Never hold it while invoking the executor or a watched status listener.
+	store.RecordReadTime(ctx, "preflight", startedAt)
 	err = s.admitRoundInput(ctx, task.ID, func() error {
 		if channelReceiptID != "" {
 			if channelContinuation {
@@ -1373,6 +1375,7 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 		// SubmitLocalOwnerMessage's explicit reschedule path after a status check.
 		return submittedMessage{MessageID: enqueuedMessageID, Duplicate: true}, nil
 	}
+	startedAt = time.Now()
 	result := submittedMessage{MessageID: message.ID}
 	if attachmentSource != nil {
 		attachments, _ := inbox.Payload["attachments"].([]domain.Attachment)
@@ -1402,6 +1405,7 @@ func (s *Service) submitMessageWithSourceResult(ctx context.Context, taskID, age
 	if inserted && sourceKind != domain.PetWakeSourceKind {
 		s.retryPetNotesAfterRecovery(ctx, task.ID, agentID)
 	}
+	store.RecordReadTime(ctx, "queue_events", startedAt)
 	turn, started, err := s.scheduleAgent(ctx, task.ID, agentID)
 	if err != nil {
 		// The message is already committed at this point, so keep its identity
