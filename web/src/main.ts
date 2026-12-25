@@ -54,6 +54,7 @@ import {
   latestAgentTurns,
   agentConfigChanged,
   agentConfigSnapshot,
+  agentSkillPatch,
   agentConfigSummary,
   renderAgentConfigDialog,
   renderAgentConfigForm,
@@ -2039,6 +2040,12 @@ let taskSkillsDirty = false;
 // it opened. Saving or discarding resets the baseline, so only edits that have
 // not been written prompt on close.
 let agentConfigBaseline = "";
+let agentConfigIntent = 0;
+let taskSkillsGeneration = 0;
+const agentConfigSessions = new WeakMap<HTMLFormElement, {
+  current: () => boolean;
+  boundSkills: string[];
+}>();
 
 function agentConfigFormSnapshot(form: HTMLFormElement): string {
   const values: Record<string, unknown> = {};
@@ -2838,6 +2845,7 @@ function clearTaskSkills(): void {
 }
 
 function invalidateTaskSkills(): void {
+  taskSkillsGeneration++;
   loadResource.invalidate("skills");
   clearTaskSkills();
 }
@@ -2851,6 +2859,9 @@ function resetVaultData(): void {
 
 function loadTaskSkills(force = false): Promise<void> {
   return loadResource("skills", force, async current => {
+    // Join a forced refresh even if an earlier read succeeded. A failed
+    // refresh must leave the next open free to retry.
+    resourceStates.skills.loaded = false;
     // Only an unavailable chunk needs the full /skills fallback. Never
     // replace a disabled catalog or a failed runtime check with that list.
     const module = await import("./task_vault_skills.js").catch(() => null);
@@ -2931,9 +2942,8 @@ function loadMoreHTML(kind: "projects" | "tasks" | "knowledge"): string {
   return `<div class="list-load-more"><button type="button" data-load-more="${kind}" ${busy ? "disabled" : ""}>${busy ? `${icon("spinner", true)}加载中…` : "加载更多"}</button></div>`;
 }
 
-async function ensureViewData(view: View, force = false, prefetch = false): Promise<void> {
+function runtimeCatalogRequests(view: View, force = false): Promise<void>[] {
   const jobs: Promise<void>[] = [];
-  if (["projects", "tasks", "channels", "knowledge"].includes(view)) jobs.push(loadCoreData(force));
   if (["models", "tasks", "channels"].includes(view)) {
     jobs.push(loadResource("providers", force, async () => {
       state.providers = (await api.providers()).providers || [];
@@ -2967,6 +2977,13 @@ async function ensureViewData(view: View, force = false, prefetch = false): Prom
     state.agyAccounts = result.accounts;
     state.agyLocalLogin = result.local_login ?? null;
   }));
+  return jobs;
+}
+
+async function ensureViewData(view: View, force = false, prefetch = false): Promise<void> {
+  const jobs: Promise<void>[] = [];
+  if (["projects", "tasks", "channels", "knowledge"].includes(view)) jobs.push(loadCoreData(force));
+  jobs.push(...runtimeCatalogRequests(view, force));
   if (view === "models") jobs.push(loadResource("env", force, async () => { state.envGroups = (await api.envGroups()).env_groups || []; }));
   if (view === "resources") {
     jobs.push(loadResource("hardware", force, async () => {
@@ -3955,6 +3972,7 @@ async function selectTaskAgent(agentID: string): Promise<void> {
     attachments: currentAttachmentDrafts(),
   });
   const previousAgent = state.selectedTaskAgent;
+  agentConfigIntent++;
   state.selectedTaskAgent = agentID;
   state.taskDraft = readTaskDraft(state.taskDraftStore, taskID, agentID).text;
   persistTaskDrafts();
@@ -3980,7 +3998,8 @@ function syncAgentConfigFields(preserveSelection = false): void {
   document.querySelectorAll<HTMLElement>(".agent-runtime-fields").forEach(element => {
     element.classList.toggle("disabled", inherited);
     element.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input,select").forEach(input => {
-      input.disabled = inherited;
+      // A disabled skill remains read-only even when runtime fields are enabled.
+      if (input.name !== "skill_ids") input.disabled = inherited;
     });
   });
   if (!inherited) {
@@ -3995,13 +4014,41 @@ function syncAgentConfigFields(preserveSelection = false): void {
 }
 
 async function openTaskAgentConfig(agentID: string): Promise<void> {
-  await selectTaskAgent(agentID);
+  const task = state.selectedTask?.task;
+  const auth = state.auth;
+  if (!task || !auth?.authenticated) return;
+  const {id: taskID, project_id: projectID} = task;
+  const visit = taskOpenVersion;
+  const generation = taskSkillsGeneration;
+  const selecting = selectTaskAgent(agentID);
+  const intent = ++agentConfigIntent;
+  const current = () => intent === agentConfigIntent && visit === taskOpenVersion
+    && auth === state.auth && auth.authenticated
+    && state.selectedTask?.task.id === taskID && state.selectedTask.task.project_id === projectID
+    && state.selectedTaskAgent === agentID && state.selectedTask.agents.some(agent => agent.agent_id === agentID)
+    && (agentID !== "main" || generation === taskSkillsGeneration);
+  await selecting;
+  if (!current()) return;
+  if (agentID === "main") {
+    // Palette and project links can bypass the Tasks view's background
+    // loads. Join the same catalog requests only when opening the editor.
+    await Promise.all([loadTaskSkills(), loadMCPServers(), ...runtimeCatalogRequests("tasks")]);
+    if (!current()) return;
+    if (!resourceStates.skills.loaded || resourceStates.skills.error) {
+      setMessage("error", t("task.config.skillsLoadFailed"));
+      return;
+    }
+  }
+  const previous = document.querySelector("#agent-config-dialog");
   render();
   const dialog = document.querySelector<HTMLDialogElement>("#agent-config-dialog");
-  dialog?.showModal();
-  syncAgentConfigFields();
   const form = dialog?.querySelector<HTMLFormElement>("#agent-config-form");
-  agentConfigBaseline = form ? agentConfigFormSnapshot(form) : "";
+  // Rendering may be deferred while another editor or modal is active.
+  if (!dialog || !form || dialog === previous || !current()) return;
+  agentConfigSessions.set(form, {current, boundSkills: [...(state.selectedTask?.task.skill_ids || [])]});
+  dialog.showModal();
+  syncAgentConfigFields();
+  agentConfigBaseline = agentConfigFormSnapshot(form);
   syncAgentFoldCounts();
 }
 
@@ -9417,11 +9464,18 @@ function bindCommon(): void {
     const target = event.target;
     if ((target instanceof HTMLInputElement && target.type === "checkbox") || target instanceof HTMLSelectElement) syncAgentFoldCounts();
   });
+  const configForm = document.querySelector<HTMLFormElement>("#agent-config-form");
   bindForm("#agent-config-form", async form => {
-    if (!state.selectedTask) return;
+    const session = configForm && agentConfigSessions.get(configForm);
+    const agentID = String(form.get("agent_id") || "");
+    if (!configForm || !state.selectedTask || !session?.current() || agentID !== state.selectedTaskAgent) {
+      throw new Error(t("task.config.expired"));
+    }
+    const taskID = state.selectedTask.task.id;
+    const editableSkills = [...configForm.querySelectorAll<HTMLInputElement>('input[name="skill_ids"]:enabled')].map(input => input.value);
+    const selectedSkills = form.getAll("skill_ids").map(String);
     assertClaudeOfficialReady("agent-config");
     assertCodexWorkspaceReady("agent-config");
-    const agentID = String(form.get("agent_id") || state.selectedTaskAgent);
     const inheritMain = agentID !== "main" && form.get("inherit_main") === "on";
     const backend = String(form.get("backend") || "");
     const modelSource = String(form.get("model_source") || "env");
@@ -9437,10 +9491,8 @@ function bindCommon(): void {
         modelID,
         reasoningEffort: String(form.get("reasoning_effort") || ""),
         effortLevels: runtimeEffortChoices("agent-config"),
-        skillIDs: agentID === "main" ? form.getAll("skill_ids").map(String) : [],
-        availableSkillIDs: agentID === "main"
-          ? [...document.querySelectorAll<HTMLInputElement>('#agent-config-skills-fold input[name="skill_ids"]')].map(input => input.value)
-          : undefined,
+        skillIDs: agentID === "main" ? selectedSkills : [],
+        availableSkillIDs: agentID === "main" ? editableSkills : undefined,
         mcpIDs: agentID === "main" ? form.getAll("mcp_server_ids").map(String) : [],
         availableMCPIDs: agentID === "main"
           ? [...document.querySelectorAll<HTMLInputElement>('#agent-config-mcp-fold input[name="mcp_server_ids"]')].map(input => input.value)
@@ -9449,15 +9501,16 @@ function bindCommon(): void {
       if (errors.length) throw new Error(errors[0]);
     }
     if (agentID === "main") {
-      await api.updateTask(state.selectedTask.task.id, {
+      await api.updateTask(taskID, {
         mcp_server_ids: form.getAll("mcp_server_ids").map(String),
         collaboration_mode: String(form.get("collaboration_mode") || "auto"),
         max_agents: Number(form.get("max_agents") || 3),
         knowledge_policy: String(form.get("knowledge_policy") || "enabled"),
-        skill_ids: form.getAll("skill_ids").map(String),
+        ...agentSkillPatch(session.boundSkills, editableSkills, selectedSkills),
       });
+      if (!session.current()) return;
     }
-    await api.updateTaskAgent(state.selectedTask.task.id, agentID, inheritMain ? {
+    await api.updateTaskAgent(taskID, agentID, inheritMain ? {
       inherit_main: true,
     } : {
       inherit_main: false,
@@ -9474,7 +9527,9 @@ function bindCommon(): void {
       proxy_enabled: proxyEnabledFrom(form.get("proxy_enabled")),
       ...fast,
     });
-    await refreshTaskRuntime(state.selectedTask.task.id);
+    if (!session.current()) return;
+    await refreshTaskRuntime(taskID);
+    if (!session.current()) return;
     agentConfigBaseline = "";
     setMessage("notice", `${agentID} 配置已更新，下一个 Turn 生效`);
   });

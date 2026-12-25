@@ -1092,6 +1092,16 @@ export function agentConfigChanged(baseline: string, current: string): boolean {
   return Boolean(baseline) && baseline !== current;
 }
 
+// Task PATCH leaves omitted fields untouched. Only enabled checkboxes
+// represent edits. An empty selection clears just those editable bindings.
+export function agentSkillPatch(bound: string[], editable: string[], selected: string[]): {skill_ids?: string[]} {
+  const original = new Set(bound);
+  const checked = new Set(selected);
+  if (editable.every(id => original.has(id) === checked.has(id))) return {};
+  const offered = new Set(editable);
+  return {skill_ids: [...bound.filter(id => !offered.has(id)), ...selected]};
+}
+
 export type AgentConfigValidationInput = {
   backend?: string;
   modelSource?: string;
