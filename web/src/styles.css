@@ -1698,6 +1698,15 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 11px; }
 .channel-delivery-issue code { font-size: 9px; overflow-wrap: anywhere; }
 .channel-delivery-issue > span { display: flex; flex-shrink: 0; gap: 6px; }
 .channel-delivery-issue button { min-height: 28px; padding: 0 10px; white-space: nowrap; }
+.channel-delivery-issues button[data-skip-conversation] { white-space: normal; }
+.channel-delivery-issue small, .dead-letter-dialog, .dead-letter-list { overflow-wrap: anywhere; }
+dialog.dead-letter-dialog { width: min(660px, 94vw); padding: 18px; }
+.dead-letter-dialog header, .dead-letter-dialog footer { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+.dead-letter-dialog [data-review], .dead-letter-list span { display: grid; gap: 6px; }
+.dead-letter-list { max-height: 42vh; overflow: auto; margin-block: 8px; }
+.dead-letter-list label, .dead-letter-dialog [data-review] > label { display: flex; align-items: center; gap: 8px; padding: 6px; border-bottom: 1px solid var(--line); }
+.dead-letter-list input[type="checkbox"] { flex: 0 0 16px; width: 16px; height: 16px; accent-color: var(--color-accent); }
+.dead-letter-dialog input[type="number"] { width: 100px; }
 .channel-retired-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin: 12px 0; }
 .channel-retired-note { margin: 12px 0; color: var(--muted); font-size: 10px; line-height: 1.6; }
 .channel-runtime-editor { display: grid; gap: 10px; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 6px; }

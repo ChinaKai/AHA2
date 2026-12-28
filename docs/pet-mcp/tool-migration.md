@@ -262,3 +262,27 @@ from that project.
 | `pet_walk_path` | `pet_walk_path` | Same arguments |
 | `pet_watch_task` | `aha_task_lifecycle` | `watch` |
 | `pet_write_worklog` | `pet_write_worklog` | Same arguments |
+
+
+## Channel dead letters
+
+Use `aha_channel_dead_letters` from an active pet Main Turn with
+`manage_channels`. Both write actions require a writable Turn.
+
+1. Call `list` with `instance_id` and optionally `conversation_id`, `limit`
+   (1–100) and `cursor`. Follow `next_cursor` in the same scope. Results contain
+   IDs, timestamps, attempt counts, safe error codes, versions and uncertainty,
+   with the current total and unknown count. No message body is returned.
+2. Call `request_skip` with `instance_id`, `conversation_id`, 1–200 distinct
+   `delivery_ids` from that conversation, and a `reason` of at least eight
+   characters. Keep message content and credentials out of the reason.
+   Review the fixed IDs and unknown outcomes in the owner's Web approval dialog.
+3. After approval, call `execute_skip` with only `instance_id` and
+   `approval_id`. The server loads the exact manifest bound to that ID.
+   Approval expires 24 hours after the request. A changed or ineligible row
+   is refused, a skipped row is counted separately, and new rows stay untouched.
+   Keep the returned batch ID for the per-delivery audit trail.
+
+The dedicated kind is `channel_dead_letter_skip`. A general decision, a note,
+or an older unbound approval cannot authorize this action. A signed-in owner
+can also [select and confirm the exact set in Channels](../channel-plugin-v1-design.md).

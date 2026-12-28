@@ -656,7 +656,7 @@ function renderDeskNeed(item: PetDeskNeed, position: number | null, options: Pet
     if (mentions) channelMentions = renderPetApprovalMentions(mentions, translate);
   }
   const actions: string[] = [];
-  const needsChoice = isApproval && Boolean(options.approvalNeedsChoice?.(approvalID));
+  const needsChoice = isApproval && (item.approval_kind === "channel_dead_letter_skip" || Boolean(options.approvalNeedsChoice?.(approvalID)));
   if (isApproval) actions.push(deskDecisionControls(approvalID, textValue(item.title) || approvalID, needsChoice, petDeskApprovalNeedsConfirm(item), translate, options.approvalRecommendation?.(approvalID)));
   if (taskID) actions.push(deskOpenTaskButton(taskID, translate));
   const index = position === null ? "" : `<span class="pet-desk-index" aria-hidden="true">${petDeskIndexLabel(position)}</span>`;

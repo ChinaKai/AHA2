@@ -21,7 +21,7 @@ import type {
   ChannelDestination,
   ChannelGroupMember,
   ChannelEndpoint,
-  ChannelDelivery,
+  ChannelDelivery, DeadLetterPage, DeadLetterRef,
   ChannelDeliveryAttempt,
   ChannelHandoff,
   ChannelInstance,
@@ -588,6 +588,19 @@ class APIClient {
 
   channelHandoffs(id: string): Promise<{handoffs: ChannelHandoff[]}> {
     return this.request(`/api/v1/channel-instances/${encodeURIComponent(id)}/handoffs`);
+  }
+
+  channelDeadLetters(id: string, cursor = "", conversation = ""): Promise<DeadLetterPage> {
+    const query = new URLSearchParams({cursor, conversation_id: conversation, limit: conversation ? "100" : "25"});
+    return this.request(`/api/v1/channel-instances/${encodeURIComponent(id)}/dead-letters?${query}`);
+  }
+
+  skipChannelDeadLetters(id: string, conversation: string, items: DeadLetterRef[]): Promise<{
+    batch_id: string; skipped: number; already_processed: number; rejected: number; remaining: number;
+  }> {
+    return this.request(`/api/v1/channel-instances/${encodeURIComponent(id)}/dead-letters/skip`, {
+      method: "POST", body: JSON.stringify({conversation_id: conversation, items, confirm_skip_without_resend: true}),
+    });
   }
 
   channelDeliveries(id: string): Promise<{deliveries: ChannelDelivery[]}> {

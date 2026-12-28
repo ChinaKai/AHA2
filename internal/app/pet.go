@@ -1529,7 +1529,7 @@ func petToolAllowed(assistant domain.OwnerAssistant, name string) bool {
 		return assistant.PetAllowManageKnowledge
 	case "aha_list_channels", "aha_channel_detail", "aha_list_channel_destinations", "aha_channel_contacts", ChannelDocumentToolName:
 		return assistant.PetAllowViewTasks || assistant.PetAllowManageChannels
-	case "aha_send_channel_message", "aha_set_channel_enabled", "aha_reset_channel_binding", "aha_archive_channel", "aha_purge_channel", ChannelDocumentWriteToolName:
+	case petListDeadLetters, petRequestDeadLetterSkip, petExecuteDeadLetterSkip, "aha_send_channel_message", "aha_set_channel_enabled", "aha_reset_channel_binding", "aha_archive_channel", "aha_purge_channel", ChannelDocumentWriteToolName:
 		return assistant.PetAllowManageChannels
 	case "aha_system_settings":
 		return assistant.PetAllowViewTasks || assistant.PetAllowManageSystem
@@ -2543,6 +2543,8 @@ func (s *Service) petMCPTool(ctx context.Context, claims agentapi.Claims, name s
 		}()
 	}
 	switch name {
+	case petListDeadLetters, petRequestDeadLetterSkip, petExecuteDeadLetterSkip:
+		return s.petDeadLetters(ctx, claims, name, args)
 	case petKnowledgeMove, petKnowledgeArchive, petKnowledgeCreateTopic:
 		return s.petKnowledgeTriage(ctx, claims, name, args)
 	case petTaskCancelDraft:

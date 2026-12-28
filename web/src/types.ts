@@ -1942,6 +1942,27 @@ export interface ChannelHandoff {
   updated_at: string;
 }
 
+export interface DeadLetterRef {
+  id: string;
+  version: string;
+  unknown: boolean;
+}
+
+export interface DeadLetter extends DeadLetterRef {
+  conversation_id: string;
+  created_at: string;
+  updated_at: string;
+  attempts: number;
+  last_error_code?: string;
+}
+
+export interface DeadLetterPage {
+  items: DeadLetter[];
+  total: number;
+  unknown: number;
+  next_cursor?: string;
+}
+
 export interface ChannelDelivery {
   id: string;
   instance_id: string;

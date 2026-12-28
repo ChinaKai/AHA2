@@ -130,3 +130,20 @@ test("pending approvals with no usable resolution time keep waiting", async () =
   }
   assert.equal(petApprovalWaitingMinutes({id: "approved", status: "approved", created_at, resolved_at: "2026-11-27T10:15:00Z"}, now), 75);
 });
+
+test("dead-letter approval lists every fixed ID and unknown outcome in both languages", async () => {
+  const {applyLocale, t} = await import("../build/i18n.js");
+  const items = Array.from({length: 135}, (_, index) => ({id: "delivery-" + index, unknown: index < 5}));
+  const approval = {kind: "channel_dead_letter_skip", id: "batch", status: "pending", payload: JSON.stringify({
+    instance_id: "<instance>", conversation_id: "conversation", items, expires_at: "2026-01-01T00:00:00Z",
+  })};
+  for (const locale of ["en-US", "zh-CN"]) {
+    applyLocale(locale);
+    const html = renderPetApprovalDetail(approval, {translate: t});
+    assert.match(html, /&lt;instance&gt;.*conversation/);
+    assert.match(html, /135.*5/);
+    assert.match(html, /delivery-134/);
+    assert.equal((html.match(/<li>/g) || []).length, 135);
+    assert.match(html, locale === "en-US" ? /Nothing will be resent/ : /不会重发/);
+  }
+});

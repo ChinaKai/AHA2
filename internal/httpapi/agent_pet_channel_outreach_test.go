@@ -19,20 +19,28 @@ import (
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-// An ordinary Task posts a blocker message to its group directly through
-// POST /api/v1/agent/channel/messages. The pet reaches the same outreach only
-// through aha_send_channel_message, which files an owner approval; the pet
-// cannot resolve that approval itself, a rejection sends nothing, and only an
-// owner-authenticated approval runs the real channel service. No runtime
-// claims the queued delivery, so nothing leaves the process.
-func TestPetChannelOutreachNeedsOwnerApprovalAndQueuesThroughTheRealChannelService(t *testing.T) {
+type channelApprovalFixture struct {
+	database     *store.Store
+	service      *app.Service
+	server       *httptest.Server
+	client       *http.Client
+	csrf         string
+	base, pet    domain.Task
+	capabilities *agentapi.Capabilities
+	instance     domain.ChannelInstance
+	conversation domain.ChannelConversation
+	participant  domain.ChannelIdentityLink
+}
+
+func newChannelApprovalFixture(t *testing.T) channelApprovalFixture {
+	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	database, err := store.Open(ctx, filepath.Join(dataDir, "aha2.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	t.Cleanup(func() { database.Close() })
 	appService := app.NewService(database, nil, &blockingAgentAPIExecutor{started: make(chan app.ExecutionRequest, 4), release: make(chan struct{}), done: make(chan struct{})})
 	secrets := &fakeSecretStore{values: map[string]string{}}
 	channelService := channel.New(channel.Config{Store: database, App: appService, Secrets: secrets, DataDir: dataDir})
@@ -42,7 +50,7 @@ func TestPetChannelOutreachNeedsOwnerApprovalAndQueuesThroughTheRealChannelServi
 		Store: database, Auth: auth.NewService(database, "setup-test", time.Hour),
 		App: appService, Channels: channelService, AgentCapabilities: capabilities, Secrets: secrets,
 	}).Handler())
-	defer server.Close()
+	t.Cleanup(server.Close)
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 	csrf := registerOwner(t, client, server.URL)
@@ -114,6 +122,21 @@ func TestPetChannelOutreachNeedsOwnerApprovalAndQueuesThroughTheRealChannelServi
 	}
 	response.Body.Close()
 
+	return channelApprovalFixture{database, appService, server, client, csrf, base, pet, capabilities, instance, conversation, participant}
+}
+
+// An ordinary Task posts a blocker message to its group directly through
+// POST /api/v1/agent/channel/messages. The pet reaches the same outreach only
+// through aha_send_channel_message, which files an owner approval; the pet
+// cannot resolve that approval itself, a rejection sends nothing, and only an
+// owner-authenticated approval runs the real channel service. No runtime
+// claims the queued delivery, so nothing leaves the process.
+func TestPetChannelOutreachNeedsOwnerApprovalAndQueuesThroughTheRealChannelService(t *testing.T) {
+	f := newChannelApprovalFixture(t)
+	ctx := context.Background()
+	database, server, client, csrf := f.database, f.server, f.client, f.csrf
+	instance, conversation, participant := f.instance, f.conversation, f.participant
+	base, pet, capabilities := f.base, f.pet, f.capabilities
 	carrying := func(marker string) []domain.ChannelDelivery {
 		t.Helper()
 		items, err := database.ChannelDeliveries(ctx, instance.ID, 100)
@@ -136,7 +159,7 @@ func TestPetChannelOutreachNeedsOwnerApprovalAndQueuesThroughTheRealChannelServi
 	if err != nil {
 		t.Fatal(err)
 	}
-	response = agentRequest(t, server.URL+"/api/v1/agent/channel/messages", http.MethodPost, baseToken, map[string]any{
+	response := agentRequest(t, server.URL+"/api/v1/agent/channel/messages", http.MethodPost, baseToken, map[string]any{
 		"request_id": "outreach-base-1", "purpose": "blocker", "message": "TASK-OUTREACH", "mention_identity_link_ids": []string{participant.ID},
 	})
 	if response.StatusCode != http.StatusCreated || len(carrying("TASK-OUTREACH")) != 1 {

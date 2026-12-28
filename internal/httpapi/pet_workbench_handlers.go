@@ -173,7 +173,8 @@ func (s *Server) resolvePetApproval(writer http.ResponseWriter, request *http.Re
 		reason = input.Note
 	}
 	audited := false
-	item, err := s.app.ResolvePetApprovalBeforeExecution(request.Context(), request.PathValue("id"), input.Decision, reason, func(item domain.PetApproval) {
+	session, _ := sessionFromContext(request.Context())
+	item, err := s.app.ResolvePetApprovalBeforeExecution(request.Context(), session.OwnerID, request.PathValue("id"), input.Decision, reason, func(item domain.PetApproval) {
 		audited = true
 		s.audit(request, "pet.approval.resolve", "pet_approval", item.ID, map[string]any{"status": item.Status})
 	})

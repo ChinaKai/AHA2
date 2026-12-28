@@ -52,6 +52,9 @@ var petMCPGroups = []petMCPGroup{
 		{"list", "aha_list_channels"}, {"get", "aha_channel_detail"},
 		{"destinations", "aha_list_channel_destinations"}, {"contacts", "aha_channel_contacts"},
 	}},
+	{"aha_channel_dead_letters", "manage_channels only. List oldest first (cursor, limit 1-100). Request owner approval for 1-200 explicit IDs in one conversation. Execute only that approved list within 24h. Never resend.", []petMCPAction{
+		{"list", petListDeadLetters}, {"request_skip", petRequestDeadLetterSkip}, {"execute_skip", petExecuteDeadLetterSkip},
+	}},
 	{"aha_channel_admin", "Channel admin requires owner approval. Reset bindings or permanently purge archived channels.", []petMCPAction{
 		{"set_enabled", "aha_set_channel_enabled"}, {"request_reset", "aha_reset_channel_binding"},
 		{"request_archive", "aha_archive_channel"}, {"request_purge", "aha_purge_channel"},
@@ -146,6 +149,15 @@ const (
 
 // These handlers have no standalone MCP name or legacy alias.
 var petMCPGroupedInputs = map[string]map[string]any{
+	petListDeadLetters: {"required": []string{"instance_id"}, "properties": map[string]any{
+		"instance_id": map[string]any{"type": "string"}, "conversation_id": map[string]any{"type": "string"}, "cursor": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"},
+	}},
+	petRequestDeadLetterSkip: {"required": []string{"instance_id", "conversation_id", "delivery_ids", "reason"}, "properties": map[string]any{
+		"instance_id": map[string]any{"type": "string"}, "conversation_id": map[string]any{"type": "string"}, "delivery_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "reason": map[string]any{"type": "string", "description": "At least 8 characters."},
+	}},
+	petExecuteDeadLetterSkip: {"required": []string{"instance_id", "approval_id"}, "properties": map[string]any{
+		"instance_id": map[string]any{"type": "string"}, "approval_id": map[string]any{"type": "string"},
+	}},
 	petKnowledgeCreateTopic: {
 		"required": []string{"project_id", "slug", "title"},
 		"properties": map[string]any{

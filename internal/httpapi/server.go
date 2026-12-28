@@ -506,6 +506,8 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("GET /api/v1/channel-instances/{id}/conversations/groups/{chatID}/webhook", s.withAuth(http.HandlerFunc(s.channelGroupWebhook)))
 	mux.Handle("POST /api/v1/channel-instances/{id}/conversations/groups/{chatID}/webhook", s.withAuth(http.HandlerFunc(s.channelGroupWebhook)))
 	mux.Handle("GET /api/v1/channel-instances/{id}/handoffs", s.withAuth(http.HandlerFunc(s.channelHandoffs)))
+	mux.Handle("GET /api/v1/channel-instances/{id}/dead-letters", s.withAuth(http.HandlerFunc(s.channelDeadLetters)))
+	mux.Handle("POST /api/v1/channel-instances/{id}/dead-letters/skip", s.withAuth(http.HandlerFunc(s.skipChannelDeadLetters)))
 	mux.Handle("GET /api/v1/channel-instances/{id}/deliveries", s.withAuth(http.HandlerFunc(s.channelDeliveries)))
 	mux.Handle("GET /api/v1/channel-deliveries/{id}/attempts", s.withAuth(http.HandlerFunc(s.channelDeliveryAttempts)))
 	mux.Handle("POST /api/v1/channel-deliveries/{id}/replay", s.withAuth(http.HandlerFunc(s.replayChannelDelivery)))

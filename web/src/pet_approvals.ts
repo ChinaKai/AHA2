@@ -274,7 +274,7 @@ export function renderPetApprovalRow(item: PetApprovalLike, options: PetApproval
   const riskLabel = risk ? petApprovalRiskLabel(risk, translate) : "";
   return `<button type="button" class="pet-approval-row ${status}" data-pet-approval-open="${escapeHTML(item.id)}">
     <span class="pet-approval-kind">${petApprovalKindIcon(String(item.kind || ""))}</span>
-    <span class="pet-approval-row-main"><strong>${escapeHTML(item.title || "")}</strong><small>${escapeHTML(kindLabel)} · ${escapeHTML(statusLabel)}</small></span>
+    <span class="pet-approval-row-main"><strong>${escapeHTML(item.kind === "channel_dead_letter_skip" ? translate("deadLetter.title") : item.title || "")}</strong><small>${escapeHTML(kindLabel)} · ${escapeHTML(statusLabel)}</small></span>
     ${riskLabel ? `<span class="pet-approval-risk risk-${escapeHTML(risk.toLowerCase())}">${escapeHTML(riskLabel)}</span>` : ""}
     ${waiting ? `<span class="pet-approval-wait">${escapeHTML(waiting)}</span>` : ""}
   </button>`;
@@ -317,6 +317,16 @@ export function renderPetApprovalFilters(kind: string, status: string, translate
   </div>`;
 }
 
+function deadLetterApproval(item: PetApprovalLike, translate: PetApprovalTranslate): string {
+  const data = parsePetApprovalPayload(item.payload);
+  const refs = Array.isArray(data.items) ? data.items : [];
+  const scope = translate("deadLetter.scope", {instance: String(data.instance_id), conversation: String(data.conversation_id)});
+  const selected = translate("deadLetter.selected", {count: refs.length, unknown: refs.filter(ref => ref?.unknown).length});
+  const notice = translate("deadLetter.approval", {expires: String(data.expires_at)});
+  return `<p>${escapeHTML(scope)}</p><strong>${escapeHTML(selected)}</strong><p>${escapeHTML(notice)}</p>
+    <ol class="dead-letter-list">${refs.map(ref => `<li><code>${escapeHTML(ref?.id)}</code> · ${escapeHTML(translate(ref?.unknown ? "deadLetter.unknown" : "deadLetter.failed"))}</li>`).join("")}</ol>`;
+}
+
 export function renderPetApprovalDetail(item: PetApprovalLike, options: PetApprovalRenderOptions): string {
   const translate = options.translate;
   const status = item.status || "pending";
@@ -339,11 +349,11 @@ export function renderPetApprovalDetail(item: PetApprovalLike, options: PetAppro
   return `<article class="pet-approval-card ${pending ? "pending" : ""} ${executing ? "executing" : ""}">
     <header class="pet-approval-detail-head">
       <span class="pet-approval-kind">${petApprovalKindIcon(String(item.kind || ""))}</span>
-      <div><strong>${escapeHTML(item.title || "")}</strong><small>${escapeHTML(meta)}</small></div>
+      <div><strong>${escapeHTML(item.kind === "channel_dead_letter_skip" ? translate("deadLetter.title") : item.title || "")}</strong><small>${escapeHTML(meta)}</small></div>
       <button type="button" class="icon-button" data-pet-approval-detail-close aria-label="${escapeHTML(translate("petWorkbench.close"))}">×</button>
     </header>
     ${item.reason ? `<p class="pet-approval-reason"><strong>${escapeHTML(translate("petApproval.reason"))}:</strong> ${escapeHTML(item.reason)}</p>` : ""}
-    <p>${escapeHTML(item.summary || "")}</p>
+    ${item.kind === "channel_dead_letter_skip" ? deadLetterApproval(item, translate) : `<p>${escapeHTML(item.summary || "")}</p>`}
     ${item.kind === "external_channel_send" ? renderPetApprovalMentions(petApprovalMentionPreview(item.payload), translate) : ""}
     ${renderPetApprovalModelBatch(item, translate)}
     ${typeof rationale === "string" && rationale.trim() ? `<p class="pet-approval-reason"><strong>${escapeHTML(options.recommendationLabel ?? "")}</strong> <span data-i18n-ignore>${escapeHTML(rationale)}</span></p>` : ""}

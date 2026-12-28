@@ -1,10 +1,10 @@
 import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
-import {t, tr} from "./i18n.js";
+import {currentLocale, t, tr} from "./i18n.js";
 import {bindModelSourceFields, buildModelSourceOptions, claudeCatalogFromWorkspace, modelSourceFieldsHTML, readModelSourceClaudeAccount, readModelSourceSelection, runtimeWorkspaceOptionsHTML} from "./model_source_picker.js";
 import type {ModelSourceSelection} from "./model_source_picker.js";
-import type {AgyAccount, ChannelConversationSummary, ChannelDelivery, ChannelGroupAccess, ChannelGroupWorkspaceOption, ChannelInstance, ChannelOnboardingOptions, ChannelOnboardingSession, ChannelPlugin, CodexAccount, Model, Project, Workspace} from "./types.js";
+import type {AgyAccount, ChannelConversationSummary, ChannelDelivery, DeadLetter, DeadLetterPage, ChannelGroupAccess, ChannelGroupWorkspaceOption, ChannelInstance, ChannelOnboardingOptions, ChannelOnboardingSession, ChannelPlugin, CodexAccount, Model, Project, Workspace} from "./types.js";
 
 interface ChannelUIContext {
 	models: Model[];
@@ -364,45 +364,133 @@ function openChannelSettings(instance: ChannelInstance, context: ChannelUIContex
 }
 
 export const channelDeliveryConfirmMessages = {
-	replay: "重放会把这条旧消息重新发送到真实渠道，对方会再次收到。确定重放？",
-	skip: "跳过后这条消息将归档不再发送。确定跳过？",
-} as const;
+  get replay() { return t("deadLetter.replayPrompt"); },
+  get skip() { return t("deadLetter.skipPrompt"); },
+};
 
-// Only dead letters need an Owner decision; delivered/replayed/skipped rows are history.
-export function renderChannelDeliveryIssues(instanceID: string, deliveries: ChannelDelivery[]): string {
-	const deadLetters = deliveries.filter(item => item.state === "dead_letter");
-	if (!deadLetters.length) return "";
-	const rows = deadLetters.map(item => `<li class="channel-delivery-issue">
-      <div><code>${escapeHTML(item.id)}</code><small>创建于 ${escapeHTML(formatChannelTime(item.created_at))} · 尝试 ${escapeHTML(item.attempts)} 次 · 错误 ${escapeHTML(item.last_error_code || "—")}</small>${hookLabels[item.last_error_code || ""] ? `<small>${escapeHTML(hookLabels[item.last_error_code!])}</small>` : ""}</div>
-      <span><button type="button" data-channel-delivery-action="replay" data-channel-delivery-id="${escapeHTML(item.id)}" data-channel-instance-id="${escapeHTML(instanceID)}">重放</button><button type="button" data-channel-delivery-action="skip" data-channel-delivery-id="${escapeHTML(item.id)}" data-channel-instance-id="${escapeHTML(instanceID)}">跳过</button></span>
-    </li>`).join("");
-	return `<section class="channel-delivery-issues"><header><strong>投递异常</strong><span class="status bad">死信 ${deadLetters.length}</span></header><ul>${rows}</ul><small>不会自动重放或跳过；请逐条确认处理。</small></section>`;
+export function renderChannelDeliveryIssues(instanceID: string, deliveries: (DeadLetter | ChannelDelivery)[], total?: number, unknown?: number): string {
+  const deadLetters = deliveries.filter(item => !("state" in item) || item.state === "dead_letter");
+  if (!deadLetters.length) return "";
+  const conversations = new Set<string>();
+  const rows = deadLetters.map(item => {
+    const code = item.last_error_code || "—";
+    const hint = hookLabels[code];
+    const conversation = "conversation_id" in item ? item.conversation_id : "";
+    if (conversation) conversations.add(conversation);
+    const outcome = "unknown" in item ? t(item.unknown ? "deadLetter.unknown" : "deadLetter.failed") : "";
+    return `<li class="channel-delivery-issue">
+      <div><code>${escapeHTML(item.id)}</code>
+        <small>${escapeHTML(t("deadLetter.info", {time: formatChannelTime(item.created_at), attempts: item.attempts, code}))}</small>
+        ${conversation ? `<small>${outcome} · ${escapeHTML(conversation)}</small>` : ""}
+        ${hint && currentLocale() === "zh-CN" ? `<small>${escapeHTML(hint)}</small>` : ""}</div>
+      <span><button type="button" data-channel-delivery-action="replay" data-channel-delivery-id="${escapeHTML(item.id)}" data-channel-instance-id="${escapeHTML(instanceID)}">${tr("重放")}</button><button type="button" data-channel-delivery-action="skip" data-channel-delivery-id="${escapeHTML(item.id)}" data-channel-instance-id="${escapeHTML(instanceID)}">${tr("跳过")}</button></span>
+    </li>`;
+  }).join("");
+  const buttons = [...conversations].map(id => `<button type="button" data-skip-conversation="${escapeHTML(id)}">${t("deadLetter.bulk")} · ${escapeHTML(id)}</button>`).join("");
+  return `<section class="channel-delivery-issues"><header><strong>${t("deadLetter.heading")}</strong><span class="status bad">${t("deadLetter.total", {total: total ?? deadLetters.length, unknown: unknown ?? 0})}</span></header>
+    <div class="channel-instance-actions">${buttons}</div><ul>${rows}</ul></section>`;
 }
 
-// Page re-renders rebind the channel page; a short cache keeps unrelated
-// re-renders from refetching every instance's outbox.
-const deliveryIssueCache = new Map<string, {at: number; deliveries: ChannelDelivery[]}>();
-const deliveryIssueCacheMs = 5000;
+const deliveryIssueCache = new Map<string, {at: number; page: DeadLetterPage}>();
+type DeliveryFeedback = {refresh: () => Promise<void>; setMessage: (kind: "error" | "success", message: string) => void};
 
-async function loadChannelDeliveryIssues(host: HTMLElement, instanceID: string, bindActions: (host: HTMLElement) => void): Promise<void> {
-	const cached = deliveryIssueCache.get(instanceID);
-	const show = (deliveries: ChannelDelivery[]) => {
-		if (!host.isConnected) return;
-		host.innerHTML = renderChannelDeliveryIssues(instanceID, deliveries);
-		host.hidden = !host.innerHTML;
-		bindActions(host);
-	};
-	if (cached) show(cached.deliveries);
-	if (cached && Date.now() - cached.at < deliveryIssueCacheMs) return;
-	try {
-		const result = await api.channelDeliveries(instanceID);
-		deliveryIssueCache.set(instanceID, {at: Date.now(), deliveries: result.deliveries || []});
-		show(result.deliveries || []);
-	} catch (error) {
-		if (!host.isConnected) return;
-		host.hidden = false;
-		host.innerHTML = `<section class="channel-delivery-issues"><header><strong>投递异常</strong></header><small>投递列表加载失败：${escapeHTML(channelErrorMessage(error))}</small></section>`;
-	}
+async function openDeadLetterBatch(instance: string, conversation: string, feedback: DeliveryFeedback): Promise<void> {
+  const dialog = document.createElement("dialog");
+  dialog.className = "dead-letter-dialog";
+  dialog.innerHTML = `<header><strong>${t("deadLetter.title")}</strong><button type="button" data-close>${t("deadLetter.close")}</button></header>
+    <p>${escapeHTML(t("deadLetter.scope", {instance, conversation}))}</p>
+    <p>${t("deadLetter.caution")}</p><div data-review aria-busy="true"><progress></progress></div>`;
+  dialog.querySelector("[data-close]")!.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => dialog.remove(), {once: true});
+  document.body.append(dialog);
+  dialog.showModal();
+  const review = dialog.querySelector<HTMLElement>("[data-review]")!;
+  const items: DeadLetter[] = [];
+  try {
+    let cursor = "";
+    do {
+      const page = await api.channelDeadLetters(instance, cursor, conversation);
+      if (!dialog.open) return;
+      if (page.items.some(item => item.conversation_id !== conversation || !item.version || typeof item.unknown !== "boolean")) throw new Error("invalid dead letter");
+      items.push(...page.items);
+      cursor = page.next_cursor || "";
+    } while (cursor && items.length < 1000);
+  } catch {
+    review.textContent = t("deadLetter.loadError");
+    return;
+  } finally {
+    review.removeAttribute("aria-busy");
+  }
+  if (!items.length) {
+    review.textContent = t("deadLetter.empty");
+    return;
+  }
+  review.innerHTML = `<small>${t("deadLetter.order")}</small>
+    <label>${t("deadLetter.oldest")} <input type="number" min="1" max="${items.length}" value="${items.length}"></label>
+    <div class="dead-letter-list">${items.map(d => `<label><input type="checkbox" checked><span><code>${escapeHTML(d.id)}</code>
+      <small>${escapeHTML(d.updated_at)} · ${t(d.unknown ? "deadLetter.unknown" : "deadLetter.failed")}</small></span></label>`).join("")}</div>
+    <footer><strong aria-live="polite"></strong><button type="button" class="primary" data-confirm-skip>${t("deadLetter.confirm")}</button></footer>`;
+  const boxes = [...review.querySelectorAll<HTMLInputElement>('[type="checkbox"]')];
+  const count = review.querySelector<HTMLInputElement>('[type="number"]')!;
+  const confirm = review.querySelector<HTMLButtonElement>("[data-confirm-skip]")!;
+  let selected: DeadLetter[] = [];
+  function update() {
+    selected = items.filter((_, index) => boxes[index].checked);
+    review.querySelector("strong")!.textContent = t("deadLetter.selected", {count: selected.length, unknown: selected.filter(d => d.unknown).length});
+    confirm.disabled = !selected.length;
+  }
+  count.addEventListener("input", () => {
+    boxes.forEach((box, index) => { box.checked = count.validity.valid && index < count.valueAsNumber; });
+    update();
+  });
+  boxes.forEach(box => box.addEventListener("change", () => { count.value = ""; update(); }));
+  update();
+  confirm.addEventListener("click", async () => {
+    const refs = selected.map(({id, version, unknown}) => ({id, version, unknown}));
+    dialog.close();
+    deliveryIssueCache.delete(instance);
+    try {
+      const result = await api.skipChannelDeadLetters(instance, conversation, refs);
+      feedback.setMessage(result.rejected ? "error" : "success", t("deadLetter.result", result));
+    } catch {
+      feedback.setMessage("error", t("deadLetter.error"));
+    }
+    await feedback.refresh().catch(() => undefined);
+  }, {once: true});
+}
+
+async function loadChannelDeliveryIssues(host: HTMLElement, instanceID: string, bindActions: (host: HTMLElement) => void, feedback: DeliveryFeedback): Promise<void> {
+  const history = [""];
+  async function load(cursor: string, back = false) {
+    host.querySelectorAll("button").forEach(button => { button.disabled = true; });
+    try {
+      const cached = !cursor && deliveryIssueCache.get(instanceID);
+      const page = cached && Date.now() - cached.at < 5000 ? cached.page : await api.channelDeadLetters(instanceID, cursor);
+      if (!host.isConnected) return;
+      if (!cursor && (!cached || page !== cached.page)) deliveryIssueCache.set(instanceID, {at: Date.now(), page});
+      if (back) history.pop();
+      else if (cursor) history.push(cursor);
+      host.innerHTML = renderChannelDeliveryIssues(instanceID, page.items, page.total, page.unknown);
+      host.hidden = !host.innerHTML && history.length === 1;
+      bindActions(host);
+      host.querySelectorAll<HTMLButtonElement>("[data-skip-conversation]").forEach(button => {
+        button.onclick = () => void openDeadLetterBatch(instanceID, button.dataset.skipConversation!, feedback);
+      });
+      if (history.length > 1 || page.next_cursor) {
+        const nav = document.createElement("nav");
+        nav.innerHTML = `<button type="button" ${history.length === 1 ? "disabled" : ""}>${t("deadLetter.prev")}</button>
+          <button type="button" ${page.next_cursor ? "" : "disabled"}>${t("deadLetter.next")}</button>`;
+        const [prev, next] = nav.querySelectorAll("button");
+        prev.onclick = () => void load(history[history.length - 2], true);
+        next.onclick = () => void load(page.next_cursor!);
+        host.append(nav);
+      }
+    } catch {
+      host.hidden = false;
+      host.textContent = t("deadLetter.loadError");
+    }
+  }
+  await load("");
 }
 
 function conversationBoundTask(item: ChannelConversationSummary): string {
@@ -970,11 +1058,11 @@ export function bindChannels(options: {refresh: () => Promise<void>; setMessage:
 		const request = action === "replay" ? api.replayChannelDelivery(deliveryID) : api.skipChannelDelivery(deliveryID);
 		void request.then(async () => {
 			deliveryIssueCache.delete(instanceID);
-			options.setMessage("success", action === "replay" ? `已重放投递 ${deliveryID}，旧消息将重新发送。` : `已跳过投递 ${deliveryID}，不再发送。`);
+			options.setMessage("success", t(action === "replay" ? "deadLetter.replayed" : "deadLetter.skipped", {id: deliveryID}));
 			await refresh();
 		}).catch(error => {
 			buttons.forEach(item => { item.disabled = false; });
-			options.setMessage("error", `${action === "replay" ? "重放" : "跳过"}失败：${channelErrorMessage(error)}`);
+			options.setMessage("error", t("deadLetter.error"));
 			// The page message only shows on the next render, and a failed action
 			// often means the row changed elsewhere, so reload the list either way.
 			void refresh().catch(() => undefined);
@@ -982,7 +1070,7 @@ export function bindChannels(options: {refresh: () => Promise<void>; setMessage:
 	}));
 	document.querySelectorAll<HTMLElement>("[data-channel-deliveries]").forEach(host => {
 		const instanceID = host.dataset.channelDeliveries || "";
-		if (instanceID) void loadChannelDeliveryIssues(host, instanceID, bindDeliveryActions);
+		if (instanceID) void loadChannelDeliveryIssues(host, instanceID, bindDeliveryActions, {refresh, setMessage: options.setMessage});
 	});
 }
 

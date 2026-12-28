@@ -47,6 +47,8 @@ web/src/api.ts	PATCH	/api/v1/channel-instances/${encodeURIComponent(id)}	2
 web/src/api.ts	POST	/api/v1/channel-instances/${encodeURIComponent(id)}/archive	1
 web/src/api.ts	GET/see-source	/api/v1/channel-instances/${encodeURIComponent(id)}/conversations	1
 web/src/api.ts	PUT	/api/v1/channel-instances/${encodeURIComponent(id)}/credentials	1
+web/src/api.ts	POST	/api/v1/channel-instances/${encodeURIComponent(id)}/dead-letters/skip	1
+web/src/api.ts	GET/see-source	/api/v1/channel-instances/${encodeURIComponent(id)}/dead-letters?${query}	1
 web/src/api.ts	GET/see-source	/api/v1/channel-instances/${encodeURIComponent(id)}/deliveries	1
 web/src/api.ts	GET/see-source	/api/v1/channel-instances/${encodeURIComponent(id)}/handoffs	1
 web/src/api.ts	GET/see-source	/api/v1/channel-instances/${encodeURIComponent(id)}/onboarding-options	1

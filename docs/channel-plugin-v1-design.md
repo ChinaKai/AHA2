@@ -220,10 +220,18 @@ Secret 不走普通 runtime HTTP。核心为每个受管插件进程建立受 OS
 | `POST` | `/api/v1/channel-actions/{id}/cancel` | 幂等取消并使卡片终态化。 |
 | `GET` | `/api/v1/channel-instances/{id}/handoffs` | Owner 收件箱和 accepted_todo 列表。 |
 | `POST` | `/api/v1/channel-handoffs/{id}/actions/preview` | 预览“保留为渠道待办 / 创建 Task / 忽略”。 |
-| `GET` | `/api/v1/channel-instances/{id}/deliveries` | 查看 pending/dead-letter，脱敏错误。 |
+| `GET` | `/api/v1/channel-instances/{id}/deliveries` | 查看最近 100 条投递历史。盘点死信用下方专用接口。 |
+| `GET` | `/api/v1/channel-instances/{id}/dead-letters` | 按实例先筛死信，支持 conversation_id、cursor、limit（1–100）。返回当前范围总数、结果未知数、清单和下一页游标。 |
+| `POST` | `/api/v1/channel-instances/{id}/dead-letters/skip` | 登录 Owner 确认同一会话的固定清单，逐条核对版本并审计。 |
 | `GET` | `/api/v1/channel-deliveries/{id}/attempts` | Owner 查询单条投递的每次领取/结果/稳定错误码/retry-after/provider request ID。 |
 | `POST` | `/api/v1/channel-deliveries/{id}/replay` | Owner 显式重放：原记录标为 replayed，新记录沿用 stream sequence、递增 replay generation 并生成新 idempotency key。 |
-| `POST` | `/api/v1/channel-deliveries/{id}/skip` | Owner 明确跳过 dead-letter 并解除本会话顺序阻塞；审计不可删除。 |
+| `POST` | `/api/v1/channel-deliveries/{id}/skip` | Owner 明确跳过单条死信并留下审计。死信本身不阻塞后续投递。 |
+
+**批量跳过。** 登录 Web，打开「渠道」，在实例的「投递异常」里按会话点「批量跳过」。列表按进入死信的时间和 ID 升序排列。要排除后来的记录，可输入最早的条数，或逐条勾选。先核对会话、时间、投递 ID 和结果未知数，再点「确认跳过，不重发」。原清单中已有记录被处理时，不能按原总数补齐，须按 ID 排除后来项。结果未知的消息可能已送达。
+
+分页时用同一实例和会话续传 `next_cursor`。总数随当前状态更新，翻页有首次读取的行号和时间上界。批量确认只提交已勾选的 `items`（每项含 `id`、`version`、`unknown`）、`conversation_id` 及 `confirm_skip_without_resend=true`，每批最多 1000 条。版本绑定实例修订、投递来源、会话、尝试次数、错误、结果和时间等。执行不再按筛选条件扩展范围。仅明确失败计为已知，其余按结果未知提示。
+
+每次执行返回 `batch_id`、`skipped`、`already_processed`、`rejected`、实例剩余死信数 `remaining` 和逐 ID 结果 `outcomes`。按 `audit_events.data_json` 的 `batch_id` 追查，成功变更记 `channel.delivery.skip`，重复跳过和拒绝记 `channel.delivery.skip.check`。宠物执行还记录审批与 Turn ID。状态和审计同事务提交，保留原投递、失败原因及每次尝试。跳过不会重发，也不为后续死信设规则。宠物须另走[专用审批](pet-mcp/tool-migration.md#channel-dead-letters)。
 
 飞书卡片回调不直接调用这些 Owner Cookie API。插件把回调作为 inbound event 提交；核心根据 instance capability 定位实例，再按 PendingAction 的 Owner/会话/card 绑定执行同一应用服务方法。所有列表默认只返回当前 Web Owner 的实例；即使未来 AHA2 支持多 Owner，也不得依赖前端过滤。
 

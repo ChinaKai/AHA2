@@ -375,6 +375,9 @@ func petOwnerDecisionRecommendation(payload string) (string, error) {
 
 func (s *Service) buildPetApproval(input PetApprovalInput) (domain.PetApproval, error) {
 	kind := strings.TrimSpace(input.Kind)
+	if strings.EqualFold(kind, store.DeadLetterApprovalKind) {
+		return domain.PetApproval{}, fmt.Errorf("请通过 aha_channel_dead_letters 提交固定清单")
+	}
 	title := strings.TrimSpace(input.Title)
 	summary := strings.TrimSpace(input.Summary)
 	reason := strings.TrimSpace(input.Reason)
@@ -430,17 +433,17 @@ func (s *Service) afterPetApprovalCreated(ctx context.Context, item domain.PetAp
 // heavy delete claims the approval and returns immediately with status
 // "executing"; the caller serves 202 while the delete runs in the background.
 func (s *Service) ResolvePetApproval(ctx context.Context, id, decision, note string) (domain.PetApproval, error) {
-	return s.resolvePetApproval(ctx, id, decision, note, nil)
+	return s.resolvePetApproval(ctx, "", id, decision, note, nil)
 }
 
 // ResolvePetApprovalBeforeExecution is the HTTP path for a heavy delete: the
 // callback runs after the claim commits but before the background transaction
 // starts, so the handler's audit insert does not queue behind the long delete.
-func (s *Service) ResolvePetApprovalBeforeExecution(ctx context.Context, id, decision, note string, beforeStart func(domain.PetApproval)) (domain.PetApproval, error) {
-	return s.resolvePetApproval(ctx, id, decision, note, beforeStart)
+func (s *Service) ResolvePetApprovalBeforeExecution(ctx context.Context, ownerID, id, decision, note string, beforeStart func(domain.PetApproval)) (domain.PetApproval, error) {
+	return s.resolvePetApproval(ctx, ownerID, id, decision, note, beforeStart)
 }
 
-func (s *Service) resolvePetApproval(ctx context.Context, id, decision, note string, beforeStart func(domain.PetApproval)) (domain.PetApproval, error) {
+func (s *Service) resolvePetApproval(ctx context.Context, ownerID, id, decision, note string, beforeStart func(domain.PetApproval)) (domain.PetApproval, error) {
 	id = strings.TrimSpace(id)
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	var status string
@@ -469,7 +472,27 @@ func (s *Service) resolvePetApproval(ctx context.Context, id, decision, note str
 	if status == petApprovalRejected && strings.TrimSpace(note) == "" {
 		return domain.PetApproval{}, fmt.Errorf("decision_reason 不能为空")
 	}
-	if status == petApprovalApproved {
+	if item.Kind == store.DeadLetterApprovalKind {
+		// Only an authenticated owner can grant the exact manifest. The pet must
+		// subsequently execute it with a live writable Turn and channel permission.
+		var p store.DeadLetterApproval
+		if json.Unmarshal([]byte(item.Payload), &p) != nil || ownerID == "" || ownerID != p.OwnerID || item.TaskID != petTaskID {
+			return domain.PetApproval{}, ErrAgentCallForbidden
+		}
+		if status == petApprovalApproved {
+			assistant, err := s.petChannelWritable(ctx)
+			if err != nil || !assistant.PetEnabled {
+				return domain.PetApproval{}, ErrAgentCallForbidden
+			}
+			instance, err := s.store.ChannelInstance(ctx, p.InstanceID)
+			if err != nil || instance.OwnerID != ownerID || instance.Retired {
+				return domain.PetApproval{}, ErrAgentCallForbidden
+			}
+			if _, err := store.CheckDeadLetterApproval(item, ownerID, s.now().UTC()); err != nil {
+				return domain.PetApproval{}, fmt.Errorf("死信审批无效或已过期，请重新盘点")
+			}
+		}
+	} else if status == petApprovalApproved {
 		if petApprovalRunsInBackground(item.Kind) {
 			return s.claimPetApprovalExecution(ctx, item, strings.TrimSpace(note), beforeStart)
 		}

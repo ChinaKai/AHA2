@@ -4659,3 +4659,11 @@ func (s *Service) channelRuntimeModelAvailable(ctx context.Context, workspaceID 
 func timeStringUTC(value time.Time) string {
 	return value.UTC().Format(time.RFC3339Nano)
 }
+
+func (s *Service) OwnerDeadLetters(ctx context.Context, ownerID, instanceID, conversationID, cursor string, limit int) (store.DeadLetterPage, error) {
+	return s.store.ChannelDeadLetters(ctx, ownerID, instanceID, conversationID, cursor, limit)
+}
+
+func (s *Service) SkipOwnerDeadLetters(ctx context.Context, ownerID, instanceID string, selection store.DeadLetterSelection) (store.DeadLetterSkipResult, error) {
+	return s.store.SkipOwnerDeadLetters(ctx, ownerID, instanceID, selection, s.now().UTC())
+}

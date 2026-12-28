@@ -642,3 +642,49 @@ func writeChannelError(writer http.ResponseWriter, err error, fallback string) {
 		writeJSON(writer, http.StatusBadRequest, map[string]any{"ok": false, "error": fallback, "message": err.Error()})
 	}
 }
+
+func (s *Server) channelDeadLetters(w http.ResponseWriter, r *http.Request) {
+	if s.channels == nil {
+		writeError(w, http.StatusServiceUnavailable, "channels_unavailable")
+		return
+	}
+	q := r.URL.Query()
+	limit := 50
+	if q.Has("limit") {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 1 || n > 100 {
+			writeError(w, http.StatusBadRequest, "invalid_limit")
+			return
+		}
+		limit = n
+	}
+	session, _ := sessionFromContext(r.Context())
+	page, err := s.channels.OwnerDeadLetters(r.Context(), session.OwnerID, r.PathValue("id"), q.Get("conversation_id"), q.Get("cursor"), limit)
+	if err != nil {
+		writeChannelError(w, err, "list_dead_letters_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) skipChannelDeadLetters(w http.ResponseWriter, r *http.Request) {
+	if s.channels == nil {
+		writeError(w, http.StatusServiceUnavailable, "channels_unavailable")
+		return
+	}
+	var in struct {
+		store.DeadLetterSelection
+		Confirm bool `json:"confirm_skip_without_resend"`
+	}
+	if err := decodeJSON(r, &in); err != nil || !in.Confirm {
+		writeError(w, http.StatusBadRequest, "invalid_skip_confirmation")
+		return
+	}
+	session, _ := sessionFromContext(r.Context())
+	result, err := s.channels.SkipOwnerDeadLetters(r.Context(), session.OwnerID, r.PathValue("id"), in.DeadLetterSelection)
+	if err != nil {
+		writeChannelError(w, err, "skip_dead_letters_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
