@@ -23,6 +23,10 @@ func localCredentials() (accountCredentials, string) {
 		}
 		dir = filepath.Join(home, ".codex")
 	}
+	return profileCredentials(dir)
+}
+
+func profileCredentials(dir string) (accountCredentials, string) {
 	path := filepath.Join(dir, "auth.json")
 	const limit = 1 << 20
 	info, err := os.Lstat(path)

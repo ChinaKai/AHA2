@@ -12,7 +12,11 @@ try {
   const page = await browser.newPage({viewport: {width: 390, height: 840}});
   page.setDefaultTimeout(8000);
   const calls = [];
-  page.on("request", request => calls.push(new URL(request.url()).pathname));
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith("/switch-local") && request.postDataJSON().action === "preview") return;
+    calls.push(path);
+  });
   await page.goto(url + "/styles.css");
   await page.evaluate(async () => {
     const source = await (await fetch("/claude_accounts.js")).text();

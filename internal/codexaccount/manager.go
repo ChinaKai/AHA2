@@ -145,7 +145,16 @@ func (m *Manager) ImportLocal(ctx context.Context) (domain.CodexAccount, error) 
 	if err != nil {
 		return domain.CodexAccount{}, err
 	}
-	data, err := os.ReadFile(filepath.Join(home, ".codex", "auth.json"))
+	release, err := m.UseHostLogin(ctx)
+	if err != nil {
+		return domain.CodexAccount{}, err
+	}
+	defer release()
+	dir, err := (workspace.HostProfiles{Home: home, Provider: "codex"}).ImportDir(os.Getenv("CODEX_HOME"))
+	if err != nil {
+		return domain.CodexAccount{}, err
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "auth.json"))
 	if err != nil {
 		return domain.CodexAccount{}, fmt.Errorf("读取本机 Codex 登录失败: %w", err)
 	}

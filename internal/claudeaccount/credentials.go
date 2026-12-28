@@ -38,11 +38,14 @@ type oauthCredential struct {
 }
 
 type authStatus struct {
-	LoggedIn         *bool  `json:"loggedIn"`
-	AuthMethod       string `json:"authMethod"`
-	Email            string `json:"email"`
-	OrgName          string `json:"orgName"`
-	SubscriptionType string `json:"subscriptionType"`
+	LoggedIn         *bool           `json:"loggedIn"`
+	AuthMethod       string          `json:"authMethod"`
+	Email            string          `json:"email"`
+	OrgName          string          `json:"orgName"`
+	OrgID            string          `json:"orgId"`
+	ConfigDirectory  string          `json:"configDirectory"`
+	LoginExpiresAt   json.RawMessage `json:"loginExpiresAt"`
+	SubscriptionType string          `json:"subscriptionType"`
 }
 
 func parseCredential(raw string) (oauthCredential, error) {
@@ -165,7 +168,7 @@ func (m *Manager) verifyStatus(ctx context.Context, binary, dir string, env map[
 	}
 	// Claude can exit nonzero when it explicitly reports a logged-out account.
 	if !*status.LoggedIn {
-		return authStatus{}, errClaudeLoggedOut
+		return status, errClaudeLoggedOut
 	}
 	if result.ExitCode != 0 || (status.AuthMethod != "" && status.AuthMethod != "claude.ai") {
 		return authStatus{}, ErrInvalidCredential
@@ -178,7 +181,19 @@ func (m *Manager) ImportLocal(ctx context.Context) (domain.ClaudeAccount, error)
 	if err != nil {
 		return domain.ClaudeAccount{}, ErrLocalUnavailable
 	}
-	dir := filepath.Join(home, ".claude")
+	release, err := m.UseHostLogin(ctx)
+	if err != nil {
+		return domain.ClaudeAccount{}, err
+	}
+	defer release()
+	dir, err := (workspace.HostProfiles{Home: home, Provider: "claude"}).ImportDir(os.Getenv("CLAUDE_CONFIG_DIR"))
+	if err != nil {
+		return domain.ClaudeAccount{}, ErrLocalUnavailable
+	}
+	configHome := home
+	if dir != filepath.Join(home, ".claude") {
+		configHome = dir
+	}
 	raw, err := readCredential(filepath.Join(dir, credentialName))
 	if err != nil {
 		return domain.ClaudeAccount{}, ErrLocalUnavailable
@@ -188,7 +203,7 @@ func (m *Manager) ImportLocal(ctx context.Context) (domain.ClaudeAccount, error)
 	var config struct {
 		OAuthAccount json.RawMessage `json:"oauthAccount"`
 	}
-	if data, err := readCredential(filepath.Join(home, ".claude.json")); err == nil {
+	if data, err := readCredential(filepath.Join(configHome, ".claude.json")); err == nil {
 		_ = json.Unmarshal([]byte(data), &config)
 	}
 	return m.importCredential(ctx, raw, "", config.OAuthAccount)
