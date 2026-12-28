@@ -633,3 +633,20 @@ test("managed checks stay on the requested row through concurrent replies, failu
   assert.doesNotMatch(restored, /剩余 (99|13)%/);
   assert.match(restored, /剩余 72%/);
 });
+
+test("managed list snapshots respect generation, login source and sub-millisecond ordering", t => {
+  applyLocale("zh-CN");
+  t.after(() => renderAgyAccounts([]));
+  const row = {...account, created_at: "2026-12-01T00:00:00Z"};
+  const saved = (fraction, nanos) => ({...row, usage: {
+    checked_at: `2026-12-06T00:00:00.${nanos}Z`,
+    groups: [{name: "Gemini Models", weekly: {remaining_fraction: fraction}}],
+  }});
+  assert.match(renderAgyAccounts([saved(.41, "123456789")]), /剩余 41%/);
+  assert.match(renderAgyAccounts([saved(.52, "123456788")]), /剩余 41%/);
+  assert.match(renderAgyAccounts([saved(null, "124")]), /剩余 41%/);
+  assert.doesNotMatch(renderAgyAccounts([row], {email: row.email, account_id: row.id}), /剩余 41%/);
+  assert.match(renderAgyAccounts([row]), /剩余 41%/);
+  assert.match(renderAgyAccounts([saved(0, "125")]), /剩余 0%/);
+  assert.doesNotMatch(renderAgyAccounts([{...row, created_at: "2026-12-07T00:00:00Z"}]), /上次检测/);
+});

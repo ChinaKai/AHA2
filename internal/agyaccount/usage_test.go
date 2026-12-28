@@ -50,6 +50,7 @@ func TestParseAgyUsageRejectsAbnormalOutput(t *testing.T) {
 	for name, output := range map[string]string{
 		"text":          "fixture-secret",
 		"error status":  `{"status":"ERROR","error":"fixture-secret"}`,
+		"empty window":  `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":null}]}]}}}`,
 		"missing quota": `{"status":"SUCCESS","command":{"name":"usage","data":{}}}`,
 		"fraction":      `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":1.1}]}]}}}`,
 		"reset time":    `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","reset_time":"fixture-secret"}]}]}}}`,

@@ -458,6 +458,7 @@ type Model struct {
 }
 
 type AgyAccount struct {
+	Usage                *AgyUsage `json:"usage,omitempty"`
 	ID                   string    `json:"id"`
 	Label                string    `json:"label"`
 	Email                string    `json:"email"`

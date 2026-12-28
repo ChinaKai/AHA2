@@ -19,7 +19,7 @@ func TestAgyLocalUsageUpgradeAndReplace(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Re-create the state of a database before the quota migration.
-	if _, err := db.db.ExecContext(ctx, `DROP TABLE agy_local_usage; DELETE FROM schema_migrations WHERE version=176`); err != nil {
+	if _, err := db.db.ExecContext(ctx, `DROP TABLE agy_local_usage; DELETE FROM schema_migrations WHERE version IN (176,218)`); err != nil {
 		db.Close()
 		t.Fatal(err)
 	}

@@ -182,7 +182,7 @@ try {
   }
   assert.match(await refresh.getAttribute("title"), /上次更新 2026-12-07 18:00/);
   await page.evaluate(() => window.fixture.renderWithoutUsage());
-  await panel.getByText("暂不可用", {exact: true}).waitFor();
+  await panel.getByText("尚未更新额度", {exact: true}).waitFor();
   assert.equal(await progress.count(), 0);
   await page.evaluate(() => window.fixture.setLabel("Managed <Claude>"));
   await panel.getByText("Managed <Claude>", {exact: true}).waitFor();

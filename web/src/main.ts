@@ -2972,7 +2972,7 @@ function runtimeCatalogRequests(view: View, force = false): Promise<void>[] {
   }
   if (view === "models" || view === "tasks") jobs.push(loadResource("claude-accounts", force, loadClaudeAccountList));
   if (view === "models" || view === "tasks" || view === "channels") jobs.push(loadResource("agy-accounts", force, async current => {
-    const result = await loadAgyAccounts();
+    const result = await loadAgyAccounts(current);
     if (!current()) return;
     state.agyAccounts = result.accounts;
     state.agyLocalLogin = result.local_login ?? null;

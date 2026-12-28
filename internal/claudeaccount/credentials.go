@@ -403,6 +403,9 @@ func (m *Manager) saveCredential(ctx context.Context, status authStatus, raw, la
 	if err := ctx.Err(); err != nil {
 		return domain.ClaudeAccount{}, err
 	}
+	if item.OrgName != status.OrgName {
+		item.Usage, item.UsageUpdatedAt, item.UsageError = nil, "", ""
+	}
 	item.OrgName, item.SubscriptionType, item.Status = status.OrgName, status.SubscriptionType, "ready"
 	item.CredentialRef = "claude-account/" + item.ID + "/" + domain.NewID("credential")
 	item.CredentialConfigured, item.UpdatedAt = true, now

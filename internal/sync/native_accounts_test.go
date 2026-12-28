@@ -169,6 +169,10 @@ func TestNativeAccountRoundTripAndReplay(t *testing.T) {
 	center, a, b := nativePair(t)
 	expires := time.Now().UTC().Add(24 * time.Hour)
 	aid := a.seed(t, "agy", "agy-first", "agy@example.test", expires)
+	source, err := a.Store.AgyAccount(ctx, aid)
+	mustNative(t, err)
+	zero := 0.0
+	mustNative(t, a.Store.SaveAgyManagedUsage(ctx, source, domain.AgyUsage{CheckedAt: time.Now().UTC(), Groups: []domain.AgyUsageGroup{{Name: "Gemini Models", Weekly: &domain.AgyUsageWindow{RemainingFraction: &zero}}}}))
 	cid := a.seed(t, "claude", "claude-first", "claude@example.test", expires)
 	a.run(t)
 	initial := nativeHistory(t, center)
@@ -177,6 +181,10 @@ func TestNativeAccountRoundTripAndReplay(t *testing.T) {
 	}
 	b.run(t)
 	b.check(t, "agy", aid, "agy-first")
+	replica, err := b.Store.AgyAccount(ctx, aid)
+	if err != nil || replica.Usage != nil {
+		t.Fatal("AGY quota crossed devices")
+	}
 	b.check(t, "claude", cid, "claude-first")
 	c, err := b.Store.ClaudeAccount(ctx, cid)
 	mustNative(t, err)

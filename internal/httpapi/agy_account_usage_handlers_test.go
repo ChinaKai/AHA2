@@ -287,6 +287,19 @@ grep -q managed@example.test "$HOME/.gemini/antigravity-cli/antigravity-oauth-to
 		if json.Unmarshal(response.Body.Bytes(), &got) != nil || got.ID != account.ID || len(got.Usage.Groups) != 2 {
 			t.Fatal("missing scoped usage")
 		}
+		list := httptest.NewRecorder()
+		server.listAgyAccounts(list, httptest.NewRequest(http.MethodGet, "/api/v1/agy-accounts", nil))
+		assertLocalAgyUsageResponse(t, list, http.StatusOK, "")
+		var result struct {
+			Accounts []struct {
+				ID string
+				Usage *domain.AgyUsage
+			}
+		}
+		if json.Unmarshal(list.Body.Bytes(), &result) != nil || len(result.Accounts) != 1 ||
+			result.Accounts[0].ID != account.ID || !reflect.DeepEqual(result.Accounts[0].Usage, &got.Usage) {
+			t.Fatal("GET lost the managed quota or its original check time after a successful POST")
+		}
 		if readLocalAgyUsage(t, server) != nil {
 			t.Fatal("local quota overwritten")
 		}

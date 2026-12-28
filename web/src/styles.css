@@ -595,7 +595,7 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .agy-account-row:first-of-type { border-top: 0; }
 /* Wrap the actions as a group before localized buttons squeeze the account details. */
 .agy-account-detail { flex: 1 1 10em; display: grid; gap: 3px; overflow-wrap: anywhere; }
-.agy-account-detail small { color: var(--muted); }
+.agy-account-detail small { color: var(--muted); line-height: 1.5; }
 .agy-account-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .agy-usage-result { flex: 0 0 100%; min-width: 0; font-size: 12px; }
 .agy-usage-result:empty, [data-claude-cache]:empty, [data-codex-cache]:empty { display: none; }
@@ -604,6 +604,7 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .agy-account-help { margin: 10px 14px; }
 .codex-account-panel { min-width: 0; }
 .codex-account-card { padding: 10px 14px; border-top: 1px solid var(--line); }
+.quota-checked { display: block; color: var(--muted); font-size: 11px; line-height: 1.25; }
 .codex-account-card:first-of-type { border-top: 0; }
 .codex-account-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .codex-account-meta { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 0 0 auto; }
@@ -631,6 +632,8 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
   .provider-sidebar .codex-account-head .item-title { gap: 6px; line-height: 1.2; }
   .provider-sidebar .codex-account-head small { margin-top: 1px; }
   .provider-sidebar .codex-limit-row { gap: 2px 6px; margin: 2px 0 0; line-height: 1.35; }
+  .provider-sidebar .codex-account-card:has(.quota-checked) { padding-block: 3px; }
+  .provider-sidebar .codex-account-card .codex-limit-row { margin-top: 1px; line-height: 1.25; }
   .provider-sidebar .codex-account-error { margin-left: 0; }
   .provider-sidebar .agy-account-row, .provider-sidebar .agy-account-actions { gap: 5px; }
   .provider-sidebar .agy-account-detail { gap: 1px; line-height: 1.25; }

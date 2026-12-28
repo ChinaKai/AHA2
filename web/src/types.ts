@@ -608,6 +608,7 @@ export interface ClaudeScopedUsageWindow extends ClaudeUsageWindow {
 }
 
 export interface AgyAccount {
+  usage?: AgyUsage;
   host?: string;
   switch_supported?: boolean;
   id: string;

@@ -62,7 +62,7 @@ func (m *Manager) LocalUsage(ctx context.Context, login *LocalLogin) (*domain.Ag
 	if login == nil {
 		return nil, nil
 	}
-	result, err := m.store.AgyLocalUsage(ctx, login.Email)
+	result, err := m.store.AgyLocalUsageForLogin(ctx, login.Email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -114,7 +114,7 @@ func (m *Manager) CheckLocalUsage(ctx context.Context, expectedEmail string) (do
 }
 
 // CheckManagedUsage shares the Turn lock, never a Turn profile or the
-// singleton local usage cache. Do not queue a probe behind a running Task.
+// local usage cache. Do not queue a probe behind a running Task.
 func (m *Manager) CheckManagedUsage(ctx context.Context, id, email string) (domain.AgyUsage, error) {
 	unlock, err := m.lockAccount(ctx, id, false)
 	if errors.Is(err, store.ErrAgyAccountInUse) {
@@ -164,7 +164,17 @@ func (m *Manager) CheckManagedUsage(ctx context.Context, id, email string) (doma
 			return domain.AgyUsage{}, err
 		}
 	}
-	return domain.AgyUsage{Groups: groups, CheckedAt: time.Now().UTC()}, nil
+	usage := domain.AgyUsage{Groups: groups, CheckedAt: time.Now().UTC()}
+	if err := m.store.SaveAgyManagedUsage(ctx, item, usage); err != nil {
+		if ctx.Err() != nil {
+			return domain.AgyUsage{}, ctx.Err()
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.AgyUsage{}, ErrProfileIdentityMismatch
+		}
+		return domain.AgyUsage{}, ErrAccountStore
+	}
+	return usage, nil
 }
 
 func (m *Manager) usageCommand() workspace.Command {
@@ -263,6 +273,7 @@ func parseUsage(stdout, email string) ([]domain.AgyUsageGroup, error) {
 	// text, group labels, errors and all other fields are untrusted output.
 	gemini := domain.AgyUsageGroup{Name: "Gemini Models"}
 	thirdParty := domain.AgyUsageGroup{Name: "Claude and GPT models"}
+	valid := false
 	for _, group := range envelope.Command.Data.Groups {
 		for _, bucket := range group.Buckets {
 			var window **domain.AgyUsageWindow
@@ -285,6 +296,7 @@ func parseUsage(stdout, email string) ([]domain.AgyUsageGroup, error) {
 			if value.ResetTime != nil && (value.ResetTime.IsZero() || value.ResetTime.Equal(time.Unix(0, 0))) {
 				value.ResetTime = nil
 			}
+			valid = valid || value.RemainingFraction != nil || value.Disabled
 			*window = &value
 		}
 	}
@@ -294,7 +306,7 @@ func parseUsage(stdout, email string) ([]domain.AgyUsageGroup, error) {
 			groups = append(groups, group)
 		}
 	}
-	if len(groups) == 0 {
+	if !valid {
 		return nil, ErrUsageOutput
 	}
 	return groups, nil
