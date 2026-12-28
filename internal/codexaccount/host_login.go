@@ -13,7 +13,7 @@ import (
 
 // Read identity from a new official app-server over stdio. The status exit
 // code alone cannot distinguish ChatGPT accounts or API-key authentication.
-func hostChatGPTEmail(ctx context.Context, binary, dir string) string {
+func hostChatGPTEmail(ctx context.Context, binary, dir, accountID string) string {
 	input := make(chan string, 2)
 	input <- `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"aha2","version":"1"}}}` + "\n"
 	next := 1
@@ -27,6 +27,9 @@ func hostChatGPTEmail(ctx context.Context, binary, dir string) string {
 			Error  json.RawMessage `json:"error"`
 			Result struct {
 				Account struct{ Type, Email string } `json:"account"`
+				Routing *struct {
+					AccountID string `json:"chatgptAccountId"`
+				} `json:"workspaceRouting"`
 			} `json:"result"`
 		}
 		if next == 0 || json.Unmarshal([]byte(line), &reply) != nil || reply.ID != next {
@@ -38,7 +41,8 @@ func hostChatGPTEmail(ctx context.Context, binary, dir string) string {
 			input <- `{"id":2,"method":"account/read","params":{"refreshToken":false}}` + "\n"
 			return
 		}
-		if len(reply.Error) == 0 && next == 2 && reply.Result.Account.Type == "chatgpt" {
+		if len(reply.Error) == 0 && next == 2 && reply.Result.Account.Type == "chatgpt" &&
+			(reply.Result.Routing == nil || reply.Result.Routing.AccountID == accountID) {
 			email = strings.TrimSpace(reply.Result.Account.Email)
 		}
 		next = 0
@@ -51,7 +55,11 @@ func hostChatGPTEmail(ctx context.Context, binary, dir string) string {
 }
 
 func (m *Manager) CheckHostLogin(ctx context.Context, id, email, accountID string, authorize bool) error {
-	release, err := m.BeginHostLogin()
+	begin := m.BeginHostLogin
+	if authorize {
+		begin = m.BeginOwnerSwitch
+	}
+	release, err := begin()
 	if err != nil {
 		return err
 	}
@@ -85,11 +93,11 @@ func (m *Manager) CheckHostLogin(ctx context.Context, id, email, accountID strin
 		return workspace.ErrHostLoginUnavailable
 	}
 	if authorize {
-		if err := workspace.RunHostLogin(ctx, workspace.LocalRunner{}, binary, dir, false); err != nil {
+		if err := workspace.RunHostLogin(ctx, workspace.LocalRunner{}, binary, dir, ""); err != nil {
 			return err
 		}
 	}
-	actual := hostChatGPTEmail(ctx, binary, dir)
+	actual := hostChatGPTEmail(ctx, binary, dir, accountID)
 	if actual == "" {
 		return workspace.ErrHostLoginUnknown
 	}

@@ -17,9 +17,9 @@ var (
 	ErrHostLoginTarget      = errors.New("login target changed")
 )
 
-// HostLoginGate belongs to one provider. Existing default-login Turns prevent
-// switching. New ones wait for the CLI to exit, or their own cancellation.
-// Managed profiles and remote workspaces do not participate.
+// HostLoginGate serializes host operations for one provider. New default
+// Turns wait during login. Only an explicit owner switch may overlap readers
+// that are already running. Managed profiles and remote Turns are separate.
 type HostLoginGate struct {
 	mu        sync.Mutex
 	users     int
@@ -52,9 +52,17 @@ func (g *HostLoginGate) UseHostLogin(ctx context.Context) (func(), error) {
 }
 
 func (g *HostLoginGate) BeginHostLogin() (func(), error) {
+	return g.begin(false)
+}
+
+func (g *HostLoginGate) BeginOwnerSwitch() (func(), error) {
+	return g.begin(true)
+}
+
+func (g *HostLoginGate) begin(allowExisting bool) (func(), error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.users != 0 || g.switching != nil {
+	if g.switching != nil || (!allowExisting && g.users != 0) {
 		return nil, ErrHostLoginBusy
 	}
 	g.switching = make(chan struct{})
@@ -66,13 +74,13 @@ func (g *HostLoginGate) BeginHostLogin() (func(), error) {
 	}, nil
 }
 
-// The owner completes OAuth in the host browser. No URL, code, CLI output
-// or argument from the HTTP request crosses this boundary.
-func RunHostLogin(ctx context.Context, runner Runner, binary, dir string, claude bool) error {
+// The owner completes OAuth in the host browser. Claude can prefill the
+// validated catalog email. The hint never counts as proof of identity.
+func RunHostLogin(ctx context.Context, runner Runner, binary, dir, claudeEmail string) error {
 	args := []string{"login"}
 	env := HostLoginEnvironment()
-	if claude {
-		args = []string{"auth", "login"}
+	if claudeEmail != "" {
+		args = []string{"auth", "login", "--email=" + claudeEmail}
 		ManagedClaudeEnvironment(env)
 	}
 	result, err := runner.Run(ctx, Command{Executable: binary, Args: args, Dir: dir, Env: env,

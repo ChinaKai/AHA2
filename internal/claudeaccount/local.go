@@ -61,7 +61,11 @@ func (m *Manager) LocalAccountID(ctx context.Context, items []domain.ClaudeAccou
 }
 
 func (m *Manager) CheckHostLogin(ctx context.Context, id, email, org string, authorize bool) error {
-	release, err := m.BeginHostLogin()
+	begin := m.BeginHostLogin
+	if authorize {
+		begin = m.BeginOwnerSwitch
+	}
+	release, err := begin()
 	if err != nil {
 		return err
 	}
@@ -88,7 +92,7 @@ func (m *Manager) CheckHostLogin(ctx context.Context, id, email, org string, aut
 		return workspace.ErrHostLoginUnavailable
 	}
 	if authorize {
-		if err := workspace.RunHostLogin(ctx, m.runner, binary, dir, true); err != nil {
+		if err := workspace.RunHostLogin(ctx, m.runner, binary, dir, target.Email); err != nil {
 			return err
 		}
 	}

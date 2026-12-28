@@ -115,6 +115,8 @@ type Config struct {
 
 type Server struct {
 	hostInteractive          func() bool
+	codexSwitch              hostSwitchState
+	claudeSwitch             hostSwitchState
 	workspaceTerminals       *workspaceterminal.Manager
 	store                    *store.Store
 	syncStore                *store.Store

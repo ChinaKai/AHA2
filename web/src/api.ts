@@ -844,8 +844,11 @@ class APIClient {
     return this.request(`/api/v1/codex-accounts/${encodeURIComponent(id)}`, {method: "DELETE"});
   }
 
-  hostLogin(provider: "Codex" | "Claude", id: string, host: string, email: string, scope: string, authorize: boolean, signal: AbortSignal): Promise<{verified: boolean; account_id: string}> {
-    const body = JSON.stringify({host, email, scope, action: authorize ? "authorize" : "verify", confirmed: authorize});
+  hostLogin(provider: "Codex" | "Claude", id: string, host: string, email: string, scope: string,
+    action: "preview" | "verify" | "authorize", signal: AbortSignal, confirmation?: string): Promise<{
+      account_id: string; verified?: boolean; confirmation?: string; host?: string; service_user?: string; platform?: string;
+    }> {
+    const body = JSON.stringify({host, email, scope, action, confirmed: action === "authorize", confirmation});
     return provider === "Codex"
       ? this.request(`/api/v1/codex-accounts/${encodeURIComponent(id)}/switch-local`, {method: "POST", body, signal})
       : this.request(`/api/v1/claude-accounts/${encodeURIComponent(id)}/switch-local`, {method: "POST", body, signal});

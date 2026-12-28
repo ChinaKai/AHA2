@@ -28,7 +28,18 @@ func TestHostLoginTurnExclusion(t *testing.T) {
 		if _, err := tc.gate.BeginHostLogin(); !errors.Is(err, workspace.ErrHostLoginBusy) {
 			t.Fatal("overlapped active Turn")
 		}
+		finish, err := tc.gate.BeginOwnerSwitch()
+		if err != nil {
+			t.Fatal("current Turn blocked confirmed switch")
+		}
+		if _, err := tc.gate.BeginOwnerSwitch(); !errors.Is(err, workspace.ErrHostLoginBusy) {
+			t.Fatal("second switch overlapped")
+		}
 		release()
+		if _, err := tc.gate.BeginOwnerSwitch(); !errors.Is(err, workspace.ErrHostLoginBusy) {
+			t.Fatal("old Turn unlocked owner switch")
+		}
+		finish()
 		remote, _ := s.holdHostLogin(t.Context(), domain.Workspace{Transport: "ssh"}, tc.cfg)
 		done, err := tc.gate.BeginHostLogin()
 		if err != nil {
