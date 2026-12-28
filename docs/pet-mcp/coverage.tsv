@@ -178,7 +178,7 @@ GET /api/v1/settings/network	httpapi	internal/httpapi/server.go	networkSettings	
 GET /api/v1/settings/proxy	httpapi	internal/httpapi/server.go	proxySettings	owner_session	v2:a2920dd0d3be	pending	pending	pending	pending	pending
 GET /api/v1/settings/security	httpapi	internal/httpapi/server.go	securitySettings	owner_session	v2:c539f7a79dd6	pending	pending	pending	pending	pending
 GET /api/v1/settings/sync	httpapi	internal/httpapi/server.go	syncSettings	owner_session	v2:13337850db9c	pending	pending	pending	pending	pending
-GET /api/v1/settings/sync/conflicts	httpapi	internal/httpapi/server.go	syncConflicts	owner_session	v2:c649967d0a2a	pending	pending	pending	pending	pending
+GET /api/v1/settings/sync/conflicts	httpapi	internal/httpapi/server.go	syncConflicts	owner_session	v2:b34afdd88554	pending	pending	pending	pending	pending
 GET /api/v1/settings/sync/preview	httpapi	internal/httpapi/server.go	syncPreview	owner_session	v2:410d27e57987	pending	pending	pending	pending	pending
 GET /api/v1/settings/sync/status	httpapi	internal/httpapi/server.go	syncStatus	owner_session	v2:f462edf3f2ce	pending	pending	pending	pending	pending
 GET /api/v1/skills	httpapi	internal/httpapi/server.go	listSkills	owner_session	v2:6f78392382df	pending	pending	pending	pending	pending
