@@ -582,13 +582,14 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .backend-protocols { display: flex; flex-wrap: wrap; gap: 4px; }
 .backend-proto { padding: 2px 6px; border-radius: var(--radius-pill); background: var(--color-info-soft); color: var(--color-info-ink); font-size: var(--font-size-11); font-weight: 800; }
 .agy-account-panel { min-width: 0; }
-.agy-account-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-.agy-account-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
+.agy-account-actions { display: flex; align-items: center; flex-wrap: wrap; max-width: 100%; gap: 8px; }
+.agy-account-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
 .agy-account-row:first-of-type { border-top: 0; }
-.agy-account-detail { display: grid; gap: 3px; overflow-wrap: anywhere; }
+/* Wrap the actions as a group before localized buttons squeeze the account details. */
+.agy-account-detail { flex: 1 1 10em; display: grid; gap: 3px; overflow-wrap: anywhere; }
 .agy-account-detail small { color: var(--muted); }
 .agy-account-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.agy-usage-result { grid-column: 1 / -1; font-size: 12px; }
+.agy-usage-result { flex: 0 0 100%; min-width: 0; font-size: 12px; }
 .agy-usage-result:empty, [data-codex-cache]:empty { display: none; }
 .agy-usage-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px 18px; margin-bottom: 6px; }
 .agy-usage-result small { color: var(--muted); }
@@ -630,10 +631,6 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
     .codex-account-card .codex-limit-row:not(.empty) { grid-template-columns: 6em minmax(0,1fr) 7em 11em; }
     .codex-account-card .codex-limit-row:not(.empty) small { grid-column: auto; }
   }
-}
-@container provider-accounts (max-width: 359px) {
-  .agy-account-row { grid-template-columns: minmax(0,1fr); }
-  .agy-account-actions { justify-content: flex-start; }
 }
 .codex-auth-link { display: grid; grid-template-columns: minmax(0,1fr) 36px; align-items: start; gap: 8px; }
 .proxy-toggle { display: flex; align-items: center; gap: 8px; }

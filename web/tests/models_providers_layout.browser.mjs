@@ -7,7 +7,7 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "../..");
 const types = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"};
 
-function fixture(language) {
+function fixture({language, accounts}) {
   const now = new Date().toISOString();
   const reset = "2026-12-11T22:00:00Z";
   const windowUsage = utilization => ({utilization, remaining_percent: 100 - utilization, resets_at: reset});
@@ -24,16 +24,24 @@ function fixture(language) {
     subscription_type: "max", status: "ready", credential_configured: true, last_used_at: now, usage_updated_at: now,
     usage: {five_hour: windowUsage(12), seven_day: windowUsage(59), model_limits: [{display_name: "Fable", ...windowUsage(77.3)}]},
   }));
-  const agy = {id: "agy-0", label: "Antigravity", email: "agy@example.test", credential_configured: true, last_used_at: now};
+  const agy = accounts?.[0] ?? {id: "agy-0", label: "Antigravity", email: "agy@example.test", credential_configured: true, last_used_at: now};
   const local = {email: agy.email, account_id: agy.id};
   const usage = {checked_at: now, groups: ["Gemini Models", "Claude and GPT models"].map(name => ({
     name, weekly: {remaining_fraction: 0.71, reset_time: reset}, "5h": {remaining_fraction: 0.45, reset_time: reset},
   }))};
   const requests = window.fixtureRequests = [];
+  window.finishUsage = {};
   window.EventSource = class { close() {} addEventListener() {} };
   window.fetch = async (input, init = {}) => {
     const path = new URL(input instanceof Request ? input.url : input, location.origin).pathname;
     requests.push([path, init.method || "GET"]);
+    const account = accounts?.find(item => path === `/api/v1/agy-accounts/${item.id}/usage`);
+    if (account) {
+      const remaining_fraction = account === agy ? 0.71 : 0.32;
+      await new Promise(resolve => { window.finishUsage[account.id] = resolve; });
+      return Response.json({account_id: account.id, usage: {...usage,
+        groups: usage.groups.map(group => ({...group, weekly: {...group.weekly, remaining_fraction}}))}});
+    }
     const responses = {
       "/api/v1/auth/status": {authenticated: true, csrf_token: "test", owner: {id: "owner", username: "owner"}},
       "/api/v1/settings/general": {general: {language}},
@@ -44,12 +52,160 @@ function fixture(language) {
       "/api/v1/codex-accounts": {accounts: codex},
       "/api/v1/codex-accounts/codex-0/refresh": {account: codex[0]},
       "/api/v1/claude-accounts": {accounts: claude},
-      "/api/v1/agy-accounts": {accounts: [agy], local_login: local, local_usage: {email: agy.email, usage}},
+      "/api/v1/agy-accounts": {accounts: accounts ?? [agy], local_login: local, local_usage: accounts ? null : {email: agy.email, usage}},
       "/api/v1/agy-accounts/local-usage": {usage},
       "/api/v1/agy-accounts/agy-0/usage": {account_id: agy.id, usage},
     };
     return Response.json(responses[path] || {});
   };
+}
+
+function measureAgyRows(rows) {
+  const box = element => element.getBoundingClientRect();
+  const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+  const textRects = element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    return [...range.getClientRects()];
+  };
+  return rows.map(row => {
+    const detail = row.querySelector(".agy-account-detail");
+    const actions = row.querySelector(".agy-account-actions");
+    const small = detail.querySelector("small");
+    const subtitle = textRects(small);
+    const controls = [...actions.children];
+    const badges = [...detail.querySelectorAll(".status")];
+    const name = detail.querySelector("strong");
+    const label = textRects(name);
+    // The outer row can fit even when text or the local badge escapes the detail cell.
+    const parts = [...label, ...subtitle, ...badges.map(box), ...controls.map(box)];
+    const outside = (inner, outer) => inner.left < outer.left - 1 || inner.right > outer.right + 1;
+    return {
+      width: detail.clientWidth,
+      overflow: detail.scrollWidth - detail.clientWidth,
+      visible: [name, small, ...badges, ...controls].every(el => el.checkVisibility({opacityProperty: true, visibilityProperty: true})),
+      hit: controls.filter(el => el.matches("button")).every(button => {
+        const {left, top, width, height} = box(button);
+        return button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+      }),
+      lines: new Set(subtitle.map(rect => rect.top)).size,
+      stacked: box(actions).top >= box(detail).bottom,
+      overlap: parts.some((rect, i) => parts.slice(i + 1).some(other => overlaps(rect, other))),
+      spill: [row, detail, actions, ...controls, ...badges, ...row.querySelectorAll(".agy-usage-result")]
+        .some(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)
+        || [...label, ...subtitle, ...badges.map(box)].some(rect => outside(rect, box(detail)))
+        || controls.some(el => outside(box(el), box(actions)) || textRects(el).some(rect => outside(rect, box(el)))),
+    };
+  });
+}
+
+async function verifyAgyRows(browser, url, language) {
+  const accounts = ["primary", "backup"].map((name, i) => ({
+    id: "agy-account_0123456789ab" + (i ? "b2345678" : "a1234567"),
+    label: i ? "Backup" : "Primary", email: name + ".antigravity+team-workspace@example.test",
+    credential_configured: true, last_used_at: "2026-12-11T12:34:56Z",
+  }));
+  const zh = language === "zh-CN";
+  const page = await browser.newPage({locale: language, timezoneId: "UTC"});
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    page.setDefaultTimeout(6000);
+    await page.addInitScript(fixture, {language, accounts});
+    await page.goto(url);
+    const panel = page.locator(".agy-account-panel");
+    const rows = panel.locator(".agy-account-row");
+    await rows.nth(1).waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    assert.equal(await rows.count(), 2);
+    assert.equal(await rows.locator(".agy-account-name .status").innerText(), zh ? "本机登录" : "Local login");
+    assert.deepEqual(await rows.locator(".agy-account-actions .status").allInnerTexts(), Array(2).fill(zh ? "已配置" : "Configured"));
+    const managed = rows.locator("[data-managed-usage]");
+    const check = zh ? "查托管额度" : "Check managed quota";
+    assert.deepEqual(await managed.allTextContents(), [check, check]);
+    assert.equal(await rows.first().locator("#check-local-agy-usage").innerText(), zh ? "检测额度" : "Check quota");
+    assert.equal(await rows.last().locator("[data-switch-local-agy-account]").innerText(), zh ? "切到本机" : "Switch local login");
+    assert.equal(await rows.getByRole("button", {name: zh ? "删除 agy 账号" : "Delete agy account"}).count(), 2);
+    for (const [i, account] of accounts.entries()) {
+      assert.equal(await rows.nth(i).locator(".agy-account-detail small").innerText(),
+        `${account.email} · ${zh ? "上次使用" : "Last used"} 2026-12-11 12:34:56 · ID …${account.id.slice(-8)}`);
+    }
+    const resize = width => page.setViewportSize({width, height: 1100});
+    const measure = () => rows.evaluateAll(measureAgyRows);
+    const center = () => panel.evaluate(el => el.scrollIntoView({block: "center", behavior: "instant"}));
+    const verify = async width => {
+      await center();
+      const metrics = await measure();
+      console.log(language, width, JSON.stringify(metrics));
+      for (const m of metrics) {
+        // At the default 14px size, even the narrowest side-by-side detail gets 10em.
+        assert.ok(m.width >= 140 && m.lines > 0 && m.lines <= 5 && m.visible && m.hit && !m.overlap && !m.spill,
+          `${language} ${width}: ${JSON.stringify(m)}`);
+      }
+      return metrics;
+    };
+
+    for (const width of [390, 350, 387, 388, 400, 412, 430, 760, 761, 1040, 1041, 1440, 1920]) {
+      await resize(width);
+      if (width === 390 && zh && process.env.AHA_BROWSER_SCREENSHOT_DIR) {
+        await center();
+        await panel.screenshot({path: resolve(process.env.AHA_BROWSER_SCREENSHOT_DIR, "agy-390.png")});
+      }
+      const metrics = await verify(width);
+      if (width <= 430) assert.ok(metrics.every(m => m.stacked));
+      if (width === 1920 || (zh && width === 1440)) assert.ok(metrics.every(m => !m.stacked));
+    }
+
+    // Find each row's actual wrap point. Locale, font metrics and the switch button affect it.
+    const checkWrap = async (i, low, high) => {
+      while (high - low > 1) {
+        const mid = Math.floor((low + high) / 2);
+        await resize(mid);
+        if ((await measure())[i].stacked) low = mid;
+        else high = mid;
+      }
+      await resize(low);
+      assert.ok((await verify(low))[i].stacked);
+      await resize(high);
+      assert.ok(!(await verify(high))[i].stacked);
+    };
+    for (const i of [0, 1]) {
+      await checkWrap(i, 430, 760);
+      await checkWrap(i, 1041, 1920);
+    }
+
+    await resize(390);
+    await center();
+    const confirmations = [];
+    page.on("dialog", dialog => {
+      confirmations.push(dialog.type());
+      void dialog.dismiss();
+    });
+    for (const button of await rows.locator("[data-switch-local-agy-account], [data-delete-agy-account]").all()) {
+      await button.click();
+    }
+    assert.deepEqual(confirmations, ["confirm", "confirm", "confirm"]);
+    for (const button of await managed.all()) await button.click();
+    const pending = zh ? "正在检测…" : "Checking…";
+    assert.deepEqual(await managed.allTextContents(), [pending, pending]);
+    assert.equal(await rows.locator("[data-managed-usage]:disabled").count(), 2);
+    await verify("390 pending");
+    for (const i of [1, 0]) {
+      await page.evaluate(id => window.finishUsage[id](), accounts[i].id);
+      const result = rows.nth(i).locator("[data-managed-result] progress").first();
+      await result.waitFor();
+      assert.equal(await result.getAttribute("value"), i ? "32" : "71");
+      assert.equal(await managed.nth(i).innerText(), check);
+      assert.ok(await managed.nth(i).isEnabled());
+      if (i) assert.ok(await managed.first().isDisabled());
+      await verify(`390 result ${i}`);
+    }
+    assert.deepEqual(await page.evaluate(() => window.fixtureRequests.filter(([path]) => path.startsWith("/api/v1/agy-accounts/"))),
+      accounts.map(account => [`/api/v1/agy-accounts/${account.id}/usage`, "POST"]));
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
 }
 
 export async function verifyModelsProvidersLayout(browser) {
@@ -75,7 +231,7 @@ export async function verifyModelsProvidersLayout(browser) {
         page.setDefaultTimeout(6000);
         const errors = [];
         page.on("pageerror", error => errors.push(error.message));
-        await page.addInitScript(fixture, language);
+        await page.addInitScript(fixture, {language});
         await page.goto(`http://127.0.0.1:${server.address().port}/#models`);
 
         const sidebar = page.locator(".provider-sidebar");
@@ -163,6 +319,9 @@ export async function verifyModelsProvidersLayout(browser) {
       } finally {
         await page.close();
       }
+    }
+    for (const language of ["zh-CN", "en-US"]) {
+      await verifyAgyRows(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
     }
   } finally {
     server.close();
