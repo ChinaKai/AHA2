@@ -76,13 +76,40 @@ func (m *Manager) PrepareProfile(
 	}()
 	config := "cli_auth_credentials_store = \"file\"\n"
 	if item.Transport == "native" {
+		if workspace.HostCLIHome(profileDir, "codex") {
+			return nil, ErrProfileConflict
+		}
 		if err := os.MkdirAll(profileDir, 0o700); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(filepath.Join(profileDir, "auth.json"), []byte(authJSON), 0o600); err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		if err := os.WriteFile(filepath.Join(profileDir, "config.toml"), []byte(config), 0o600); err != nil {
+		if workspace.HostCLIHome(profileDir, "codex") {
+			return nil, ErrProfileConflict
+		}
+		for _, name := range []string{"config.toml", "auth.json"} {
+			info, statErr := os.Lstat(filepath.Join(profileDir, name))
+			if !os.IsNotExist(statErr) && (statErr != nil || !info.Mode().IsRegular()) {
+				return nil, ErrProfileConflict
+			}
+		}
+		configFile := filepath.Join(profileDir, "config.toml")
+		existing, err := os.ReadFile(configFile)
+		switch {
+		case os.IsNotExist(err):
+			out, err := os.OpenFile(configFile, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+			if err != nil {
+				return nil, ErrProfileConflict
+			}
+			_, writeErr := out.WriteString(config)
+			if err := errors.Join(writeErr, out.Close()); err != nil {
+				return nil, err
+			}
+		case err != nil || !bytes.Equal(existing, []byte(config)):
+			return nil, ErrProfileConflict
+		}
+		if err := os.WriteFile(filepath.Join(profileDir, "auth.json"), []byte(authJSON), 0600); err != nil {
 			return nil, err
 		}
 		prepared = true
@@ -118,6 +145,9 @@ func (m *Manager) SyncProfile(ctx context.Context, id string, item domain.Worksp
 	var data []byte
 	var err error
 	if item.Transport == "native" {
+		if workspace.HostCLIHome(p.Dir(), "codex") {
+			return ErrProfileConflict
+		}
 		path := filepath.Join(p.Dir(), "auth.json")
 		info, statErr := os.Lstat(path)
 		if statErr != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {

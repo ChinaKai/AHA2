@@ -25,42 +25,18 @@ type claudeOwner struct {
 	remoteID  string
 }
 
-func hostClaudeDir(dir string) bool {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" || !filepath.IsAbs(dir) {
-		return true
-	}
-	info, err := os.Stat(dir)
-	if err != nil && !os.IsNotExist(err) {
-		return true
-	}
-	for _, candidate := range []string{filepath.Join(home, ".claude"), os.Getenv("CLAUDE_CONFIG_DIR")} {
-		if candidate == "" {
-			continue
-		}
-		abs, err := filepath.Abs(candidate)
-		if err != nil || strings.EqualFold(filepath.Clean(dir), abs) {
-			return true
-		}
-		if other, err := os.Stat(abs); err == nil && info != nil && os.SameFile(info, other) {
-			return true
-		}
-	}
-	return false
-}
-
 func prepareLocalClaude(ctx context.Context, runner Runner, dir, content string) (ClaudeProfile, error) {
 	if ctx.Err() != nil {
 		return ClaudeProfile{}, ctx.Err()
 	}
 	file := filepath.Join(dir, ".credentials.json")
-	if _, err := os.Lstat(file); !os.IsNotExist(err) || hostClaudeDir(dir) {
+	if _, err := os.Lstat(file); !os.IsNotExist(err) || HostCLIHome(dir, "claude") {
 		return ClaudeProfile{}, ErrClaudeProfileOwnership
 	}
 	if err := EnsurePrivateClaudeDir(ctx, runner, dir); err != nil {
 		return ClaudeProfile{}, err
 	}
-	if hostClaudeDir(dir) {
+	if HostCLIHome(dir, "claude") {
 		return ClaudeProfile{}, ErrClaudeProfileOwnership
 	}
 	out, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -84,7 +60,7 @@ func prepareLocalClaude(ctx context.Context, runner Runner, dir, content string)
 }
 
 func (p ClaudeProfile) ownsLocal() bool {
-	if hostClaudeDir(p.owner.directory) {
+	if HostCLIHome(p.owner.directory, "claude") {
 		return false
 	}
 	current, err := os.Lstat(p.file)

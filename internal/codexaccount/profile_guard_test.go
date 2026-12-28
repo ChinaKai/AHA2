@@ -223,3 +223,47 @@ func TestCodexProfileRejectsLateRefreshAndDeletedMetadata(t *testing.T) {
 		t.Fatal("deleted row returned")
 	}
 }
+
+func TestCodexTaskDirectoryCannotClaimHost(t *testing.T) {
+	m, _, v, a := profileGuardFixture(t)
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("CODEX_HOME", "")
+	ctx, ws := t.Context(), domain.Workspace{Transport: "native"}
+	home := runtimeProfileDir(ws, root, "one")
+	prepare := func() (*Profile, error) { return m.PrepareProfile(ctx, a.ID, ws, root, "one") }
+	t.Setenv("CODEX_HOME", home)
+	if _, err := prepare(); !errors.Is(err, ErrProfileConflict) {
+		t.Fatal("selected directory claimed")
+	}
+	t.Setenv("CODEX_HOME", "")
+	p, err := prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", home)
+	if os.WriteFile(filepath.Join(home, "auth.json"), []byte(profileMarker("2")), 0600) != nil {
+		t.Fatal("fixture")
+	}
+	if !errors.Is(m.SyncProfile(ctx, a.ID, ws, p), ErrProfileConflict) {
+		t.Fatal("external change accepted")
+	}
+	if got, _ := v.Get(a.CredentialRef); got != profileMarker("1") {
+		t.Fatal("host replaced managed credential")
+	}
+	t.Setenv("CODEX_HOME", "")
+	config := filepath.Join(home, "config.toml")
+	if os.WriteFile(config, []byte("unrelated"), 0600) != nil {
+		t.Fatal("fixture")
+	}
+	if _, err := prepare(); !errors.Is(err, ErrProfileConflict) {
+		t.Fatal("accepted unrelated config")
+	}
+	if data, err := os.ReadFile(config); err != nil || string(data) != "unrelated" {
+		t.Fatal("overwrote config")
+	}
+	if data, err := os.ReadFile(filepath.Join(home, "auth.json")); err != nil || string(data) != profileMarker("2") {
+		t.Fatal("overwrote existing login before checking config")
+	}
+}
