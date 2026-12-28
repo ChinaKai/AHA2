@@ -39,6 +39,7 @@ type Proxy interface {
 }
 
 type Manager struct {
+	workspace.HostLoginGate
 	ctx           context.Context
 	store         *store.Store
 	secrets       *secrets.FileStore

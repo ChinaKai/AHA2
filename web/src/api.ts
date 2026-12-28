@@ -763,8 +763,8 @@ class APIClient {
     return this.request("/api/v1/onboarding/task", {method: "POST", body: JSON.stringify(payload)});
   }
 
-  async claudeAccounts(): Promise<{accounts: ClaudeAccount[]}> {
-    const result = await this.request<{accounts: ClaudeAccount[]; host?: string; local_account_id?: string}>("/api/v1/claude-accounts");
+  async claudeAccounts(checkHost = false): Promise<{accounts: ClaudeAccount[]}> {
+    const result = await this.request<{accounts: ClaudeAccount[]; host?: string; local_account_id?: string}>("/api/v1/claude-accounts", {headers: checkHost ? {"X-AHA-Check-Local": "1"} : {}});
     return {...result, accounts: (result.accounts || []).map(account => ({...account, host: result.host, local_login: account.id === result.local_account_id}))};
   }
 
@@ -842,6 +842,13 @@ class APIClient {
 
   deleteCodexAccount(id: string): Promise<{ok: boolean}> {
     return this.request(`/api/v1/codex-accounts/${encodeURIComponent(id)}`, {method: "DELETE"});
+  }
+
+  hostLogin(provider: "Codex" | "Claude", id: string, host: string, email: string, scope: string, authorize: boolean, signal: AbortSignal): Promise<{verified: boolean; account_id: string}> {
+    const body = JSON.stringify({host, email, scope, action: authorize ? "authorize" : "verify", confirmed: authorize});
+    return provider === "Codex"
+      ? this.request(`/api/v1/codex-accounts/${encodeURIComponent(id)}/switch-local`, {method: "POST", body, signal})
+      : this.request(`/api/v1/claude-accounts/${encodeURIComponent(id)}/switch-local`, {method: "POST", body, signal});
   }
 
   refreshCodexAccount(id: string, local = false): Promise<{account: CodexAccount; warnings?: string[]}> {

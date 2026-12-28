@@ -152,3 +152,26 @@ test("manual Codex refresh uses safe account reasons for warnings and rejected r
   }
   assert.deepEqual(messages, [["error", "刷新超时，请稍后重试"], ["error", "刷新失败，请稍后重试"], ["notice", "账号额度和模型目录已刷新"]]);
 });
+
+test("manual and stale Codex refresh both ignore an expired host login for a configured account", async t => {
+  const original = globalThis.document;
+  t.after(() => { globalThis.document = original; });
+  const account = {...quotaAccount, id: "managed-with-expired-host", credential_configured: true, local_login: true,
+    usage_updated_at: "2000-01-01T00:00:00Z", models_updated_at: "2000-01-01T00:00:00Z"};
+  let click;
+  const button = {dataset: {refreshCodexAccount: account.id}, addEventListener: (_, cb) => { click = cb; },
+    innerHTML: "", getAttribute() {}, setAttribute() {}, removeAttribute() {}};
+  globalThis.document = {querySelector: () => null, querySelectorAll: s => s === "[data-refresh-codex-account]" ? [button] : []};
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push([path, init.method, init.headers.get("X-AHA-Local-Login")]);
+    return Response.json({account});
+  });
+  let changed = Promise.withResolvers();
+  bindCodexAccounts({accounts: [account], onChanged: async () => changed.resolve(), setMessage: () => {}});
+  await changed.promise;
+  changed = Promise.withResolvers();
+  click();
+  await changed.promise;
+  assert.deepEqual(calls, Array(2).fill([`/api/v1/codex-accounts/${account.id}/refresh`, "POST", null]));
+});

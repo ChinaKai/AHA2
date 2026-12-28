@@ -99,7 +99,7 @@ export function renderClaudeAccounts(accounts: ClaudeAccount[]): string {
           ${localBadge(account)}
           <span class="status ${ready ? "good" : "warn"}">${ready ? escapeHTML(account.subscription_type || t("accounts.available")) : t("accounts.missing")}</span>
           <span class="row-actions">
-            ${accountAction(`data-claude="refresh" data-refresh-title="${escapeHTML(refreshTitle)}"${account.local_login ? " data-local" : ""}${!account.credential_configured ? " data-unavailable" : ""}`,
+            ${accountAction(`data-claude="refresh" data-refresh-title="${escapeHTML(refreshTitle)}"${!account.credential_configured ? " data-unavailable" : ""}`,
               refreshLabel, "refresh", pending === "refresh", Boolean(pending) || !account.credential_configured, refreshTitle)}
             ${loginGuide("Claude", account, Boolean(pending))}
             <button type="button" class="icon-button" data-claude="rename" data-label="${escapeHTML(account.label)}" title="${t("accounts.rename")}" aria-label="${t("accounts.rename")}"${disabled}>${icon("edit")}</button>
@@ -426,9 +426,7 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
           message = "Claude 账号备注已更新。";
           break;
         case "refresh": {
-          const {account} = await api.request<{account: ClaudeAccount}>(`${path}/refresh`, {
-            method: "POST", body: "{}", headers: button.hasAttribute("data-local") ? {"X-AHA-Local-Login": "1"} : {},
-          });
+          const {account} = await post<{account: ClaudeAccount}>(`${path}/refresh`, {});
           if (account.id !== id) throw new Error("invalid account");
           message = account.usage_error ? "" : t("accounts.claudeOK");
           break;

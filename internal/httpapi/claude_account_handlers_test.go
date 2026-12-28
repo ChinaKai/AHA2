@@ -187,6 +187,9 @@ esac
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-CSRF-Token", csrf)
+		if method == "GET" && endpoint == "" {
+			req.Header.Set("X-AHA-Check-Local", "1")
+		}
 		if checkLocal {
 			req.Header.Set("X-AHA-Local-Login", "1")
 		}

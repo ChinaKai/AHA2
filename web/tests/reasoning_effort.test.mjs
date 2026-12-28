@@ -343,7 +343,7 @@ test("M2: an account change invalidates every account list before reloading the 
   // Claude has a second reader (the Claude panel's refresh): both use the one
   // guarded list read, and nothing else writes state.claudeAccounts.
   const claudeReader = source.slice(source.indexOf("async function loadClaudeAccountList"));
-  assert.match(claudeReader, /^async function loadClaudeAccountList\(current\)\s*\{\s*const accounts = \(await api\.claudeAccounts\(\)\)\.accounts \|\| \[\];\s*if \(current\(\)\) state\.claudeAccounts = accounts;/);
+  assert.match(claudeReader, /^async function loadClaudeAccountList\(current\)\s*\{\s*const accounts = \(await api\.claudeAccounts\(true\)\)\.accounts \|\| \[\];\s*if \(current\(\)\) state\.claudeAccounts = accounts;/);
   assert.equal(source.match(/loadResource\("claude-accounts", (?:force|true), loadClaudeAccountList\)/g)?.length, 2);
   assert.equal(source.match(/state\.claudeAccounts = /g)?.length, 1);
 });

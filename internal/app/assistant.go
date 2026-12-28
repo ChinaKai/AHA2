@@ -951,6 +951,11 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 		StreamMaxRetries:    policy.StreamMaxRetries,
 		PermissionsJSON:     permissionsJSON(policy.Filesystem, policy.Approval),
 	}
+	releaseHost, err := s.holdHostLogin(ctx, assistantWorkspace, snapshot)
+	if err != nil {
+		return "", err
+	}
+	defer releaseHost()
 	if claudeAccountID != "" {
 		snapshot.AccountMode = domain.AccountModeManaged
 		release, err := s.prepareAssistantClaudeAccount(ctx, claudeAccountID, &assistantWorkspace, envGroup.ID, environment)

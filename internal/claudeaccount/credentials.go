@@ -272,7 +272,7 @@ func (m *Manager) save(ctx context.Context, status authStatus, raw, label string
 		return item, err
 	}
 	// Saving the login is complete even if the first quota query fails.
-	if refreshed, err := m.refreshUsage(ctx, item.ID, false, false); err == nil {
+	if refreshed, err := m.refreshUsage(ctx, item.ID, false); err == nil {
 		item = refreshed
 	}
 	return item, nil

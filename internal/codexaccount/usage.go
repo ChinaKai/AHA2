@@ -53,8 +53,16 @@ func (m *Manager) RefreshFrom(ctx context.Context, id string, local bool) (Refre
 	if err != nil {
 		return RefreshResult{}, fmt.Errorf("Codex 账号不存在: %w", err)
 	}
+	// A local badge describes identity, never the health of a managed
+	// credential. Ignore stale client preferences for configured rows.
+	local = local && !account.CredentialConfigured
 	var credentials accountCredentials
 	if local {
+		release, err := m.UseHostLogin(ctx)
+		if err != nil {
+			return RefreshResult{}, err
+		}
+		defer release()
 		var email string
 		credentials, email = localCredentials()
 		if !matchesLocal(account, credentials, email) {

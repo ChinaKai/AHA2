@@ -1777,6 +1777,11 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		s.failTurn(ctx, &turn, task, err)
 		return
 	}
+	releaseHost, err := s.holdHostLogin(ctx, workspace, snapshot)
+	if err != nil {
+		return
+	}
+	defer releaseHost()
 	// Pet and channel-host Turns run on the Task's current snapshot as stored:
 	// no model is switched before a request is sent (see model_cooldown.go).
 	if snapshot.AccountMode != "" || snapshot.ClaudeAccountID != "" {
@@ -4130,4 +4135,16 @@ func executionPermissions(backend, permissions string) (filesystem, approval str
 		filesystem = "read-only"
 	}
 	return filesystem, approval
+}
+
+func (s *Service) holdHostLogin(ctx context.Context, item domain.Workspace, cfg domain.RuntimeConfigSnapshot) (func(), error) {
+	if _, ok := workspacepkg.RunnerFor(item).(workspacepkg.LocalRunner); ok {
+		if cfg.UsesWorkspaceCodexLogin() && cfg.CodexAccountID == "" && s.codex != nil {
+			return s.codex.UseHostLogin(ctx)
+		}
+		if cfg.Backend == "claude" && cfg.EnvGroupID == domain.ClaudeNativeEnvGroupID && cfg.ClaudeAccountID == "" && s.claudeAccounts != nil {
+			return s.claudeAccounts.UseHostLogin(ctx)
+		}
+	}
+	return func() {}, nil
 }

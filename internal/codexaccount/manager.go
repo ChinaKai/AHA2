@@ -56,6 +56,7 @@ type Login struct {
 }
 
 type Manager struct {
+	workspace.HostLoginGate
 	ctx          context.Context
 	store        AccountStore
 	secrets      SecretStore
@@ -624,7 +625,7 @@ func randomURLToken(size int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(data), nil
 }
 
-func (m *Manager) LockAccount(id string) func() {
+func (m *Manager) accountMutex(id string) *sync.Mutex {
 	m.mu.Lock()
 	lock := m.accounts[id]
 	if lock == nil {
@@ -632,6 +633,11 @@ func (m *Manager) LockAccount(id string) func() {
 		m.accounts[id] = lock
 	}
 	m.mu.Unlock()
+	return lock
+}
+
+func (m *Manager) LockAccount(id string) func() {
+	lock := m.accountMutex(id)
 	lock.Lock()
 	return lock.Unlock
 }

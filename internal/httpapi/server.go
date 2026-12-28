@@ -114,6 +114,7 @@ type Config struct {
 }
 
 type Server struct {
+	hostInteractive          func() bool
 	workspaceTerminals       *workspaceterminal.Manager
 	store                    *store.Store
 	syncStore                *store.Store
@@ -542,6 +543,8 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("POST /api/v1/providers/{id}/model-detection-jobs/{job}/cancel", s.withAuth(http.HandlerFunc(s.cancelModelDetectionJob)))
 	mux.Handle("POST /api/v1/providers/{id}/model-probes", s.withAuth(http.HandlerFunc(s.probeProviderModel)))
 	mux.Handle("POST /api/v1/providers/add-models", s.withAuth(http.HandlerFunc(s.addModelsHandler)))
+	mux.Handle("POST /api/v1/claude-accounts/{id}/switch-local", s.withAuth(s.withClaudeAccounts(s.switchLocalClaudeAccount)))
+	mux.Handle("POST /api/v1/codex-accounts/{id}/switch-local", s.withAuth(http.HandlerFunc(s.switchLocalCodexAccount)))
 	mux.Handle("GET /api/v1/claude-accounts", s.withAuth(s.withClaudeAccounts(s.listClaudeAccounts)))
 	mux.Handle("POST /api/v1/claude-accounts/login", s.withAuth(s.withClaudeAccounts(s.startClaudeLogin)))
 	mux.Handle("GET /api/v1/claude-accounts/login/{id}", s.withAuth(s.withClaudeAccounts(s.getClaudeLogin)))

@@ -12,7 +12,7 @@ function fixture({language, accounts, noLogin}) {
   const reset = "2026-12-11T22:00:00Z";
   const windowUsage = utilization => ({utilization, remaining_percent: 100 - utilization, resets_at: reset});
   const codex = Array.from({length: 3}, (_, index) => ({
-    id: "codex-" + index, label: "Codex " + index, email: "codex" + index + "@example.test",
+    id: "codex-" + index, account_id: "team-" + index, label: "Codex " + index, email: "codex" + index + "@example.test",
     plan_type: "pro", status: "ready", credential_configured: true, usage_updated_at: now, models_updated_at: now,
     usage: {reset_credits_available: index === 0 ? 1 : 0, rate_limits: [{
       id: "codex", primary_window: {used_percent: 90, limit_window_seconds: 18000, reset_at: Date.parse(reset) / 1000},
@@ -31,13 +31,31 @@ function fixture({language, accounts, noLogin}) {
   }))};
   const requests = window.fixtureRequests = [];
   window.finishUsage = {};
-  window.localIDs = noLogin ? {} : {Codex: "codex-0", Claude: "claude-0"};
+  const localIDs = noLogin ? {} : {Codex: "codex-0", Claude: "claude-0"};
   window.localChecks = [];
   window.EventSource = class { close() {} addEventListener() {} };
   window.fetch = async (input, init = {}) => {
     const path = new URL(input instanceof Request ? input.url : input, location.origin).pathname;
     requests.push([path, init.method || "GET"]);
     if (path.endsWith("/refresh")) window.localChecks.push([path, new Headers(init.headers).get("X-AHA-Local-Login")]);
+    if (path.endsWith("/switch-local")) {
+      const provider = path.includes("codex-accounts") ? "Codex" : "Claude";
+      const item = (provider === "Codex" ? codex : claude)[0];
+      const body = JSON.parse(init.body);
+      if (init.method !== "POST" || body.host !== "fixture-host" || body.email !== item.email ||
+          body.scope !== (item.account_id || "") || body.confirmed !== (body.action === "authorize")) {
+        throw new Error("wrong target or missing confirmation");
+      }
+      if (window.deferLogin) {
+        await new Promise(resolve => { window.finishLogin = resolve; });
+        return Response.json({account_id: item.id, verified: true});
+      }
+      if (window.loginFailure || !body.confirmed) {
+        return Response.json({error: window.loginFailure || "host_login_unknown", message: "private-marker"}, {status: 409});
+      }
+      localIDs[provider] = item.id;
+      return Response.json({account_id: item.id, verified: true});
+    }
     const account = (accounts && path.endsWith("/local-usage")) ? agy : accounts?.find(item => path === `/api/v1/agy-accounts/${item.id}/usage`);
     if (account) {
       const remaining_fraction = account === agy ? 0.71 : 0.32;
@@ -52,9 +70,9 @@ function fixture({language, accounts, noLogin}) {
       "/api/v1/tasks": {tasks: [], counts: {status: {}, project: {}, device: {}}},
       "/api/v1/providers": {providers: []},
       "/api/v1/models": {models: []},
-      "/api/v1/codex-accounts": {accounts: codex, host: "fixture-host", local_account_id: window.localIDs.Codex},
+      "/api/v1/codex-accounts": {accounts: codex, host: "fixture-host", local_account_id: localIDs.Codex},
       "/api/v1/codex-accounts/codex-0/refresh": {account: codex[0]},
-      "/api/v1/claude-accounts": {accounts: claude, host: "fixture-host", local_account_id: window.localIDs.Claude},
+      "/api/v1/claude-accounts": {accounts: claude, host: "fixture-host", local_account_id: localIDs.Claude},
       "/api/v1/claude-accounts/claude-0/refresh": {account: claude[0]},
       "/api/v1/agy-accounts": {accounts: accounts ?? [agy], host: "fixture-host", switch_supported: true, local_login: local, local_usage: accounts ? null : {email: agy.email, usage}},
       "/api/v1/agy-accounts/local-usage": {usage},
@@ -253,15 +271,17 @@ async function verifyGuides(browser, url, language) {
       const modal = page.locator("#account-login-guide");
       assert.match(await modal.innerText(), /fixture-host/);
       assert.match(await modal.innerText(), /@example.test/);
-      assert.equal(await modal.locator("code").innerText(), provider === "Claude" ? "claude auth login" : provider.toLowerCase() + " login");
-      if (provider === "Codex" && process.env.AHA_BROWSER_SCREENSHOT_DIR) {
-        await modal.screenshot({path: resolve(process.env.AHA_BROWSER_SCREENSHOT_DIR, `guide-${language}.png`)});
+      assert.equal(await modal.locator("code").isVisible(), provider === "agy");
+      const switches = () => page.evaluate(() => window.fixtureRequests.filter(([path]) => path.endsWith("/switch-local")).length);
+      const before = await switches();
+      if (provider !== "agy" && process.env.AHA_BROWSER_SCREENSHOT_DIR) {
+        await modal.screenshot({path: resolve(process.env.AHA_BROWSER_SCREENSHOT_DIR, `guide-${provider}-${language}.png`)});
       }
       await page.keyboard.press("Escape");
       await modal.waitFor({state: "detached"});
-
+      assert.equal(await switches(), before, "opening and cancelling must not launch login");
       await guide.click();
-      await modal.locator(".primary").click();
+      await modal.locator("[data-verify]").click();
       await modal.getByText(zh ? /未能确认/ : /Could not verify/).waitFor();
       if (provider === "agy") {
         const previous = await guide.elementHandle();
@@ -270,9 +290,34 @@ async function verifyGuides(browser, url, language) {
         await page.waitForFunction(node => !node.isConnected, previous);
         continue;
       }
-      await page.evaluate(name => { window.localIDs[name] = name.toLowerCase() + "-0"; }, provider);
-      await modal.locator(".primary").click();
+      const consent = modal.locator("[data-authorize]");
+      await page.evaluate(() => { window.deferLogin = true; });
+      await consent.press("Enter");
+      await page.waitForFunction(() => Boolean(window.finishLogin));
+      assert.ok(await consent.isDisabled());
+      assert.ok(await modal.locator("[data-verify]").isDisabled());
+      await modal.getByRole("button", {name: zh ? "取消" : "Cancel"}).click();
+      await page.evaluate(() => { window.deferLogin = false; window.finishLogin(); delete window.finishLogin; });
+      await modal.getByText(zh ? /已停止等待/ : /Stopped waiting/).waitFor();
+      await page.evaluate(() => { window.loginFailure = "host_login_mismatch"; });
+      await consent.click();
+      await modal.getByText(zh ? /另一个账号/ : /different account/).waitFor();
+      assert.doesNotMatch(await modal.innerText(), /private-marker/);
+      await page.evaluate(() => { window.loginFailure = "host_login_no_desktop"; });
+      await consent.click();
+      await modal.getByText(zh ? /可交互桌面/ : /interactive desktop/).waitFor();
+      assert.equal(await consent.isVisible(), false);
+      assert.equal(await modal.locator("code").innerText(), provider === "Claude" ? "claude auth login" : "codex login");
+      const previous = await guide.elementHandle();
+      await page.keyboard.press("Escape");
+      await modal.waitFor({state: "detached"});
+      await page.waitForFunction(node => !node.isConnected, previous);
+      await page.evaluate(() => { window.loginFailure = ""; });
+      await guide.click();
+      await consent.click();
       await modal.getByText(zh ? /已核对/ : /Verified the local/).waitFor();
+      assert.equal(await consent.isVisible(), false);
+      assert.equal(await switches(), before + 5);
       await page.keyboard.press("Escape");
       await modal.waitFor({state: "detached"});
       const row = sidebar.locator(`[data-local-account="${provider.toLowerCase()}-0"]`).locator("xpath=ancestor::article");
@@ -280,7 +325,8 @@ async function verifyGuides(browser, url, language) {
       assert.equal(await row.locator("[data-account-action=swap]").count(), 0);
       assert.equal(await row.locator("[data-account-action=refresh]").count(), 1);
     }
-    assert.equal(await page.evaluate(() => window.fixtureRequests.filter(([path, method]) => method === "POST" && path.includes("-accounts/")).length), 0);
+    assert.equal(await page.evaluate(() => window.fixtureRequests.filter(([path, method]) =>
+      method === "POST" && path.includes("-accounts/") && !path.endsWith("/switch-local")).length), 0);
     const managed = sidebar.locator("[data-managed-usage]");
     for (const button of await managed.all()) await button.click();
     for (const i of [1, 0]) {
@@ -400,7 +446,7 @@ export async function verifyModelsProvidersLayout(browser) {
           await claudeRefresh.press("Enter");
           await page.waitForFunction(() => window.localChecks.length === 2);
           assert.deepEqual(await page.evaluate(() => window.localChecks), [
-            ["/api/v1/codex-accounts/codex-0/refresh", "1"], ["/api/v1/claude-accounts/claude-0/refresh", "1"],
+            ["/api/v1/codex-accounts/codex-0/refresh", null], ["/api/v1/claude-accounts/claude-0/refresh", null],
           ]);
         } else {
           assert.ok(measurements.mainTop > measurements.bottom);

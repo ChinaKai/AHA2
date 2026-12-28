@@ -2752,7 +2752,7 @@ const ACCOUNT_RESOURCES: ResourceKey[] = ["models", "accounts", "claude-accounts
 // The one Claude account list read: the view load and the Claude panel's
 // refresh share it, so neither writes a response invalidated meanwhile.
 async function loadClaudeAccountList(current: () => boolean): Promise<void> {
-  const accounts = (await api.claudeAccounts()).accounts || [];
+  const accounts = (await api.claudeAccounts(true)).accounts || [];
   if (current()) state.claudeAccounts = accounts;
 }
 

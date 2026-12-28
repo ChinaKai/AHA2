@@ -240,7 +240,8 @@ export function bindCodexAccounts(options: {
     refreshingAccounts.add(id);
     if (notify) staleRefresher.recordAttempt(id);
     try {
-      const result = await api.refreshCodexAccount(id, options.accounts.find(account => account.id === id)?.local_login);
+      const account = options.accounts.find(item => item.id === id);
+      const result = await api.refreshCodexAccount(id, Boolean(account?.local_login && !account.credential_configured));
       if (result.account?.id !== id) throw new Error("failed");
       if (notify) {
         const message = refreshMessage(result.account, result.warnings);

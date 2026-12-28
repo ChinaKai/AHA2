@@ -59,7 +59,11 @@ func (s *Server) listClaudeAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, _ := os.Hostname()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": items, "host": host, "local_account_id": s.claudeAccounts.LocalAccountID(items)})
+	var localID string
+	if r.Header.Get("X-AHA-Check-Local") == "1" {
+		localID = s.claudeAccounts.LocalAccountID(r.Context(), items)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": items, "host": host, "local_account_id": localID})
 }
 
 func (s *Server) startClaudeLogin(w http.ResponseWriter, r *http.Request) {
@@ -175,11 +179,7 @@ func (s *Server) renameClaudeAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) refreshClaudeAccount(w http.ResponseWriter, r *http.Request) {
-	refresh := s.claudeAccounts.Refresh
-	if r.Header.Get("X-AHA-Local-Login") == "1" {
-		refresh = s.claudeAccounts.RefreshLocal
-	}
-	item, err := refresh(r.Context(), r.PathValue("id"))
+	item, err := s.claudeAccounts.Refresh(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeClaudeAccountError(w, err)
 		return
