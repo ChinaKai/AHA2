@@ -56,6 +56,8 @@ func (m *Manager) RefreshFrom(ctx context.Context, id string, local bool) (Refre
 	// A local badge describes identity, never the health of a managed
 	// credential. Ignore stale client preferences for configured rows.
 	local = local && !account.CredentialConfigured
+	before := account
+	var version uint64
 	var credentials accountCredentials
 	if local {
 		release, err := m.UseHostLogin(ctx)
@@ -69,8 +71,9 @@ func (m *Manager) RefreshFrom(ctx context.Context, id string, local bool) (Refre
 			return RefreshResult{}, ErrLocalChanged
 		}
 	} else {
+		version = m.secrets.Revision(account.CredentialRef)
 		authJSON, ok := m.secrets.Get(account.CredentialRef)
-		if !ok || strings.TrimSpace(authJSON) == "" {
+		if !ok || strings.TrimSpace(authJSON) == "" || m.secrets.Revision(account.CredentialRef) != version {
 			return RefreshResult{}, fmt.Errorf("Codex 账号凭据未配置")
 		}
 		credentials, err = parseAccountCredentials([]byte(authJSON))
@@ -88,10 +91,11 @@ func (m *Manager) RefreshFrom(ctx context.Context, id string, local bool) (Refre
 
 	usage, planType, usageErr := m.fetchUsage(ctx, client, credentials)
 	if statusCode(usageErr) == http.StatusUnauthorized && credentials.RefreshToken != "" {
-		credentials, err = m.refreshCredentials(ctx, client, account, credentials)
+		credentials, err = m.refreshCredentials(ctx, client, account, credentials, version)
 		if err != nil {
 			usageErr = err
 		} else {
+			version++
 			metadata, parseErr := parseAuth(mustJSON(credentials.Raw))
 			if parseErr == nil {
 				if metadata.Email != "" {
@@ -146,7 +150,10 @@ func (m *Manager) RefreshFrom(ctx context.Context, id string, local bool) (Refre
 		account.ModelsError = ""
 	}
 	account.UpdatedAt = now
-	if err := m.store.UpsertCodexAccount(ctx, account); err != nil {
+	if !local && m.secrets.Revision(account.CredentialRef) != version {
+		return RefreshResult{}, ErrProfileConflict
+	}
+	if err := m.store.UpdateCodexRefresh(ctx, before, account); err != nil {
 		return RefreshResult{}, err
 	}
 	if usageErr == nil && CodexUsageAvailable(account.Usage) {
@@ -314,7 +321,7 @@ func (m *Manager) refreshCredentials(
 	ctx context.Context,
 	client *http.Client,
 	account domain.CodexAccount,
-	credentials accountCredentials,
+	credentials accountCredentials, version uint64,
 ) (accountCredentials, error) {
 	refreshed, err := m.requestRefresh(ctx, client, credentials)
 	if err != nil {
@@ -324,7 +331,7 @@ func (m *Manager) refreshCredentials(
 		return accountCredentials{}, errors.New("Codex refresh identity mismatch")
 	}
 	normalized := mustJSON(refreshed.Raw)
-	if err := m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)}); err != nil {
+	if err := m.secrets.ReplaceIfVersion(account.CredentialRef, version, string(normalized)); err != nil {
 		return accountCredentials{}, fmt.Errorf("保存刷新后的 Token 失败: %w", err)
 	}
 	return refreshed, nil

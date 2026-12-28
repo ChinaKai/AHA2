@@ -325,7 +325,7 @@ func (m *Manager) saveImportedCandidate(ctx context.Context, candidate importCan
 	// rotated token is lost and so is the account.
 	account, updated, err := m.saveImportedAccount(
 		context.WithoutCancel(ctx), *candidate.metadata, rawOverride, candidate.legacy, label, nil,
-		candidate.expectedExistingID(),
+		candidate.expectedExistingID(), nil,
 	)
 	if err != nil {
 		if errors.Is(err, errImportAccountChanged) {

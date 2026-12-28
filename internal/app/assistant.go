@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/codexaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/gateway"
 	"github.com/ChinaKai/AHA2/internal/proxyconfig"
@@ -918,19 +919,21 @@ func (s *Service) askAssistantBackend(ctx context.Context, model domain.Model, s
 		return "", fmt.Errorf("%s", reason)
 	}
 	policy := s.petRuntimePolicy(ctx)
-	assistantWorkspace, envGroup, environment, profileDir, err := s.assistantBackendEnvironment(ctx, model, source, policy)
+	assistantWorkspace, envGroup, environment, profile, err := s.assistantBackendEnvironment(ctx, model, source, policy)
 	if err != nil {
 		return "", err
 	}
-	if source == domain.ModelSourceOfficial && profileDir != "" && s.codex != nil {
+	if source == domain.ModelSourceOfficial && profile != nil && s.codex != nil {
 		// The normal Turn writes a refreshed auth.json back to the account after
 		// every run. Chat must do the same, on success or failure: otherwise the
 		// next PrepareProfile restores the stale credential over the refreshed
 		// one and later chat/autonomy calls authenticate with an expired token.
 		defer func() {
-			unlock := s.codex.LockAccount(model.CodexAccountID)
-			defer unlock()
-			s.codex.SyncProfile(context.Background(), model.CodexAccountID, assistantWorkspace, profileDir)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if err := s.codex.SyncProfile(cleanup, model.CodexAccountID, assistantWorkspace, profile); err != nil {
+				log.Print("assistant chat: Codex profile write-back skipped")
+			}
 		}()
 	}
 	prompt := assistantBackendPrompt(systemPrompt, history, content)
@@ -1126,22 +1129,22 @@ func (s *Service) petRuntimePolicy(ctx context.Context) petRuntimePolicy {
 
 // assistantBackendEnvironment builds the runtime environment for the one-shot
 // backend chat from the same model row, Env Group and account the Pet Task uses.
-func (s *Service) assistantBackendEnvironment(ctx context.Context, model domain.Model, source string, policy petRuntimePolicy) (domain.Workspace, domain.EnvGroup, map[string]string, string, error) {
+func (s *Service) assistantBackendEnvironment(ctx context.Context, model domain.Model, source string, policy petRuntimePolicy) (domain.Workspace, domain.EnvGroup, map[string]string, *codexaccount.Profile, error) {
 	assistant, err := s.store.EnsureOwnerAssistant(ctx, s.now().UTC())
 	if err != nil {
-		return domain.Workspace{}, domain.EnvGroup{}, nil, "", err
+		return domain.Workspace{}, domain.EnvGroup{}, nil, nil, err
 	}
 	if err := s.EnsurePetProject(ctx); err != nil {
-		return domain.Workspace{}, domain.EnvGroup{}, nil, "", err
+		return domain.Workspace{}, domain.EnvGroup{}, nil, nil, err
 	}
 	assistantWorkspace, err := s.store.Workspace(ctx, assistant.PetWorkspaceID)
 	if err != nil {
-		return domain.Workspace{}, domain.EnvGroup{}, nil, "", fmt.Errorf("准备宠物 Workspace 失败：%w", err)
+		return domain.Workspace{}, domain.EnvGroup{}, nil, nil, fmt.Errorf("准备宠物 Workspace 失败：%w", err)
 	}
 	s.loadWorkspaceSSHPassword(&assistantWorkspace)
 	envGroup, err := s.store.EnvGroup(ctx, model.DefaultEnvGroupID)
 	if err != nil {
-		return domain.Workspace{}, domain.EnvGroup{}, nil, "", fmt.Errorf("宠物模型的 Env Group 不可用：%w", err)
+		return domain.Workspace{}, domain.EnvGroup{}, nil, nil, fmt.Errorf("宠物模型的 Env Group 不可用：%w", err)
 	}
 	environment := make(map[string]string, len(envGroup.Environment)+len(envGroup.SecretRefs))
 	for key, value := range envGroup.Environment {
@@ -1159,7 +1162,7 @@ func (s *Service) assistantBackendEnvironment(ctx context.Context, model domain.
 	if policy.ProxyEnabled {
 		if s.proxyRuntime != nil {
 			if settingsErr := s.proxyRuntime.ApplyEnvironment(ctx, environment); settingsErr != nil {
-				return domain.Workspace{}, domain.EnvGroup{}, nil, "", fmt.Errorf("应用代理设置失败：%w", settingsErr)
+				return domain.Workspace{}, domain.EnvGroup{}, nil, nil, fmt.Errorf("应用代理设置失败：%w", settingsErr)
 			}
 		} else if settings, settingsErr := s.store.ProxySettings(ctx); settingsErr == nil {
 			if normalized, normalizeErr := proxyconfig.Normalize(settings); normalizeErr == nil {
@@ -1167,20 +1170,20 @@ func (s *Service) assistantBackendEnvironment(ctx context.Context, model domain.
 			}
 		}
 	}
-	profileDir := ""
+	var profile *codexaccount.Profile
 	if source == domain.ModelSourceOfficial {
 		if s.codex == nil {
-			return domain.Workspace{}, domain.EnvGroup{}, nil, "", fmt.Errorf("Codex 官方账号运行时不可用")
+			return domain.Workspace{}, domain.EnvGroup{}, nil, nil, fmt.Errorf("Codex 官方账号运行时不可用")
 		}
-		unlock := s.codex.LockAccount(model.CodexAccountID)
-		profileDir, err = s.codex.PrepareProfile(ctx, model.CodexAccountID, assistantWorkspace, assistantWorkspace.RootPath, "assistant_chat")
-		unlock()
+
+		profile, err = s.codex.PrepareProfile(ctx, model.CodexAccountID, assistantWorkspace, assistantWorkspace.RootPath, "assistant_chat")
+
 		if err != nil {
-			return domain.Workspace{}, domain.EnvGroup{}, nil, "", fmt.Errorf("准备 Codex 官方账号失败：%w", err)
+			return domain.Workspace{}, domain.EnvGroup{}, nil, nil, fmt.Errorf("准备 Codex 官方账号失败：%w", err)
 		}
-		environment["CODEX_HOME"] = profileDir
+		environment["CODEX_HOME"] = profile.Dir()
 	}
-	return assistantWorkspace, envGroup, environment, profileDir, nil
+	return assistantWorkspace, envGroup, environment, profile, nil
 }
 
 // assistantBackendPrompt renders the single prompt string a CLI backend takes.

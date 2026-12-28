@@ -2223,20 +2223,18 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			s.failTurn(ctx, &turn, task, fmt.Errorf("Codex 官方账号运行时不可用"))
 			return
 		}
-		unlock := s.codex.LockAccount(snapshot.CodexAccountID)
-		profileDir, profileErr := s.codex.PrepareProfile(
-			ctx, snapshot.CodexAccountID, workspace, workDir, sessionID,
-		)
-		unlock()
+		profile, profileErr := s.codex.PrepareProfile(ctx, snapshot.CodexAccountID, workspace, workDir, sessionID)
 		if profileErr != nil {
 			s.failTurn(ctx, &turn, task, profileErr)
 			return
 		}
-		environment["CODEX_HOME"] = profileDir
+		environment["CODEX_HOME"] = profile.Dir()
 		defer func() {
-			unlock := s.codex.LockAccount(snapshot.CodexAccountID)
-			defer unlock()
-			s.codex.SyncProfile(context.Background(), snapshot.CodexAccountID, workspace, profileDir)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if err := s.codex.SyncProfile(cleanup, snapshot.CodexAccountID, workspace, profile); err != nil {
+				log.Printf("turn %s: Codex profile write-back skipped", turn.ID)
+			}
 		}()
 	} else if snapshot.Backend == "codex" && !snapshot.UsesWorkspaceCodexLogin() {
 		// Env-provider runs must use their own Codex home. Reusing the operator's
@@ -2281,6 +2279,19 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			SessionID: sessionID, EnvGroupID: snapshot.EnvGroupID, ClaudeAccountID: snapshot.ClaudeAccountID,
 		})
 		profile, prepareErr := s.claudeAccounts.PrepareProfile(ctx, snapshot.ClaudeAccountID, workspace, runner, home.Dir)
+		if errors.Is(prepareErr, workspacepkg.ErrClaudeProfileOwnership) && session.ID != "" && ctx.Err() == nil {
+			// The old home may have been taken over while AHA was stopped.
+			// Never pass an old resume ID to a new home.
+			session, reusableSessionErr = domain.BackendSession{}, sql.ErrNoRows
+			providerSession, sessionUsageBaseline = "", nil
+			sessionID = domain.NewID("backend_session")
+			turn.BackendSessionID = sessionID
+			home.Dir = workspacepkg.ClaudeConfigDir(workspace, workDir, sessionID)
+			s.recordExecutionEvent(ctx, turn, ExecutionEvent{Type: "agent_progress", Data: map[string]any{
+				"phase": "claude_profile_recovery", "message": "原 Claude 会话目录已被占用，已保留原文件，本轮改用新会话。",
+			}})
+			profile, prepareErr = s.claudeAccounts.PrepareProfile(ctx, snapshot.ClaudeAccountID, workspace, runner, home.Dir)
+		}
 		defer func() {
 			if syncClaudeProfile != nil || prepareErr != nil {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
@@ -2439,10 +2450,17 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 		syncErr := syncClaudeProfile()
 		syncClaudeProfile = nil
 		if syncErr != nil {
-			log.Printf("turn %s: %v", turn.ID, syncErr)
-			if executeErr == nil {
-				executeErr = syncErr
+			// Account maintenance must not turn an already answered batch into
+			// a retry. Keep the backend result and surface a separate safe warning.
+			message := "Claude 托管账号同步未完成，请在账号管理页核对授权。"
+			if errors.Is(syncErr, workspacepkg.ErrClaudeProfileOwnership) || errors.Is(syncErr, workspacepkg.ErrClaudeProfileRemove) {
+				claudeCleanupUnconfirmed = true
+				message = "Claude 临时配置的归属或清理未能确认，请检查工作区。下轮将使用新会话。"
 			}
+			log.Printf("turn %s: %s", turn.ID, message)
+			s.recordExecutionEvent(context.Background(), turn, ExecutionEvent{Type: "agent_progress", Data: map[string]any{
+				"phase": "claude_profile_warning", "message": message,
+			}})
 		}
 	}
 	if agyProfile.Dir != "" {

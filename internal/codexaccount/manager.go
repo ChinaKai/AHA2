@@ -24,6 +24,9 @@ import (
 )
 
 type AccountStore interface {
+	TouchCodexAccount(context.Context, domain.CodexAccount, time.Time) error
+	UpdateCodexLogin(context.Context, domain.CodexAccount, domain.CodexAccount) error
+	UpdateCodexRefresh(context.Context, domain.CodexAccount, domain.CodexAccount) error
 	UpsertCodexAccount(context.Context, domain.CodexAccount) error
 	CodexAccount(context.Context, string) (domain.CodexAccount, error)
 	ListCodexAccounts(context.Context) ([]domain.CodexAccount, error)
@@ -32,6 +35,8 @@ type AccountStore interface {
 }
 
 type SecretStore interface {
+	Revision(string) uint64
+	ReplaceIfVersion(string, uint64, string) error
 	PutMany(map[string]string) error
 	DeleteMany([]string) error
 	Get(string) (string, bool)
@@ -41,7 +46,14 @@ type ProxyRuntime interface {
 	Client(context.Context, *http.Client) (*http.Client, error)
 }
 
+type loginSource struct {
+	id, email, scope, ref string
+	version               uint64
+	created               time.Time
+}
+
 type Login struct {
+	sources      []loginSource
 	ID           string               `json:"id"`
 	Status       string               `json:"status"`
 	AuthURL      string               `json:"auth_url"`
@@ -87,6 +99,7 @@ type Manager struct {
 	importMu sync.Mutex
 	logins   map[string]*Login
 	accounts map[string]*sync.Mutex
+	profiles map[profileKey]*Profile
 }
 
 func (m *Manager) SetProxyRuntime(runtime ProxyRuntime) {
@@ -153,16 +166,16 @@ func (m *Manager) ImportLocal(ctx context.Context) (domain.CodexAccount, error) 
 }
 
 func (m *Manager) Import(ctx context.Context, data []byte, label string) (domain.CodexAccount, error) {
-	return m.importWithProxy(ctx, data, label, nil, true)
+	return m.importWithProxy(ctx, data, label, nil, nil)
 }
 
-func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string, proxyEnabled *bool, validate bool) (domain.CodexAccount, error) {
+func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string, proxyEnabled *bool, login *Login) (domain.CodexAccount, error) {
 	metadata, err := parseAuth(data)
 	if err != nil {
 		return domain.CodexAccount{}, err
 	}
-	if !validate {
-		account, _, err := m.saveImportedAccount(ctx, metadata, nil, data, label, proxyEnabled, nil)
+	if login != nil {
+		account, _, err := m.saveImportedAccount(ctx, metadata, nil, data, label, proxyEnabled, nil, login)
 		return account, err
 	}
 	credentials, err := parseAccountCredentials(mustJSON(metadata.Raw))
@@ -181,7 +194,7 @@ func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string
 		case importDecisionValid:
 			account, _, err := m.saveImportedAccount(
 				context.WithoutCancel(ctx), metadata, decision.rawOverride, data, label, proxyEnabled,
-				pinnedExistingID(existing.ID),
+				pinnedExistingID(existing.ID), nil,
 			)
 			return account, err
 		case importDecisionUnverified:
@@ -195,7 +208,7 @@ func (m *Manager) importWithProxy(ctx context.Context, data []byte, label string
 	case importDecisionValid:
 		account, _, err := m.saveImportedAccount(
 			context.WithoutCancel(ctx), metadata, decision.rawOverride, data, label, proxyEnabled,
-			pinnedExistingID(""),
+			pinnedExistingID(""), nil,
 		)
 		return account, err
 	case importDecisionUnverified:
@@ -213,6 +226,7 @@ func (m *Manager) saveImportedAccount(
 	label string,
 	proxyEnabled *bool,
 	expectedExistingID *string,
+	login *Login,
 ) (domain.CodexAccount, bool, error) {
 	m.importMu.Lock()
 	defer m.importMu.Unlock()
@@ -278,7 +292,7 @@ func (m *Manager) saveImportedAccount(
 		account.Label = account.Email
 	}
 	if account.Label == "" {
-		account.Label = "Codex " + id[len(id)-8:]
+		account.Label = "Codex " + id[max(0, len(id)-8):]
 	}
 	if existing == nil {
 		for i := range items {
@@ -308,13 +322,29 @@ func (m *Manager) saveImportedAccount(
 		account.CreatedAt = now
 	}
 	normalized, _ := json.Marshal(storedRaw)
+	version := m.secrets.Revision(account.CredentialRef)
+	if login != nil {
+		if err := m.confirmExchange(ctx, login, account, existing, version); err != nil {
+			return domain.CodexAccount{}, false, err
+		}
+	}
 	previous, hadCredential := m.secrets.Get(account.CredentialRef)
-	if err := m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)}); err != nil {
+	if hadCredential {
+		err = m.secrets.ReplaceIfVersion(account.CredentialRef, version, string(normalized))
+	} else {
+		err = m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)})
+	}
+	if err != nil {
 		return domain.CodexAccount{}, false, fmt.Errorf("保存 Codex 凭据失败: %w", err)
 	}
-	if err := m.store.UpsertCodexAccount(ctx, account); err != nil {
+	if login != nil && existing != nil {
+		err = m.store.UpdateCodexLogin(ctx, *existing, account)
+	} else {
+		err = m.store.UpsertCodexAccount(ctx, account)
+	}
+	if err != nil {
 		if hadCredential {
-			_ = m.secrets.PutMany(map[string]string{account.CredentialRef: previous})
+			_ = m.secrets.ReplaceIfVersion(account.CredentialRef, version+1, previous)
 		} else {
 			_ = m.secrets.DeleteMany([]string{account.CredentialRef})
 		}
@@ -372,6 +402,13 @@ func (m *Manager) StartOAuthLogin(useProxy ...bool) (Login, error) {
 	if len(useProxy) > 0 {
 		login.ProxyEnabled = useProxy[0]
 	}
+	items, err := m.store.ListCodexAccounts(m.ctx)
+	if err != nil {
+		return Login{}, ErrProfileConflict
+	}
+	for _, a := range items {
+		login.sources = append(login.sources, loginSource{a.ID, a.Email, a.AccountID, a.CredentialRef, m.secrets.Revision(a.CredentialRef), a.CreatedAt})
+	}
 	m.mu.Lock()
 	m.logins[login.ID] = login
 	m.mu.Unlock()
@@ -395,6 +432,7 @@ func (m *Manager) SubmitCallback(ctx context.Context, id, callbackURL, label str
 		return Login{}, fmt.Errorf("登录任务当前状态不允许提交 Callback: %s", login.Status)
 	}
 	if time.Now().After(login.expiresAt) {
+		login.sources = nil
 		login.Status = "expired"
 		login.UpdatedAt = time.Now().UTC()
 		m.mu.Unlock()
@@ -402,6 +440,7 @@ func (m *Manager) SubmitCallback(ctx context.Context, id, callbackURL, label str
 	}
 	query := parsed.Query()
 	if oauthError := strings.TrimSpace(query.Get("error")); oauthError != "" {
+		login.sources = nil
 		login.Status = "failed"
 		login.Error = oauthError
 		login.UpdatedAt = time.Now().UTC()
@@ -431,7 +470,7 @@ func (m *Manager) SubmitCallback(ctx context.Context, id, callbackURL, label str
 		})
 		return Login{}, err
 	}
-	account, err := m.importWithProxy(ctx, authJSON, label, &proxyEnabled, false)
+	account, err := m.importWithProxy(ctx, authJSON, label, &proxyEnabled, login)
 	if err != nil {
 		m.updateLogin(id, func(item *Login) {
 			item.Status = "failed"
@@ -465,7 +504,8 @@ func (m *Manager) CancelLogin(id string) error {
 	if item == nil {
 		return fmt.Errorf("登录任务不存在")
 	}
-	if item.Status == "awaiting_callback" {
+	if item.Status == "awaiting_callback" || item.Status == "exchanging" {
+		item.sources = nil
 		item.Status = "cancelled"
 		item.state = ""
 		item.codeVerifier = ""
@@ -642,73 +682,6 @@ func (m *Manager) LockAccount(id string) func() {
 	return lock.Unlock
 }
 
-func (m *Manager) PrepareProfile(
-	ctx context.Context,
-	accountID string,
-	item domain.Workspace,
-	workDir string,
-	sessionID string,
-) (string, error) {
-	account, err := m.store.CodexAccount(ctx, accountID)
-	if err != nil {
-		return "", fmt.Errorf("Codex 账号不存在: %w", err)
-	}
-	authJSON, ok := m.secrets.Get(account.CredentialRef)
-	if !ok || strings.TrimSpace(authJSON) == "" {
-		return "", fmt.Errorf("Codex 账号凭据未配置")
-	}
-	profileDir := runtimeProfileDir(item, workDir, sessionID)
-	config := "cli_auth_credentials_store = \"file\"\n"
-	if item.Transport == "native" {
-		if err := os.MkdirAll(profileDir, 0o700); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(filepath.Join(profileDir, "auth.json"), []byte(authJSON), 0o600); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(filepath.Join(profileDir, "config.toml"), []byte(config), 0o600); err != nil {
-			return "", err
-		}
-		return profileDir, nil
-	}
-	runner := workspace.RunnerFor(item)
-	for name, content := range map[string]string{"auth.json": authJSON, "config.toml": config} {
-		target := workspace.JoinRemotePath(item, profileDir, name)
-		if err := workspace.WriteRemoteTextFile(ctx, runner, target, content); err != nil {
-			return "", fmt.Errorf("写入 Codex 账号失败: %w", err)
-		}
-	}
-	return profileDir, nil
-}
-
-func (m *Manager) SyncProfile(ctx context.Context, accountID string, item domain.Workspace, profileDir string) {
-	var data []byte
-	if item.Transport == "native" {
-		data, _ = os.ReadFile(filepath.Join(profileDir, "auth.json"))
-	} else {
-		content, err := workspace.ReadRemoteTextFile(ctx, workspace.RunnerFor(item), workspace.JoinRemotePath(item, profileDir, "auth.json"))
-		if err == nil {
-			data = []byte(content)
-		}
-	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		return
-	}
-	account, err := m.store.CodexAccount(ctx, accountID)
-	if err != nil {
-		return
-	}
-	metadata, err := parseAuth(data)
-	if err != nil || account.AccountID != "" && metadata.AccountID != "" && account.AccountID != metadata.AccountID {
-		return
-	}
-	normalized, _ := json.Marshal(metadata.Raw)
-	_ = m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)})
-	account.LastUsedAt = time.Now().UTC()
-	account.UpdatedAt = account.LastUsedAt
-	_ = m.store.UpsertCodexAccount(ctx, account)
-}
-
 type parsedAuth struct {
 	Raw       map[string]any
 	Email     string
@@ -785,7 +758,8 @@ func runtimeProfileDir(item domain.Workspace, workDir, sessionID string) string 
 func (m *Manager) updateLogin(id string, update func(*Login)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if item := m.logins[id]; item != nil {
+	if item := m.logins[id]; item != nil && item.Status != "cancelled" && item.Status != "expired" {
+		item.sources = nil
 		update(item)
 		item.UpdatedAt = time.Now().UTC()
 	}
@@ -793,6 +767,7 @@ func (m *Manager) updateLogin(id string, update func(*Login)) {
 
 func cloneLogin(item *Login) Login {
 	copy := *item
+	copy.sources = nil
 	copy.state = ""
 	copy.codeVerifier = ""
 	copy.expiresAt = time.Time{}
@@ -801,4 +776,36 @@ func cloneLogin(item *Login) Login {
 		copy.Account = &account
 	}
 	return copy
+}
+
+// The provider round trip may finish after cancellation, expiry, a newer
+// sign-in or deletion. Commit only against the originally observed identity.
+func (m *Manager) confirmExchange(ctx context.Context, l *Login, next domain.CodexAccount, existing *domain.CodexAccount, version uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx.Err() != nil || l.Status != "exchanging" || next.AccountID == "" {
+		return ErrProfileConflict
+	}
+	if !time.Now().Before(l.expiresAt) {
+		l.Status = "expired"
+		l.sources = nil
+		return ErrProfileConflict
+	}
+	matched := false
+	for _, s := range l.sources {
+		if s.scope != next.AccountID && !(s.scope == "" && s.email != "" && strings.EqualFold(s.email, next.Email)) {
+			continue
+		}
+		if matched || existing == nil || existing.ID != s.id || existing.Email != s.email || existing.AccountID != s.scope ||
+			!existing.CreatedAt.Equal(s.created) || existing.CredentialRef != s.ref || next.CredentialRef != s.ref || version != s.version ||
+			(s.email != "" && !strings.EqualFold(s.email, next.Email)) {
+			return ErrProfileConflict
+		}
+		matched = true
+	}
+	if matched != (existing != nil) {
+		return ErrProfileConflict
+	}
+	l.Status = "saving"
+	return nil
 }

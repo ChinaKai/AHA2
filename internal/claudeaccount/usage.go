@@ -55,14 +55,22 @@ func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bo
 		return domain.ClaudeAccount{}, err
 	}
 	defer unlock()
-	item, raw, err := m.credential(ctx, id)
+	item, err := m.activeAccount(ctx, id)
 	if err != nil {
 		return item, err
 	}
+	version := m.secrets.Revision(item.CredentialRef)
+	raw, ok := m.secrets.ClaudeCredential(item.CredentialRef)
+	if !ok || version != m.secrets.Revision(item.CredentialRef) {
+		return item, ErrUnavailable
+	}
 	// The native CLI login may have expired or changed independently.
-	usage, status, err := m.usageForCredential(ctx, item, raw, validateStatus)
+	usage, status, err := m.usageForCredential(ctx, item, raw, validateStatus, &version)
 	if ctx.Err() != nil {
 		return item, ctx.Err()
+	}
+	if version != m.secrets.Revision(item.CredentialRef) {
+		return item, ErrProfileConflict
 	}
 	var usageError string
 	if err != nil {
@@ -77,7 +85,7 @@ func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bo
 	return m.activeAccount(ctx, id)
 }
 
-func (m *Manager) usageForCredential(ctx context.Context, item domain.ClaudeAccount, raw string, validateStatus bool) (*domain.ClaudeAccountUsage, string, error) {
+func (m *Manager) usageForCredential(ctx context.Context, item domain.ClaudeAccount, raw string, validateStatus bool, version *uint64) (*domain.ClaudeAccountUsage, string, error) {
 	credential, err := parseCredential(raw)
 	if err != nil {
 		return nil, "", errUsageCredential
@@ -94,7 +102,7 @@ func (m *Manager) usageForCredential(ctx context.Context, item domain.ClaudeAcco
 		if credential.RefreshToken == "" {
 			return nil, "invalid", errUsageCredential
 		}
-		return m.retryUsageAfterCredentialCheck(ctx, item, raw)
+		return m.retryUsageAfterCredentialCheck(ctx, item, raw, version)
 	case validateStatus && (err == nil || err == errUsageScope):
 		return usage, "ready", err
 	default:
@@ -102,8 +110,8 @@ func (m *Manager) usageForCredential(ctx context.Context, item domain.ClaudeAcco
 	}
 }
 
-func (m *Manager) retryUsageAfterCredentialCheck(ctx context.Context, item domain.ClaudeAccount, raw string) (*domain.ClaudeAccountUsage, string, error) {
-	verified, err := m.recheckCredential(ctx, raw)
+func (m *Manager) retryUsageAfterCredentialCheck(ctx context.Context, item domain.ClaudeAccount, raw string, version *uint64) (*domain.ClaudeAccountUsage, string, error) {
+	verified, err := m.recheckCredential(ctx, item, raw)
 	if errors.Is(err, errClaudeLoggedOut) {
 		return nil, "invalid", errUsageCredential
 	}
@@ -120,8 +128,14 @@ func (m *Manager) retryUsageAfterCredentialCheck(ctx context.Context, item domai
 	if verified != raw {
 		original, _ := parseCredential(raw)
 		rotated := credential.AccessToken != original.AccessToken || credential.RefreshToken != original.RefreshToken || credential.ExpiresAt != original.ExpiresAt
-		if m.secrets.PutClaudeCredential(item.CredentialRef, verified) != nil ||
-			(rotated && m.store.NoteNativeRefresh(ctx, "claude", item.ID, item.CredentialRef, time.Now().UTC()) != nil) {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		if m.secrets.ReplaceClaudeCredential(item.CredentialRef, *version, verified) != nil {
+			return nil, "", ErrProfileConflict
+		}
+		(*version)++
+		if rotated && m.store.NoteNativeRefresh(ctx, "claude", item.ID, item.CredentialRef, time.Now().UTC()) != nil {
 			return nil, "", errors.New("无法保存续期后的 Claude 凭据，请稍后重试")
 		}
 	}

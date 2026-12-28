@@ -435,14 +435,19 @@ func TestConcurrentRefreshesReadClientVersionSafely(t *testing.T) {
 }
 
 type lockedSecretStore struct {
-	mu    sync.Mutex
-	items map[string]string
+	revisions map[string]uint64
+	mu        sync.Mutex
+	items     map[string]string
 }
 
 func (s *lockedSecretStore) PutMany(values map[string]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, value := range values {
+		if s.revisions == nil {
+			s.revisions = map[string]uint64{}
+		}
+		s.revisions[key]++
 		s.items[key] = value
 	}
 	return nil
@@ -452,6 +457,10 @@ func (s *lockedSecretStore) DeleteMany(keys []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, key := range keys {
+		if s.revisions == nil {
+			s.revisions = map[string]uint64{}
+		}
+		s.revisions[key]++
 		delete(s.items, key)
 	}
 	return nil
@@ -610,4 +619,23 @@ func TestProbeSucceedingAfterManagerCancelDoesNotWriteBack(t *testing.T) {
 	if manager.versionProbe != nil {
 		t.Fatal("in-flight probe was not cleared")
 	}
+}
+
+func (s *lockedSecretStore) Revision(key string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revisions[key]
+}
+func (s *lockedSecretStore) ReplaceIfVersion(key string, rev uint64, v string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revisions[key] != rev || s.items[key] == "" {
+		return context.Canceled
+	}
+	if s.revisions == nil {
+		s.revisions = make(map[string]uint64)
+	}
+	s.revisions[key]++
+	s.items[key] = v
+	return nil
 }

@@ -133,17 +133,26 @@ func TestOAuthTokenExchangeUsesConfiguredProxy(t *testing.T) {
 }
 
 type fakeSecretStore struct {
-	items map[string]string
+	revisions map[string]uint64
+	items     map[string]string
 }
 
 func (f *fakeSecretStore) PutMany(values map[string]string) error {
 	for key, value := range values {
+		if f.revisions == nil {
+			f.revisions = map[string]uint64{}
+		}
+		f.revisions[key]++
 		f.items[key] = value
 	}
 	return nil
 }
 func (f *fakeSecretStore) DeleteMany(keys []string) error {
 	for _, key := range keys {
+		if f.revisions == nil {
+			f.revisions = map[string]uint64{}
+		}
+		f.revisions[key]++
 		delete(f.items, key)
 	}
 	return nil
@@ -391,6 +400,7 @@ func TestPrepareLocalProfileUsesIsolatedCodexHome(t *testing.T) {
 	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
 	secrets := &fakeSecretStore{items: map[string]string{}}
 	manager := New(context.Background(), store, secrets, "", "")
+	manager.detectVersion = func(context.Context, string) (string, error) { return "0.177.3", nil }
 	configureImportValidation(t, manager)
 	auth := `{"auth_mode":"chatgpt","tokens":{"access_token":"access","refresh_token":"refresh","account_id":"account-1"}}`
 	account, err := manager.Import(context.Background(), []byte(auth), "Local")
@@ -403,14 +413,14 @@ func TestPrepareLocalProfileUsesIsolatedCodexHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := filepath.Join(workDir, ".aha2-context", "runtime", "codex-auth", "session-1")
-	if profile != want {
-		t.Fatalf("profile=%q, want %q", profile, want)
+	if profile.Dir() != want {
+		t.Fatalf("profile=%q, want %q", profile.Dir(), want)
 	}
-	stored, err := os.ReadFile(filepath.Join(profile, "auth.json"))
+	stored, err := os.ReadFile(filepath.Join(profile.Dir(), "auth.json"))
 	if err != nil || !strings.Contains(string(stored), "refresh") {
 		t.Fatalf("isolated auth.json missing: %s %v", stored, err)
 	}
-	config, err := os.ReadFile(filepath.Join(profile, "config.toml"))
+	config, err := os.ReadFile(filepath.Join(profile.Dir(), "config.toml"))
 	if err != nil || !strings.Contains(string(config), `cli_auth_credentials_store = "file"`) {
 		t.Fatalf("isolated config.toml missing: %s %v", config, err)
 	}
@@ -424,4 +434,39 @@ func unsignedJWT(t *testing.T, claims map[string]any) string {
 		t.Fatal(err)
 	}
 	return base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + ".signature"
+}
+
+func (s *fakeSecretStore) Revision(key string) uint64 {
+	return s.revisions[key]
+}
+func (s *fakeSecretStore) ReplaceIfVersion(key string, rev uint64, v string) error {
+	if s.revisions[key] != rev || s.items[key] == "" {
+		return context.Canceled
+	}
+	if s.revisions == nil {
+		s.revisions = make(map[string]uint64)
+	}
+	s.revisions[key]++
+	s.items[key] = v
+	return nil
+}
+
+func (s *fakeAccountStore) TouchCodexAccount(ctx context.Context, a domain.CodexAccount, at time.Time) error {
+	next := a
+	next.LastUsedAt = at
+	next.UpdatedAt = at
+	return s.UpdateCodexRefresh(ctx, a, next)
+}
+func (s *fakeAccountStore) UpdateCodexRefresh(_ context.Context, before, a domain.CodexAccount) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, ok := s.items[before.ID]; !ok || !current.UpdatedAt.Equal(before.UpdatedAt) {
+		return sql.ErrNoRows
+	}
+	s.items[before.ID] = a
+	return nil
+}
+
+func (s *fakeAccountStore) UpdateCodexLogin(ctx context.Context, before, next domain.CodexAccount) error {
+	return s.UpdateCodexRefresh(ctx, before, next)
 }

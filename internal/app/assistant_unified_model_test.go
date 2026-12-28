@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -116,14 +117,15 @@ func newCodexChatFixture(t *testing.T, executor Executor) (*petTaskFixture, *sec
 		t.Fatal(err)
 	}
 	credentialRef := "codex/account/refresh"
-	const initialAuth = `{"tokens":{"access_token":"initial-access-token","refresh_token":"initial-refresh-token"}}`
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"email":"chat@example.test"}`))
+	initialAuth := `{"tokens":{"id_token":"fixture.` + claims + `.fixture","account_id":"chat-scope","access_token":"initial-access-token","refresh_token":"initial-refresh-token"}}`
 	if err := secretStore.PutMany(map[string]string{credentialRef: initialAuth}); err != nil {
 		t.Fatal(err)
 	}
 	fixture.service.SetCodexAccountManager(codexaccount.New(fixture.ctx, fixture.database, secretStore, "", "codex"))
 	now := fixture.service.now().UTC()
 	account := domain.CodexAccount{
-		ID: "account-refresh", Label: "Refresh Account", Status: "ready", CredentialConfigured: true,
+		ID: "account-refresh", Email: "chat@example.test", AccountID: "chat-scope", Label: "Refresh Account", Status: "ready", CredentialConfigured: true,
 		CredentialRef:   credentialRef,
 		AvailableModels: []domain.CodexModelOption{{WireModel: "gpt-refresh", DisplayName: "GPT Refresh"}},
 		CreatedAt:       now, UpdatedAt: now,

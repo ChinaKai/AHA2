@@ -120,6 +120,7 @@ func (m *Manager) evaluateLocalCredential(
 	if err != nil {
 		return nil, importDecision{kind: importDecisionUnverified, reason: "unverified"}, false
 	}
+	version := m.secrets.Revision(existing.CredentialRef)
 	local, ok := m.localCredentials(existing)
 	if !ok {
 		return client, importDecision{}, true
@@ -131,7 +132,7 @@ func (m *Manager) evaluateLocalCredential(
 		rotated, refreshErr := m.requestRefresh(ctx, client, local)
 		if refreshErr == nil {
 			normalized, _ := json.Marshal(rotated.Raw)
-			if err := m.secrets.PutMany(map[string]string{existing.CredentialRef: string(normalized)}); err != nil {
+			if err := m.secrets.ReplaceIfVersion(existing.CredentialRef, version, string(normalized)); err != nil {
 				return client, importDecision{kind: importDecisionFailed, reason: "save_failed"}, false
 			}
 			return client, importDecision{kind: importDecisionAlreadyPresent}, false
