@@ -2223,20 +2223,18 @@ func (s *Service) runTurn(ctx context.Context, turnID string) {
 			s.failTurn(ctx, &turn, task, fmt.Errorf("Codex 官方账号运行时不可用"))
 			return
 		}
-		unlock := s.codex.LockAccount(snapshot.CodexAccountID)
-		profileDir, profileErr := s.codex.PrepareProfile(
-			ctx, snapshot.CodexAccountID, workspace, workDir, sessionID,
-		)
-		unlock()
+		profile, profileErr := s.codex.PrepareProfile(ctx, snapshot.CodexAccountID, workspace, workDir, sessionID)
 		if profileErr != nil {
 			s.failTurn(ctx, &turn, task, profileErr)
 			return
 		}
-		environment["CODEX_HOME"] = profileDir
+		environment["CODEX_HOME"] = profile.Dir()
 		defer func() {
-			unlock := s.codex.LockAccount(snapshot.CodexAccountID)
-			defer unlock()
-			s.codex.SyncProfile(context.Background(), snapshot.CodexAccountID, workspace, profileDir)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if err := s.codex.SyncProfile(cleanup, snapshot.CodexAccountID, workspace, profile); err != nil {
+				log.Printf("turn %s: Codex profile write-back skipped", turn.ID)
+			}
 		}()
 	} else if snapshot.Backend == "codex" && !snapshot.UsesWorkspaceCodexLogin() {
 		// Env-provider runs must use their own Codex home. Reusing the operator's

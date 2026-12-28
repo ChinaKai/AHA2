@@ -19,6 +19,7 @@ type FileStore struct {
 	values        map[string]string
 	diskValues    map[string]string
 	accountCipher cipher.AEAD
+	revisions     map[string]uint64
 }
 
 func Open(path string) (*FileStore, error) {
@@ -90,7 +91,15 @@ func (s *FileStore) deleteLocked(keys []string) error {
 	if !changed {
 		return nil
 	}
-	return s.persistLocked(next, disk)
+	if err := s.persistLocked(next, disk); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if key != "" {
+			s.advance(key)
+		}
+	}
+	return nil
 }
 
 func (s *FileStore) Resolve(names []string) map[string]string {
@@ -133,7 +142,15 @@ func (s *FileStore) putLocked(values map[string]string) error {
 			disk[ref] = sealed
 		}
 	}
-	return s.persistLocked(next, disk)
+	if err := s.persistLocked(next, disk); err != nil {
+		return err
+	}
+	for key, v := range values {
+		if key != "" && v != "" {
+			s.advance(key)
+		}
+	}
+	return nil
 }
 
 func (s *FileStore) persistLocked(next, disk map[string]string) error {

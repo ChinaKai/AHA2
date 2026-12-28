@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"time"
 
@@ -127,4 +128,32 @@ func (s *Store) CodexAccountInUse(ctx context.Context, id string) (bool, error) 
 			)
 		) OR EXISTS(SELECT 1 FROM backend_sessions WHERE codex_account_id=?)`, id, id).Scan(&exists)
 	return exists, err
+}
+
+// Runtime callbacks must never insert a deleted row, clear its tombstone or
+// write back an old copy of the model catalog.
+func (s *Store) TouchCodexAccount(ctx context.Context, a domain.CodexAccount, at time.Time) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE codex_accounts SET last_used_at=?, updated_at=?
+ WHERE id=? AND credential_ref=? AND account_id=? AND created_at=? AND updated_at=?`, timeString(at), timeString(at), a.ID, a.CredentialRef, a.AccountID, timeString(a.CreatedAt), timeString(a.UpdatedAt))
+	return codexUpdateResult(result, err)
+}
+
+func (s *Store) UpdateCodexRefresh(ctx context.Context, before, a domain.CodexAccount) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE codex_accounts SET email=?,account_id=?,plan_type=?,
+ usage_json=?,usage_updated_at=?,usage_error=?,models_json=?,models_updated_at=?,models_error=?,updated_at=?
+ WHERE id=? AND credential_ref=? AND account_id=? AND created_at=? AND updated_at=?`,
+		a.Email, a.AccountID, a.PlanType, encodeJSON(a.Usage), timeString(a.UsageUpdatedAt), a.UsageError, encodeJSON(a.AvailableModels), timeString(a.ModelsUpdatedAt), a.ModelsError, timeString(a.UpdatedAt),
+		before.ID, before.CredentialRef, before.AccountID, timeString(before.CreatedAt), timeString(before.UpdatedAt))
+	return codexUpdateResult(result, err)
+}
+
+func codexUpdateResult(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return sql.ErrNoRows
+	}
+	return err
 }
