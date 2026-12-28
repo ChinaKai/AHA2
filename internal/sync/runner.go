@@ -111,7 +111,7 @@ func (r Runner) previewRemote(ctx context.Context, settings domain.SyncSettings,
 			return checkErr
 		}
 		for index, object := range response.Objects {
-			if retiredObject(object) {
+			if retiredObject(object) || isAgyClaim(object) {
 				continue
 			}
 			if _, delivered := deliveredKeys[deliveryKeys[index]]; delivered {
@@ -179,6 +179,15 @@ func (r Runner) RunOnce(ctx context.Context) error {
 	passphrase, passphraseConfigured := r.Secrets.Get(passphraseRef)
 	if passphraseConfigured && passphrase != "" {
 		RegisterSecretBundleHandler(engine, r.Store, r.Secrets, passphrase)
+		if r.SecretSelection == nil {
+			r.Native.renewals = &agyRenewals{engine: engine, warnings: make(map[string]bool)}
+			engine.Native = r.Native
+			if err := r.recoverSkippedAgy(ctx, engine, passphrase); err != nil {
+				return err
+			}
+		}
+		// Apply previously quarantined deletes before exporting local
+		// accounts. Expired grants stay pending until the pull completes.
 		if err := r.retryNativeAccounts(ctx, engine); err != nil {
 			return err
 		}
@@ -267,10 +276,18 @@ func (r Runner) RunOnce(ctx context.Context) error {
 	if err := engine.Pull(ctx); err != nil {
 		return err
 	}
+	if r.Native.renewals != nil {
+		if err := r.finishAgyRenewals(ctx, passphrase); err != nil {
+			return err
+		}
+	}
 	r.report("finalizing", "确认最终状态", 0)
 	detail := "同步完成"
 	if local.LocalTruncated {
 		detail = "本轮同步完成，下轮继续扫描本地变更"
+	}
+	if warning := r.Native.renewals.detail(); warning != "" {
+		detail += "。" + warning
 	}
 	r.report("complete", detail, 0)
 	return nil

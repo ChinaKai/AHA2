@@ -2329,6 +2329,8 @@ test("agy runtime picker preserves account choice and defaults to the host login
   assert.match(render({backend: "codex"}), /id="task-agy-native-fields"[^>]*hidden/);
   assert.match(render({backend: "codex"}), /id="task-account" data-source="" disabled/);
   const panel = renderAgyAccounts(agyAccounts);
+  const identified = renderAgyAccounts([{...agyAccounts[0], id: "agy-account_0123456789ab12345678"}]);
+  assert.match(identified, /ID …12345678<\/small>/);
   assert.match(panel, /data-delete-agy-account="agy-ready"/);
   assert.match(panel, /id="add-agy-account"/);
   assert.match(panel, /id="agy-account-dialog"/);
@@ -3268,6 +3270,9 @@ test("sync settings put status first and omit the static domain explainer", asyn
     {get: name => values.get(name) ?? null, getAll: () => []},
   );
   assert.deepEqual(payload, {enabled: true, endpoint: "https://sync.example.com", device_id: "dev_existing", device_name: "Laptop", interval_seconds: 60, registration_code: "one-time-code", passphrase: "long-passphrase", clear_passphrase: false});
+  const renewal = renderSyncSettings({}, {}, 0, [], {running: false, phase: "complete", detail: "同步完成。AGY 账号未同步（ID 尾号 12345678）。请重试同步或重新授权。<test>"});
+  assert.match(renewal, /role="status".*AGY 账号未同步.*12345678.*重新授权.*&lt;test&gt;/);
+  assert.doesNotMatch(renewal, /<test>/);
   const opaqueConflict = renderSyncSettings({}, {}, 0, [{object_type: "secret_bundle", object_id: "native-account-test", remote_payload: {name: "synthetic-sensitive"}}], {running: false}, true);
   assert.match(opaqueConflict, /加密凭据包/);
   assert.doesNotMatch(opaqueConflict, /synthetic-sensitive/);

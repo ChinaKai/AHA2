@@ -343,6 +343,14 @@ func MirrorHardwareSecretRef(ownerDeviceID, sourceTaskID, hardwareID string) str
 	return mirrorSecretRef("hardware", ownerDeviceID, sourceTaskID, hardwareID)
 }
 
+func openBundle(payload json.RawMessage, passphrase string) ([]byte, error) {
+	var encrypted string
+	if err := json.Unmarshal(payload, &encrypted); err != nil || encrypted == "" {
+		return nil, errors.New("secret bundle payload is not opaque ciphertext")
+	}
+	return DecryptBundle([]byte(encrypted), passphrase)
+}
+
 // ApplySecretBundle decrypts and validates the complete bundle before writing.
 // Existing local Secret Store references are retained.
 func ApplySecretBundle(ctx context.Context, database *store.Store, secrets SecretReaderWriter, obj domain.SyncObject, passphrase string) error {
@@ -353,11 +361,7 @@ func applySecretBundle(ctx context.Context, database *store.Store, secrets Secre
 	if obj.Type != TypeSecretBundle || obj.Operation != "upsert" {
 		return errors.New("object is not an upsert secret bundle")
 	}
-	var encrypted string
-	if err := json.Unmarshal(obj.Payload, &encrypted); err != nil || encrypted == "" {
-		return errors.New("secret bundle payload is not opaque ciphertext")
-	}
-	plain, err := DecryptBundle([]byte(encrypted), passphrase)
+	plain, err := openBundle(obj.Payload, passphrase)
 	if err != nil {
 		return err
 	}
@@ -373,6 +377,14 @@ func applySecretBundle(ctx context.Context, database *store.Store, secrets Secre
 			managers = engine.Native
 		}
 		if err := applyNative(ctx, database, secrets, managers, obj, entry, passphrase); err != nil {
+			if q := managers.renewals; q != nil {
+				if !q.ready && obj.IdempotencyKey != "" && errors.Is(err, errAgyRenewal) {
+					return q.stage(ctx, database, obj, entry, passphrase)
+				}
+				if q.ready {
+					q.warn(entry)
+				}
+			}
 			return err
 		}
 		// Quarantined snapshots lack the original producer key. Remember

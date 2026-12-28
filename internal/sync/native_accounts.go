@@ -40,8 +40,9 @@ func (v nativeEntry) objectID() string {
 }
 
 type NativeManagers struct {
-	Agy    *agyaccount.Manager
-	Claude *claudeaccount.Manager
+	Agy      *agyaccount.Manager
+	Claude   *claudeaccount.Manager
+	renewals *agyRenewals // private to one RunOnce
 }
 
 func (m NativeManagers) lock(ctx context.Context, kind, id, email string) (func(), error) {
@@ -153,15 +154,22 @@ func (r Runner) enqueueNativeAccounts(ctx context.Context, passphrase string) er
 				continue
 			}
 			v := nativeEntry{Version: 3, Kind: kind, ID: row.ID, Email: strings.ToLower(row.Email), CreatedAt: row.CreatedAt}
+			expired := false
 			switch row.Status {
 			case "deleted":
 				v.DeletedAt = row.UpdatedAt
 			case b.status:
 				if !row.Configured {
+					r.Native.renewals.warn(v)
 					continue
 				}
 				c, err := b.credential(row)
-				if err != nil || !c.expiry.After(time.Now()) {
+				if err != nil {
+					r.Native.renewals.warn(v)
+					continue
+				}
+				expired = !c.expiry.After(time.Now())
+				if expired && kind != "agy" {
 					continue
 				}
 				v.Label, v.LabelAt, v.CredentialAt, v.Value = row.Label, row.LabelAt, row.CredentialAt, c.value
@@ -174,6 +182,7 @@ func (r Runner) enqueueNativeAccounts(ctx context.Context, passphrase string) er
 				continue
 			}
 			if _, err := v.validate(b); err != nil {
+				r.Native.renewals.warn(v)
 				continue
 			}
 			plain, err := json.Marshal(v)
@@ -186,6 +195,12 @@ func (r Runner) enqueueNativeAccounts(ctx context.Context, passphrase string) er
 				return err
 			}
 			if applied {
+				continue
+			}
+			if expired {
+				if q := r.Native.renewals; q != nil && !q.ready {
+					q.local = append(q.local, v)
+				}
 				continue
 			}
 			obj, err := encryptSecretBundle(v, v.objectID(), passphrase)
@@ -252,7 +267,8 @@ func applyNative(ctx context.Context, db *store.Store, secrets SecretReaderWrite
 	if !v.DeletedAt.IsZero() {
 		return deleteNative(ctx, db, managers, b, v, id, rows)
 	}
-	if !in.expiry.After(time.Now()) {
+	expired := !in.expiry.After(time.Now())
+	if expired && v.Kind != "agy" {
 		return nil
 	}
 	var anonymousKey, known string
@@ -279,6 +295,24 @@ func applyNative(ctx context.Context, db *store.Store, secrets SecretReaderWrite
 		}
 		id = local.ID
 	}
+	if expired {
+		// A stale snapshot must not acquire a new lifetime and outrank a
+		// newer login. A locally queued renewal must still match exactly.
+		localExport := len(obj.Payload) == 0 && managers.renewals != nil && managers.renewals.ready
+		if localExport {
+			if local == nil || id != v.ID || previous.value != in.value || !local.CredentialAt.Equal(v.CredentialAt) || !local.LabelAt.Equal(v.LabelAt) {
+				return nil
+			}
+		} else if local != nil && local.Configured && !newerNative(v, in, local, previous) {
+			return nil
+		}
+		if local != nil && local.ID == v.ID && !local.CreatedAt.Equal(v.CreatedAt) {
+			return errNativeAccount
+		}
+		if managers.renewals == nil || !managers.renewals.ready {
+			return errAgyRenewal
+		}
+	}
 	unlock, err := managers.lock(ctx, v.Kind, id, v.Email)
 	if err != nil {
 		return errNativeStorage
@@ -286,22 +320,46 @@ func applyNative(ctx context.Context, db *store.Store, secrets SecretReaderWrite
 	defer unlock()
 	// The lookup preceded the Turn lock. Recheck after acquiring it so an
 	// intervening refresh or an independent import cannot be overwritten.
-	rows, err = db.NativeAccounts(ctx, v.Kind)
-	if err != nil {
+	recheck := func(candidate nativeCredential) error {
+		rows, err := db.NativeAccounts(ctx, v.Kind)
+		if err != nil {
+			return err
+		}
+		checked, current, err := matchNative(rows, b, v, candidate, id, known)
+		if err != nil || (checked == nil) != (local == nil) || (checked != nil && *checked != *local) || current.value != previous.value {
+			return errNativeStorage
+		}
+		return nil
+	}
+	if err := recheck(in); err != nil {
 		return err
 	}
-	checked, current, err := matchNative(rows, b, v, in, id, known)
-	if err != nil || (checked == nil) != (local == nil) || (checked != nil && *checked != *local) || current.value != previous.value {
-		return errNativeStorage
+	if expired {
+		in, err = managers.renewals.refresh(ctx, managers.Agy, obj, v, in)
+		if err != nil {
+			return err
+		}
+		// Rotation can change the refresh identity. Recheck both ownership
+		// and the saved snapshot after the potentially slow CLI round trip.
+		if err := recheck(in); err != nil {
+			return err
+		}
 	}
-
 	if err := saveNative(ctx, db, b, v, id, local, previous, in); err != nil {
 		return err
+	}
+	if expired {
+		managers.renewals.changed = true
 	}
 	if anonymousKey != "" {
 		return db.RememberClaudeIdentity(ctx, anonymousKey, id)
 	}
 	return nil
+}
+
+func newerNative(v nativeEntry, in nativeCredential, local *store.NativeAccount, previous nativeCredential) bool {
+	return !in.expiry.Before(previous.expiry) && !v.CredentialAt.Before(local.CredentialAt) &&
+		(in.expiry.After(previous.expiry) || v.CredentialAt.After(local.CredentialAt))
 }
 
 // Stage a replacement in the private store, commit the new reference and
@@ -313,9 +371,7 @@ func saveNative(ctx context.Context, db *store.Store, b nativeBackend, v nativeE
 	}
 	// A late historical token may even have a longer lifetime. Both clocks
 	// must agree before replacing a working credential.
-	rotate := local == nil || !local.Configured ||
-		(!in.expiry.Before(previous.expiry) && !v.CredentialAt.Before(local.CredentialAt) &&
-			(in.expiry.After(previous.expiry) || v.CredentialAt.After(local.CredentialAt)))
+	rotate := local == nil || !local.Configured || newerNative(v, in, local, previous)
 	if previous.refresh != "" && in.refresh == "" {
 		return errNativeAccount
 	}
@@ -410,7 +466,7 @@ func (r Runner) retryNativeAccounts(ctx context.Context, engine *Engine) error {
 		if c.ObjectType != TypeSecretBundle || !strings.HasPrefix(c.ObjectID, nativePrefix) {
 			continue
 		}
-		obj := domain.SyncObject{Type: c.ObjectType, ID: c.ObjectID, Operation: "upsert", Payload: c.RemotePayload}
+		obj := domain.SyncObject{Type: c.ObjectType, ID: c.ObjectID, Operation: "upsert", Payload: c.RemotePayload, RemoteVersion: c.RemoteVersion}
 		if err := engine.Apply(ctx, obj); err != nil {
 			continue
 		}

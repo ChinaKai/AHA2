@@ -132,7 +132,9 @@ function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLo
   const label = escapeHTML(account?.label || account?.email || local?.email || "");
   const email = account?.label && account.label !== account.email ? account.email : "";
   const used = account?.last_used_at ? t("agyAccounts.lastUsed", {time: formatDateTime(account.last_used_at)}) : "";
-  const subtitle = escapeHTML([email, used].filter(Boolean).join(" · "));
+  // Match the sync notice without putting a label or email in run progress.
+  const syncID = account && /^agy-account_[0-9a-f]{20}$/.test(account.id) ? `ID …${account.id.slice(-8)}` : "";
+  const subtitle = escapeHTML([email, used, syncID].filter(Boolean).join(" · "));
   const catalogStatus = account ? `<span class="status ${account.credential_configured ? "good" : "warn"}">${t(account.credential_configured ? "agyAccounts.ready" : "agyAccounts.missing")}</span>` : "";
   const remove = account ? `<button type="button" class="icon-button" data-delete-agy-account="${escapeHTML(account.id)}" title="${t("agyAccounts.delete")}" aria-label="${t("agyAccounts.delete")}">${icon("close")}</button>` : "";
   const badge = local ? `<span class="status ${account ? "good" : "warn"}">${t(account ? "agyAccounts.localLogin" : "agyAccounts.localUnimported")}</span>` : "";

@@ -39,6 +39,13 @@ const phaseLabels: Record<string, string> = {
   pushing: "上传本机变化", finalizing: "确认最终状态", complete: "同步完成", failed: "同步失败",
 };
 
+// The progress bar is hidden once the run finishes. Keep any additional
+// completion detail visible for scheduled runs as well as manual ones.
+function syncCompletionDetail(run: SyncRunProgress): string {
+  if (run.running || run.phase !== "complete" || run.detail === phaseLabels.complete) return "";
+  return run.detail || "";
+}
+
 function syncStatusHeadline(settings: SyncSettings, state: SyncState, run: SyncRunProgress): {text: string; level: string} {
   if (run.running) return {text: "正在同步", level: "running"};
   if (!settings.endpoint) return {text: "未配置", level: "off"};
@@ -168,12 +175,14 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
   const headline = syncStatusHeadline(settings, state, run);
   const lastSuccess = latestTime(state.last_push_at, state.last_pull_at);
   const errorHint = state.last_error ? syncErrorHint(state.last_error) : "";
+  const completion = syncCompletionDetail(run);
   const statusPanel = `<section class="panel sync-status-panel"><div class="panel-head"><strong>同步状态</strong><span class="sync-status-pill ${headline.level}">${headline.text}</span></div><div class="sync-summary-grid">
         <div><small>上次成功</small><strong>${time(lastSuccess)}</strong></div>
         <div><small>下次自动同步</small><strong>${settings.enabled ? (nextRunAt ? time(nextRunAt) : "等待计划") : "已关闭"}</strong></div>
         <div><small>待推送</small><strong>${pending}</strong></div>
         <div><small>待处理冲突</small><strong>${conflicts.length}</strong></div>
       </div>${syncProgressHTML(run)}${state.last_error ? `<div class="sync-error-hint"><strong>上次失败</strong><span>${escapeHTML(errorHint)}</span></div>` : ""}
+      ${completion ? `<div class="sync-error-hint" role="status"><strong>上次同步</strong><span>${escapeHTML(completion)}</span></div>` : ""}
       <details class="sync-advanced"><summary>高级详情</summary><dl class="sync-status-grid">
         <div><dt>游标</dt><dd>${escapeHTML(state.cursor || "—")}</dd></div><div><dt>最近推送</dt><dd>${time(state.last_push_at)}</dd></div><div><dt>最近拉取</dt><dd>${time(state.last_pull_at)}</dd></div><div><dt>原始错误</dt><dd class="${state.last_error ? "bad" : ""}">${escapeHTML(state.last_error || "无")}</dd></div>
       </dl></details></section>`;
@@ -216,6 +225,8 @@ export function syncPreviewMessage(preview: SyncPreview, completed = false): str
 
 function syncRunResultMessage(run: SyncRunProgress): string {
   if (run.error) return `同步失败：${run.error}`;
+  const detail = syncCompletionDetail(run);
+  if (detail) return detail;
   const summary = run.summary;
   if (!summary) return "同步完成";
   return `同步完成：上传 ${summary.upserts}，本机删除 ${summary.deletes}，拉取更新 ${summary.remote_upserts || 0}，远端删除 ${summary.remote_deletes || 0}`;

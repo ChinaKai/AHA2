@@ -328,7 +328,9 @@ func (e *Engine) applyPulledObjects(ctx context.Context, pending []domain.SyncOb
 }
 
 func (e *Engine) applyPulledObject(ctx context.Context, object domain.SyncObject) error {
-	if retiredObject(object) {
+	// A renewal claim duplicates the original encrypted snapshot. Even
+	// without a passphrase it must not replace that snapshot in quarantine.
+	if retiredObject(object) || isAgyClaim(object) {
 		return nil
 	}
 	if object.IdempotencyKey == "" {

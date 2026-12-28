@@ -8,7 +8,7 @@ import (
 )
 
 // PortableCredential keeps only the fields used for native authentication.
-// The refresh value is for in-memory collision checks only.
+// Keep the refresh value private to collision checks and isolated renewal.
 func PortableCredential(raw, email, label string) (string, time.Time, string, error) {
 	identity, err := parseToken([]byte(raw))
 	if err != nil || identity.email != normalizeEmail(email) {
@@ -24,7 +24,7 @@ func PortableCredential(raw, email, label string) (string, time.Time, string, er
 			Expiry  string `json:"expiry"`
 		} `json:"token"`
 	}
-	if json.Unmarshal([]byte(raw), &value) != nil {
+	if json.Unmarshal([]byte(raw), &value) != nil || !validRefreshToken(value.Token.Refresh) {
 		return "", time.Time{}, "", ErrInvalidToken
 	}
 	for _, secret := range []string{value.Token.Access, value.Token.Refresh} {
@@ -50,4 +50,21 @@ func (m *Manager) LockSync(ctx context.Context, id, email string) (func(), error
 		return nil, err
 	}
 	return func() { unlock(); release() }, nil
+}
+
+// CanRefreshForSync lets a reader without a bootstrapper defer to a peer.
+func (m *Manager) CanRefreshForSync() bool { return m != nil && m.bootstrap != nil }
+
+// RefreshForSync uses the same private profile and identity check as Cockpit
+// import. The caller holds LockSync and commits only after checking the
+// returned refresh token against the other accounts in the catalog.
+func (m *Manager) RefreshForSync(ctx context.Context, email, refresh string) (string, error) {
+	if !m.CanRefreshForSync() || !validRefreshToken(refresh) || normalizeEmail(email) == "" {
+		return "", ErrAccountUnavailable
+	}
+	credential, reason := m.refreshCredential(ctx, normalizeEmail(email), refresh)
+	if reason != "" {
+		return "", ErrAccountUnavailable
+	}
+	return credential, nil
 }

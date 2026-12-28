@@ -73,36 +73,9 @@ func (m *Manager) importCockpitEntry(ctx context.Context, entry cockpitEntry) (d
 	}
 	defer releaseAccount()
 
-	// An empty access token forces refresh. Leave out the claimed email so
-	// the saved identity must come from the refreshed ID token.
-	seed, _ := json.Marshal(map[string]any{
-		"auth_method": "consumer",
-		"token": map[string]string{
-			"access_token": "", "refresh_token": entry.refresh,
-			"token_type": "Bearer", "expiry": "2000-01-01T00:00:00Z",
-		},
-	})
-	credential, err := m.bootstrap(ctx, string(seed))
-	if errors.Is(err, workspace.ErrAgyBootstrapUnavailable) {
-		return domain.AgyAccount{}, false, "agy_unavailable"
-	}
-	if errors.Is(err, workspace.ErrAgyBootstrapProfile) {
-		return domain.AgyAccount{}, false, "profile_failed"
-	}
-	if ctx.Err() != nil {
-		return domain.AgyAccount{}, false, "import_cancelled"
-	}
-	if err != nil {
-		return domain.AgyAccount{}, false, "refresh_failed"
-	}
-	identity, err := parseToken([]byte(credential))
-	switch {
-	case errors.Is(err, errTokenIdentity):
-		return domain.AgyAccount{}, false, "identity_unverified"
-	case err != nil || !identity.expiry.After(time.Now()):
-		return domain.AgyAccount{}, false, "refresh_failed"
-	case identity.email != entry.email:
-		return domain.AgyAccount{}, false, "identity_mismatch"
+	credential, reason := m.refreshCredential(ctx, entry.email, entry.refresh)
+	if reason != "" {
+		return domain.AgyAccount{}, false, reason
 	}
 	updated := item.ID != ""
 	item, err = m.saveImportedCredential(ctx, item, entry.email, credential, "")
@@ -110,6 +83,41 @@ func (m *Manager) importCockpitEntry(ctx context.Context, entry cockpitEntry) (d
 		return domain.AgyAccount{}, false, "storage_failed"
 	}
 	return item, updated, ""
+}
+
+func (m *Manager) refreshCredential(ctx context.Context, email, refresh string) (string, string) {
+	// An empty access token forces refresh. Leave out the claimed email so
+	// the saved identity must come from the refreshed ID token.
+	seed, _ := json.Marshal(map[string]any{
+		"auth_method": "consumer",
+		"token": map[string]string{
+			"access_token": "", "refresh_token": refresh,
+			"token_type": "Bearer", "expiry": "2000-01-01T00:00:00Z",
+		},
+	})
+	credential, err := m.bootstrap(ctx, string(seed))
+	if errors.Is(err, workspace.ErrAgyBootstrapUnavailable) {
+		return "", "agy_unavailable"
+	}
+	if errors.Is(err, workspace.ErrAgyBootstrapProfile) {
+		return "", "profile_failed"
+	}
+	if ctx.Err() != nil {
+		return "", "import_cancelled"
+	}
+	if err != nil {
+		return "", "refresh_failed"
+	}
+	identity, err := parseToken([]byte(credential))
+	switch {
+	case errors.Is(err, errTokenIdentity):
+		return "", "identity_unverified"
+	case err != nil || !identity.expiry.After(time.Now()):
+		return "", "refresh_failed"
+	case identity.email != email:
+		return "", "identity_mismatch"
+	}
+	return credential, ""
 }
 
 func (m *Manager) accountForImport(ctx context.Context, email string) (domain.AgyAccount, func(), error) {
