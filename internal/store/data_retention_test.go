@@ -216,6 +216,9 @@ func TestDatabaseCatalogCoversSchemaOnce(t *testing.T) {
 			t.Fatalf("uncategorized tables: %#v", category.Tables)
 		}
 		for _, table := range category.Tables {
+			if table.Name == "sync_native_aliases" && (category.ID != "D" || category.Key != "sync") {
+				t.Fatalf("sync_native_aliases belongs in D/sync, got %s/%s", category.ID, category.Key)
+			}
 			deletable := table.Name == "hardware_io" || table.Name == "conversation_items"
 			if table.Deletable != deletable {
 				t.Fatalf("only hardware_io and conversation_items may be deletable: %#v", table)
