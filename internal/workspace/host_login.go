@@ -24,26 +24,6 @@ type HostLoginGate struct {
 	mu        sync.Mutex
 	users     int
 	switching chan struct{}
-	preview   profileConfirmation
-}
-
-// Account lists should not publish a transient badge or wait for OAuth.
-func (g *HostLoginGate) TryReadHostLogin() (func(), bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.switching != nil {
-		return nil, false
-	}
-	return g.addReader(), true
-}
-
-func (g *HostLoginGate) addReader() func() {
-	g.users++
-	return func() {
-		g.mu.Lock()
-		g.users--
-		g.mu.Unlock()
-	}
 }
 
 func (g *HostLoginGate) UseHostLogin(ctx context.Context) (func(), error) {
@@ -54,9 +34,13 @@ func (g *HostLoginGate) UseHostLogin(ctx context.Context) (func(), error) {
 		g.mu.Lock()
 		done := g.switching
 		if done == nil {
-			release := g.addReader()
+			g.users++
 			g.mu.Unlock()
-			return release, nil
+			return func() {
+				g.mu.Lock()
+				g.users--
+				g.mu.Unlock()
+			}, nil
 		}
 		g.mu.Unlock()
 		select {
@@ -85,19 +69,8 @@ func (g *HostLoginGate) BeginHostLogin() (func(), error) {
 // The owner completes OAuth in the host browser. No URL, code, CLI output
 // or argument from the HTTP request crosses this boundary.
 func RunHostLogin(ctx context.Context, runner Runner, binary, dir string, claude bool) error {
-	return RunProfileLogin(ctx, runner, binary, dir, claude, "")
-}
-
-func RunProfileLogin(ctx context.Context, runner Runner, binary, dir string, claude bool, profile string) error {
 	args := []string{"login"}
 	env := HostLoginEnvironment()
-	if profile != "" {
-		if claude {
-			env["CLAUDE_CONFIG_DIR"] = profile
-		} else {
-			env["CODEX_HOME"] = profile
-		}
-	}
 	if claude {
 		args = []string{"auth", "login"}
 		ManagedClaudeEnvironment(env)

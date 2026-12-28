@@ -33,9 +33,6 @@ export function loginGuide(provider: Provider, account: Account, disabled = fals
 
 function hostError(code: string): string {
   switch (code) {
-    case "host_login_recovery_unknown": return "accounts.recovery";
-    case "host_login_restored": return "accounts.restored";
-    case "host_login_unsupported": return "accounts.unsupported";
     case "host_login_busy": return "accounts.busyLogin";
     case "host_login_mismatch": return "accounts.mismatch";
     case "host_login_no_desktop": return "accounts.noDesktop";
@@ -61,11 +58,11 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
       dialog.setAttribute("aria-labelledby", "login-guide-title");
       dialog.innerHTML = `<div class="dialog-head"><h2 id="login-guide-title">${escape(t(manual ? "accounts.guide" : "accounts.switch", {provider}))}</h2></div>
         <div class="dialog-body"><p>${escape(t("accounts.impact", {host: host || t("accounts.host"), target, provider}))}</p>
-        ${manual ? "" : `<p data-impact></p><p data-current></p>`}
+        ${manual ? "" : `<p>${t("accounts.approval", {provider})}</p>`}
         <p role="status"></p><div data-fallback hidden><code>${command}</code><p>${t("accounts.manual")}</p></div>
         <div class="dialog-actions"><button type="button" autofocus>${t("common.cancel")}</button>
         <button type="button" data-verify>${t("accounts.verify")}</button>
-        ${manual ? "" : `<button type="button" class="primary" hidden data-authorize>${t("accounts.authorize")}</button>`}</div></div>`;
+        ${manual ? "" : `<button type="button" class="primary" data-authorize>${t("accounts.authorize")}</button>`}</div></div>`;
       const close = dialog.querySelector<HTMLButtonElement>("button")!;
       const verify = dialog.querySelector<HTMLButtonElement>("[data-verify]")!;
       const authorize = dialog.querySelector<HTMLButtonElement>("[data-authorize]");
@@ -78,8 +75,6 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
         verify.disabled = true;
         if (authorize) authorize.disabled = true;
       }
-      let mode: "switch" | "enroll" | "authorize" | undefined;
-      let confirmation: string | undefined;
       let active: AbortController | undefined;
       let reload = false;
       const stop = () => {
@@ -96,27 +91,20 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
         if (!active) return dialog.close();
         stop();
         busy(false);
-        status.textContent = t(mode === "switch" || mode === "enroll" ? "accounts.recovery" : "accounts.interrupted");
+        status.textContent = t("accounts.interrupted");
       };
-      dialog.oncancel = event => {
-        if (active && (mode === "switch" || mode === "enroll")) {
-          event.preventDefault();
-          close.click();
-        } else stop();
-      };
+      dialog.oncancel = () => stop();
       dialog.onclose = () => {
         stop();
         dialog.remove();
         if (reload) void changed().catch(() => undefined);
       };
-      const run = async (action: "preview" | "switch" | "enroll" | "authorize" | "verify") => {
-        const start = action !== "preview" && action !== "verify";
+      const run = async (start: boolean) => {
         if (active || incomplete || !dialog.open || (start && (!authorize || authorize.hidden))) return;
         const request = active = new AbortController();
-        if (action !== "preview") reload = true;
-        if (start && mode !== "authorize" && authorize) authorize.hidden = true;
+        reload = true;
         busy(true);
-        status.textContent = t(action === "switch" ? "agyAccounts.switching" : start ? "accounts.pending" : "accounts.checking");
+        status.textContent = t(start ? "accounts.pending" : "accounts.busy");
         try {
           let current = false;
           if (provider === "agy") {
@@ -124,20 +112,7 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
             current = result.local_login?.account_id === id && result.local_login.email === email &&
               result.accounts.some(account => account.id === id && (account.host || "") === host && account.email === email);
           } else {
-            const result = await api.hostLogin(provider, id, host, email, scope, action, request.signal, start ? confirmation : undefined);
-            if (active !== request || !dialog.open) return;
-            if (action === "preview" && authorize) {
-              mode = result.mode;
-              confirmation = result.confirmation;
-              if (mode !== "authorize" && (!confirmation || (mode !== "switch" && mode !== "enroll"))) throw new Error();
-              const legacy = mode === "authorize";
-              dialog.querySelector<HTMLElement>("[data-impact]")!.textContent = t(legacy ? "accounts.approval" : "accounts.profileImpact", {provider});
-              dialog.querySelector<HTMLElement>("[data-current]")!.textContent = legacy ? "" : result.current ? t("accounts.current", {current: result.current}) : t("accounts.signedOut");
-              status.textContent = mode === "switch" ? "" : t(legacy ? "accounts.legacy" : "accounts.enroll");
-              authorize.textContent = t(mode === "switch" ? "accounts.confirmSwitch" : "accounts.authorize");
-              authorize.hidden = false;
-              return;
-            }
+            const result = await api.hostLogin(provider, id, host, email, scope, start, request.signal);
             current = result.verified === true && result.account_id === id;
           }
           if (active !== request || !dialog.open) return;
@@ -146,9 +121,8 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
         } catch (error) {
           if (active !== request || !dialog.open) return;
           const code = (error as {code?: string})?.code || "";
-          const uncertain = start && mode !== "authorize" && (!code || code === "host_login_interrupted");
-          status.textContent = t(uncertain ? "accounts.recovery" : hostError(code));
-          if (["host_login_no_desktop", "host_login_unavailable", "host_login_unsupported"].includes(code)) {
+          status.textContent = t(hostError(code));
+          if (["host_login_no_desktop", "host_login_unavailable"].includes(code)) {
             fallback.hidden = false;
             if (authorize) authorize.hidden = true;
           }
@@ -159,11 +133,10 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
           }
         }
       };
-      verify.onclick = () => void run("verify");
-      if (authorize) authorize.onclick = () => { if (mode) void run(mode); };
+      verify.onclick = () => void run(false);
+      if (authorize) authorize.onclick = () => void run(true);
       document.body.append(dialog);
       dialog.showModal();
-      if (!manual && !incomplete) void run("preview");
     });
   }
 }

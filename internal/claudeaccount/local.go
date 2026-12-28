@@ -2,10 +2,7 @@ package claudeaccount
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"net/mail"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -107,85 +104,4 @@ func (m *Manager) CheckHostLogin(ctx context.Context, id, email, org string, aut
 		return workspace.ErrHostLoginUnknown
 	}
 	return ctx.Err()
-}
-
-func (m *Manager) SwitchHostProfile(ctx context.Context, r workspace.ProfileRequest, selection workspace.ProfileSelection) (workspace.ProfilePreview, error) {
-	var empty workspace.ProfilePreview
-	release, err := m.BeginHostLogin()
-	if err != nil {
-		return empty, err
-	}
-	defer release()
-	unlock, err := m.lockAccount(ctx, r.ID, false)
-	if err != nil {
-		return empty, workspace.ErrHostLoginBusy
-	}
-	defer unlock()
-	home, err := m.home()
-	if err != nil {
-		return empty, workspace.ErrHostLoginUnavailable
-	}
-	binary, err := workspace.ResolveNativeClaude(ctx, m.runner, m.binary, home)
-	if err != nil {
-		return empty, workspace.ErrHostLoginUnavailable
-	}
-	profiles := workspace.HostProfiles{Home: home, Provider: "claude", Selection: selection}
-	profiles.Validate = func(ctx context.Context) error {
-		target, err := m.activeAccount(ctx, r.ID)
-		if err != nil || target.Email != r.Email || target.OrgName != r.Scope || target.Status != "ready" || !target.CredentialConfigured {
-			return workspace.ErrHostLoginTarget
-		}
-		items, err := m.List(ctx)
-		if err != nil || matchHostAccount(items, authStatus{Email: r.Email, OrgName: r.Scope, AuthMethod: "claude.ai"}) != r.ID {
-			return workspace.ErrHostLoginUnknown
-		}
-		return nil
-	}
-	profiles.Login = func(ctx context.Context, dir string) error {
-		return workspace.RunProfileLogin(ctx, m.runner, binary, home, true, dir)
-	}
-	profiles.Probe = func(ctx context.Context, dir string, native bool) (workspace.ProfileIdentity, error) {
-		var identity workspace.ProfileIdentity
-		env := workspace.HostLoginEnvironment()
-		if !native {
-			env["CLAUDE_CONFIG_DIR"] = dir
-			if dir == filepath.Join(home, ".claude") {
-				env["CLAUDE_CONFIG_DIR"] = ""
-			}
-		}
-		status, err := m.verifyStatus(ctx, binary, home, env)
-		if status.ConfigDirectory == "" || !strings.EqualFold(filepath.Clean(status.ConfigDirectory), dir) {
-			return identity, workspace.ErrProfileUnsupported
-		}
-		if errors.Is(err, errClaudeLoggedOut) {
-			return identity, nil
-		}
-		if err != nil {
-			return identity, workspace.ErrHostLoginUnknown
-		}
-		items, err := m.List(ctx)
-		if err != nil {
-			return identity, workspace.ErrHostLoginUnknown
-		}
-		id := matchHostAccount(items, status)
-		for _, item := range items {
-			if item.ID != id {
-				continue
-			}
-			if item.OrgName == "" || strings.TrimSpace(status.OrgID) == "" {
-				return identity, workspace.ErrProfileUnsupported
-			}
-			identity = workspace.ProfileIdentity{ID: id, Display: item.Email + " · " + item.OrgName, Organization: status.OrgID}
-			if len(status.LoginExpiresAt) > 0 && string(status.LoginExpiresAt) != "null" {
-				var expiry time.Time
-				if json.Unmarshal(status.LoginExpiresAt, &expiry) != nil {
-					return identity, workspace.ErrHostLoginUnknown
-				}
-				identity.Expired = !expiry.After(time.Now())
-			}
-			return identity, nil
-		}
-		return identity, workspace.ErrHostLoginUnknown
-	}
-	return m.SelectProfile(ctx, profiles, r)
 }

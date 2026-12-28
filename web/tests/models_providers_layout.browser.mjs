@@ -42,14 +42,8 @@ function fixture({language, accounts, noLogin}) {
       const provider = path.includes("codex-accounts") ? "Codex" : "Claude";
       const item = (provider === "Codex" ? codex : claude)[0];
       const body = JSON.parse(init.body);
-      if (body.action === "preview") {
-        if (body.confirmed || body.confirmation || body.host !== "fixture-host" || body.email !== item.email) throw new Error("unsafe preview");
-        requests.at(-1).push("preview");
-        return Response.json(window.direct ? {mode: "switch", current: "original@example.test · Team", confirmation: "fixture-confirm"} : {mode: "authorize"});
-      }
-      if (window.direct && (body.action !== "switch" || body.confirmation !== "fixture-confirm")) throw new Error("missing switch confirmation");
       if (init.method !== "POST" || body.host !== "fixture-host" || body.email !== item.email ||
-          body.scope !== (item.account_id || "") || body.confirmed !== (body.action === "authorize" || body.action === "switch")) {
+          body.scope !== (item.account_id || "") || body.confirmed !== (body.action === "authorize")) {
         throw new Error("wrong target or missing confirmation");
       }
       if (window.deferLogin) {
@@ -278,7 +272,7 @@ async function verifyGuides(browser, url, language) {
       assert.match(await modal.innerText(), /fixture-host/);
       assert.match(await modal.innerText(), /@example.test/);
       assert.equal(await modal.locator("code").isVisible(), provider === "agy");
-      const switches = () => page.evaluate(() => window.fixtureRequests.filter(([path, , action]) => path.endsWith("/switch-local") && action !== "preview").length);
+      const switches = () => page.evaluate(() => window.fixtureRequests.filter(([path]) => path.endsWith("/switch-local")).length);
       const before = await switches();
       if (provider !== "agy" && process.env.AHA_BROWSER_SCREENSHOT_DIR) {
         await modal.screenshot({path: resolve(process.env.AHA_BROWSER_SCREENSHOT_DIR, `guide-${provider}-${language}.png`)});
@@ -318,34 +312,12 @@ async function verifyGuides(browser, url, language) {
       await page.keyboard.press("Escape");
       await modal.waitFor({state: "detached"});
       await page.waitForFunction(node => !node.isConnected, previous);
-      await page.evaluate(() => { window.loginFailure = ""; window.direct = true; });
+      await page.evaluate(() => { window.loginFailure = ""; });
       await guide.click();
-      await modal.getByText(/original@example.test/).waitFor();
-      assert.equal(await consent.innerText(), zh ? "确认切换" : "Confirm switch");
-      assert.match(await modal.innerText(), /Windows/);
-      assert.ok(await modal.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
-      await page.keyboard.press("Escape");
-      await modal.waitFor({state: "detached"});
-      assert.equal(await switches(), before + 4);
-      await guide.click();
-      await modal.getByText(/original@example.test/).waitFor();
-      await page.evaluate(() => { window.deferLogin = true; });
-      await consent.click();
-      await page.waitForFunction(() => Boolean(window.finishLogin));
-      await page.keyboard.press("Escape");
-      await modal.getByText(zh ? /无法确认原登录/ : /Could not verify recovery/).waitFor();
-      await page.evaluate(() => { window.deferLogin = false; window.finishLogin(); delete window.finishLogin; });
-      assert.equal(await consent.isVisible(), false);
-      assert.equal(await switches(), before + 5);
-      await page.keyboard.press("Escape");
-      await modal.waitFor({state: "detached"});
-      await guide.click();
-      await modal.getByText(/original@example.test/).waitFor();
       await consent.click();
       await modal.getByText(zh ? /已核对/ : /Verified the local/).waitFor();
       assert.equal(await consent.isVisible(), false);
-      assert.equal(await switches(), before + 6);
-      await page.evaluate(() => { window.direct = false; });
+      assert.equal(await switches(), before + 5);
       await page.keyboard.press("Escape");
       await modal.waitFor({state: "detached"});
       const row = sidebar.locator(`[data-local-account="${provider.toLowerCase()}-0"]`).locator("xpath=ancestor::article");

@@ -21,12 +21,7 @@ func (s *Server) listCodexAccounts(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	host, _ := os.Hostname()
-	var localID string
-	if release, ok := s.codexAccounts.TryReadHostLogin(); ok {
-		localID = codexaccount.LocalAccountID(items)
-		release()
-	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "accounts": items, "host": host, "local_account_id": localID})
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "accounts": items, "host": host, "local_account_id": codexaccount.LocalAccountID(items)})
 }
 
 func (s *Server) importLocalCodexAccount(writer http.ResponseWriter, request *http.Request) {

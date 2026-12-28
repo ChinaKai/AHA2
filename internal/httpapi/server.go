@@ -115,7 +115,6 @@ type Config struct {
 
 type Server struct {
 	hostInteractive          func() bool
-	openProfileSelection     func(string) (workspace.ProfileSelection, error)
 	workspaceTerminals       *workspaceterminal.Manager
 	store                    *store.Store
 	syncStore                *store.Store

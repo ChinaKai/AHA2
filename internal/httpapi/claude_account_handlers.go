@@ -61,10 +61,7 @@ func (s *Server) listClaudeAccounts(w http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
 	var localID string
 	if r.Header.Get("X-AHA-Check-Local") == "1" {
-		if release, ok := s.claudeAccounts.TryReadHostLogin(); ok {
-			localID = s.claudeAccounts.LocalAccountID(r.Context(), items)
-			release()
-		}
+		localID = s.claudeAccounts.LocalAccountID(r.Context(), items)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": items, "host": host, "local_account_id": localID})
 }
