@@ -572,8 +572,31 @@ export interface ClaudeModelOption {
   supports_auto_mode?: boolean;
 }
 
+export interface LocalLoginStatus {
+  state: "none" | "matched" | "unmanaged" | "unknown" | "unsupported";
+  account_id?: string;
+  email?: string;
+  scope?: string;
+  store: string;
+  switchable: boolean;
+  reason?: string;
+  fingerprint?: string;
+}
+
+export interface LocalSwitchHostContext {
+  host?: string;
+  host_os?: string;
+  host_user?: string;
+  local_account_id?: string;
+  local_login?: LocalLoginStatus;
+  switch_token?: string;
+  switch_token_expires_at?: string;
+}
+
 export interface ClaudeAccount {
   host?: string;
+  host_os?: string;
+  host_user?: string;
   local_login?: boolean;
   id: string;
   label: string;
@@ -608,6 +631,7 @@ export interface ClaudeScopedUsageWindow extends ClaudeUsageWindow {
 }
 
 export interface AgyAccount {
+  usage?: AgyUsage;
   host?: string;
   switch_supported?: boolean;
   id: string;
@@ -659,6 +683,8 @@ export interface AgyLogin {
 
 export interface CodexAccount {
   host?: string;
+  host_os?: string;
+  host_user?: string;
   local_login?: boolean;
   id: string;
   label: string;

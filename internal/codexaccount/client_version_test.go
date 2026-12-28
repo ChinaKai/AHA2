@@ -159,7 +159,7 @@ func versionRecordingServer(t *testing.T, seen *seenVersions) *httptest.Server {
 				writer.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(writer).Encode(map[string]any{"plan_type": "pro"})
+			_ = json.NewEncoder(writer).Encode(map[string]any{"plan_type": "pro", "rate_limit": map[string]any{"primary_window": map[string]int{"used_percent": 0}}})
 		case "/models":
 			seen.add("models-ua", userAgent)
 			seen.add("models-query", request.URL.Query().Get("client_version"))

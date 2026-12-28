@@ -49,13 +49,19 @@ type Manager struct {
 	home          func() (string, error)
 	usageEndpoint string
 
-	locksMu    sync.Mutex
-	locks      map[string]*accountLock
-	deletions  map[string]bool
-	importGate chan struct{}
-	loginMu    sync.Mutex
-	logins     map[string]*loginSession
-	loginTTL   time.Duration
+	locksMu       sync.Mutex
+	locks         map[string]*accountLock
+	deletions     map[string]bool
+	importGate    chan struct{}
+	localSwitchMu   sync.Mutex
+	switchSigner    *workspace.SwitchTokenSigner
+	switchTTL       time.Duration
+	clock           func() time.Time
+	localStore      localCredentialStore
+	beforeWriteHook func()
+	loginMu       sync.Mutex
+	logins        map[string]*loginSession
+	loginTTL      time.Duration
 }
 
 type accountLock struct {
@@ -67,6 +73,13 @@ type Option func(*Manager)
 
 func WithUsageEndpoint(endpoint string) Option {
 	return func(m *Manager) { m.usageEndpoint = endpoint }
+}
+
+// WithFileLocalStore forces file-backed local credential storage inside the
+// configured home directory instead of any platform keychain. Intended for
+// isolated tests so macOS test runs never touch the real system Keychain.
+func WithFileLocalStore() Option {
+	return func(m *Manager) { m.localStore = newFileLocalStore(func() (string, error) { return m.home() }) }
 }
 
 func New(ctx context.Context, database *store.Store, secretStore *secrets.FileStore, binary string, proxy Proxy, options ...Option) *Manager {

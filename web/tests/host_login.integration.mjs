@@ -12,7 +12,7 @@ try {
   const page = await browser.newPage({viewport: {width: 390, height: 840}});
   page.setDefaultTimeout(8000);
   const calls = [];
-  page.on("request", request => calls.push(new URL(request.url()).pathname));
+  page.on("request", request => calls.push([new URL(request.url()).pathname, request.method()]));
   await page.goto(url + "/styles.css");
   await page.evaluate(async () => {
     const source = await (await fetch("/claude_accounts.js")).text();
@@ -27,25 +27,32 @@ try {
     };
     await render();
   });
-  const swap = page.locator("[data-login-guide=Claude]");
+  const swap = page.locator('[data-login-guide="Claude"][data-id="claude-b"]');
   await swap.click();
   const modal = page.locator("#account-login-guide");
-  assert.match(await modal.innerText(), /target@example\.test/);
-  assert.equal(calls.filter(path => path.endsWith("/switch-local")).length, 0);
-  await modal.locator("[data-verify]").click();
-  await modal.getByText(/另一个账号|different account/).waitFor();
-  await modal.locator("[data-authorize]").click();
-  await modal.getByText(/已核对|Verified the local/).waitFor();
-  assert.doesNotMatch(await modal.innerText(), /private-marker/);
-  await page.keyboard.press("Escape");
-  await page.locator("[data-local-account=d]").waitFor();
+  await modal.waitFor();
+  const confirm = modal.locator("[data-authorize]");
+  await page.waitForFunction(() => {
+    const btn = document.querySelector("#account-login-guide [data-authorize]");
+    return Boolean(btn && !btn.disabled);
+  });
+  const modalText = await modal.innerText();
+  assert.match(modalText, /b@example\.test/);
+  assert.match(modalText, /Linux|macOS|Windows/);
+  assert.match(modalText, /OAuth/);
+  assert.equal(calls.filter(([path]) => path.endsWith("/switch-local")).length, 0);
+  await confirm.click();
+  await modal.waitFor({state: "detached"});
+  await page.locator('[data-local-account="claude-b"]').waitFor();
   assert.equal(await swap.count(), 0);
-  const refresh = page.locator("[data-account-action=refresh]");
+  assert.doesNotMatch(await page.locator("body").innerText(), /private-marker|claude-access-|claude-refresh-/);
+  const rowB = page.locator('[data-claude-id="claude-b"]');
+  const refresh = rowB.locator("[data-account-action=refresh]");
   assert.equal(await refresh.count(), 1);
   await refresh.press("Enter");
-  await page.locator('progress[value="83"]').waitFor();
-  assert.equal(calls.filter(path => path.endsWith("/refresh")).length, 1);
-  assert.equal(calls.filter(path => path.endsWith("/switch-local")).length, 2);
+  await rowB.locator('progress[value="83"]').waitFor();
+  assert.equal(calls.filter(([path]) => path.endsWith("/claude-b/refresh")).length, 1);
+  assert.equal(calls.filter(([path]) => path.endsWith("/claude-b/switch-local")).length, 1);
 } finally {
   await browser.close();
 }

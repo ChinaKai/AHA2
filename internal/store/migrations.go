@@ -4569,6 +4569,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateAgyRecovery(ctx); err != nil {
 		return fmt.Errorf("apply schema v217 AGY recovery: %w", err)
 	}
+	if err := s.migrateAgyUsageByAccount(ctx); err != nil {
+		return fmt.Errorf("apply schema v218 AGY quota history: %w", err)
+	}
 	return nil
 }
 

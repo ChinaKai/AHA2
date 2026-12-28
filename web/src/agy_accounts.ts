@@ -7,25 +7,37 @@ import type {AgyAccount, AgyLocalLogin, AgyLocalUsage, AgyLogin, AgyUsage, AgyUs
 
 const maxTokenBytes = 256 * 1024;
 
-type AgyUsageCheck = {email: string; pending: boolean; usage?: AgyUsage; error?: string};
+type AgyUsageCheck = {email: string; created?: string; pending: boolean; usage?: AgyUsage; error?: string};
 let usageCheck: AgyUsageCheck | undefined;
 const managedChecks = new Map<string, AgyUsageCheck>();
 
-export async function loadAgyAccounts(): Promise<{accounts: AgyAccount[]; local_login: AgyLocalLogin | null; local_usage: AgyLocalUsage | null}> {
-  const previousUsage = usageCheck?.usage;
+function validUsage(usage?: AgyUsage): usage is AgyUsage {
+  return Boolean(usage && Number.isFinite(Date.parse(usage.checked_at)) && Array.isArray(usage.groups)
+    && usage.groups.some(group => ["Gemini Models", "Claude and GPT models"].includes(group?.name)
+      && [group.weekly, group["5h"]].some(w => w?.disabled === true
+        || (typeof w?.remaining_fraction === "number" && w.remaining_fraction >= 0 && w.remaining_fraction <= 1))));
+}
+
+// A list request can finish after a newer check. Go emits UTC RFC3339Nano,
+// while Date.parse alone drops fractional precision below one millisecond.
+function newer(usage: AgyUsage, previous?: AgyUsage): boolean {
+  const key = (value: string) => value.replace(/(?:\.(\d+))?Z$/, (_, digits = "") => "." + digits.padEnd(9, "0"));
+  return !previous || key(usage.checked_at) > key(previous.checked_at);
+}
+
+export async function loadAgyAccounts(current = () => true): Promise<{accounts: AgyAccount[]; local_login: AgyLocalLogin | null; local_usage: AgyLocalUsage | null}> {
   const response = await api.agyAccounts();
+  if (!current()) return response;
   const local = response.local_login;
   const result = response.local_usage;
   if (usageCheck && usageCheck.email !== local?.email) usageCheck = undefined;
-  if (local && result?.email === local.email) {
+  if (local && result?.email === local.email && validUsage(result.usage)) {
     const usage = result.usage;
     usageCheck ??= {email: local.email, pending: false};
-    if (!usageCheck.usage || Date.parse(usage.checked_at) >= Date.parse(usageCheck.usage.checked_at)) {
+    if (newer(usage, usageCheck.usage)) {
       usageCheck.usage = usage;
+      usageCheck.error = undefined;
     }
-  } else if (usageCheck?.usage && usageCheck.usage === previousUsage) {
-    // An empty read started before a successful check may arrive after it.
-    usageCheck.usage = undefined;
   }
   return response;
 }
@@ -101,7 +113,7 @@ function renderUsageWindow(group: string, label: string, window: AgyUsageWindow 
 function renderUsageResult(check: AgyUsageCheck | undefined): string {
   const usage = check?.usage;
   const error = check?.error ? `<div class="detect-status bad">${escapeHTML(t(check.error))}</div>` : "";
-  if (!usage) return error;
+  if (!usage) return `<small>${t("accounts.never")}</small>` + error;
   const groups = ["Gemini Models", "Claude and GPT models"].map(name => {
     const group = usage.groups.find(group => group.name === name);
     return `<div>
@@ -148,7 +160,7 @@ function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLo
   const check = local ? usageCheck : managed;
   const refresh = accountAction(local
     ? `id="check-local-agy-usage" data-email="${escapeHTML(local.email)}"`
-    : account?.credential_configured ? `data-managed-usage="${escapeHTML(account.id)}" data-email="${escapeHTML(account.email)}"` : "",
+    : account?.credential_configured ? `data-managed-usage="${escapeHTML(account.id)}" data-email="${escapeHTML(account.email)}" data-created="${escapeHTML(account.created_at || "")}"` : "",
     t("accounts.quota"), "refresh", check?.pending, !local && !account?.credential_configured);
   const switchButton = !account || local ? "" : account.switch_supported === false || !source
     ? loginGuide("agy", account)
@@ -169,8 +181,17 @@ function renderUsage(check?: AgyUsageCheck): string {
 export function renderAgyAccounts(accounts: AgyAccount[], local?: AgyLocalLogin | null): string {
   if (usageCheck && usageCheck.email !== local?.email) usageCheck = undefined;
   for (const [id, check] of managedChecks) {
-    if (!accounts.some(item => item.id === id && item.email === check.email && item.credential_configured)) {
+    if (!accounts.some(item => item.id === id && item.email === check.email && item.created_at === check.created)) {
       managedChecks.delete(id);
+    }
+  }
+  for (const item of accounts) {
+    if (!validUsage(item.usage)) continue;
+    const check = managedChecks.get(item.id) ?? {email: item.email, created: item.created_at, pending: false};
+    if (newer(item.usage, check.usage)) {
+      check.usage = item.usage;
+      check.error = undefined;
+      managedChecks.set(item.id, check);
     }
   }
   const matched = local?.account_id ? accounts.find(account => account.id === local.account_id && account.email.toLowerCase() === local.email.toLowerCase()) : undefined;
@@ -242,7 +263,7 @@ export function bindAgyAccounts(options: {
       if (!id || !email || button.disabled) return;
       const previous = managedChecks.get(id);
       if (previous?.pending) return;
-      const check: AgyUsageCheck = {email, pending: true, usage: previous?.email === email ? previous.usage : undefined};
+      const check: AgyUsageCheck = {email, created: button.dataset.created || undefined, pending: true, usage: previous?.email === email ? previous.usage : undefined};
       managedChecks.set(id, check);
       const update = (): void => {
         if (managedChecks.get(id) !== check) return;
@@ -259,9 +280,9 @@ export function bindAgyAccounts(options: {
         const response = await api.checkManagedAgyUsage(id, email);
         if (response.account_id !== id) {
           check.error = "agyAccounts.usageIdentity";
-        } else if (!Array.isArray(response.usage?.groups) || !Number.isFinite(Date.parse(response.usage.checked_at))) {
+        } else if (!validUsage(response.usage)) {
           check.error = "agyAccounts.usageInvalidOutput";
-        } else if (!check.usage || Date.parse(response.usage.checked_at) >= Date.parse(check.usage.checked_at)) {
+        } else if (newer(response.usage, check.usage)) {
           check.usage = response.usage;
         }
       } catch (error) {
@@ -291,9 +312,9 @@ export function bindAgyAccounts(options: {
     update();
     try {
       const {usage} = await api.checkLocalAgyUsage(email);
-      if (!Array.isArray(usage?.groups) || !Number.isFinite(Date.parse(usage.checked_at))) {
+      if (!validUsage(usage)) {
         check.error = "agyAccounts.usageInvalidOutput";
-      } else if (!check.usage || Date.parse(usage.checked_at) >= Date.parse(check.usage.checked_at)) {
+      } else if (newer(usage, check.usage)) {
         check.usage = usage;
       }
     } catch (error) {

@@ -176,14 +176,27 @@ func (s *Store) InsertClaudeAccount(ctx context.Context, item domain.ClaudeAccou
 
 func (s *Store) ReplaceClaudeAccountCredential(ctx context.Context, item domain.ClaudeAccount) error {
 	result, err := s.db.ExecContext(ctx, `
-  UPDATE claude_accounts SET credential_ref=?,credential_configured=1,org_name=?,subscription_type=?,status=?,credential_at=?,updated_at=?
-  WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, item.CredentialRef, item.OrgName, item.SubscriptionType, item.Status, timeString(item.UpdatedAt), timeString(item.UpdatedAt), item.ID)
+  UPDATE claude_accounts SET
+    usage_json=CASE WHEN org_name=?1 THEN usage_json ELSE '' END,
+    usage_updated_at=CASE WHEN org_name=?1 THEN usage_updated_at ELSE '' END,
+    usage_error=CASE WHEN org_name=?1 THEN usage_error ELSE '' END,
+    org_name=?1,credential_ref=?,credential_configured=1,subscription_type=?,status=?,credential_at=?,updated_at=?
+  WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, item.OrgName, item.CredentialRef, item.SubscriptionType, item.Status, timeString(item.UpdatedAt), timeString(item.UpdatedAt), item.ID)
 	return requireClaudeAccountUpdate(result, err)
 }
 
 // UpdateClaudeAccountUsage records the result of a query. A missing usage value
 // preserves the previous successful snapshot and timestamp.
 func (s *Store) UpdateClaudeAccountUsage(ctx context.Context, id string, usage *domain.ClaudeAccountUsage, usageError, status string, now time.Time) error {
+	before, err := s.ClaudeAccount(ctx, id)
+	if err != nil {
+		return err
+	}
+	return s.UpdateClaudeUsageIfCurrent(ctx, before, usage, usageError, status, now)
+}
+
+// A query may finish after a credential replacement or a newer success.
+func (s *Store) UpdateClaudeUsageIfCurrent(ctx context.Context, before domain.ClaudeAccount, usage *domain.ClaudeAccountUsage, usageError, status string, now time.Time) error {
 	var usageJSON, usageUpdatedAt string
 	if usage != nil {
 		encoded, err := json.Marshal(usage)
@@ -196,7 +209,8 @@ func (s *Store) UpdateClaudeAccountUsage(ctx context.Context, id string, usage *
 		usage_json=COALESCE(NULLIF(?,''),usage_json), usage_updated_at=COALESCE(NULLIF(?,''),usage_updated_at), usage_error=?,
 		updated_at=CASE WHEN ?<>'' AND status<>? THEN ? ELSE updated_at END,
 		status=COALESCE(NULLIF(?,''),status)
-		WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, usageJSON, usageUpdatedAt, usageError, status, status, timeString(now), status, id)
+		WHERE id=? AND deletion_pending=0 AND status<>'deleted' AND credential_ref=? AND org_name=? AND email=? AND created_at=? AND usage_updated_at=?`,
+		usageJSON, usageUpdatedAt, usageError, status, status, timeString(now), status, before.ID, before.CredentialRef, before.OrgName, before.Email, timeString(before.CreatedAt), before.UsageUpdatedAt)
 	return requireClaudeAccountUpdate(result, err)
 }
 

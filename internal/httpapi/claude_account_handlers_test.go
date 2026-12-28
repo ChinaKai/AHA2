@@ -172,7 +172,7 @@ esac
 				"scope":{"model":{"id":"fixture-raw-model-id","display_name":"Fable"}}}]}`)
 	}))
 	defer upstream.Close()
-	manager := claudeaccount.New(ctx, db, vault, binary, nil, claudeaccount.WithUsageEndpoint(upstream.URL))
+	manager := claudeaccount.New(ctx, db, vault, binary, nil, claudeaccount.WithUsageEndpoint(upstream.URL), claudeaccount.WithFileLocalStore())
 	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), ClaudeAccounts: manager}).Handler())
 	defer server.Close()
 	jar, _ := cookiejar.New(nil)

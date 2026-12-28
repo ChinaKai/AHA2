@@ -32,6 +32,7 @@ function fixture({language, accounts, noLogin}) {
   const requests = window.fixtureRequests = [];
   window.finishUsage = {};
   const localIDs = noLogin ? {} : {Codex: "codex-0", Claude: "claude-0"};
+  let tokenSeq = 0;
   window.localChecks = [];
   window.EventSource = class { close() {} addEventListener() {} };
   window.fetch = async (input, init = {}) => {
@@ -42,19 +43,27 @@ function fixture({language, accounts, noLogin}) {
       const provider = path.includes("codex-accounts") ? "Codex" : "Claude";
       const item = (provider === "Codex" ? codex : claude)[0];
       const body = JSON.parse(init.body);
-      if (init.method !== "POST" || body.host !== "fixture-host" || body.email !== item.email ||
-          body.scope !== (item.account_id || "") || body.confirmed !== (body.action === "authorize")) {
+      if (init.method !== "POST" || body.host !== "fixture-host" || body.host_os !== "linux" ||
+          body.host_user !== "fixture-user" || body.email !== item.email ||
+          body.scope !== (item.account_id || "") || body.confirmed !== true || !body.switch_token) {
         throw new Error("wrong target or missing confirmation");
       }
       if (window.deferLogin) {
         await new Promise(resolve => { window.finishLogin = resolve; });
-        return Response.json({account_id: item.id, verified: true});
+        return Response.json({ok: true, account_id: item.id, switched: true, switched_at: now, local_account_id: item.id, local_state: "matched", store: "file"});
       }
-      if (window.loginFailure || !body.confirmed) {
-        return Response.json({error: window.loginFailure || "host_login_unknown", message: "private-marker"}, {status: 409});
+      if (window.loginFailure) {
+        return Response.json({error: window.loginFailure, message: "private-marker"}, {status: 409});
       }
       localIDs[provider] = item.id;
-      return Response.json({account_id: item.id, verified: true});
+      if (window.failListAfterSwitch === provider) {
+        window.listRefresh503 = provider;
+      }
+      return Response.json({ok: true, account_id: item.id, switched: true, switched_at: now, local_account_id: item.id, local_state: "matched", store: "file"});
+    }
+    if ((path === "/api/v1/codex-accounts" && window.listRefresh503 === "Codex") ||
+        (path === "/api/v1/claude-accounts" && window.listRefresh503 === "Claude")) {
+      return Response.json({error: "service_unavailable"}, {status: 503});
     }
     const account = (accounts && path.endsWith("/local-usage")) ? agy : accounts?.find(item => path === `/api/v1/agy-accounts/${item.id}/usage`);
     if (account) {
@@ -63,6 +72,20 @@ function fixture({language, accounts, noLogin}) {
       return Response.json({account_id: account.id, usage: {...usage,
         groups: usage.groups.map(group => ({...group, weekly: {...group.weekly, remaining_fraction}}))}});
     }
+    const localState = (provider, list) => {
+      const id = localIDs[provider];
+      const matched = id ? list.find(item => item.id === id) : undefined;
+      return {
+        state: matched ? "matched" : "none",
+        account_id: matched?.id || "",
+        email: matched?.email || "",
+        scope: matched?.account_id || "",
+        store: "file",
+        switchable: true,
+        fingerprint: "fp-" + (id || "none"),
+      };
+    };
+    const tokenExpiry = new Date(Date.now() + 300000).toISOString();
     const responses = {
       "/api/v1/auth/status": {authenticated: true, csrf_token: "test", owner: {id: "owner", username: "owner"}},
       "/api/v1/settings/general": {general: {language}},
@@ -70,9 +93,17 @@ function fixture({language, accounts, noLogin}) {
       "/api/v1/tasks": {tasks: [], counts: {status: {}, project: {}, device: {}}},
       "/api/v1/providers": {providers: []},
       "/api/v1/models": {models: []},
-      "/api/v1/codex-accounts": {accounts: codex, host: "fixture-host", local_account_id: localIDs.Codex},
+      "/api/v1/codex-accounts": {
+        accounts: codex, host: "fixture-host", host_os: "linux", host_user: "fixture-user",
+        local_account_id: localIDs.Codex || "", local_login: localState("Codex", codex),
+        switch_token: "tok-codex-" + (++tokenSeq), switch_token_expires_at: tokenExpiry,
+      },
       "/api/v1/codex-accounts/codex-0/refresh": {account: codex[0]},
-      "/api/v1/claude-accounts": {accounts: claude, host: "fixture-host", local_account_id: localIDs.Claude},
+      "/api/v1/claude-accounts": {
+        accounts: claude, host: "fixture-host", host_os: "linux", host_user: "fixture-user",
+        local_account_id: localIDs.Claude || "", local_login: localState("Claude", claude),
+        switch_token: "tok-claude-" + (++tokenSeq), switch_token_expires_at: tokenExpiry,
+      },
       "/api/v1/claude-accounts/claude-0/refresh": {account: claude[0]},
       "/api/v1/agy-accounts": {accounts: accounts ?? [agy], host: "fixture-host", switch_supported: true, local_login: local, local_usage: accounts ? null : {email: agy.email, usage}},
       "/api/v1/agy-accounts/local-usage": {usage},
@@ -269,8 +300,22 @@ async function verifyGuides(browser, url, language) {
       const guide = sidebar.locator(`[data-login-guide="${provider}"]`).first();
       await guide.press("Enter");
       const modal = page.locator("#account-login-guide");
-      assert.match(await modal.innerText(), /fixture-host/);
-      assert.match(await modal.innerText(), /@example.test/);
+      await modal.waitFor();
+      if (provider !== "agy") {
+        await page.waitForFunction(() => {
+          const btn = document.querySelector("#account-login-guide [data-authorize]");
+          return Boolean(btn && !btn.disabled);
+        });
+      }
+      const modalText = await modal.innerText();
+      assert.match(modalText, /fixture-host/);
+      assert.match(modalText, /@example.test/);
+      if (provider !== "agy") {
+        assert.match(modalText, /Linux/);
+        assert.match(modalText, /fixture-user/);
+        assert.match(modalText, zh ? /本机未登录/ : /Not signed in locally/);
+        if (provider === "Claude") assert.match(modalText, /OAuth/);
+      }
       assert.equal(await modal.locator("code").isVisible(), provider === "agy");
       const switches = () => page.evaluate(() => window.fixtureRequests.filter(([path]) => path.endsWith("/switch-local")).length);
       const before = await switches();
@@ -279,11 +324,11 @@ async function verifyGuides(browser, url, language) {
       }
       await page.keyboard.press("Escape");
       await modal.waitFor({state: "detached"});
-      assert.equal(await switches(), before, "opening and cancelling must not launch login");
+      assert.equal(await switches(), before, "opening and cancelling must not switch login");
       await guide.click();
-      await modal.locator("[data-verify]").click();
-      await modal.getByText(zh ? /未能确认/ : /Could not verify/).waitFor();
       if (provider === "agy") {
+        await modal.locator("[data-verify]").click();
+        await modal.getByText(zh ? /未能确认/ : /Could not verify/).waitFor();
         const previous = await guide.elementHandle();
         await page.keyboard.press("Escape");
         await modal.waitFor({state: "detached"});
@@ -291,6 +336,11 @@ async function verifyGuides(browser, url, language) {
         continue;
       }
       const consent = modal.locator("[data-authorize]");
+      await page.waitForFunction(() => {
+        const btn = document.querySelector("#account-login-guide [data-authorize]");
+        return Boolean(btn && !btn.disabled);
+      });
+      // Test in-flight double-submit prevention and cancel.
       await page.evaluate(() => { window.deferLogin = true; });
       await consent.press("Enter");
       await page.waitForFunction(() => Boolean(window.finishLogin));
@@ -299,27 +349,27 @@ async function verifyGuides(browser, url, language) {
       await modal.getByRole("button", {name: zh ? "取消" : "Cancel"}).click();
       await page.evaluate(() => { window.deferLogin = false; window.finishLogin(); delete window.finishLogin; });
       await modal.getByText(zh ? /已停止等待/ : /Stopped waiting/).waitFor();
-      await page.evaluate(() => { window.loginFailure = "host_login_mismatch"; });
+      // Test expired confirmation requires refreshing status before re-confirming.
+      await page.evaluate(() => { window.loginFailure = "local_switch_expired"; });
       await consent.click();
-      await modal.getByText(zh ? /另一个账号/ : /different account/).waitFor();
+      await modal.getByText(zh ? /确认已过期/ : /confirmation has expired/).waitFor();
+      assert.ok(await consent.isDisabled());
       assert.doesNotMatch(await modal.innerText(), /private-marker/);
-      await page.evaluate(() => { window.loginFailure = "host_login_no_desktop"; });
+      await modal.locator("[data-verify]").click();
+      await page.waitForFunction(() => {
+        const btn = document.querySelector("#account-login-guide [data-authorize]");
+        return Boolean(btn && !btn.disabled);
+      });
+      // Test incomplete credential error is cleanly displayed without leaking raw message.
+      await page.evaluate(() => { window.loginFailure = "local_switch_incomplete_credential"; });
       await consent.click();
-      await modal.getByText(zh ? /可交互桌面/ : /interactive desktop/).waitFor();
-      assert.equal(await consent.isVisible(), false);
-      assert.equal(await modal.locator("code").innerText(), provider === "Claude" ? "claude auth login" : "codex login");
-      const previous = await guide.elementHandle();
-      await page.keyboard.press("Escape");
-      await modal.waitFor({state: "detached"});
-      await page.waitForFunction(node => !node.isConnected, previous);
+      await modal.getByText(zh ? /完整 OAuth 刷新凭据/ : /complete OAuth refresh credential/).waitFor();
+      assert.doesNotMatch(await modal.innerText(), /private-marker/);
+      // Test confirmed switch succeeds, closes modal, and immediately updates local badge.
       await page.evaluate(() => { window.loginFailure = ""; });
-      await guide.click();
       await consent.click();
-      await modal.getByText(zh ? /已核对/ : /Verified the local/).waitFor();
-      assert.equal(await consent.isVisible(), false);
-      assert.equal(await switches(), before + 5);
-      await page.keyboard.press("Escape");
       await modal.waitFor({state: "detached"});
+      assert.equal(await switches(), before + 4);
       const row = sidebar.locator(`[data-local-account="${provider.toLowerCase()}-0"]`).locator("xpath=ancestor::article");
       await row.waitFor();
       assert.equal(await row.locator("[data-account-action=swap]").count(), 0);
@@ -338,6 +388,49 @@ async function verifyGuides(browser, url, language) {
     }
   } finally {
     await page.close();
+  }
+}
+
+async function verifySwitchRefreshFailure(browser, url, language) {
+  const zh = language === "zh-CN";
+  for (const provider of ["Codex", "Claude"]) {
+    const page = await browser.newPage({viewport: {width: 1440, height: 900}, locale: language, timezoneId: "UTC"});
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    try {
+      await page.addInitScript(fixture, {language, noLogin: true});
+      await page.goto(url);
+      const sidebar = page.locator(".provider-sidebar");
+      await sidebar.locator("[data-claude-id]").last().waitFor();
+      const targetID = `${provider.toLowerCase()}-0`;
+      const trigger = sidebar.locator(`[data-login-guide="${provider}"][data-id="${targetID}"]`);
+      await trigger.waitFor();
+      await trigger.click();
+      const modal = page.locator("#account-login-guide");
+      await modal.waitFor();
+      const consent = modal.locator("[data-authorize]");
+      await page.waitForFunction(() => {
+        const btn = document.querySelector("#account-login-guide [data-authorize]");
+        return Boolean(btn && !btn.disabled);
+      });
+      await page.evaluate(p => { window.failListAfterSwitch = p; }, provider);
+      await consent.click();
+      const refreshPattern = zh ? /已切换为.*刷新列表失败/ : /switched to.*refreshing the account list failed/i;
+      const failedPattern = zh ? /切换本机登录失败/ : /Could not switch the local login/i;
+      await modal.getByText(refreshPattern).waitFor();
+      assert.doesNotMatch(await modal.innerText(), failedPattern);
+      assert.ok(await consent.isHidden() || await consent.isDisabled());
+      const postsAfter = await page.evaluate(() => window.fixtureRequests.filter(([path, method]) =>
+        method === "POST" && path.endsWith("/switch-local")).length);
+      assert.equal(postsAfter, 1);
+      await modal.locator("[data-close-dialog]").click();
+      await modal.waitFor({state: "detached"});
+      assert.ok(await trigger.isDisabled(), `${provider} (${language}) stale swap trigger must stay disabled after 503 refresh failure`);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
   }
 }
 
@@ -459,6 +552,7 @@ export async function verifyModelsProvidersLayout(browser) {
     }
     for (const language of ["zh-CN", "en-US"]) {
       await verifyGuides(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
+      await verifySwitchRefreshFailure(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
       await verifyAgyRows(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
     }
   } finally {

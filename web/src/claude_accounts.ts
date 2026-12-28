@@ -107,7 +107,8 @@ export function renderClaudeAccounts(accounts: ClaudeAccount[]): string {
           </span>
         </div>
       </div>
-      ${limits || `<div class="codex-limit-row empty"><span>${t("accounts.limit")}</span><small>${t("accounts.empty")}</small></div>`}
+      ${limits || `<div class="codex-limit-row empty"><span>${t("accounts.limit")}</span><small>${t("accounts.never")}</small></div>`}
+      ${usage && lastRefresh ? `<small class="quota-checked">${escapeHTML(t("accounts.last", {time: lastRefresh}))}</small>` : ""}
       ${usage ? `<small data-claude-cache>${account.usage_error ? t("codexRefresh.cached") : ""}</small>` : ""}
       ${account.usage_error ? `<div class="codex-account-error" role="status">${quotaError(account.usage_error)}</div>` : ""}
     </article>`;
@@ -391,8 +392,8 @@ function openAddAccount(changed: () => Promise<void>): void {
   startLogin();
 }
 
-export function bindClaudeAccounts(changed: () => Promise<void>): void {
-  bindLoginGuide("Claude", changed);
+export function bindClaudeAccounts(changed: (operation?: "switch-local") => Promise<void>): void {
+  bindLoginGuide("Claude", changed, (kind, message) => panelFeedback(message, kind === "error"));
   const panel = document.querySelector<HTMLElement>("#claude-accounts");
   if (!panel) return;
   panel.querySelector("#add-claude-account")?.addEventListener("click", () => openAddAccount(changed));

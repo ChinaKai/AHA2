@@ -7,8 +7,21 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-// Remove v217 and v216 changes before constructing an older test database.
-const dropAgyRecoverySQL = `
+// Recreate the v176 singleton before rolling back v217 and earlier.
+// Keep the most recently checked local login just as the old schema did.
+const dropAgyUsageByAccountSQL = `
+	ALTER TABLE agy_accounts DROP COLUMN usage_json;
+	ALTER TABLE agy_local_usage RENAME TO agy_local_usage_v218;
+	CREATE TABLE agy_local_usage (
+		id INTEGER PRIMARY KEY CHECK(id=1),
+		email TEXT NOT NULL,
+		usage_json TEXT NOT NULL
+	);
+	INSERT INTO agy_local_usage SELECT 1,email,usage_json FROM agy_local_usage_v218 ORDER BY id DESC LIMIT 1;
+	DROP TABLE agy_local_usage_v218;
+	DELETE FROM schema_migrations WHERE version=218;`
+
+const dropAgyRecoverySQL = dropAgyUsageByAccountSQL + `
 	DROP TABLE sync_agy_candidates;
 	DROP TABLE sync_agy_recovery;
 	DELETE FROM schema_migrations WHERE version=217;`

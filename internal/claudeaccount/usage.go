@@ -76,7 +76,7 @@ func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bo
 	if err != nil {
 		usageError = err.Error()
 	}
-	if err := m.store.UpdateClaudeAccountUsage(ctx, id, usage, usageError, status, time.Now().UTC()); err != nil {
+	if err := m.store.UpdateClaudeUsageIfCurrent(ctx, item, usage, usageError, status, time.Now().UTC()); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.ClaudeAccount{}, ErrUnavailable
 		}

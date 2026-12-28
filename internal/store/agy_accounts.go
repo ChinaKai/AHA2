@@ -127,13 +127,18 @@ func ensureAgyAccountGuardTriggers(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-const agyAccountColumns = `id,label,email,status,credential_ref,credential_configured,deletion_pending,last_used_at,created_at,updated_at`
+const agyAccountBaseColumns = `id,label,email,status,credential_ref,credential_configured,deletion_pending,last_used_at,created_at,updated_at`
+
+const agyAccountColumns = agyAccountBaseColumns + ",usage_json"
 
 func scanAgyAccount(scanner interface{ Scan(...any) error }) (domain.AgyAccount, error) {
 	var item domain.AgyAccount
-	var used, created, updated string
+	var used, created, updated, quota string
 	err := scanner.Scan(&item.ID, &item.Label, &item.Email, &item.Status, &item.CredentialRef, &item.CredentialConfigured,
-		&item.DeletionPending, &used, &created, &updated)
+		&item.DeletionPending, &used, &created, &updated, &quota)
+	if quota != "" {
+		item.Usage = decodeJSON(quota, (*domain.AgyUsage)(nil))
+	}
 	item.LastUsedAt, item.CreatedAt, item.UpdatedAt = parseTime(used), parseTime(created), parseTime(updated)
 	return item, err
 }
@@ -175,7 +180,7 @@ func (s *Store) InsertAgyAccount(ctx context.Context, item domain.AgyAccount) er
 	if status == "" {
 		status = domain.AgyAccountActive
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO agy_accounts (`+agyAccountColumns+`,credential_at,label_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO agy_accounts (`+agyAccountBaseColumns+`,credential_at,label_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 		item.ID, item.Label, item.Email, status, item.CredentialRef, item.CredentialConfigured, item.DeletionPending,
 		timeString(item.LastUsedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt), timeString(item.UpdatedAt), timeString(item.UpdatedAt))
 	return err
@@ -253,7 +258,7 @@ func (s *Store) FinishAgyAccountDeletion(ctx context.Context, id string) error {
 
 func (s *Store) FinishAgyAccountDeletionAt(ctx context.Context, id string, at time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE agy_accounts
-		SET status='deleted',deletion_pending=0,credential_configured=0,updated_at=?,
+		SET status='deleted',usage_json='',deletion_pending=0,credential_configured=0,updated_at=?,
 			credential_ref=CASE WHEN credential_ref='' THEN '' ELSE id || ':' || credential_ref END
 		WHERE id=? AND deletion_pending=1 AND status<>'deleted'`, timeString(at), id)
 	return err

@@ -112,6 +112,11 @@ func (m *Manager) RefreshFrom(ctx context.Context, id string, local bool) (Refre
 		}
 	}
 
+	// Import also probes this endpoint for authorization. Only the quota
+	// refresh needs a usable window before replacing a successful snapshot.
+	if usageErr == nil && len(usage.RateLimits) == 0 {
+		usageErr = errors.New("missing quota windows")
+	}
 	// A failed OAuth exchange leaves no usable credentials for the catalog.
 	var models []domain.CodexModelOption
 	modelsErr := usageErr
@@ -489,21 +494,24 @@ func mustJSON(value any) []byte {
 }
 
 func normalizedRateLimit(id, name string, raw *rawRateLimit) (domain.CodexRateLimit, bool) {
-	if raw == nil || raw.PrimaryWindow == nil && raw.SecondaryWindow == nil {
+	if raw == nil {
+		return domain.CodexRateLimit{}, false
+	}
+	primary, secondary := normalizedWindow(raw.PrimaryWindow), normalizedWindow(raw.SecondaryWindow)
+	if primary == nil && secondary == nil {
 		return domain.CodexRateLimit{}, false
 	}
 	return domain.CodexRateLimit{
 		ID: id, Name: name, Allowed: raw.Allowed, LimitReached: raw.LimitReached,
-		PrimaryWindow:   normalizedWindow(raw.PrimaryWindow),
-		SecondaryWindow: normalizedWindow(raw.SecondaryWindow),
+		PrimaryWindow: primary, SecondaryWindow: secondary,
 	}, true
 }
 
 func normalizedWindow(raw *rawUsageWindow) *domain.CodexUsageWindow {
-	if raw == nil {
+	if raw == nil || raw.UsedPercent == nil {
 		return nil
 	}
-	used := raw.UsedPercent
+	used := *raw.UsedPercent
 	if used < 0 {
 		used = 0
 	}
@@ -533,7 +541,7 @@ func valueString(value any) string {
 }
 
 type rawUsageWindow struct {
-	UsedPercent        int   `json:"used_percent"`
+	UsedPercent        *int  `json:"used_percent"`
 	LimitWindowSeconds int64 `json:"limit_window_seconds"`
 	ResetAfterSeconds  int64 `json:"reset_after_seconds"`
 	ResetAt            int64 `json:"reset_at"`
