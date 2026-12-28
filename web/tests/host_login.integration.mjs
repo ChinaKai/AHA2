@@ -12,12 +12,7 @@ try {
   const page = await browser.newPage({viewport: {width: 390, height: 840}});
   page.setDefaultTimeout(8000);
   const calls = [];
-  const actions = [];
-  page.on("request", request => {
-    const path = new URL(request.url()).pathname;
-    calls.push(path);
-    if (path.endsWith("/switch-local")) actions.push(request.postDataJSON().action);
-  });
+  page.on("request", request => calls.push(new URL(request.url()).pathname));
   await page.goto(url + "/styles.css");
   await page.evaluate(async () => {
     const source = await (await fetch("/claude_accounts.js")).text();
@@ -36,13 +31,7 @@ try {
   await swap.click();
   const modal = page.locator("#account-login-guide");
   assert.match(await modal.innerText(), /target@example\.test/);
-  await modal.locator("[data-service-user]").waitFor();
-  assert.ok((await modal.locator("[data-service-user]").innerText()).trim());
-  assert.match(await modal.innerText(), /正在运行的任务|Running tasks/);
-  await page.keyboard.press("Escape");
-  await modal.waitFor({state: "detached"});
-  assert.deepEqual(actions, ["preview"]);
-  await swap.click();
+  assert.equal(calls.filter(path => path.endsWith("/switch-local")).length, 0);
   await modal.locator("[data-verify]").click();
   await modal.getByText(/另一个账号|different account/).waitFor();
   await modal.locator("[data-authorize]").click();
@@ -56,7 +45,7 @@ try {
   await refresh.press("Enter");
   await page.locator('progress[value="83"]').waitFor();
   assert.equal(calls.filter(path => path.endsWith("/refresh")).length, 1);
-  assert.deepEqual(actions, ["preview", "preview", "verify", "authorize"]);
+  assert.equal(calls.filter(path => path.endsWith("/switch-local")).length, 2);
 } finally {
   await browser.close();
 }

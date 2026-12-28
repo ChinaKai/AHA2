@@ -33,7 +33,6 @@ function fixture({language, accounts, noLogin}) {
   window.finishUsage = {};
   const localIDs = noLogin ? {} : {Codex: "codex-0", Claude: "claude-0"};
   window.localChecks = [];
-  window.loginActions = [];
   window.EventSource = class { close() {} addEventListener() {} };
   window.fetch = async (input, init = {}) => {
     const path = new URL(input instanceof Request ? input.url : input, location.origin).pathname;
@@ -47,12 +46,6 @@ function fixture({language, accounts, noLogin}) {
           body.scope !== (item.account_id || "") || body.confirmed !== (body.action === "authorize")) {
         throw new Error("wrong target or missing confirmation");
       }
-      window.loginActions.push(body.action);
-      if (body.action === "preview") {
-        return Response.json({host: "fixture-host", service_user: "fixture-service", platform: "linux",
-          account_id: item.id, confirmation: "preview-" + item.id});
-      }
-      if (body.confirmed && body.confirmation !== "preview-" + item.id) throw new Error("unbound confirmation");
       if (window.deferLogin) {
         await new Promise(resolve => { window.finishLogin = resolve; });
         return Response.json({account_id: item.id, verified: true});
@@ -279,14 +272,7 @@ async function verifyGuides(browser, url, language) {
       assert.match(await modal.innerText(), /fixture-host/);
       assert.match(await modal.innerText(), /@example.test/);
       assert.equal(await modal.locator("code").isVisible(), provider === "agy");
-      const switches = () => page.evaluate(() => window.loginActions.filter(action => action !== "preview").length);
-      if (provider !== "agy") {
-        await modal.getByText("fixture-service", {exact: true}).waitFor();
-        assert.match(await modal.innerText(), /Linux/);
-        assert.match(await modal.innerText(), zh ? /正在运行的任务或终端/ : /Running tasks or terminals/);
-        assert.match(await modal.innerText(), zh ? /本人.*授权/ : /authorize.*yourself/i);
-        assert.ok(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-      }
+      const switches = () => page.evaluate(() => window.fixtureRequests.filter(([path]) => path.endsWith("/switch-local")).length);
       const before = await switches();
       if (provider !== "agy" && process.env.AHA_BROWSER_SCREENSHOT_DIR) {
         await modal.screenshot({path: resolve(process.env.AHA_BROWSER_SCREENSHOT_DIR, `guide-${provider}-${language}.png`)});
@@ -307,23 +293,16 @@ async function verifyGuides(browser, url, language) {
       const consent = modal.locator("[data-authorize]");
       await page.evaluate(() => { window.deferLogin = true; });
       await consent.press("Enter");
-      await consent.evaluate(button => button.click());
       await page.waitForFunction(() => Boolean(window.finishLogin));
       assert.ok(await consent.isDisabled());
       assert.ok(await modal.locator("[data-verify]").isDisabled());
       await modal.getByRole("button", {name: zh ? "取消" : "Cancel"}).click();
       await page.evaluate(() => { window.deferLogin = false; window.finishLogin(); delete window.finishLogin; });
       await modal.getByText(zh ? /已停止等待/ : /Stopped waiting/).waitFor();
-      const reviewAgain = async () => {
-        await modal.getByRole("button", {name: zh ? "重新确认" : "Review again"}).click();
-        await modal.getByText("fixture-service", {exact: true}).waitFor();
-      };
-      await reviewAgain();
       await page.evaluate(() => { window.loginFailure = "host_login_mismatch"; });
       await consent.click();
       await modal.getByText(zh ? /另一个账号/ : /different account/).waitFor();
       assert.doesNotMatch(await modal.innerText(), /private-marker/);
-      await reviewAgain();
       await page.evaluate(() => { window.loginFailure = "host_login_no_desktop"; });
       await consent.click();
       await modal.getByText(zh ? /可交互桌面/ : /interactive desktop/).waitFor();

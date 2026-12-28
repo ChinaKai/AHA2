@@ -68,12 +68,9 @@ set -eu
 echo private-marker >&2
 mode=$(cat mode)
 case "$*" in
-  login|'auth login --email=target@example.test')
+  login|'auth login')
     echo "$*" >> started
     case "$mode" in
-      absent|active|unknown-before|wrong-scope)
-        if [ "$1" = login ]; then mv fixture-result auth.json; fi
-        echo target@example.test > selected ;;
       failed) exit 7 ;;
       wait) touch waiting; sleep 30 ;;
     esac
@@ -81,14 +78,7 @@ case "$*" in
     ;;
   app-server|'auth status --json')
     email=target@example.test
-    team=team
-    org=Team
     case "$mode" in
-      absent|active|unknown-before|wrong-scope)
-        [ -f selected ] || exit 1
-        email=$(cat selected)
-        if [ "$email" = a@example.test ]; then team=org-A; org=org-A; fi
-        if [ "$mode" = wrong-scope ]; then team=other; org=Other; fi ;;
       wrong) email=other@example.test ;;
       interactive) if [ ! -f started ]; then email=other@example.test; fi ;;
       unknown) email= ;;
@@ -99,9 +89,9 @@ case "$*" in
       read -r ready
       read -r probe
       case "$probe" in *account/read*refreshToken*false*) ;; *) exit 4 ;; esac
-      printf '{"id":2,"result":{"account":{"type":"chatgpt","email":"%s"},"workspaceRouting":{"chatgptAccountId":"%s"}}}\n' "$email" "$team"
+      printf '{"id":2,"result":{"account":{"type":"chatgpt","email":"%s"}}}\n' "$email"
     else
-      printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%s","orgName":"%s"}\n' "$email" "$org"
+      printf '{"loggedIn":true,"authMethod":"claude.ai","email":"%s","orgName":"Team"}\n' "$email"
     fi
     ;;
   *) exit 9 ;;
@@ -192,29 +182,15 @@ func TestHostLoginOwnerFlow(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, "started")); !os.IsNotExist(err) {
 			t.Fatal("unconfirmed launch")
 		}
-		confirm := func() string {
-			t.Helper()
-			resp, err := client.Do(request(t.Context(), body("target@example.test", "preview", false), csrf))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			var preview struct{ Confirmation string }
-			if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&preview) != nil || preview.Confirmation == "" {
-				t.Fatal("missing preview")
-			}
-			return strings.Replace(payload, "{", `{"confirmation":"`+preview.Confirmation+`",`, 1)
-		}
 		for _, fail := range []struct{ mode, code string }{{"wrong", "host_login_mismatch"}, {"unknown", "host_login_unknown"}, {"failed", "host_login_failed"}} {
 			mode(fail.mode)
-			call(client, confirm(), csrf, 409, fail.code)
+			call(client, payload, csrf, 409, fail.code)
 		}
 		mode("wait")
 		ctx, cancel := context.WithCancel(t.Context())
-		confirmed := confirm()
 		done := make(chan error, 1)
 		go func() {
-			res, err := client.Do(request(ctx, confirmed, csrf))
+			res, err := client.Do(request(ctx, payload, csrf))
 			if res != nil {
 				res.Body.Close()
 			}
@@ -231,7 +207,7 @@ func TestHostLoginOwnerFlow(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		call(client, confirmed, csrf, 409, "host_login_busy")
+		call(client, payload, csrf, 409, "host_login_busy")
 		cancel()
 		if <-done == nil {
 			t.Fatal("request was not cancelled")
@@ -246,16 +222,13 @@ func TestHostLoginOwnerFlow(t *testing.T) {
 		if err != nil {
 			t.Fatal("cancel did not release CLI gate")
 		}
-		// An existing Turn may still be using A. Verification alone keeps
-		// its exclusion, but explicit authorization starts without waiting.
-		call(client, body("target@example.test", "verify", false), csrf, 409, "host_login_busy")
-		mode("ok")
-		call(client, confirm(), csrf, 200, `"verified":true`)
+		call(client, payload, csrf, 409, "host_login_busy")
 		release()
-		call(client, confirm(), csrf, 200, `"verified":true`)
+		mode("ok")
+		call(client, payload, csrf, 200, `"verified":true`)
 		trace := filepath.Join(dir, "started")
 		data, _ := os.ReadFile(trace)
-		if strings.Count(string(data), "\n") != 6 {
+		if strings.Count(string(data), "login\n") != 5 {
 			t.Fatal("unexpected invocation count")
 		}
 		if os.Remove(trace) != nil || os.Remove(marker) != nil {
@@ -286,7 +259,7 @@ func TestHostLoginBrowser(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
-	if trace, _ := os.ReadFile(filepath.Join(dir, "started")); string(trace) != "auth login --email=target@example.test\n" {
+	if trace, _ := os.ReadFile(filepath.Join(dir, "started")); string(trace) != "auth login\n" {
 		t.Fatal("wrong login command or duplicate launch")
 	}
 	item, err := s.store.ClaudeAccount(t.Context(), "d")

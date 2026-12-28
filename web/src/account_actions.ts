@@ -39,8 +39,8 @@ function hostError(code: string): string {
     case "host_login_unavailable": return "accounts.noCLI";
     case "host_login_interrupted": return "accounts.interrupted";
     case "host_login_failed": return "accounts.failed";
-    case "host_login_target_changed": return "accounts.changed";
-    case "host_login_confirmation_invalid": return "accounts.expired";
+    case "host_login_target_changed":
+    case "host_login_confirmation_invalid": return "accounts.changed";
     default: return "accounts.unverified";
   }
 }
@@ -57,17 +57,12 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
       dialog.id = "account-login-guide";
       dialog.setAttribute("aria-labelledby", "login-guide-title");
       dialog.innerHTML = `<div class="dialog-head"><h2 id="login-guide-title">${escape(t(manual ? "accounts.guide" : "accounts.switch", {provider}))}</h2></div>
-        <div class="dialog-body">
-        ${manual ? `<p>${escape(t("accounts.impact", {host: host || t("accounts.host"), target, provider}))}</p>` : `
-          <p>${t("accounts.host")} <strong>${escape(host)}</strong> <span data-os></span></p>
-          <p>${t("accounts.serviceUser")} <strong data-service-user></strong></p>
-          <p>${t("accounts.target")} <strong>${escape(target)}</strong></p>
-          <p>${t("accounts.risk", {provider})}</p>
-          <p>${t("accounts.approval", {provider})}</p>`}
-        <p role="status"></p><div data-fallback hidden><code>${command}</code><p>${t(manual ? "accounts.manual" : "accounts.hostManual")}</p></div>
+        <div class="dialog-body"><p>${escape(t("accounts.impact", {host: host || t("accounts.host"), target, provider}))}</p>
+        ${manual ? "" : `<p>${t("accounts.approval", {provider})}</p>`}
+        <p role="status"></p><div data-fallback hidden><code>${command}</code><p>${t("accounts.manual")}</p></div>
         <div class="dialog-actions"><button type="button" autofocus>${t("common.cancel")}</button>
         <button type="button" data-verify>${t("accounts.verify")}</button>
-        ${manual ? "" : `<button type="button" class="primary" data-authorize disabled>${t("accounts.authorize")}</button>`}</div></div>`;
+        ${manual ? "" : `<button type="button" class="primary" data-authorize>${t("accounts.authorize")}</button>`}</div></div>`;
       const close = dialog.querySelector<HTMLButtonElement>("button")!;
       const verify = dialog.querySelector<HTMLButtonElement>("[data-verify]")!;
       const authorize = dialog.querySelector<HTMLButtonElement>("[data-authorize]");
@@ -80,7 +75,6 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
         verify.disabled = true;
         if (authorize) authorize.disabled = true;
       }
-      let confirmation: string | undefined;
       let active: AbortController | undefined;
       let reload = false;
       const stop = () => {
@@ -89,15 +83,12 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
       };
       const busy = (pending: boolean) => {
         verify.disabled = pending;
-        if (authorize) {
-          authorize.disabled = pending;
-          authorize.textContent = t(confirmation || pending ? "accounts.authorize" : "accounts.review");
-        }
+        if (authorize) authorize.disabled = pending;
         dialog.setAttribute("aria-busy", String(pending));
-        close.textContent = t(pending || !reload ? "common.cancel" : "accounts.close");
+        close.textContent = t(pending ? "common.cancel" : "accounts.close");
       };
       close.onclick = () => {
-        if (!active || !reload) return dialog.close();
+        if (!active) return dialog.close();
         stop();
         busy(false);
         status.textContent = t("accounts.interrupted");
@@ -108,20 +99,12 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
         dialog.remove();
         if (reload) void changed().catch(() => undefined);
       };
-      const run = async (action: "preview" | "authorize" | "verify") => {
-        if (active || incomplete || !dialog.open || !dialog.isConnected) return;
-        if (action === "authorize" && (!authorize || authorize.hidden || !confirmation)) return;
+      const run = async (start: boolean) => {
+        if (active || incomplete || !dialog.open || (start && (!authorize || authorize.hidden))) return;
         const request = active = new AbortController();
-        const currentRequest = () => active === request && dialog.open && dialog.isConnected;
-        if (action !== "preview") reload = true;
-        const proof = action === "authorize" ? confirmation : undefined;
-        if (action !== "verify") confirmation = undefined;
-        if (action === "preview") {
-          dialog.querySelector<HTMLElement>("[data-service-user]")!.textContent = "";
-          dialog.querySelector<HTMLElement>("[data-os]")!.textContent = "";
-        }
+        reload = true;
         busy(true);
-        status.textContent = t(action === "authorize" ? "accounts.pending" : "accounts.busy");
+        status.textContent = t(start ? "accounts.pending" : "accounts.busy");
         try {
           let current = false;
           if (provider === "agy") {
@@ -129,27 +112,14 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
             current = result.local_login?.account_id === id && result.local_login.email === email &&
               result.accounts.some(account => account.id === id && (account.host || "") === host && account.email === email);
           } else {
-            const result = await api.hostLogin(provider, id, host, email, scope, action, request.signal, proof);
-            if (!currentRequest()) return;
-            if (action === "preview") {
-              if (result.host !== host || result.account_id !== id || !result.service_user || !result.platform || !result.confirmation) {
-                status.textContent = t("accounts.changed");
-                return;
-              }
-              const names: Record<string, string> = {linux: "Linux", darwin: "macOS", windows: "Windows"};
-              dialog.querySelector<HTMLElement>("[data-service-user]")!.textContent = result.service_user;
-              dialog.querySelector<HTMLElement>("[data-os]")!.textContent = names[result.platform] || result.platform;
-              confirmation = result.confirmation;
-              status.textContent = "";
-              return;
-            }
+            const result = await api.hostLogin(provider, id, host, email, scope, start, request.signal);
             current = result.verified === true && result.account_id === id;
           }
-          if (!currentRequest()) return;
+          if (active !== request || !dialog.open) return;
           status.textContent = t(current ? "accounts.verified" : "accounts.unverified", {target});
           if (current && authorize) authorize.hidden = true;
         } catch (error) {
-          if (!currentRequest()) return;
+          if (active !== request || !dialog.open) return;
           const code = (error as {code?: string})?.code || "";
           status.textContent = t(hostError(code));
           if (["host_login_no_desktop", "host_login_unavailable"].includes(code)) {
@@ -163,11 +133,10 @@ export function bindLoginGuide(provider: Provider, changed: () => Promise<void>)
           }
         }
       };
-      verify.onclick = () => void run("verify");
-      if (authorize) authorize.onclick = () => void run(confirmation ? "authorize" : "preview");
+      verify.onclick = () => void run(false);
+      if (authorize) authorize.onclick = () => void run(true);
       document.body.append(dialog);
       dialog.showModal();
-      if (!manual && !incomplete) void run("preview");
     });
   }
 }
