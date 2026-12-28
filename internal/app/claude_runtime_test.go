@@ -36,6 +36,29 @@ func seedClaudeRuntimeAccount(t *testing.T, s *Service, vault *secrets.FileStore
 	return account
 }
 
+// The fake CLI reports the subscription identity without organization
+// metadata, just like a legitimate email-only import.
+func runtimeClaudeCLI(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "claude")
+	const script = `#!/bin/sh
+set -eu
+case "$*" in
+ --version) echo '2.1.337 (Claude Code)' ;;
+ 'auth status --json')
+  [ "$PWD" = "$CLAUDE_CONFIG_DIR" ] && [ -f .credentials.json ] || exit 2
+  echo '{"loggedIn":true,"authMethod":"claude.ai","email":"Primary@example.test"}' ;;
+ *) exit 3 ;;
+esac
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return binary
+}
+
 func TestClaudeManagedTurnResumeSwitchAndCleanup(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses the POSIX workspace fixture")
@@ -63,7 +86,7 @@ func TestClaudeManagedTurnResumeSwitchAndCleanup(t *testing.T) {
 		t.Fatal("Turn bookkeeping did not finish")
 	}
 
-	manager := claudeaccount.New(ctx, database, fixture.secrets, "", nil)
+	manager := claudeaccount.New(ctx, database, fixture.secrets, runtimeClaudeCLI(t), nil)
 	service.SetClaudeAccountManager(manager)
 	account := seedClaudeRuntimeAccount(t, service, fixture.secrets, "Primary")
 	other := seedClaudeRuntimeAccount(t, service, fixture.secrets, "Secondary")
@@ -359,5 +382,162 @@ func TestPetClaudeAccountToolsCreateUpdateCatalogAndReview(t *testing.T) {
 	call("aha_task_config", map[string]any{"action": "update_agent", "input": map[string]any{"task_id": source.ID, "claude_account_id": ""}})
 	if snapshot := reviewRuntimeSnapshot(t, fixture, source.ID); snapshot.ClaudeAccountID != "" || snapshot.AccountMode != "workspace" {
 		t.Fatal("pet update did not restore workspace login")
+	}
+}
+
+// Check stored results and warnings independently of executor success. The
+// same task must be usable again without claiming a foreign profile.
+func TestClaudeManagedTurnProfileFinalization(t *testing.T) {
+	for _, kind := range []string{"atomic", "ambiguous", "external", "host", "occupied-on-resume", "backend-failure"} {
+		t.Run(kind, func(t *testing.T) {
+			gate := make(chan struct{})
+			executor := agyTurnExecutor{started: make(chan ExecutionRequest, 2), proceed: map[string]chan struct{}{"Lifecycle": gate}}
+			if kind == "backend-failure" {
+				executor.err = errors.New("synthetic backend failure")
+			}
+			fixture := newAgyTurnFixture(t, executor)
+			ctx := t.Context()
+			svc, db := fixture.service, fixture.database
+			cli := runtimeClaudeCLI(t)
+			svc.SetClaudeAccountManager(claudeaccount.New(ctx, db, fixture.secrets, cli, nil))
+			account := seedClaudeRuntimeAccount(t, svc, fixture.secrets, "Primary")
+			task, err := svc.CreateTask(ctx, CreateTaskInput{
+				ProjectID: "project-agy", WorkspaceID: "workspace-agy", Title: "Lifecycle", Request: "test",
+				ModelSource: domain.ModelSourceClaudeNative, ClaudeAccountID: account.ID, AccountMode: domain.AccountModeManaged,
+				Filesystem: "workspace-write", Approval: "never", CollaborationMode: "single",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := fixture.submit(t, task)
+			req := executor.awaitStart(t, task.Title)
+			dir := req.Environment["CLAUDE_CONFIG_DIR"]
+			path := filepath.Join(dir, ".credentials.json")
+			if dir == "" {
+				t.Fatal("no private home")
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".claude.json")); !os.IsNotExist(err) {
+				t.Fatal("unexpected identity metadata")
+			}
+			write := func(target, data string) {
+				t.Helper()
+				if err := os.WriteFile(target, []byte(data), 0600); err != nil {
+					t.Fatal("fixture write")
+				}
+			}
+			rotated := strings.Replace(claudeRuntimeCredential, "fixture-refresh", "fixture-renewed", 1)
+			wantStored := claudeRuntimeCredential
+			foreign := "external-marker"
+			switch kind {
+			case "atomic":
+				write(path+".new", rotated)
+				if os.Rename(path+".new", path) != nil {
+					t.Fatal("atomic fixture")
+				}
+				wantStored = rotated
+			case "ambiguous", "backend-failure":
+				write(path, strings.Replace(rotated, "fixture-access", "unknown-owner", 1))
+			case "external":
+				write(path+".new", foreign)
+				if os.Rename(path+".new", path) != nil {
+					t.Fatal("external fixture")
+				}
+			case "host":
+				t.Setenv("CLAUDE_CONFIG_DIR", dir)
+				write(path, foreign)
+			}
+			close(gate)
+			want := domain.TurnSucceeded
+			if kind == "backend-failure" {
+				want = domain.TurnFailed
+			}
+			waitForTurn(t, db, first.ID, want)
+			// Wait until the scheduler has released the completed turn.
+			for until := time.Now().Add(10 * time.Second); ; {
+				svc.mu.Lock()
+				_, running := svc.cancels[first.ID]
+				svc.mu.Unlock()
+				if !running {
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatal("did not settle")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			settled, err := db.Turn(ctx, first.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "backend-failure" {
+				if !strings.Contains(settled.Error, "synthetic backend failure") {
+					t.Fatal("lost backend failure")
+				}
+			} else if settled.Result != "ok" || settled.Error != "" || settled.ExitCode == nil || *settled.ExitCode != 0 {
+				t.Fatal("lost completed result")
+			}
+			if raw, _ := fixture.secrets.ClaudeCredential(account.CredentialRef); raw != wantStored {
+				t.Fatal("incorrect managed revision")
+			}
+			conversation, err := db.ConversationPageForAgent(ctx, task.ID, "main", 0, 0, 200, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			warnings, replies := 0, 0
+			for _, item := range conversation.Items {
+				if item.TurnID != first.ID {
+					continue
+				}
+				if item.Category == "chat" && item.Summary == "ok" {
+					replies++
+				}
+				if item.Payload["phase"] == "claude_profile_warning" {
+					warnings++
+					data, _ := json.Marshal(item)
+					if !strings.Contains(item.Summary, "Claude") || strings.Contains(string(data), dir) || strings.Contains(string(data), "unknown-owner") || strings.Contains(string(data), foreign) {
+						t.Fatal("unsafe warning")
+					}
+				}
+			}
+			wantWarning := kind != "atomic" && kind != "occupied-on-resume"
+			if (wantWarning && warnings != 1) || (!wantWarning && warnings != 0) {
+				t.Fatalf("warning count %d", warnings)
+			}
+			if kind == "backend-failure" {
+				return
+			}
+			if replies != 1 {
+				t.Fatalf("completed answer count %d", replies)
+			}
+			if kind == "occupied-on-resume" {
+				write(path, foreign)
+			}
+			if kind == "host" {
+				t.Setenv("CLAUDE_CONFIG_DIR", "")
+			}
+			unsafe := kind == "external" || kind == "host" || kind == "occupied-on-resume"
+			if !unsafe {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatal("temporary data left behind")
+				}
+			}
+			second := fixture.submit(t, task)
+			next := executor.awaitStart(t, task.Title)
+			nextDir := next.Environment["CLAUDE_CONFIG_DIR"]
+			if unsafe {
+				if nextDir == dir || next.ProviderSessionID != "" {
+					t.Fatal("resumed occupied home")
+				}
+				if data, _ := os.ReadFile(path); string(data) != foreign {
+					t.Fatal("lost external file")
+				}
+			} else if nextDir != dir || next.ProviderSessionID == "" {
+				t.Fatal("cleaned session did not resume")
+			}
+			waitForTurn(t, db, second.ID, domain.TurnSucceeded)
+			if _, err := os.Stat(filepath.Join(nextDir, ".credentials.json")); !os.IsNotExist(err) {
+				t.Fatal("next session cleanup failed")
+			}
+		})
 	}
 }

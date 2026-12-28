@@ -58,10 +58,10 @@ func (m *Manager) PrepareProfile(ctx context.Context, id string, item domain.Wor
 	return Profile{output, &profileSource{manager: m, account: account, version: version, runner: runner, directory: directory}}, err
 }
 
-func (m *Manager) verifyRotation(ctx context.Context, p Profile, current string) error {
+func (m *Manager) verifyRotation(ctx context.Context, p Profile, before, after oauthCredential) error {
 	src := p.source
 	item := src.account
-	if strings.TrimSpace(item.OrgName) == "" || strings.TrimSpace(item.Email) == "" {
+	if strings.TrimSpace(item.Email) == "" {
 		return ErrProfileConflict
 	}
 	binary, err := workspace.ResolveNativeClaude(ctx, src.runner, m.binary, src.directory)
@@ -81,18 +81,10 @@ func (m *Manager) verifyRotation(ctx context.Context, p Profile, current string)
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if err != nil || !strings.EqualFold(item.OrgName, strings.TrimSpace(status.OrgName)) {
+	if err != nil {
 		return ErrProfileConflict
 	}
-	items, err := m.List(ctx)
-	if err != nil || matchHostAccount(items, status) != item.ID {
-		return ErrProfileConflict
-	}
-	again, err := p.ReadCredential(ctx, MaxCredentialBytes)
-	if err != nil || current != again {
-		return ErrProfileConflict
-	}
-	return nil
+	return m.verifyRenewalIdentity(ctx, item, status, before, after)
 }
 
 func (m *Manager) SyncProfile(ctx context.Context, id string, profile Profile) (err error) {
@@ -120,14 +112,6 @@ func (m *Manager) SyncProfile(ctx context.Context, id string, profile Profile) (
 	if item.CredentialRef != src.account.CredentialRef || item.Email != src.account.Email || item.OrgName != src.account.OrgName || !item.CreatedAt.Equal(src.account.CreatedAt) || m.secrets.Revision(item.CredentialRef) != src.version {
 		return ErrProfileConflict
 	}
-	current, err := profile.ReadCredential(ctx, MaxCredentialBytes)
-	if err != nil {
-		return err
-	}
-	refreshed, err := parseCredential(current)
-	if err != nil {
-		return err
-	}
 	raw, ok := m.secrets.ClaudeCredential(item.CredentialRef)
 	if !item.CredentialConfigured || !ok {
 		return ErrUnavailable
@@ -136,13 +120,31 @@ func (m *Manager) SyncProfile(ctx context.Context, id string, profile Profile) (
 	if err != nil {
 		return err
 	}
-	if refreshed.AccessToken != original.AccessToken || refreshed.RefreshToken != original.RefreshToken || refreshed.ExpiresAt != original.ExpiresAt {
+	var current string
+	err = profile.output.VerifyOutput(ctx, MaxCredentialBytes, func(data string, replaced bool) error {
+		refreshed, err := parseCredential(data)
+		if err != nil {
+			return err
+		}
+		changed := refreshed.AccessToken != original.AccessToken || refreshed.RefreshToken != original.RefreshToken || refreshed.ExpiresAt != original.ExpiresAt
+		if !changed && !replaced {
+			return nil
+		}
 		if refreshed.ExpiresAt <= time.Now().UnixMilli() || refreshed.ExpiresAt < original.ExpiresAt {
 			return ErrInvalidCredential
 		}
-		if err := m.verifyRotation(ctx, profile, current); err != nil {
+		if err := m.verifyRotation(ctx, profile, original, refreshed); err != nil {
 			return err
 		}
+		if changed {
+			current = data
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if current != "" {
 		active, err := m.activeAccount(ctx, id)
 		if ctx.Err() != nil {
 			return ctx.Err()

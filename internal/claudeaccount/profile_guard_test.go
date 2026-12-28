@@ -255,3 +255,119 @@ func (r *rotationRunner) Run(ctx context.Context, c workspace.Command, _ workspa
 	data, _ := json.Marshal(map[string]any{"authMethod": "claude.ai", "loggedIn": true, "email": r.email, "orgName": org})
 	return workspace.Result{Stdout: string(data)}, nil
 }
+
+// This runner never resolves or invokes an installed CLI. The quota path
+// gets a fresh isolated directory without any cached account metadata.
+type renewalStatusRunner struct {
+	email, org, updated string
+	wrongDir            bool
+}
+
+func (r renewalStatusRunner) Run(_ context.Context, c workspace.Command, _ workspace.LineHandler) (workspace.Result, error) {
+	if c.Executable == "sh" {
+		return workspace.Result{Stdout: "/fixture/claude"}, nil
+	}
+	if c.Executable != "/fixture/claude" || strings.Join(c.Args, " ") != "auth status --json" || c.Dir == "" || c.Env["CLAUDE_CONFIG_DIR"] != c.Dir {
+		return workspace.Result{}, errors.New("unexpected invocation")
+	}
+	if _, err := os.Stat(filepath.Join(c.Dir, ".claude.json")); !os.IsNotExist(err) {
+		return workspace.Result{}, errors.New("unexpected cached account")
+	}
+	if r.updated != "" {
+		if err := os.WriteFile(filepath.Join(c.Dir, credentialName), []byte(r.updated), 0600); err != nil {
+			return workspace.Result{}, err
+		}
+	}
+	dir := c.Dir
+	if r.wrongDir {
+		dir += ".other"
+	}
+	data, _ := json.Marshal(map[string]any{"loggedIn": true, "authMethod": "claude.ai", "email": r.email, "orgName": r.org, "configDirectory": dir})
+	return workspace.Result{Stdout: string(data)}, nil
+}
+
+func TestClaudeRecheckRenewalEvidence(t *testing.T) {
+	m, db, v, item, _ := claudeGuardFixture(t)
+	partial := strings.Replace(fixtureCredential, "fixture-refresh", "fixture-next", 1)
+	for _, tc := range []struct {
+		label, known, reported, email, next string
+		wrongDir, accept                    bool
+	}{
+		{"matching", "org-B", "org-B", item.Email, renewedFixtureCredential, false, true},
+		{"missing-known-org", "org-B", "", item.Email, partial, false, false},
+		{"other-org", "org-B", "other", item.Email, partial, false, false},
+		{"no-org-continuity", "", "", item.Email, partial, false, true},
+		{"no-org-new-pair", "", "", item.Email, renewedFixtureCredential, false, false},
+		{"no-email", "", "", "", partial, false, false},
+		{"wrong-email", "", "", "else@example.test", partial, false, false},
+		{"other-directory", "", "", item.Email, partial, true, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			item.OrgName = tc.known
+			if err := db.ReplaceClaudeAccountCredential(t.Context(), item); err != nil {
+				t.Fatal(err)
+			}
+			m.runner = renewalStatusRunner{tc.email, tc.reported, tc.next, tc.wrongDir}
+			result, err := m.recheckCredential(t.Context(), item, fixtureCredential)
+			if (err == nil) != tc.accept || (tc.accept && result != tc.next) {
+				t.Fatal("unexpected renewal decision")
+			}
+			if raw, _ := v.ClaudeCredential(item.CredentialRef); raw != fixtureCredential {
+				t.Fatal("recheck wrote to store")
+			}
+		})
+	}
+}
+
+func TestClaudeProfileAtomicSaveAndReuse(t *testing.T) {
+	m, _, v, a, dir := claudeGuardFixture(t)
+	ctx := t.Context()
+	path := filepath.Join(dir, credentialName)
+	prepare := func() Profile {
+		t.Helper()
+		p, err := m.PrepareProfile(ctx, a.ID, domain.Workspace{Transport: "native"}, workspace.LocalRunner{}, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.source.runner = renewalStatusRunner{email: a.Email, org: a.OrgName}
+		return p
+	}
+	p := prepare()
+	if os.WriteFile(path+".new", []byte(renewedFixtureCredential), 0600) != nil || os.Rename(path+".new", path) != nil {
+		t.Fatal("atomic fixture")
+	}
+	if _, err := p.ReadCredential(ctx, MaxCredentialBytes); err == nil {
+		t.Fatal("accepted replacement without verification")
+	}
+	if err := m.SyncProfile(ctx, a.ID, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("renewed temporary data remained")
+	}
+	next := prepare()
+	if raw, err := next.ReadCredential(ctx, MaxCredentialBytes); err != nil || raw != renewedFixtureCredential {
+		t.Fatal("next run did not get verified renewal")
+	}
+	if m.SyncProfile(ctx, a.ID, p) == nil {
+		t.Fatal("old handle replayed")
+	}
+	if err := m.SyncProfile(ctx, a.ID, next); err != nil {
+		t.Fatal(err)
+	}
+	foreign := prepare()
+	foreign.source.runner = renewalStatusRunner{email: a.Email, org: "outside"}
+	external := strings.Replace(renewedFixtureCredential, "fixture-renewed-access", "fixture-outside", 1)
+	if os.WriteFile(path+".new", []byte(external), 0600) != nil || os.Rename(path+".new", path) != nil {
+		t.Fatal("external fixture")
+	}
+	if err := m.SyncProfile(ctx, a.ID, foreign); !errors.Is(err, workspace.ErrClaudeProfileOwnership) {
+		t.Fatal("unrelated file claimed")
+	}
+	if data, _ := os.ReadFile(path); string(data) != external {
+		t.Fatal("removed foreign file")
+	}
+	if data, _ := v.ClaudeCredential(a.CredentialRef); data != renewedFixtureCredential {
+		t.Fatal("changed managed value")
+	}
+}

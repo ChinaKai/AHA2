@@ -98,6 +98,12 @@ func TestClaudeProfileUsesPrivateStreamingOnWorkspaceHosts(t *testing.T) {
 				t.Fatal("credential must be sent on the private input channel")
 			}
 			if fixture.platform == "windows" {
+				for _, cmd := range runner.commands[1:] {
+					script := strings.Join(cmd.Args, " ")
+					if strings.Contains(script, "CreationTime") || !strings.Contains(script, "queryfileid") {
+						t.Fatal("Windows receipt needs stable file identity")
+					}
+				}
 				if ensure.Executable != "powershell.exe" || !strings.Contains(strings.Join(ensure.Args, " "), "SetAccessRuleProtection") {
 					t.Fatal("missing current-user directory ACL")
 				}
@@ -123,7 +129,7 @@ func (*claudeProfileTestRunner) StreamsInput() bool         { return true }
 func (r *claudeProfileTestRunner) Run(_ context.Context, command Command, _ LineHandler) (Result, error) {
 	r.commands = append(r.commands, command)
 	if command.Input != nil {
-		return Result{Stdout: "12345"}, nil
+		return Result{Stdout: "123:45"}, nil
 	}
 	return Result{}, nil
 }
@@ -166,5 +172,77 @@ func TestClaudeProfileRemoteOwnershipOnLoopback(t *testing.T) {
 	}
 	if _, err := os.Stat(p.file); err != nil {
 		t.Fatal("lost active login")
+	}
+}
+
+func TestClaudeProfileAtomicSaveOnLoopback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX execution-host commands")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	dir := filepath.Join(root, "task")
+	prepare := func() ClaudeProfile {
+		t.Helper()
+		p, err := PrepareClaudeProfile(t.Context(), domain.Workspace{Transport: "ssh", Platform: "linux"}, LocalRunner{}, dir, "original")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	replace := func(p ClaudeProfile, marker string) {
+		t.Helper()
+		if os.WriteFile(p.file+".new", []byte(marker), 0600) != nil || os.Rename(p.file+".new", p.file) != nil {
+			t.Fatal("atomic fixture")
+		}
+	}
+	p := prepare()
+	replace(p, "renewal")
+	if err := p.VerifyOutput(t.Context(), 1024, func(data string, replaced bool) error {
+		if !replaced || data != "renewal" {
+			t.Fatal("unobserved replacement")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RemoveCredential(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	next := prepare()
+	replace(next, "other")
+	if err := next.VerifyOutput(t.Context(), 1024, func(string, bool) error { return ErrClaudeProfileOwnership }); err == nil {
+		t.Fatal("ignored rejection")
+	}
+	if next.RemoveCredential(t.Context()) == nil {
+		t.Fatal("removed unrelated file")
+	}
+	if raw, _ := os.ReadFile(next.file); string(raw) != "other" {
+		t.Fatal("lost original file")
+	}
+}
+
+func TestClaudeProfileConcurrentInPlaceChange(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	p, err := PrepareClaudeProfile(t.Context(), domain.Workspace{Transport: "native"}, LocalRunner{}, filepath.Join(home, "isolated"), "issued")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.VerifyOutput(t.Context(), 1024, func(value string, replaced bool) error {
+		if value != "issued" || replaced {
+			t.Fatal("unexpected initial state")
+		}
+		return os.WriteFile(p.file, []byte("unrelated"), 0600)
+	})
+	if !errors.Is(err, ErrClaudeProfileOwnership) {
+		t.Fatal("concurrent change accepted")
+	}
+	_ = p.RemoveCredential(t.Context())
+	if b, _ := os.ReadFile(p.file); string(b) != "unrelated" {
+		t.Fatal("deleted concurrent update")
 	}
 }

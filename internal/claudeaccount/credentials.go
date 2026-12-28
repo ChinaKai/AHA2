@@ -38,6 +38,7 @@ type oauthCredential struct {
 }
 
 type authStatus struct {
+	ConfigDirectory  string `json:"configDirectory"`
 	LoggedIn         *bool  `json:"loggedIn"`
 	AuthMethod       string `json:"authMethod"`
 	Email            string `json:"email"`
@@ -177,10 +178,21 @@ func verifyStatusOn(ctx context.Context, runner workspace.Runner, binary, dir st
 	if !*status.LoggedIn {
 		return authStatus{}, errClaudeLoggedOut
 	}
+	if expected := env["CLAUDE_CONFIG_DIR"]; expected != "" && status.ConfigDirectory != "" && !sameProfileDirectory(expected, status.ConfigDirectory, workspace.IsWindowsRunner(runner)) {
+		return authStatus{}, ErrProfileConflict
+	}
 	if result.ExitCode != 0 || (status.AuthMethod != "" && status.AuthMethod != "claude.ai") {
 		return authStatus{}, ErrInvalidCredential
 	}
 	return status, nil
+}
+
+func sameProfileDirectory(want, got string, windows bool) bool {
+	if windows {
+		normalize := func(v string) string { return strings.TrimRight(strings.ReplaceAll(v, "\\", "/"), "/") }
+		return strings.EqualFold(normalize(want), normalize(got))
+	}
+	return strings.TrimRight(want, "/") == strings.TrimRight(got, "/")
 }
 
 func (m *Manager) ImportLocal(ctx context.Context) (domain.ClaudeAccount, error) {
@@ -256,6 +268,37 @@ func (m *Manager) checkCredential(ctx context.Context, binary, dir, raw string, 
 	return m.verifyProfile(ctx, binary, dir, env)
 }
 
+// A unique native subscription email is required on both refresh paths.
+// Never drop a known organization or infer one from a label. If neither
+// side knows the organization, require continuity with this exact revision
+// as additional evidence. Two unrelated replacements cannot establish it.
+func (m *Manager) verifyRenewalIdentity(ctx context.Context, item domain.ClaudeAccount, status authStatus, before, after oauthCredential) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if status.LoggedIn == nil || !*status.LoggedIn ||
+		!strings.EqualFold(item.Email, strings.TrimSpace(status.Email)) ||
+		!strings.EqualFold(strings.TrimSpace(item.OrgName), strings.TrimSpace(status.OrgName)) {
+		return ErrProfileConflict
+	}
+	items, err := m.List(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil || matchHostAccount(items, status) != item.ID {
+		return ErrProfileConflict
+	}
+	if strings.TrimSpace(item.OrgName) == "" && !renewalContinuity(before, after) {
+		return ErrProfileConflict
+	}
+	return nil
+}
+
+func renewalContinuity(before, after oauthCredential) bool {
+	return before.AccessToken != "" && before.AccessToken == after.AccessToken ||
+		before.RefreshToken != "" && before.RefreshToken == after.RefreshToken
+}
+
 func (m *Manager) recheckCredential(ctx context.Context, item domain.ClaudeAccount, raw string) (verified string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -273,8 +316,24 @@ func (m *Manager) recheckCredential(ctx context.Context, item domain.ClaudeAccou
 		}
 	}()
 	status, verified, err := m.checkCredential(ctx, binary, dir, raw, nil)
-	if err == nil && verified != raw && (item.OrgName == "" || status.OrgName == "" || matchHostAccount([]domain.ClaudeAccount{item}, status) != item.ID) {
-		return "", ErrProfileConflict
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err == nil && verified != raw {
+		before, parseErr := parseCredential(raw)
+		if parseErr != nil {
+			return "", parseErr
+		}
+		after, parseErr := parseCredential(verified)
+		if parseErr != nil {
+			return "", parseErr
+		}
+		if before.AccessToken == after.AccessToken && before.RefreshToken == after.RefreshToken && before.ExpiresAt == after.ExpiresAt {
+			return raw, nil
+		}
+		if err := m.verifyRenewalIdentity(ctx, item, status, before, after); err != nil {
+			return "", err
+		}
 	}
 	return verified, err
 }
