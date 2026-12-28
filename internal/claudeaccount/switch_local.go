@@ -717,7 +717,11 @@ func (m *Manager) replaceLocalClaude(
 
 	// All stores still contain only our pre-switch snapshot or our planned
 	// write; complete rollback even when the HTTP request was cancelled.
-	credRestored := store.RollbackCredentials(origCred, plan)
+	// Abort immediately before touching .claude.json if credential rollback
+	// fails or aborts on a re-read error.
+	if !store.RollbackCredentials(origCred, plan) {
+		return ErrLocalRollback
+	}
 	cfgRestored := true
 	if updateCfg {
 		cfgAlreadyOrig := (hadOrigCfg && curCfgExists && bytes.Equal(curCfg, origCfg)) || (!hadOrigCfg && !curCfgExists)
@@ -730,7 +734,7 @@ func (m *Manager) replaceLocalClaude(
 			cfgRestored = verifyClaudeConfigRollback(store, origCfg, hadOrigCfg)
 		}
 	}
-	if !credRestored || !cfgRestored {
+	if !cfgRestored {
 		return ErrLocalRollback
 	}
 	return failure

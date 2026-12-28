@@ -57,6 +57,7 @@ type mockKeychain struct {
 	available        bool
 	exists           bool
 	data             []byte
+	failNextRead     bool
 	failWriteOnCall  int
 	failDeleteOnCall int
 	writeCalls       int
@@ -65,6 +66,10 @@ type mockKeychain struct {
 }
 
 func (k *mockKeychain) Read() ([]byte, bool, bool, error) {
+	if k.failNextRead {
+		k.failNextRead = false
+		return nil, false, false, errors.New("simulated keychain re-read error")
+	}
 	if !k.available {
 		return nil, false, false, errors.New("keychain locked")
 	}
@@ -366,6 +371,55 @@ func TestKeychainDualStoreIndependentSnapshotErrorAndRollback(t *testing.T) {
 		}
 	})
 
+	t.Run("rollback_reread_failure_aborts_without_touching_keychain_file_or_config", func(t *testing.T) {
+		m, home, _, accounts := setupClaudeSwitchManager(t)
+		dir := filepath.Join(home, ".claude")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origKC := []byte(`{"claudeAiOauth":{"accessToken":"access-a-1","refreshToken":"refresh-a-1","expiresAt":4102444800000},"kcOnly":true}`)
+		origFile := []byte(`{"claudeAiOauth":{"accessToken":"access-a-1","refreshToken":"refresh-a-1","expiresAt":4102444800000},"fileOnly":true}`)
+		origCfg := []byte(`{"hasCompletedOnboarding":true,"oauthAccount":{"emailAddress":"a@example.test","organizationName":"OrgA"}}`)
+		credPath := filepath.Join(dir, credentialName)
+		cfgPath := filepath.Join(home, ".claude.json")
+		if err := os.WriteFile(credPath, origFile, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, origCfg, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		kc := &mockKeychain{available: true, exists: true, data: bytes.Clone(origKC)}
+		dual := &keychainDualStore{keychain: kc, file: newFileLocalStore(m.home)}
+		wrapped := &failRereadOnRollbackStore{
+			keychainDualStore: dual,
+			kc:                kc,
+			credPath:          credPath,
+			cfgPath:           cfgPath,
+		}
+		m.localStore = wrapped
+		m.runner = &mismatchCLIRunner{failAfter: 2}
+
+		_, err := m.SwitchLocal(t.Context(), "claude-b", confirmClaudeSwitch(t, m, accounts["claude-b"]))
+		if !errors.Is(err, ErrLocalRollback) {
+			t.Fatalf("expected ErrLocalRollback on rollback re-read failure, got %v", err)
+		}
+		if !wrapped.rollbackInvoked {
+			t.Fatal("expected RollbackCredentials to be invoked after pre-check succeeded")
+		}
+		if gotRollbackWrites := kc.writeCalls - wrapped.kcWritesBeforeRollback; gotRollbackWrites != 0 {
+			t.Fatalf("expected 0 keychain writes during aborted rollback, got %d", gotRollbackWrites)
+		}
+		if kc.deleteCalls != 0 {
+			t.Fatalf("expected 0 keychain deletes during aborted rollback, got %d", kc.deleteCalls)
+		}
+		if gotFile, _ := os.ReadFile(credPath); !bytes.Equal(gotFile, wrapped.fileBeforeRollback) {
+			t.Fatalf(".credentials.json was modified during aborted rollback: %s", string(gotFile))
+		}
+		if gotCfg, _ := os.ReadFile(cfgPath); !bytes.Equal(gotCfg, wrapped.cfgBeforeRollback) {
+			t.Fatalf(".claude.json was modified during aborted rollback: %s", string(gotCfg))
+		}
+	})
+
 	t.Run("security_stdin_command_uses_hex_encoding", func(t *testing.T) {
 		secret := []byte(`{"claudeAiOauth":{"accessToken":"secret\"value"}}`)
 		cmd := formatSecurityKeychainWriteCommand(`Claude Code-credentials`, `alice`, secret)
@@ -399,4 +453,24 @@ func (d *dualStoreFailFileSync) WriteCredentials(snap localCredSnapshot, plan cl
 		return errors.New("simulated file sync failure")
 	}
 	return nil
+}
+
+type failRereadOnRollbackStore struct {
+	*keychainDualStore
+	kc                     *mockKeychain
+	credPath               string
+	cfgPath                string
+	rollbackInvoked        bool
+	kcWritesBeforeRollback int
+	fileBeforeRollback     []byte
+	cfgBeforeRollback      []byte
+}
+
+func (s *failRereadOnRollbackStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan) bool {
+	s.rollbackInvoked = true
+	s.kcWritesBeforeRollback = s.kc.writeCalls
+	s.fileBeforeRollback, _ = os.ReadFile(s.credPath)
+	s.cfgBeforeRollback, _ = os.ReadFile(s.cfgPath)
+	s.kc.failNextRead = true
+	return s.keychainDualStore.RollbackCredentials(snap, plan)
 }

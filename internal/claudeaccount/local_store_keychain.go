@@ -159,13 +159,14 @@ func (s *fileLocalStore) RollbackCredentials(snap localCredSnapshot, plan claude
 		return false
 	}
 	cur, curExists, curErr := s.readFileCredentials()
-	if curErr == nil {
-		if snap.FileExists && curExists && bytes.Equal(cur, snap.FileData) {
-			return true
-		}
-		if !snap.FileExists && !curExists {
-			return true
-		}
+	if curErr != nil {
+		return false
+	}
+	if snap.FileExists && curExists && bytes.Equal(cur, snap.FileData) {
+		return true
+	}
+	if !snap.FileExists && !curExists {
+		return true
 	}
 	if snap.FileExists {
 		_ = s.writeFileCredentials(snap.FileData)
@@ -313,35 +314,43 @@ func (s *keychainDualStore) VerifyCredentialsWritten(_ localCredSnapshot, plan c
 // unread/unbacked-up files. External-change detection across all stores is
 // performed atomically before RollbackCredentials is invoked.
 func (s *keychainDualStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan) bool {
-	kcOK := true
+	skipKC := true
 	if plan.WriteKeychain && snap.KeychainAvailable {
 		if snap.KeychainExists && (snap.KeychainErr != nil || len(snap.KeychainData) == 0) {
-			kcOK = false
-		} else {
-			curKC, curKCExists, curKCAvail, curKCErr := s.keychain.Read()
-			skipKC := false
-			if curKCAvail && curKCErr == nil {
-				if snap.KeychainExists && curKCExists && bytes.Equal(curKC, snap.KeychainData) {
-					skipKC = true
-				} else if !snap.KeychainExists && !curKCExists {
-					skipKC = true
-				}
-			}
-			if !skipKC {
-				if snap.KeychainExists {
-					_ = s.keychain.Write(snap.KeychainData)
-					got, exists, avail, err := s.keychain.Read()
-					kcOK = avail && err == nil && exists && bytes.Equal(got, snap.KeychainData)
-				} else {
-					_ = s.keychain.Delete()
-					_, exists, avail, err := s.keychain.Read()
-					kcOK = avail && err == nil && !exists
-				}
-			}
+			return false
+		}
+		curKC, curKCExists, curKCAvail, curKCErr := s.keychain.Read()
+		if !curKCAvail || curKCErr != nil {
+			return false
+		}
+		alreadyOrig := (snap.KeychainExists && curKCExists && bytes.Equal(curKC, snap.KeychainData)) ||
+			(!snap.KeychainExists && !curKCExists)
+		skipKC = alreadyOrig
+	}
+	if plan.WriteFile {
+		if snap.FileExists && (snap.FileErr != nil || len(snap.FileData) == 0) {
+			return false
+		}
+		if _, _, curFileErr := s.file.readFileCredentials(); curFileErr != nil {
+			return false
 		}
 	}
-	fileOK := s.file.RollbackCredentials(snap, plan)
-	return kcOK && fileOK
+	kcOK := true
+	if !skipKC {
+		if snap.KeychainExists {
+			_ = s.keychain.Write(snap.KeychainData)
+			got, exists, avail, err := s.keychain.Read()
+			kcOK = avail && err == nil && exists && bytes.Equal(got, snap.KeychainData)
+		} else {
+			_ = s.keychain.Delete()
+			_, exists, avail, err := s.keychain.Read()
+			kcOK = avail && err == nil && !exists
+		}
+	}
+	if !kcOK {
+		return false
+	}
+	return s.file.RollbackCredentials(snap, plan)
 }
 
 func (s *keychainDualStore) ReadConfig() ([]byte, bool, error) { return s.file.ReadConfig() }
