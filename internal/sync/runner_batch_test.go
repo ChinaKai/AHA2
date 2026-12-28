@@ -45,8 +45,8 @@ func TestRunOnceDrainsEveryImmediatelyPushableBatch(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	for index := 0; index < 205; index++ {
-		id := fmt.Sprintf("batch-knowledge-%03d", index)
-		if err := database.CreateKnowledge(ctx, domain.KnowledgeEntry{ID: id, Scope: "global", Slug: id, Type: "practice", Title: id, Body: id, Status: domain.KnowledgeVerified, Revision: 1, CreatedAt: now, UpdatedAt: now}); err != nil {
+		id := fmt.Sprintf("batch-provider-%03d", index)
+		if err := database.UpsertProvider(ctx, domain.Provider{ID: id, Name: id, CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -61,13 +61,13 @@ func TestRunOnceDrainsEveryImmediatelyPushableBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	knowledgeEvents := 0
+	providerEvents := 0
 	for _, event := range events {
-		if event.ObjectType == syncer.TypeKnowledge {
-			knowledgeEvents++
+		if event.ObjectType == syncer.TypeProvider {
+			providerEvents++
 		}
 	}
-	if knowledgeEvents < 206 {
-		t.Fatalf("center received only %d knowledge events", knowledgeEvents)
+	if providerEvents != 205 {
+		t.Fatalf("center received only %d provider events", providerEvents)
 	}
 }

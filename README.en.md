@@ -114,7 +114,7 @@ Then, on each AHA2 device:
 3. Set an encryption passphrase of at least 12 characters; every other device must use the same passphrase.
 4. Save the settings and click "Sync now", then check pushes, deletions, and conflicts on the same page.
 
-Projects, tasks, the knowledge base, models, and Agent configuration are synced in dependency order, and deletions propagate as well. Provider, Env Secret, Codex, SSH, and hardware credentials are end-to-end encrypted with the shared passphrase. SSH and hardware entries are only read-only remote mirrors; taking one over to the local machine requires reconfirming the path, serial port, or network endpoint. Each device's Sync Token is always separate and is never synced.
+Knowledge Vault Git syncs knowledge and Skill content. Sync Center syncs projects, tasks, models, and Agent configuration in dependency order and propagates deletions. The shared passphrase provides end-to-end encryption for Provider and Env secrets, AHA2-managed Codex, AGY, and Claude accounts, and SSH and hardware credentials. SSH and hardware entries are read-only remote mirrors. Taking one over to the local machine requires reconfirming the path, serial port, or network endpoint. Each device's Sync Token is always separate and is never synced.
 
 For center configuration, upgrade, uninstall, and reverse proxy instructions, see [Sync Center deployment](docs/sync-center.md) (Chinese).
 

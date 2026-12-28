@@ -93,7 +93,7 @@ func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agy
 		}
 		defer unlock()
 		if source.ID != "" {
-			if err := syncLocalSwitchSource(ctx, credentials, source, original, localIdentity); err != nil {
+			if err := m.syncLocalSwitchSource(ctx, credentials, source, original, localIdentity); err != nil {
 				return LocalSwitch{}, err
 			}
 		}
@@ -125,7 +125,7 @@ func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agy
 	return result, nil
 }
 
-func syncLocalSwitchSource(ctx context.Context, credentials agyCredentialStore, source domain.AgyAccount, local []byte, localIdentity tokenIdentity) error {
+func (m *Manager) syncLocalSwitchSource(ctx context.Context, credentials agyCredentialStore, source domain.AgyAccount, local []byte, localIdentity tokenIdentity) error {
 	stored, ok := credentials.AgyCredential(source.CredentialRef)
 	if !ok {
 		return ErrLocalSwitchSource
@@ -148,6 +148,9 @@ func syncLocalSwitchSource(ctx context.Context, credentials agyCredentialStore, 
 		return err
 	}
 	if err := credentials.PutAgyCredential(source.CredentialRef, string(local)); err != nil {
+		return ErrAccountStore
+	}
+	if m.store != nil && m.store.NoteNativeRefresh(ctx, "agy", source.ID, source.CredentialRef, time.Now().UTC()) != nil {
 		return ErrAccountStore
 	}
 	return nil

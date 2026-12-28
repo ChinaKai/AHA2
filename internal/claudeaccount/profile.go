@@ -63,6 +63,9 @@ func (m *Manager) SyncProfile(ctx context.Context, id string, profile workspace.
 		if m.secrets.PutClaudeCredential(item.CredentialRef, current) != nil {
 			return ErrStorage
 		}
+		if err := m.store.NoteNativeRefresh(ctx, "claude", item.ID, item.CredentialRef, time.Now().UTC()); err != nil {
+			return ErrStorage
+		}
 	}
 	// The marker may have committed while the local profile was being read.
 	if err := m.store.TouchClaudeAccount(ctx, id, time.Now().UTC()); err != nil && !errors.Is(err, sql.ErrNoRows) {

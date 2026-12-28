@@ -184,7 +184,7 @@ func TestEnginePushPullAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestEnginePullOrdersKnowledgeAcrossPages(t *testing.T) {
+func TestEnginePullOrdersDependenciesAcrossPages(t *testing.T) {
 	ctx := context.Background()
 	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
 	if err != nil {
@@ -205,7 +205,7 @@ func TestEnginePullOrdersKnowledgeAcrossPages(t *testing.T) {
 		if marshalErr != nil {
 			t.Fatal(marshalErr)
 		}
-		return domain.SyncObject{Type: TypeKnowledge, ID: entry.ID, Operation: "upsert", Payload: payload, IdempotencyKey: event, EventID: event}
+		return domain.SyncObject{Type: "tree", ID: entry.ID, Operation: "upsert", Payload: payload, IdempotencyKey: event, EventID: event}
 	}
 	remote := &pagedRemote{responses: map[string]PullResponse{
 		"":       {Cursor: "page-1", HasMore: true, Objects: []domain.SyncObject{object(child, "event-child")}},
@@ -214,7 +214,7 @@ func TestEnginePullOrdersKnowledgeAcrossPages(t *testing.T) {
 	engine := Engine{Store: database, Remote: remote, Scope: "default", DeviceID: "device", BatchSize: 1}
 	applied := map[string]bool{"root": true}
 	order := []string{}
-	engine.Register(TypeKnowledge, func(_ context.Context, synced domain.SyncObject) error {
+	engine.Register("tree", func(_ context.Context, synced domain.SyncObject) error {
 		var entry domain.KnowledgeEntry
 		if err := json.Unmarshal(synced.Payload, &entry); err != nil {
 			return err
@@ -270,67 +270,6 @@ func TestEnginePullPreservesSnapshotsForTheSameObject(t *testing.T) {
 	}
 	if len(values) != 2 || values[0] != "old" || values[1] != "new" {
 		t.Fatalf("applied snapshots=%v", values)
-	}
-}
-
-func TestEnginePullAppliesProjectKnowledgeHierarchyAcrossPages(t *testing.T) {
-	ctx, source, destination := context.Background(), businessStore(t), businessStore(t)
-	now := time.Now().UTC()
-	project := domain.Project{ID: "project-cross-page", Name: "Cross page", ProjectType: "folder", KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now}
-	if err := source.CreateProject(ctx, project); err != nil {
-		t.Fatal(err)
-	}
-	root, err := source.EnsureKnowledgeRoot(ctx, "project", project.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parent := domain.KnowledgeEntry{
-		ID: "knowledge-parent-cross-page", Scope: "project", ProjectID: project.ID, ParentID: root.ID, Slug: "parent",
-		Type: "overview", Title: "Parent", Body: "parent", Status: domain.KnowledgeVerified, Revision: 1, CreatedAt: now, UpdatedAt: now,
-	}
-	child := domain.KnowledgeEntry{
-		ID: "knowledge-child-cross-page", Scope: "project", ProjectID: project.ID, ParentID: parent.ID, Slug: "child",
-		Type: "practice", Title: "Child", Body: "child", Status: domain.KnowledgeVerified, Revision: 1, CreatedAt: now, UpdatedAt: now,
-	}
-	if err := source.CreateKnowledge(ctx, parent); err != nil {
-		t.Fatal(err)
-	}
-	if err := source.CreateKnowledge(ctx, child); err != nil {
-		t.Fatal(err)
-	}
-
-	exported, err := ExportBusinessObjectsForDevice(ctx, source, "source")
-	if err != nil {
-		t.Fatal(err)
-	}
-	selected := map[string]domain.SyncObject{}
-	for _, object := range exported {
-		if object.ID == project.ID || object.ID == root.ID || object.ID == parent.ID || object.ID == child.ID {
-			selected[object.ID] = object
-		}
-	}
-	for _, id := range []string{project.ID, root.ID, parent.ID, child.ID} {
-		if selected[id].ID == "" {
-			t.Fatalf("missing exported dependency %s", id)
-		}
-	}
-	remote := &pagedRemote{responses: map[string]PullResponse{
-		"": {Cursor: "page-1", HasMore: true, Objects: []domain.SyncObject{selected[child.ID]}},
-		"page-1": {Cursor: "page-2", Objects: []domain.SyncObject{
-			selected[project.ID], selected[root.ID], selected[parent.ID],
-		}},
-	}}
-	engine := Engine{Store: destination, Remote: remote, Scope: "default", DeviceID: "destination", BatchSize: 1}
-	RegisterBusinessHandlers(&engine, destination)
-	if err := engine.Pull(ctx); err != nil {
-		t.Fatalf("cross-page knowledge pull failed: %v", err)
-	}
-	received, err := destination.Knowledge(ctx, child.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if received.Scope != "project" || received.ProjectID != project.ID || received.ParentID != parent.ID {
-		t.Fatalf("child hierarchy changed during sync: %#v", received)
 	}
 }
 

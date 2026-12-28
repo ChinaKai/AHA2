@@ -2,7 +2,9 @@ package sync
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -74,7 +76,7 @@ func TestTaskGraphTwoDevicesStayReadOnlyAndDistinct(t *testing.T) {
 	}
 }
 
-func TestProjectKnowledgeReturnsToSyncedProject(t *testing.T) {
+func TestProjectSyncSkipsLegacyKnowledge(t *testing.T) {
 	ctx, db := context.Background(), businessStore(t)
 	now := time.Now().UTC()
 	project := domain.Project{ID: "project-one", Name: "Project", ProjectType: "git", KnowledgePolicy: "enabled", CreatedAt: now, UpdatedAt: now}
@@ -86,12 +88,8 @@ func TestProjectKnowledgeReturnsToSyncedProject(t *testing.T) {
 	if err := applyBusinessObject(ctx, db, domain.SyncObject{Type: TypeKnowledge, ID: entry.ID, Operation: "upsert", Payload: payload}); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := db.Knowledge(ctx, entry.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stored.Scope != "project" || stored.ProjectID != project.ID {
-		t.Fatalf("knowledge misplaced: %#v", stored)
+	if _, err := db.Knowledge(ctx, entry.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("legacy knowledge applied: %v", err)
 	}
 }
 

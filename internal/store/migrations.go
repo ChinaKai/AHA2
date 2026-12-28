@@ -4563,6 +4563,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateTaskUsageVersions(ctx); err != nil {
 		return fmt.Errorf("apply schema v215 task usage versions: %w", err)
 	}
+	if err := s.migrateNativeAccountSync(ctx); err != nil {
+		return fmt.Errorf("apply schema v216 native account sync: %w", err)
+	}
 	return nil
 }
 

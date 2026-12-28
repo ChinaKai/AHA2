@@ -29,7 +29,6 @@ function latestTime(...values: Array<string | undefined>): string {
 function syncDomainForType(value: string): string {
   if (["project", "product_line", "workspace"].includes(value)) return "项目";
   if (["task", "task_agent", "round", "turn", "conversation", "task_memory", "attachment"].includes(value)) return "任务";
-  if (["knowledge", "knowledge_proposal", "knowledge_binding", "skill"].includes(value)) return "知识库";
   if (["provider", "model", "env_group", "codex_account", "secret_bundle"].includes(value)) return "模型";
   if (["prompt_override", "agent_profile"].includes(value)) return "代理";
   return "其他";
@@ -69,6 +68,7 @@ function parseSyncPayload(raw: unknown): Record<string, unknown> | null {
 }
 
 function syncPayloadSummary(objectType: string, raw: unknown): SyncPayloadSummary {
+  if (objectType === "secret_bundle" && raw) return {title: "加密凭据包", lines: [], empty: false};
   let data = parseSyncPayload(raw);
   if (!data) return {title: "无内容（可能已删除）", lines: [], empty: true};
   // Project/task graph objects carry the real value inside an envelope.
@@ -83,11 +83,9 @@ function syncPayloadSummary(objectType: string, raw: unknown): SyncPayloadSummar
   };
   const order = objectType === "model"
     ? ["backend", "wire_api", "context_window", "max_output_tokens", "auto_compact_window", "updated_at"]
-    : objectType === "knowledge"
-      ? ["scope", "project_id", "updated_at"]
-      : objectType === "project"
-        ? ["project_type", "updated_at"]
-        : ["status", "updated_at"];
+    : objectType === "project"
+      ? ["project_type", "updated_at"]
+      : ["status", "updated_at"];
   const lines: string[] = [];
   for (const key of order) {
     const value = data[key];
@@ -193,7 +191,7 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
           ${settings.token_configured ? "" : `<label>一次性注册码<input name="registration_code" type="password" autocomplete="one-time-code" placeholder="首次设备注册时填写" ${settingsDisabled}></label>`}
           <label>同步加密口令<input name="passphrase" type="password" minlength="12" autocomplete="new-password" placeholder="${settings.passphrase_configured ? "留空以保留现有加密口令" : "至少 12 位，各设备必须一致"}" ${settingsDisabled}></label>
           ${settings.passphrase_configured ? `<label class="proxy-toggle"><input name="clear_passphrase" type="checkbox" ${settingsDisabled}>清除已保存加密口令</label>` : ""}
-          <div class="field-help">Provider、Env Secret 与 Codex 账号凭据会自动全部加密同步。SSH/硬件凭据仅作为远端只读镜像加密保存，显式接管后才能启用；本机路径、串口需重新绑定，设备 Sync Token 永不跨设备。</div>
+          <div class="field-help">知识库和 Skill 内容由 Knowledge Vault Git 同步。设置共同口令后，自动加密同步 Provider、Env Secret 和 AHA2 托管的 Codex、AGY、Claude 账号凭据。本机 CLI 登录和配额缓存留在本机。SSH/硬件凭据仅作为远端只读镜像加密保存，显式接管后才能启用；本机路径、串口需重新绑定，设备 Sync Token 永不跨设备。</div>
         </div>
         <div class="dialog-actions sync-actions"><button class="primary" type="submit" ${settingsDisabled}>${icon("save")}保存设置</button></div>
       </form>

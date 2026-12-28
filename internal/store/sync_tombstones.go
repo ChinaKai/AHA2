@@ -23,7 +23,15 @@ func (s *Store) SyncTombstone(ctx context.Context, objectType, objectID string) 
 }
 
 func (s *Store) ListSyncTombstones(ctx context.Context) ([]domain.SyncTombstone, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT object_type,object_id,version,sync_key,deleted_at FROM sync_tombstones ORDER BY deleted_at,object_type,object_id`)
+	return s.listSyncTombstones(ctx, "1")
+}
+
+func (s *Store) PortableSyncTombstones(ctx context.Context) ([]domain.SyncTombstone, error) {
+	return s.listSyncTombstones(ctx, portableSyncSQL)
+}
+
+func (s *Store) listSyncTombstones(ctx context.Context, filter string) ([]domain.SyncTombstone, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT object_type,object_id,version,sync_key,deleted_at FROM sync_tombstones AS item WHERE `+filter+` ORDER BY deleted_at,object_type,object_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +96,16 @@ func InsertSyncTombstoneTx(ctx context.Context, tx *sql.Tx, item domain.SyncTomb
 // delete produces the same wire identity as the regular delete handlers.
 func SyncTombstoneKey(objectType, objectID string, deletedAt time.Time) string {
 	return fmt.Sprintf("tombstone:v1:%s:%s:%d", objectType, objectID, deletedAt.UTC().UnixNano())
+}
+
+// Vault-backed installations may never have created a legacy root. Preserve
+// the container type on local delete keys even in that case. Cascaded product
+// line keys inherit this prefix. The local project tombstone stays intact.
+func projectDeleteKey(projectType, id string, at time.Time) string {
+	if projectType == "knowledge" {
+		return SyncTombstoneKey("knowledge_library", id, at)
+	}
+	return SyncTombstoneKey("project", id, at)
 }
 
 func deleteSharedRow(ctx context.Context, tx *sql.Tx, objectType, objectID string, deletedAt time.Time) (int64, error) {
@@ -198,6 +216,13 @@ func (s *Store) deleteSharedObject(ctx context.Context, objectType, objectID, lo
 	item := domain.SyncTombstone{
 		ObjectType: objectType, ObjectID: objectID, Version: logicalVersion, DeletedAt: deletedAt.UTC(),
 		SyncKey: SyncTombstoneKey(objectType, objectID, deletedAt),
+	}
+	if objectType == "project" {
+		var projectType string
+		if err := tx.QueryRowContext(ctx, "SELECT project_type FROM projects WHERE id=?", objectID).Scan(&projectType); err != nil {
+			return domain.SyncTombstone{}, err
+		}
+		item.SyncKey = projectDeleteKey(projectType, objectID, deletedAt)
 	}
 	affected, err := deleteSharedRow(ctx, tx, objectType, objectID, deletedAt)
 	if err != nil {

@@ -175,16 +175,16 @@ func (s *Store) InsertAgyAccount(ctx context.Context, item domain.AgyAccount) er
 	if status == "" {
 		status = domain.AgyAccountActive
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO agy_accounts (`+agyAccountColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO agy_accounts (`+agyAccountColumns+`,credential_at,label_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 		item.ID, item.Label, item.Email, status, item.CredentialRef, item.CredentialConfigured, item.DeletionPending,
-		timeString(item.LastUsedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt))
+		timeString(item.LastUsedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt), timeString(item.UpdatedAt), timeString(item.UpdatedAt))
 	return err
 }
 
 func (s *Store) ReplaceAgyAccountCredential(ctx context.Context, item domain.AgyAccount) error {
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE agy_accounts SET credential_ref=?,credential_configured=1,updated_at=? WHERE id=? AND deletion_pending=0 AND status<>'deleted'`,
-		item.CredentialRef, timeString(item.UpdatedAt), item.ID)
+		UPDATE agy_accounts SET credential_ref=?,credential_configured=1,credential_at=?,updated_at=? WHERE id=? AND deletion_pending=0 AND status<>'deleted'`,
+		item.CredentialRef, timeString(item.UpdatedAt), timeString(item.UpdatedAt), item.ID)
 	if err != nil {
 		return err
 	}
@@ -248,9 +248,13 @@ func (s *Store) DiscardAgyAccountImport(ctx context.Context, id, credentialRef s
 // resolve the original label and email. The credential reference is prefixed
 // with the row ID to release the UNIQUE value without storing another secret.
 func (s *Store) FinishAgyAccountDeletion(ctx context.Context, id string) error {
+	return s.FinishAgyAccountDeletionAt(ctx, id, time.Now().UTC())
+}
+
+func (s *Store) FinishAgyAccountDeletionAt(ctx context.Context, id string, at time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE agy_accounts
 		SET status='deleted',deletion_pending=0,credential_configured=0,updated_at=?,
 			credential_ref=CASE WHEN credential_ref='' THEN '' ELSE id || ':' || credential_ref END
-		WHERE id=? AND deletion_pending=1 AND status<>'deleted'`, timeString(time.Now().UTC()), id)
+		WHERE id=? AND deletion_pending=1 AND status<>'deleted'`, timeString(at), id)
 	return err
 }

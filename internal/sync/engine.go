@@ -53,6 +53,7 @@ type Transport interface {
 type ApplyFunc func(context.Context, domain.SyncObject) error
 
 type Engine struct {
+	Native    NativeManagers
 	Store     Repository
 	Remote    Transport
 	Scope     string
@@ -72,6 +73,9 @@ func (e *Engine) report(phase, detail string, delta int) {
 // Apply applies one remote object with the handler registered for its type.
 // It is used when an operator resolves a push conflict in favor of the remote.
 func (e *Engine) Apply(ctx context.Context, object domain.SyncObject) error {
+	if retiredObject(object) {
+		return nil
+	}
 	handler := e.handlers[object.Type]
 	if handler == nil {
 		return fmt.Errorf("unsupported sync object type %q", object.Type)
@@ -108,7 +112,7 @@ func (e *Engine) Push(ctx context.Context) error {
 	var dropped []string
 	kept := items[:0]
 	for _, item := range items {
-		if isBackendStreamObject(item.Object) {
+		if retiredObject(item.Object) || isBackendStreamObject(item.Object) {
 			dropped = append(dropped, item.ID)
 		} else {
 			kept = append(kept, item)
@@ -324,6 +328,9 @@ func (e *Engine) applyPulledObjects(ctx context.Context, pending []domain.SyncOb
 }
 
 func (e *Engine) applyPulledObject(ctx context.Context, object domain.SyncObject) error {
+	if retiredObject(object) {
+		return nil
+	}
 	if object.IdempotencyKey == "" {
 		return fmt.Errorf("remote %s/%s has no idempotency key", object.Type, object.ID)
 	}

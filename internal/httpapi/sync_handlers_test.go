@@ -112,6 +112,12 @@ func TestSyncPreviewCountsLocalTombstonesBeforeRunning(t *testing.T) {
 	if err := database.DeleteKnowledge(ctx, entry.ID); err != nil {
 		t.Fatal(err)
 	}
+	if err := database.UpsertProvider(ctx, domain.Provider{ID: "preview-provider", Name: "preview", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.DeleteProvider(ctx, "preview-provider"); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.PutSyncSettings(ctx, domain.SyncSettings{Scope: "default", Endpoint: "https://sync.example", DeviceID: "preview-device", IntervalSeconds: 60}); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +155,11 @@ func TestSyncPreviewIncludesUnappliedRemoteDeletes(t *testing.T) {
 	if err := center.PutDeviceToken(ctx, "preview-device", "preview-token"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := center.Push(ctx, "other-device", []centersync.Event{{EventID: "delete-remote", ObjectID: "knowledge-remote", ObjectType: "knowledge", Operation: "delete", Version: 1, SourceVersion: "1"}}); err != nil {
+	if _, err := center.Push(ctx, "other-device", []centersync.Event{
+		{EventID: "old-rootless-container", ObjectID: "legacy-container", ObjectType: "project", Operation: "delete", Version: 1},
+		{EventID: "old-skill-delete", ObjectID: "legacy-skill", ObjectType: "skill", Operation: "delete", Version: 1},
+		{EventID: "delete-remote", ObjectID: "provider-remote", ObjectType: "provider", Operation: "delete", Version: 1, SourceVersion: "1"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	centerServer := httptest.NewServer(center.Handler())
@@ -162,7 +172,10 @@ func TestSyncPreviewIncludesUnappliedRemoteDeletes(t *testing.T) {
 	if err := database.PutSyncSettings(ctx, domain.SyncSettings{Scope: "default", Endpoint: centerServer.URL, DeviceID: "preview-device", IntervalSeconds: 60}); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.MarkSyncApplied(ctx, "default", domain.SyncObject{Type: "knowledge", ID: "knowledge-remote", Operation: "delete", IdempotencyKey: "delete-remote"}, time.Now().UTC()); err != nil {
+	if err := database.CreateProject(ctx, domain.Project{ID: "legacy-container", Name: "Legacy", ProjectType: "knowledge", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.MarkSyncApplied(ctx, "default", domain.SyncObject{Type: "provider", ID: "provider-remote", Operation: "delete", IdempotencyKey: "delete-remote"}, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	secretStore := &fakeSecretStore{values: map[string]string{localSyncTokenRef: "preview-token"}}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -210,7 +211,7 @@ func (s *Server) executeSyncRun(appCtx context.Context, ownerID string) {
 		fail(errors.New("sync token is not configured"))
 		return
 	}
-	runner := syncer.Runner{Store: database, Secrets: s.secrets, Scope: localSyncScope, TokenRef: localSyncTokenRef, ExportCursor: &s.syncExportCursor}
+	runner := syncer.Runner{Native: syncer.NativeManagers{Agy: s.agyAccounts, Claude: s.claudeAccounts}, Store: database, Secrets: s.secrets, Scope: localSyncScope, TokenRef: localSyncTokenRef, ExportCursor: &s.syncExportCursor}
 	retrySyncBusy := func(step string) func(int, error) {
 		return func(attempt int, err error) {
 			s.logger.Warn("sync run retrying after sqlite busy", "step", step, "attempt", attempt, "error", err)
@@ -438,11 +439,27 @@ func (s *Server) syncStatus(writer http.ResponseWriter, request *http.Request) {
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "state": state, "pending": pending, "run": s.syncRunSnapshot(), "next_run_at": s.syncNextRunSnapshot()})
 }
+
+// The dialog needs presence to enable the two resolution actions. Keep
+// opaque payloads on the server, including malformed legacy conflicts.
+func redactedBundlePayload(raw json.RawMessage) json.RawMessage {
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil
+	}
+	return json.RawMessage(`{"encrypted":true}`)
+}
+
 func (s *Server) syncConflicts(writer http.ResponseWriter, request *http.Request) {
 	items, err := s.store.SyncConflicts(request.Context(), localSyncScope)
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, "sync_conflicts_failed")
 		return
+	}
+	for i := range items {
+		if items[i].ObjectType == syncer.TypeSecretBundle {
+			items[i].LocalPayload = redactedBundlePayload(items[i].LocalPayload)
+			items[i].RemotePayload = redactedBundlePayload(items[i].RemotePayload)
+		}
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "conflicts": items})
 }
@@ -633,7 +650,7 @@ func (s *Server) resolveConflictWithRemote(ctx context.Context, conflict domain.
 	if err != nil {
 		return fmt.Errorf("同步尚未配置")
 	}
-	engine := &syncer.Engine{Store: database, Scope: localSyncScope, DeviceID: settings.DeviceID, Now: time.Now}
+	engine := &syncer.Engine{Native: syncer.NativeManagers{Agy: s.agyAccounts, Claude: s.claudeAccounts}, Store: database, Scope: localSyncScope, DeviceID: settings.DeviceID, Now: time.Now}
 	syncer.RegisterBusinessHandlersForDevice(engine, database, settings.DeviceID)
 	if s.secrets != nil {
 		syncer.RegisterCodexAccountTombstoneHandler(engine, database, s.secrets)

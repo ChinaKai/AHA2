@@ -11,7 +11,7 @@ import (
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
-func TestKnowledgeLibraryBindingAndDeletionSynchronize(t *testing.T) {
+func TestKnowledgeLibraryContainerBindingAndDeletionStayLocal(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	open := func() *store.Store {
@@ -46,86 +46,63 @@ func TestKnowledgeLibraryBindingAndDeletionSynchronize(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	objects, err := ExportBusinessObjectsForDevice(ctx, source, "device-source")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bindingIndex := -1
-	projectIndexes := map[string]int{}
-	for index, object := range objects {
-		if object.Type == TypeProject {
-			projectIndexes[object.ID] = index
+	check := func() {
+		t.Helper()
+		objects, err := ExportBusinessObjectsForDevice(ctx, source, "device-source")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if object.Type == TypeKnowledgeBinding {
-			bindingIndex = index
-		}
-		if err := applyBusinessObject(ctx, destination, object); err != nil {
-			t.Fatalf("apply %s/%s: %v", object.Type, object.ID, err)
-		}
-	}
-	if bindingIndex < 0 || projectIndexes[target.ID] >= bindingIndex || projectIndexes[container.ID] >= bindingIndex {
-		t.Fatalf("binding dependency order projects=%#v binding=%d", projectIndexes, bindingIndex)
-	}
-	received, err := destination.KnowledgeLibrary(ctx, library.ID)
-	if err != nil || received.BoundProjectID != target.ID || received.BindingMode != "project" {
-		t.Fatalf("received library=%#v err=%v", received, err)
-	}
-	receivedSkill, err := destination.Skill(ctx, "skill-library")
-	if err != nil || receivedSkill.ProjectID != container.ID || receivedSkill.BoundProjectID != target.ID || receivedSkill.BindingMode != "project" || !receivedSkill.CanUpdate {
-		t.Fatalf("library skill lost binding scope: %#v err=%v", receivedSkill, err)
-	}
-	if _, err := source.UnbindKnowledgeLibrary(ctx, library.ID); err != nil {
-		t.Fatal(err)
-	}
-	objects, err = ExportBusinessObjectsForDevice(ctx, source, "device-source")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, object := range objects {
-		if object.Type == TypeKnowledgeBinding && object.Operation == "delete" {
-			if err := applyBusinessObject(ctx, destination, object); err != nil {
+		targetSeen := false
+		for _, obj := range objects {
+			if retiredObject(obj) || obj.ID == container.ID {
+				t.Fatalf("library object exported: %s %s", obj.Type, obj.ID)
+			}
+			if obj.Type == TypeProject && obj.ID == target.ID {
+				targetSeen = true
+			}
+			if err := applyBusinessObject(ctx, destination, obj); err != nil {
 				t.Fatal(err)
 			}
 		}
+		if !targetSeen {
+			t.Fatal("normal project missing")
+		}
+		if _, err := destination.Project(ctx, container.ID); err != sql.ErrNoRows {
+			t.Fatal("container synced")
+		}
 	}
-	received, err = destination.KnowledgeLibrary(ctx, library.ID)
-	if err != nil || received.BoundProjectID != "" {
-		t.Fatalf("unbind did not synchronize: %#v err=%v", received, err)
-	}
-
-	root, err := source.EnsureKnowledgeRoot(ctx, "project", container.ID)
-	if err != nil {
+	check()
+	if _, err := source.UnbindKnowledgeLibrary(ctx, library.ID); err != nil {
 		t.Fatal(err)
 	}
+	check()
 	if _, err := source.DeleteKnowledgeLibrary(ctx, library.ID); err != nil {
 		t.Fatal(err)
 	}
-	objects, err = ExportBusinessObjectsForDevice(ctx, source, "device-source")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, object := range objects {
-		if object.Operation != "delete" {
-			continue
+	check()
+}
+
+func TestKnowledgeContainerDeletionWithoutLegacyRoot(t *testing.T) {
+	ctx := t.Context()
+	db := businessStore(t)
+	db.SetLegacyKnowledgeRootsGuard(func(string) bool { return false })
+	for _, id := range []string{"library-delete", "graph-delete"} {
+		now := time.Now().UTC()
+		if err := db.CreateProject(ctx, domain.Project{ID: id, ProjectType: "knowledge", Name: id, CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatal(err)
 		}
-		if err := applyBusinessObject(ctx, destination, object); err != nil {
-			t.Fatalf("apply library deletion %s/%s: %v", object.Type, object.ID, err)
+		if id == "library-delete" {
+			if _, err := db.DeleteKnowledgeLibrary(ctx, "library_"+id); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := db.DeleteProjectWithSyncTombstone(ctx, id); err != nil {
+			t.Fatal(err)
 		}
-	}
-	for _, check := range []struct {
-		name string
-		err  error
-	}{
-		{"container", func() error { _, err := destination.Project(ctx, container.ID); return err }()},
-		{"library", func() error { _, err := destination.KnowledgeLibrary(ctx, library.ID); return err }()},
-		{"root", func() error { _, err := destination.Knowledge(ctx, root.ID); return err }()},
-		{"skill", func() error { _, err := destination.Skill(ctx, "skill-library"); return err }()},
-	} {
-		if check.err != sql.ErrNoRows {
-			t.Fatalf("%s survived synchronized library deletion: %v", check.name, check.err)
+		if portable, err := db.PortableSyncProject(ctx, id); err != nil || portable {
+			t.Fatalf("library delete became a project event: %v", err)
 		}
 	}
-	if _, err := destination.SyncTombstone(ctx, TypeKnowledge, root.ID); err != nil {
-		t.Fatalf("library root tombstone was not retained: %v", err)
+	if objects, err := ExportBusinessObjectsForDevice(ctx, db, "source"); err != nil || len(objects) != 0 {
+		t.Fatalf("unexpected rootless export: %d %v", len(objects), err)
 	}
 }

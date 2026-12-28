@@ -218,8 +218,8 @@ func (s *Store) DeleteProjectWithSyncTombstone(ctx context.Context, id string) e
 		return err
 	}
 	defer tx.Rollback()
-	var updatedAt string
-	if err := tx.QueryRowContext(ctx, `SELECT updated_at FROM projects WHERE id=?`, id).Scan(&updatedAt); err != nil {
+	var updatedAt, projectType string
+	if err := tx.QueryRowContext(ctx, `SELECT updated_at,project_type FROM projects WHERE id=?`, id).Scan(&updatedAt, &projectType); err != nil {
 		return err
 	}
 	// Checked inside the transaction so a Turn cannot start between the check
@@ -394,7 +394,7 @@ func (s *Store) DeleteProjectWithSyncTombstone(ctx context.Context, id string) e
 	}
 	projectTombstone := domain.SyncTombstone{
 		ObjectType: "project", ObjectID: id, Version: updatedAt,
-		SyncKey: SyncTombstoneKey("project", id, now), DeletedAt: now,
+		SyncKey: projectDeleteKey(projectType, id, now), DeletedAt: now,
 	}
 	affected, err := deleteSharedRow(ctx, tx, "project", id, now)
 	if err != nil {

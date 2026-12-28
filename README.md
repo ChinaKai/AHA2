@@ -114,7 +114,7 @@ sudo rm /var/lib/aha2-sync/registration-code
 3. 设置至少 12 位的加密口令；其他设备必须填写相同口令。
 4. 保存设置并点击“立即同步”，随后在同一页面检查推送、删除和冲突。
 
-项目、任务、知识库、模型和 Agent 配置会按依赖顺序同步，删除也会传播。Provider、Env Secret、Codex、SSH 和硬件凭据使用共同口令端到端加密；SSH/硬件只作为远端只读镜像，接管到本机时必须重新确认路径、串口或网络端点。每台设备的 Sync Token 始终独立且不会同步。
+知识库和 Skill 内容由 Knowledge Vault Git 同步。同步中心按依赖顺序同步项目、任务、模型和 Agent 配置，也会传播删除操作。Provider、Env Secret、AHA2 托管的 Codex、AGY 和 Claude 账号凭据，以及 SSH 和硬件凭据使用共同口令端到端加密。SSH/硬件只作为远端只读镜像，接管到本机时必须重新确认路径、串口或网络端点。每台设备的 Sync Token 始终独立且不会同步。
 
 中心配置、升级、卸载与反向代理说明见 [Sync Center 部署](docs/sync-center.md)。
 

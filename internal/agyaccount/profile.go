@@ -53,6 +53,16 @@ func (m *Manager) SyncProfile(ctx context.Context, accountID string, profile wor
 			// Preserve the host's refreshed copy if encrypted storage failed.
 			return ErrAccountStore
 		}
+		// Reformatting the file or changing a device-only field cannot
+		// make an older refresh token newer than a peer's rotation.
+		before, _, _, _ := PortableCredential(previous, item.Email, "")
+		after, _, _, _ := PortableCredential(current, item.Email, "")
+		if before != after {
+			if err := m.store.NoteNativeRefresh(ctx, "agy", item.ID, item.CredentialRef, time.Now().UTC()); err != nil {
+				m.mu.Unlock()
+				return errors.Join(ErrAccountStore, profile.RemoveToken(ctx))
+			}
+		}
 	}
 	err = m.store.TouchAgyAccount(ctx, item.ID, time.Now().UTC())
 	m.mu.Unlock()

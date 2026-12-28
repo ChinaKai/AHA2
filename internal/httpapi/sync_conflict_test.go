@@ -179,14 +179,14 @@ func TestSyncConflictsAPIEncodesEmptyPayload(t *testing.T) {
 	database, server, client, _ := newConflictTestServer(t, "http://127.0.0.1:1")
 	ctx := context.Background()
 	if err := database.AddSyncConflict(ctx, domain.SyncConflict{
-		Scope: "default", ObjectType: "knowledge", ObjectID: "knowledge_empty",
-		RemotePayload: json.RawMessage(`{"id":"knowledge_empty","title":"Remote"}`), RemoteVersion: "1",
+		Scope: "default", ObjectType: "provider", ObjectID: "provider_empty",
+		RemotePayload: json.RawMessage(`{"id":"provider_empty","title":"Remote"}`), RemoteVersion: "1",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/settings/sync/conflicts", nil, "")
 	body := readBody(t, response)
-	if response.StatusCode != http.StatusOK || !strings.Contains(body, `"object_id":"knowledge_empty"`) {
+	if response.StatusCode != http.StatusOK || !strings.Contains(body, `"object_id":"provider_empty"`) {
 		t.Fatalf("conflicts response=%d %s", response.StatusCode, body)
 	}
 	if strings.Contains(body, `"local_payload":""`) {
@@ -236,5 +236,36 @@ func TestSyncConflictKeepLocalRetriesAfterRemoteVersionChange(t *testing.T) {
 	}
 	if conflicts, _ := database.SyncConflicts(context.Background(), "default"); len(conflicts) != 0 {
 		t.Fatalf("conflicts=%#v", conflicts)
+	}
+}
+
+func TestSyncLegacyConflictsCannotBeAppliedOrRepublished(t *testing.T) {
+	database, server, client, csrf := newConflictTestServer(t, "http://127.0.0.1:1")
+	for _, kind := range []string{"skill", "knowledge", "knowledge_proposal", "knowledge_binding", "project"} {
+		raw := json.RawMessage(`{"value":{"project_type":"knowledge"}}`)
+		if err := database.AddSyncConflict(context.Background(), domain.SyncConflict{ID: kind, Scope: "default", ObjectType: kind, ObjectID: "old", LocalPayload: raw, RemotePayload: raw}); err != nil {
+			t.Fatal(err)
+		}
+		for _, action := range []string{"local", "remote", "ignore"} {
+			response := requestJSON(t, client, http.MethodPost, server.URL+"/api/v1/settings/sync/conflicts/"+kind+"/resolve", map[string]any{"action": action}, csrf)
+			response.Body.Close()
+			if response.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s %s got %d", kind, action, response.StatusCode)
+			}
+		}
+	}
+}
+
+func TestSyncSecretConflictPayloadStaysOnServer(t *testing.T) {
+	db, server, client, _ := newConflictTestServer(t, "http://127.0.0.1:1")
+	raw := json.RawMessage(`"synthetic-private-value"`)
+	err := db.AddSyncConflict(t.Context(), domain.SyncConflict{Scope: "default", ObjectType: syncer.TypeSecretBundle, ObjectID: "native-account-test", LocalPayload: raw, RemotePayload: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := requestJSON(t, client, http.MethodGet, server.URL+"/api/v1/settings/sync/conflicts", nil, "")
+	body := readBody(t, response)
+	if response.StatusCode != http.StatusOK || !strings.Contains(body, "secret_bundle") || !strings.Contains(body, `"encrypted":true`) || strings.Contains(body, "synthetic-private-value") {
+		t.Fatal("secret conflict response was not redacted")
 	}
 }

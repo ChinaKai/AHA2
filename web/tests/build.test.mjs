@@ -3268,7 +3268,12 @@ test("sync settings put status first and omit the static domain explainer", asyn
     {get: name => values.get(name) ?? null, getAll: () => []},
   );
   assert.deepEqual(payload, {enabled: true, endpoint: "https://sync.example.com", device_id: "dev_existing", device_name: "Laptop", interval_seconds: 60, registration_code: "one-time-code", passphrase: "long-passphrase", clear_passphrase: false});
-  assert.doesNotMatch(html, /provider_ids|env_group_ids|codex_account_ids/);
+  const opaqueConflict = renderSyncSettings({}, {}, 0, [{object_type: "secret_bundle", object_id: "native-account-test", remote_payload: {name: "synthetic-sensitive"}}], {running: false}, true);
+  assert.match(opaqueConflict, /加密凭据包/);
+  assert.doesNotMatch(opaqueConflict, /synthetic-sensitive/);
+  assert.match(html, /知识库和 Skill 内容由 Knowledge Vault Git 同步/);
+  assert.match(html, /共同口令.*Codex、AGY、Claude 账号凭据/);
+  assert.doesNotMatch(html, /provider_ids|env_group_ids|codex_account_ids|agy_account_ids|claude_account_ids/);
   assert.match(html, /data-sync-progress[\s\S]*?value="5"/);
   assert.match(syncPreviewMessage({upserts: 3, deletes: 2, remote_upserts: 4, remote_deletes: 1, pending: 1, conflicts: 4}), /远端将更新本机 4 项、删除 1 项/);
   assert.equal(syncPreviewMessage({upserts: 3, deletes: 2, remote_upserts: 4, remote_deletes: 1, pending: 0, conflicts: 1}, true), "同步完成：上传 3，本机删除 2，拉取更新 4，远端删除 1，剩余 0，冲突 1");

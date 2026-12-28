@@ -20,6 +20,7 @@ type SecretStore interface {
 }
 
 type Runner struct {
+	Native          NativeManagers
 	Store           *store.Store
 	Secrets         SecretStore
 	Scope           string
@@ -110,8 +111,20 @@ func (r Runner) previewRemote(ctx context.Context, settings domain.SyncSettings,
 			return checkErr
 		}
 		for index, object := range response.Objects {
+			if retiredObject(object) {
+				continue
+			}
 			if _, delivered := deliveredKeys[deliveryKeys[index]]; delivered {
 				continue
+			}
+			if object.Type == TypeProject && object.Operation == "delete" {
+				portable, err := r.Store.PortableSyncProject(ctx, object.ID)
+				if err != nil {
+					return err
+				}
+				if !portable {
+					continue
+				}
 			}
 			if object.Operation == "delete" {
 				result.RemoteDeletes++
@@ -135,6 +148,9 @@ func (r Runner) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if r.Secrets == nil {
+		return fmt.Errorf("sync token is not configured")
+	}
 	token, ok := r.Secrets.Get(r.TokenRef)
 	if !ok || token == "" {
 		return fmt.Errorf("sync token is not configured")
@@ -147,7 +163,7 @@ func (r Runner) RunOnce(ctx context.Context) error {
 		}
 	}
 	client := &Client{BaseURL: settings.Endpoint, DeviceID: settings.DeviceID, Credential: func(context.Context) (string, error) { return token, nil }}
-	engine := &Engine{Store: r.Store, Remote: client, Scope: r.scope(), DeviceID: settings.DeviceID, Report: r.Progress}
+	engine := &Engine{Native: r.Native, Store: r.Store, Remote: client, Scope: r.scope(), DeviceID: settings.DeviceID, Report: r.Progress}
 	if err := r.Store.ClaimLocalWorkspaces(ctx, settings.DeviceID); err != nil {
 		return err
 	}
@@ -163,6 +179,9 @@ func (r Runner) RunOnce(ctx context.Context) error {
 	passphrase, passphraseConfigured := r.Secrets.Get(passphraseRef)
 	if passphraseConfigured && passphrase != "" {
 		RegisterSecretBundleHandler(engine, r.Store, r.Secrets, passphrase)
+		if err := r.retryNativeAccounts(ctx, engine); err != nil {
+			return err
+		}
 	}
 	state, err := r.Store.SyncState(ctx, r.scope())
 	if err != nil {
@@ -220,6 +239,11 @@ func (r Runner) RunOnce(ctx context.Context) error {
 		selection = &discovered
 	}
 	if selection != nil && passphraseConfigured && passphrase != "" {
+		if r.SecretSelection == nil {
+			if err := r.enqueueNativeAccounts(ctx, passphrase); err != nil {
+				return err
+			}
+		}
 		bundle, bundleErr := ExportSecretBundle(ctx, r.Store, r.Secrets, *selection, passphrase)
 		if err := r.enqueueSecretBundle(ctx, bundle, bundleErr); err != nil {
 			return err

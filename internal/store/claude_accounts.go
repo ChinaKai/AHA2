@@ -168,16 +168,16 @@ func (s *Store) listClaudeAccounts(ctx context.Context, includePending bool) ([]
 }
 
 func (s *Store) InsertClaudeAccount(ctx context.Context, item domain.ClaudeAccount) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO claude_accounts (`+claudeAccountBaseColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO claude_accounts (`+claudeAccountBaseColumns+`,credential_at,label_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		item.ID, item.Label, item.Email, item.OrgName, item.SubscriptionType, item.Status, item.CredentialRef, item.CredentialConfigured, item.DeletionPending,
-		timeString(item.LastUsedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt))
+		timeString(item.LastUsedAt), timeString(item.CreatedAt), timeString(item.UpdatedAt), timeString(item.UpdatedAt), timeString(item.UpdatedAt))
 	return err
 }
 
 func (s *Store) ReplaceClaudeAccountCredential(ctx context.Context, item domain.ClaudeAccount) error {
 	result, err := s.db.ExecContext(ctx, `
-  UPDATE claude_accounts SET credential_ref=?,credential_configured=1,org_name=?,subscription_type=?,status=?,updated_at=?
-  WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, item.CredentialRef, item.OrgName, item.SubscriptionType, item.Status, timeString(item.UpdatedAt), item.ID)
+  UPDATE claude_accounts SET credential_ref=?,credential_configured=1,org_name=?,subscription_type=?,status=?,credential_at=?,updated_at=?
+  WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, item.CredentialRef, item.OrgName, item.SubscriptionType, item.Status, timeString(item.UpdatedAt), timeString(item.UpdatedAt), item.ID)
 	return requireClaudeAccountUpdate(result, err)
 }
 
@@ -201,7 +201,8 @@ func (s *Store) UpdateClaudeAccountUsage(ctx context.Context, id string, usage *
 }
 
 func (s *Store) RenameClaudeAccount(ctx context.Context, id, label string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE claude_accounts SET label=?,updated_at=? WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, label, timeString(time.Now().UTC()), id)
+	now := timeString(time.Now().UTC())
+	result, err := s.db.ExecContext(ctx, `UPDATE claude_accounts SET label=?,label_at=?,updated_at=? WHERE id=? AND deletion_pending=0 AND status<>'deleted'`, label, now, now, id)
 	return requireClaudeAccountUpdate(result, err)
 }
 
@@ -240,11 +241,15 @@ func (s *Store) MarkClaudeAccountForDeletion(ctx context.Context, id string) (do
 }
 
 func (s *Store) FinishClaudeAccountDeletion(ctx context.Context, id string) error {
+	return s.FinishClaudeAccountDeletionAt(ctx, id, time.Now().UTC())
+}
+
+func (s *Store) FinishClaudeAccountDeletionAt(ctx context.Context, id string, at time.Time) error {
 	// Release the existing unique email for a new login. The ID prefix is
 	// outside the syntax of saved login emails and lets reads recover the original.
 	_, err := s.db.ExecContext(ctx, `UPDATE claude_accounts
 		SET status='deleted',deletion_pending=0,credential_configured=0,updated_at=?,
 			email=CASE WHEN email='' THEN '' ELSE id || ':' || email END
-		WHERE id=? AND deletion_pending=1 AND status<>'deleted'`, timeString(time.Now().UTC()), id)
+		WHERE id=? AND deletion_pending=1 AND status<>'deleted'`, timeString(at), id)
 	return err
 }

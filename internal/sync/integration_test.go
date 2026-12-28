@@ -2,6 +2,8 @@ package sync_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
@@ -14,7 +16,7 @@ import (
 	syncer "github.com/ChinaKai/AHA2/internal/sync"
 )
 
-func TestTwoLocalStoresSynchronizeKnowledgeThroughCenter(t *testing.T) {
+func TestTwoLocalStoresKeepLegacyKnowledgeLocal(t *testing.T) {
 	ctx := context.Background()
 	center, err := centersync.Open(ctx, filepath.Join(t.TempDir(), "center.db"))
 	if err != nil {
@@ -59,7 +61,7 @@ func TestTwoLocalStoresSynchronizeKnowledgeThroughCenter(t *testing.T) {
 		t.Fatal(err)
 	}
 	received, err := destination.Knowledge(ctx, entry.ID)
-	if err != nil || received.Body != entry.Body {
+	if !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("received=%#v err=%v", received, err)
 	}
 }

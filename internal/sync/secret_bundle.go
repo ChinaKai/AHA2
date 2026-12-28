@@ -119,22 +119,7 @@ func ExportSecretBundle(ctx context.Context, database *store.Store, secrets Secr
 	if len(bundle.Providers)+len(bundle.EnvGroups)+len(bundle.CodexAccounts) == 0 {
 		return domain.SyncObject{}, ErrNoPortableSecrets
 	}
-	plain, err := json.Marshal(bundle)
-	if err != nil {
-		return domain.SyncObject{}, err
-	}
-	encrypted, err := EncryptBundle(plain, passphrase)
-	if err != nil {
-		return domain.SyncObject{}, err
-	}
-	payload, err := json.Marshal(string(encrypted))
-	if err != nil {
-		return domain.SyncObject{}, err
-	}
-	mac := hmac.New(sha256.New, []byte(passphrase))
-	_, _ = mac.Write(plain)
-	fingerprint := hex.EncodeToString(mac.Sum(nil))
-	return domain.SyncObject{Type: TypeSecretBundle, ID: "profile-secrets", Operation: "upsert", Payload: payload, IdempotencyKey: TypeSecretBundle + ":profile-secrets:" + fingerprint}, nil
+	return encryptSecretBundle(bundle, "profile-secrets", passphrase)
 }
 
 // ExportInfrastructureSecretBundle keeps SSH and hardware credentials scoped to
@@ -196,7 +181,7 @@ func ExportInfrastructureSecretBundle(ctx context.Context, database *store.Store
 	return encryptSecretBundle(bundle, "infrastructure-secrets-"+deviceID, passphrase)
 }
 
-func encryptSecretBundle(bundle portableSecretBundle, id, passphrase string) (domain.SyncObject, error) {
+func encryptSecretBundle(bundle any, id, passphrase string) (domain.SyncObject, error) {
 	plain, err := json.Marshal(bundle)
 	if err != nil {
 		return domain.SyncObject{}, err
@@ -209,10 +194,13 @@ func encryptSecretBundle(bundle portableSecretBundle, id, passphrase string) (do
 	if err != nil {
 		return domain.SyncObject{}, err
 	}
+	return domain.SyncObject{Type: TypeSecretBundle, ID: id, Operation: "upsert", Payload: payload, IdempotencyKey: secretBundleKey(plain, id, passphrase)}, nil
+}
+
+func secretBundleKey(plain []byte, id, passphrase string) string {
 	mac := hmac.New(sha256.New, []byte(passphrase))
 	_, _ = mac.Write(plain)
-	fingerprint := hex.EncodeToString(mac.Sum(nil))
-	return domain.SyncObject{Type: TypeSecretBundle, ID: id, Operation: "upsert", Payload: payload, IdempotencyKey: TypeSecretBundle + ":" + id + ":" + fingerprint}, nil
+	return TypeSecretBundle + ":" + id + ":" + hex.EncodeToString(mac.Sum(nil))
 }
 
 func PortableSecretSelection(ctx context.Context, database *store.Store) (SecretSelection, error) {
@@ -249,7 +237,7 @@ func PortableSecretSelection(ctx context.Context, database *store.Store) (Secret
 
 func RegisterSecretBundleHandler(engine *Engine, database *store.Store, secrets SecretReaderWriter, passphrase string) {
 	engine.Register(TypeSecretBundle, func(ctx context.Context, obj domain.SyncObject) error {
-		return ApplySecretBundle(ctx, database, secrets, obj, passphrase)
+		return applySecretBundle(ctx, database, secrets, obj, passphrase, engine)
 	})
 }
 
@@ -358,6 +346,10 @@ func MirrorHardwareSecretRef(ownerDeviceID, sourceTaskID, hardwareID string) str
 // ApplySecretBundle decrypts and validates the complete bundle before writing.
 // Existing local Secret Store references are retained.
 func ApplySecretBundle(ctx context.Context, database *store.Store, secrets SecretReaderWriter, obj domain.SyncObject, passphrase string) error {
+	return applySecretBundle(ctx, database, secrets, obj, passphrase, nil)
+}
+
+func applySecretBundle(ctx context.Context, database *store.Store, secrets SecretReaderWriter, obj domain.SyncObject, passphrase string, engine *Engine) error {
 	if obj.Type != TypeSecretBundle || obj.Operation != "upsert" {
 		return errors.New("object is not an upsert secret bundle")
 	}
@@ -371,6 +363,27 @@ func ApplySecretBundle(ctx context.Context, database *store.Store, secrets Secre
 	}
 	decoder := json.NewDecoder(bytes.NewReader(plain))
 	decoder.DisallowUnknownFields()
+	if strings.HasPrefix(obj.ID, nativePrefix) {
+		var entry nativeEntry
+		if !json.Valid(plain) || decoder.Decode(&entry) != nil {
+			return errNativeAccount
+		}
+		var managers NativeManagers
+		if engine != nil {
+			managers = engine.Native
+		}
+		if err := applyNative(ctx, database, secrets, managers, obj, entry, passphrase); err != nil {
+			return err
+		}
+		// Quarantined snapshots lack the original producer key. Remember
+		// their authenticated content too so recovery does not echo secrets.
+		key := secretBundleKey(plain, obj.ID, passphrase)
+		if engine != nil && key != obj.IdempotencyKey {
+			obj.IdempotencyKey = key
+			return database.MarkSyncApplied(ctx, engine.Scope, obj, engine.now())
+		}
+		return nil
+	}
 	var bundle portableSecretBundle
 	if err := decoder.Decode(&bundle); err != nil || (bundle.Version != 1 && bundle.Version != 2) {
 		return errors.New("invalid secret bundle plaintext")

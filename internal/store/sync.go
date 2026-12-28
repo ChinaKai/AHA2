@@ -146,11 +146,37 @@ func enqueueSync(item domain.SyncOutboxItem, insert func(...any) (sql.Result, er
 	return err
 }
 
+// Filter before LIMIT and counts, including backed-off outbox rows and old
+// conflicts. Keep historical records and local package deletion guards intact.
+// Only library containers could delete a project knowledge root.
+const portableSyncSQL = `object_type NOT IN ('knowledge','knowledge_proposal','knowledge_binding','knowledge_library','skill')
+ AND (object_type NOT IN ('project','product_line') OR NOT EXISTS(
+	SELECT 1 FROM sync_tombstones local WHERE local.object_type=item.object_type AND local.object_id=item.object_id
+	AND local.sync_key GLOB 'tombstone:v1:knowledge_library:*'))
+ AND (object_type<>'project' OR (NOT EXISTS(SELECT 1 FROM projects WHERE id=item.object_id AND project_type='knowledge')
+ AND NOT EXISTS(SELECT 1 FROM sync_tombstones AS root WHERE root.object_type='knowledge' AND root.object_id='knowledge_root_project_' || item.object_id)))`
+
+// Project deletion events have no payload. Reuse the same local evidence
+// as outbox filtering to identify old knowledge-library containers.
+func (s *Store) PortableSyncProject(ctx context.Context, id string) (bool, error) {
+	var portable bool
+	err := s.db.QueryRowContext(ctx, `SELECT `+portableSyncSQL+` FROM (SELECT 'project' AS object_type,? AS object_id) AS item`, id).Scan(&portable)
+	return portable, err
+}
+
+func portableProjectSQL(column string) string {
+	return ` AND (object_type<>'project' OR CASE WHEN json_valid(` + column + `) THEN
+		COALESCE(json_extract(` + column + `, '$.value.project_type'),json_extract(` + column + `, '$.project_type'),'') <> 'knowledge' ELSE 1 END)`
+}
+
+var portableOutboxSQL = portableSyncSQL + portableProjectSQL("payload_json")
+var portableConflictSQL = portableSyncSQL + portableProjectSQL("local_payload_json") + portableProjectSQL("remote_payload_json")
+
 func (s *Store) PendingSync(ctx context.Context, scope string, limit int, now time.Time) ([]domain.SyncOutboxItem, error) {
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,scope,object_type,object_id,operation,payload_json,base_version,source_version,idempotency_key,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM sync_outbox WHERE scope=? AND status='pending' AND (next_attempt_at='' OR next_attempt_at<=?) ORDER BY created_at,id LIMIT ?`, scope, timeString(now), limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,scope,object_type,object_id,operation,payload_json,base_version,source_version,idempotency_key,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM sync_outbox AS item WHERE scope=? AND status='pending' AND `+portableOutboxSQL+` AND (next_attempt_at='' OR next_attempt_at<=?) ORDER BY created_at,id LIMIT ?`, scope, timeString(now), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +199,7 @@ func (s *Store) PendingSync(ctx context.Context, scope string, limit int, now ti
 
 func (s *Store) SyncOutboxCount(ctx context.Context, scope string) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sync_outbox WHERE scope=? AND status='pending'`, scope).Scan(&count)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sync_outbox AS item WHERE scope=? AND status='pending' AND `+portableOutboxSQL, scope).Scan(&count)
 	return count, err
 }
 
@@ -355,7 +381,7 @@ func (s *Store) AddSyncConflict(ctx context.Context, v domain.SyncConflict) erro
 }
 
 func (s *Store) SyncConflicts(ctx context.Context, scope string) ([]domain.SyncConflict, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,scope,object_type,object_id,local_payload_json,remote_payload_json,local_version,remote_version,status,created_at,resolved_at FROM sync_conflicts WHERE scope=? AND status='open' ORDER BY created_at,id`, scope)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,scope,object_type,object_id,local_payload_json,remote_payload_json,local_version,remote_version,status,created_at,resolved_at FROM sync_conflicts AS item WHERE scope=? AND status='open' AND `+portableConflictSQL+` ORDER BY created_at,id`, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +405,7 @@ func (s *Store) SyncConflicts(ctx context.Context, scope string) ([]domain.SyncC
 func (s *Store) SyncConflict(ctx context.Context, scope, id string) (domain.SyncConflict, error) {
 	var v domain.SyncConflict
 	var local, remote, created, resolved string
-	err := s.db.QueryRowContext(ctx, `SELECT id,scope,object_type,object_id,local_payload_json,remote_payload_json,local_version,remote_version,status,created_at,resolved_at FROM sync_conflicts WHERE id=? AND scope=? AND status='open'`, id, scope).
+	err := s.db.QueryRowContext(ctx, `SELECT id,scope,object_type,object_id,local_payload_json,remote_payload_json,local_version,remote_version,status,created_at,resolved_at FROM sync_conflicts AS item WHERE id=? AND scope=? AND status='open' AND `+portableConflictSQL, id, scope).
 		Scan(&v.ID, &v.Scope, &v.ObjectType, &v.ObjectID, &local, &remote, &v.LocalVersion, &v.RemoteVersion, &v.Status, &created, &resolved)
 	if err != nil {
 		return domain.SyncConflict{}, err
@@ -394,7 +420,7 @@ func (s *Store) SyncConflict(ctx context.Context, scope, id string) (domain.Sync
 func (s *Store) SyncOutboxForObject(ctx context.Context, scope, objectType, objectID string) (domain.SyncOutboxItem, error) {
 	var v domain.SyncOutboxItem
 	var payload, next, created, updated string
-	err := s.db.QueryRowContext(ctx, `SELECT id,scope,object_type,object_id,operation,payload_json,base_version,source_version,idempotency_key,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM sync_outbox WHERE scope=? AND object_type=? AND object_id=? ORDER BY created_at,id LIMIT 1`,
+	err := s.db.QueryRowContext(ctx, `SELECT id,scope,object_type,object_id,operation,payload_json,base_version,source_version,idempotency_key,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM sync_outbox AS item WHERE scope=? AND object_type=? AND object_id=? AND `+portableOutboxSQL+` ORDER BY created_at,id LIMIT 1`,
 		scope, objectType, objectID).
 		Scan(&v.ID, &v.Scope, &v.Object.Type, &v.Object.ID, &v.Object.Operation, &payload, &v.Object.BaseVersion, &v.Object.SourceVersion, &v.Object.IdempotencyKey, &v.Status, &v.Attempts, &next, &v.LastError, &created, &updated)
 	if err != nil {

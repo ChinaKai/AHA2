@@ -116,8 +116,13 @@ func (m *Manager) retryUsageAfterCredentialCheck(ctx context.Context, item domai
 	if credential.ExpiresAt <= time.Now().UnixMilli() {
 		return nil, "ready", errUsageAccessExpired
 	}
-	if verified != raw && m.secrets.PutClaudeCredential(item.CredentialRef, verified) != nil {
-		return nil, "", errors.New("无法保存续期后的 Claude 凭据，请稍后重试")
+	if verified != raw {
+		original, _ := parseCredential(raw)
+		rotated := credential.AccessToken != original.AccessToken || credential.RefreshToken != original.RefreshToken || credential.ExpiresAt != original.ExpiresAt
+		if m.secrets.PutClaudeCredential(item.CredentialRef, verified) != nil ||
+			(rotated && m.store.NoteNativeRefresh(ctx, "claude", item.ID, item.CredentialRef, time.Now().UTC()) != nil) {
+			return nil, "", errors.New("无法保存续期后的 Claude 凭据，请稍后重试")
+		}
 	}
 	usage, err := m.queryUsage(ctx, credential)
 	return usage, "ready", err

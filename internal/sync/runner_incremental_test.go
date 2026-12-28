@@ -118,17 +118,17 @@ func TestRunOnceNoChangeDoesNotReapplyOrRepush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if preview.Upserts != 2 {
+	if preview.Upserts != 1 {
 		t.Fatalf("changed preview=%#v", preview)
 	}
 	if err := runner.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
 	changed := centerEvents(t, center)
-	if len(changed) != len(unchanged)+2 {
-		t.Fatalf("incremental run pushed %d events, want 2", len(changed)-len(unchanged))
+	if len(changed) != len(unchanged)+1 {
+		t.Fatalf("incremental run pushed %d events, want 1", len(changed)-len(unchanged))
 	}
-	if count := eventCountForObject(changed, "knowledge-incremental-2"); count != 1 {
+	if count := eventCountForObject(changed, "knowledge-incremental-2"); count != 0 {
 		t.Fatalf("new knowledge pushed %d times", count)
 	}
 	if count := eventCountForObject(changed, "incremental-device:conversation_incremental_c"); count != 1 {
