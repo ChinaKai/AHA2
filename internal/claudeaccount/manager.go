@@ -74,6 +74,13 @@ func WithUsageEndpoint(endpoint string) Option {
 	return func(m *Manager) { m.usageEndpoint = endpoint }
 }
 
+// WithFileLocalStore forces file-backed local credential storage inside the
+// configured home directory instead of any platform keychain. Intended for
+// isolated tests so macOS test runs never touch the real system Keychain.
+func WithFileLocalStore() Option {
+	return func(m *Manager) { m.localStore = newFileLocalStore(func() (string, error) { return m.home() }) }
+}
+
 func New(ctx context.Context, database *store.Store, secretStore *secrets.FileStore, binary string, proxy Proxy, options ...Option) *Manager {
 	m := &Manager{
 		ctx: ctx, store: database, secrets: secretStore, binary: binary, proxy: proxy,

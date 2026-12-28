@@ -176,21 +176,45 @@ test("manual and stale Codex refresh both ignore an expired host login for a con
   assert.deepEqual(calls, Array(2).fill([`/api/v1/codex-accounts/${account.id}/refresh`, "POST", null]));
 });
 
-test("a dated Codex snapshot with no visible windows does not claim it was never checked", () => {
+test("Codex timestamp hints follow visible quota rows across empty, unrelated, and 0% remaining windows", () => {
   const card = account => renderCodexAccounts([account]).split("</article>")[0];
-  for (const [locale, never, unavailable, updated] of [
-    ["zh-CN", /尚未更新额度/, /暂不可用/, /上次更新/],
-    ["en-US", /Quota not checked yet/, /Unavailable/, /Last updated/],
+  for (const [locale, never, unavailable, lastChecked, refreshUpdated, zeroLeft] of [
+    ["zh-CN", /尚未更新额度/, /暂不可用/, /上次更新/, /额度更新于/, /0% 剩余/],
+    ["en-US", /Quota not checked yet/, /Unavailable/, /Last updated/, /Quota updated/, /0% left/],
   ]) {
     applyLocale(locale);
     try {
-      const legacy = card({...quotaAccount, usage: {rate_limits: []}});
-      assert.doesNotMatch(legacy, never);
-      assert.match(legacy, unavailable);
-      assert.match(legacy, updated);
+      // Case 1: empty rate_limits array -> no visible rows, no stale timestamp hint.
+      const emptyLimits = card({...quotaAccount, usage: {rate_limits: []}});
+      assert.doesNotMatch(emptyLimits, never);
+      assert.match(emptyLimits, unavailable);
+      assert.doesNotMatch(emptyLimits, lastChecked);
+      assert.doesNotMatch(emptyLimits, refreshUpdated);
+
+      // Case 2: only non-codex rate limits -> no visible rows, no stale timestamp hint.
+      const unrelatedOnly = card({
+        ...quotaAccount,
+        usage: {rate_limits: [{id: "other", primary_window: {used_percent: 25, limit_window_seconds: 18000}}]},
+      });
+      assert.doesNotMatch(unrelatedOnly, never);
+      assert.match(unrelatedOnly, unavailable);
+      assert.doesNotMatch(unrelatedOnly, lastChecked);
+      assert.doesNotMatch(unrelatedOnly, refreshUpdated);
+
+      // Case 3: valid codex window with 0% remaining -> keeps quota row and timestamp hints.
+      const zeroRemaining = card({
+        ...quotaAccount,
+        usage: {rate_limits: [{id: "codex", primary_window: {used_percent: 100, limit_window_seconds: 18000}}]},
+      });
+      assert.match(zeroRemaining, zeroLeft);
+      assert.match(zeroRemaining, lastChecked);
+      assert.match(zeroRemaining, refreshUpdated);
+
+      // Unchecked account without usage_updated_at still claims never checked.
       const fresh = card({...quotaAccount, usage: undefined, usage_updated_at: ""});
       assert.match(fresh, never);
-      assert.doesNotMatch(fresh, updated);
+      assert.doesNotMatch(fresh, lastChecked);
+      assert.doesNotMatch(fresh, refreshUpdated);
     } finally { applyLocale("zh-CN"); }
   }
 });

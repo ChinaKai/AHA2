@@ -125,11 +125,12 @@ function refreshMessage(account: CodexAccount, warnings?: string[]): string {
 
 function usageHTML(account: CodexAccount): string {
   const rows = quotaWindows(account).map(usageRow).join("");
+  const hasRows = rows.length > 0;
   const message = refreshMessage(account);
   const checked = formatDateTime(account.usage_updated_at);
-  const last = account.usage && checked
+  const last = hasRows && checked
     ? `<small class="quota-checked">${escapeHTML(t("accounts.last", {time: checked}))}</small>` : "";
-  const cached = account.usage
+  const cached = hasRows
     ? `<small data-codex-cache="${escapeHTML(account.id)}">${account.usage_error ? t("codexRefresh.cached") : ""}</small>` : "";
   const error = message ? `<div class="codex-account-error" role="status">${escapeHTML(message)}</div>` : "";
   return (rows || `<div class="codex-limit-row empty"><span>${t("accounts.limit")}</span><small>${t(checked ? "accounts.empty" : "accounts.never")}</small></div>`) + last + cached + error;
@@ -141,7 +142,8 @@ function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string 
     const displayName = account.email || accountIdentity(account);
     const subtitle = account.label && account.label !== displayName
       ? `<small>${escapeHTML(account.label)}</small>` : "";
-    const updated = !account.usage_error && account.usage_updated_at && !account.usage_updated_at.startsWith("0001-")
+    const hasQuota = quotaWindows(account).length > 0;
+    const updated = hasQuota && !account.usage_error && account.usage_updated_at && !account.usage_updated_at.startsWith("0001-")
       ? ` · ${t("accounts.updated", {time: formatDateTime(account.usage_updated_at)})}` : "";
     const unavailable = !account.credential_configured && !account.local_login;
     const refreshTitle = t("accounts.codex") + updated;

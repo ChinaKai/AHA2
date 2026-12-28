@@ -124,7 +124,7 @@ echo '{"loggedIn":true,"authMethod":"claude.ai","email":"target@example.test","o
 		Store:          db,
 		Auth:           auth.NewService(db, "setup-test", time.Hour),
 		CodexAccounts:  codexaccount.New(ctx, db, vault, "", binary),
-		ClaudeAccounts: claudeaccount.New(ctx, db, vault, binary, nil),
+		ClaudeAccounts: claudeaccount.New(ctx, db, vault, binary, nil, claudeaccount.WithFileLocalStore()),
 	})
 	return s, dir
 }
@@ -272,7 +272,7 @@ esac
 		Store:          db,
 		Auth:           auth.NewService(db, "setup-test", time.Hour),
 		CodexAccounts:  codexaccount.New(ctx, db, vault, "", binary),
-		ClaudeAccounts: claudeaccount.New(ctx, db, vault, binary, nil, claudeaccount.WithUsageEndpoint(quota.URL+"/usage")),
+		ClaudeAccounts: claudeaccount.New(ctx, db, vault, binary, nil, claudeaccount.WithUsageEndpoint(quota.URL+"/usage"), claudeaccount.WithFileLocalStore()),
 	})
 	s.codexAccounts.SetHTTPEndpoints(quota.URL+"/token", quota.URL+"/usage", quota.URL+"/models")
 	return hostSwitchFixture{server: s, dir: dir, binary: binary}
@@ -465,7 +465,7 @@ func TestHostLoginOwnerFlow(t *testing.T) {
 						_ = os.WriteFile(filepath.Join(f.dir, ".codex", "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-invalid"}`), 0o600)
 					} else {
 						_ = os.MkdirAll(filepath.Join(f.dir, ".claude"), 0o700)
-						_ = os.WriteFile(filepath.Join(f.dir, ".claude", ".credentials.json"), []byte(`corrupt-credentials`), 0o600)
+						_ = os.WriteFile(filepath.Join(f.dir, ".claude", ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"unrecognized-token","expiresAt":4102444800000},"mcpOAuth":{"keep":"unknown-start"}}`), 0o600)
 					}
 				}
 				defer release()
@@ -563,6 +563,20 @@ func TestHostLoginOwnerFlow(t *testing.T) {
 		// Claude setup-token (no refreshToken) -> 409 incomplete credential.
 		claudeSnap := fetchSnapshot(t, "claude")
 		postSwitch(t, client, "claude", "claude-setup", csrf, makePayload(claudeSnap, "setup@example.test", "OrgSetup", true), 409, "local_switch_incomplete_credential")
+
+		// Claude corrupt .claude.json -> 409 local_switch_corrupt_config and original file untouched.
+		_ = os.MkdirAll(filepath.Join(f.dir, ".claude"), 0o700)
+		corruptCfg := `{"hasCompletedOnboarding": true, "projects": {`
+		_ = os.WriteFile(filepath.Join(f.dir, ".claude.json"), []byte(corruptCfg), 0o600)
+		corruptSnap := fetchSnapshot(t, "claude")
+		if corruptSnap.LocalLogin.Switchable {
+			t.Fatal("expected corrupt .claude.json to report switchable=false")
+		}
+		postSwitch(t, client, "claude", "claude-b", csrf, makePayload(corruptSnap, "b@example.test", "OrgB", true), 409, "local_switch_corrupt_config")
+		if got, _ := os.ReadFile(filepath.Join(f.dir, ".claude.json")); string(got) != corruptCfg {
+			t.Fatal("corrupt .claude.json was overwritten")
+		}
+		_ = os.Remove(filepath.Join(f.dir, ".claude.json"))
 
 		// Successful switch consumes token -> replay rejected with 409 local_switch_expired.
 		claudeFresh := fetchSnapshot(t, "claude")

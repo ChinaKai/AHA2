@@ -19,7 +19,7 @@ const maxCodexLocalBytes = 1 << 20
 
 var (
 	ErrLocalSwitchBusy                 = errors.New("a local Codex login switch is already in progress")
-	ErrLocalStoreUnsupported           = errors.New("Codex config.toml uses a non-file credential store; set cli_auth_credentials_store = \"file\" to switch the local login")
+	ErrLocalStoreUnsupported           = errors.New("Codex config.toml uses a non-file credential store or cannot be parsed; set cli_auth_credentials_store = \"file\" to switch the local login")
 	ErrLocalSwitchTarget               = errors.New("the selected Codex account or its credential is unavailable")
 	ErrLocalSwitchIncompleteCredential = errors.New("the selected Codex account does not contain a complete ChatGPT OAuth credential for local CLI writeback")
 	ErrLocalWrite                      = errors.New("could not write the local Codex login; the original login was verified")
@@ -42,6 +42,18 @@ type LocalSwitchResult struct {
 	AccountID  string           `json:"account_id"`
 	LocalLogin LocalLoginStatus `json:"local_login"`
 	SwitchedAt *time.Time       `json:"switched_at"`
+}
+
+// codexLocalSnapshot captures the exact config.toml decision, auth.json bytes,
+// existence, and computed status from a single read so SwitchLocal never
+// suffers TOCTOU drift between confirmation verification, source sync and
+// rollback backup.
+type codexLocalSnapshot struct {
+	status   LocalLoginStatus
+	authPath string
+	raw      []byte
+	exists   bool
+	readErr  error
 }
 
 func (m *Manager) switchNow() time.Time {
@@ -82,10 +94,10 @@ func (m *Manager) localDir() (string, error) {
 	return filepath.Join(home, ".codex"), nil
 }
 
-// parseCodexCredentialsStore reads top-level cli_auth_credentials_store from
-// config.toml. Absent or "file" means Codex CLI reads auth.json directly.
-// Any other value ("keyring", "auto", "ephemeral", etc.) can shadow auth.json
-// or ignore file writes, so AHA refuses rather than silently failing.
+// parseCodexCredentialsStore parses config.toml as a complete TOML document and
+// checks top-level cli_auth_credentials_store. Absent or "file" means Codex CLI
+// reads auth.json directly. Any parse error, non-string value, or non-file mode
+// ("keyring", "auto", "ephemeral", etc.) fails closed.
 func parseCodexCredentialsStore(dir string) (store string, supported bool, reason string) {
 	path := filepath.Join(dir, "config.toml")
 	info, err := os.Lstat(path)
@@ -99,48 +111,22 @@ func parseCodexCredentialsStore(dir string) (store string, supported bool, reaso
 	if err != nil {
 		return "unknown", false, "codex_local_config_unreadable"
 	}
-	mode := extractTOMLTopLevelString(string(data), "cli_auth_credentials_store")
+	val, found, parseErr := parseTOMLTopLevelKey(string(data), "cli_auth_credentials_store")
+	if parseErr != nil {
+		return "unknown", false, "codex_local_config_unreadable"
+	}
+	if !found {
+		return "file", true, ""
+	}
+	mode, ok := val.(string)
+	if !ok {
+		return "unknown", false, "codex_local_config_unreadable"
+	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode == "" || mode == "file" {
 		return "file", true, ""
 	}
 	return mode, false, "codex_local_store_unsupported"
-}
-
-func extractTOMLTopLevelString(content, targetKey string) string {
-	for _, rawLine := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			break
-		}
-		eq := strings.IndexByte(line, '=')
-		if eq <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:eq])
-		if key != targetKey {
-			continue
-		}
-		val := strings.TrimSpace(line[eq+1:])
-		if len(val) == 0 {
-			return ""
-		}
-		if val[0] == '"' || val[0] == '\'' {
-			quote := val[0]
-			end := strings.IndexByte(val[1:], quote)
-			if end >= 0 {
-				return strings.ToLower(strings.TrimSpace(val[1 : 1+end]))
-			}
-			return "unknown"
-		}
-		if hash := strings.IndexByte(val, '#'); hash >= 0 {
-			val = strings.TrimSpace(val[:hash])
-		}
-		return strings.ToLower(strings.TrimSpace(val))
-	}
-	return ""
 }
 
 func readRegularBounded(path string, limit int64) ([]byte, error) {
@@ -214,45 +200,54 @@ func parseLocalAuthBytes(data []byte) (accountCredentials, string, bool) {
 	return c, meta.Email, true
 }
 
-func (m *Manager) LocalStatus(items []domain.CodexAccount) LocalLoginStatus {
+func (m *Manager) snapshotLocal(items []domain.CodexAccount) codexLocalSnapshot {
 	dir, err := m.localDir()
 	if err != nil {
-		return LocalLoginStatus{
-			State:       "unsupported",
-			Store:       "unknown",
-			Switchable:  false,
-			Reason:      "codex_local_home_unavailable",
-			Fingerprint: workspace.LocalStateFingerprint([]byte("unsupported")),
+		return codexLocalSnapshot{
+			status: LocalLoginStatus{
+				State:       "unsupported",
+				Store:       "unknown",
+				Switchable:  false,
+				Reason:      "codex_local_home_unavailable",
+				Fingerprint: workspace.LocalStateFingerprint([]byte("unsupported")),
+			},
+			readErr: ErrLocalWrite,
 		}
 	}
 	storeMode, supported, reason := parseCodexCredentialsStore(dir)
 	authPath := filepath.Join(dir, "auth.json")
 	raw, exists, readErr := m.readLocalAuthFile(authPath)
-	status := LocalLoginStatus{
-		Store:      storeMode,
-		Switchable: supported,
-		Reason:     reason,
+	snap := codexLocalSnapshot{
+		authPath: authPath,
+		raw:      bytes.Clone(raw),
+		exists:   exists,
+		readErr:  readErr,
+		status: LocalLoginStatus{
+			Store:      storeMode,
+			Switchable: supported,
+			Reason:     reason,
+		},
 	}
 	if !supported {
-		status.State = "unsupported"
-		status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte(status.State), raw)
-		return status
+		snap.status.State = "unsupported"
+		snap.status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte(snap.status.State), raw)
+		return snap
 	}
 	if !exists {
-		status.State = "none"
-		status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte("none"))
-		return status
+		snap.status.State = "none"
+		snap.status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte("none"))
+		return snap
 	}
 	if readErr != nil {
-		status.State = "unknown"
-		status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte("unreadable"))
-		return status
+		snap.status.State = "unknown"
+		snap.status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte("unreadable"))
+		return snap
 	}
 	creds, email, ok := parseLocalAuthBytes(raw)
 	if !ok {
-		status.State = "unknown"
-		status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte("unknown"), raw)
-		return status
+		snap.status.State = "unknown"
+		snap.status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte("unknown"), raw)
+		return snap
 	}
 	var matchedID string
 	ambiguous := false
@@ -267,19 +262,23 @@ func (m *Manager) LocalStatus(items []domain.CodexAccount) LocalLoginStatus {
 	}
 	switch {
 	case ambiguous:
-		status.State = "unknown"
+		snap.status.State = "unknown"
 	case matchedID != "":
-		status.State = "matched"
-		status.AccountID = matchedID
-		status.Email = email
-		status.Scope = creds.AccountID
+		snap.status.State = "matched"
+		snap.status.AccountID = matchedID
+		snap.status.Email = email
+		snap.status.Scope = creds.AccountID
 	default:
-		status.State = "unmanaged"
-		status.Email = email
-		status.Scope = creds.AccountID
+		snap.status.State = "unmanaged"
+		snap.status.Email = email
+		snap.status.Scope = creds.AccountID
 	}
-	status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte(status.State), []byte(status.AccountID), raw)
-	return status
+	snap.status.Fingerprint = workspace.LocalStateFingerprint([]byte(storeMode), []byte(snap.status.State), []byte(snap.status.AccountID), raw)
+	return snap
+}
+
+func (m *Manager) LocalStatus(items []domain.CodexAccount) LocalLoginStatus {
+	return m.snapshotLocal(items).status
 }
 
 func (m *Manager) IssueSwitchConfirmation(items []domain.CodexAccount) (LocalLoginStatus, workspace.HostRuntimeInfo, string, time.Time) {
@@ -291,8 +290,8 @@ func (m *Manager) IssueSwitchConfirmation(items []domain.CodexAccount) (LocalLog
 
 // SwitchLocal writes the selected AHA managed Codex account's credential back
 // to the AHA server user's default Codex CLI location (reverse of ImportLocal).
-// It never launches a browser, never requires re-login, and never terminates
-// running tasks.
+// All verification, optional source sync, and rollback backup operate on a
+// single snapshot read under localSwitchMu to prevent check-to-backup drift.
 func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed workspace.LocalSwitchConfirmation) (LocalSwitchResult, error) {
 	if !m.localSwitchMu.TryLock() {
 		return LocalSwitchResult{}, ErrLocalSwitchBusy
@@ -310,24 +309,15 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 		return LocalSwitchResult{}, workspace.ErrSwitchConfirmationInvalid
 	}
 
+	verified, err := m.switchTokenSigner().VerifyHeader(confirmed.SwitchToken, "codex", info, m.switchNow())
+	if err != nil {
+		return LocalSwitchResult{}, err
+	}
+
 	items, err := m.List(ctx)
 	if err != nil {
 		return LocalSwitchResult{}, err
 	}
-	beforeStatus := m.LocalStatus(items)
-	if !beforeStatus.Switchable {
-		return LocalSwitchResult{}, ErrLocalStoreUnsupported
-	}
-	verified, err := m.switchTokenSigner().Verify(
-		confirmed.SwitchToken, "codex", info, beforeStatus.State, beforeStatus.Fingerprint, m.switchNow(),
-	)
-	if err != nil {
-		return LocalSwitchResult{}, err
-	}
-	if confirmed.LocalState != "" && confirmed.LocalState != beforeStatus.State {
-		return LocalSwitchResult{}, workspace.ErrSwitchLocalStateChanged
-	}
-
 	target, err := m.store.CodexAccount(ctx, targetID)
 	if err != nil || !target.CredentialConfigured || target.AccountID == "" || target.Email == "" ||
 		!strings.EqualFold(target.Email, confirmed.Email) || target.AccountID != confirmed.Scope {
@@ -338,36 +328,37 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 		return LocalSwitchResult{}, err
 	}
 
-	if !m.switchTokenSigner().Consume(verified.Nonce, verified.ExpiresAt, m.switchNow()) {
-		return LocalSwitchResult{}, workspace.ErrSwitchConfirmationExpired
+	// Single authoritative snapshot used for token fingerprint verification,
+	// optional source sync, and in-memory rollback backup.
+	snap := m.snapshotLocal(items)
+	if !snap.status.Switchable {
+		return LocalSwitchResult{}, ErrLocalStoreUnsupported
 	}
-
-	dir, err := m.localDir()
-	if err != nil {
+	if err := verified.MatchesState(snap.status.State, snap.status.Fingerprint); err != nil {
+		return LocalSwitchResult{}, err
+	}
+	if confirmed.LocalState != "" && confirmed.LocalState != snap.status.State {
+		return LocalSwitchResult{}, workspace.ErrSwitchLocalStateChanged
+	}
+	if snap.exists && snap.readErr != nil {
 		return LocalSwitchResult{}, ErrLocalWrite
 	}
-	authPath := filepath.Join(dir, "auth.json")
-	originalBytes, hadOriginal, readErr := m.readLocalAuthFile(authPath)
-	if hadOriginal && readErr != nil {
-		// Reject symlinks or unreadable special files before touching anything.
-		if info, statErr := os.Lstat(authPath); statErr == nil && !info.Mode().IsRegular() {
-			return LocalSwitchResult{}, ErrLocalWrite
-		}
-		return LocalSwitchResult{}, ErrLocalWrite
+
+	if err := m.switchTokenSigner().Consume(verified.Nonce, verified.ExpiresAt, m.switchNow()); err != nil {
+		return LocalSwitchResult{}, err
 	}
 
-	// Best-effort non-blocking sync of current local A back to AHA if A is a
-	// different managed account and local has a strictly newer token. Never
-	// blocks or fails user-confirmed switching when A is absent, unknown or busy.
-	if beforeStatus.State == "matched" && beforeStatus.AccountID != "" && beforeStatus.AccountID != target.ID && hadOriginal {
-		m.trySyncLocalSourceBack(ctx, beforeStatus.AccountID, originalBytes)
+	// Best-effort non-blocking sync of current local A back to AHA using the
+	// exact verified snapshot bytes. Never blocks or fails switching to B.
+	if snap.status.State == "matched" && snap.status.AccountID != "" && snap.status.AccountID != target.ID && snap.exists {
+		m.trySyncLocalSourceBack(ctx, snap.status.AccountID, snap.raw)
 	}
 
-	// If local is already exact target B, verify and return idempotently.
-	if beforeStatus.State == "matched" && beforeStatus.AccountID == target.ID && bytes.Equal(bytes.TrimSpace(originalBytes), bytes.TrimSpace(targetBytes)) {
+	// If local is already exact target B, return idempotently.
+	if snap.status.State == "matched" && snap.status.AccountID == target.ID && bytes.Equal(bytes.TrimSpace(snap.raw), bytes.TrimSpace(targetBytes)) {
 		return LocalSwitchResult{
 			AccountID:  target.ID,
-			LocalLogin: beforeStatus,
+			LocalLogin: snap.status,
 			SwitchedAt: nil,
 		}, nil
 	}
@@ -376,7 +367,7 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 		return LocalSwitchResult{}, err
 	}
 
-	if err := m.replaceLocalAuth(authPath, bytes.Clone(originalBytes), hadOriginal, targetBytes, target, items); err != nil {
+	if err := m.replaceLocalAuth(snap.authPath, bytes.Clone(snap.raw), snap.exists, targetBytes, target, items); err != nil {
 		return LocalSwitchResult{}, err
 	}
 
@@ -402,8 +393,6 @@ func (m *Manager) prepareTargetAuthJSON(target domain.CodexAccount) ([]byte, err
 	if err != nil || !matchesProfile(target, meta) {
 		return nil, ErrLocalSwitchIncompleteCredential
 	}
-	// Ensure normalized ChatGPT OAuth fields so standalone codex CLI uses
-	// ChatGPT login rather than an API key fallback.
 	out := make(map[string]any, len(meta.Raw)+2)
 	for k, v := range meta.Raw {
 		out[k] = v
@@ -430,12 +419,12 @@ func (m *Manager) trySyncLocalSourceBack(ctx context.Context, sourceID string, l
 	if err != nil || !source.CredentialConfigured {
 		return
 	}
-	localMeta, err := parseAuth(localBytes)
-	if err != nil || !matchesProfile(source, localMeta) {
+	localCreds, localEmail, ok := parseLocalAuthBytes(localBytes)
+	if !ok || !matchesLocal(source, localCreds, localEmail) || strings.TrimSpace(localCreds.RefreshToken) == "" {
 		return
 	}
-	localCreds, err := parseAccountCredentials(localBytes)
-	if err != nil || strings.TrimSpace(localCreds.RefreshToken) == "" {
+	localMeta, err := parseAuth(localBytes)
+	if err != nil || !matchesProfile(source, localMeta) {
 		return
 	}
 	version := m.secrets.Revision(source.CredentialRef)

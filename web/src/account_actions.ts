@@ -95,6 +95,7 @@ function switchErrorKey(code: string): string {
     case "host_login_target_changed":
     case "host_login_confirmation_invalid": return "accounts.changed";
     case "local_switch_incomplete_credential": return "accounts.switchIncomplete";
+    case "local_switch_corrupt_config": return "accounts.switchCorruptConfig";
     case "local_switch_unsupported": return "accounts.switchUnsupported";
     case "local_switch_write_failed": return "accounts.switchWriteFailed";
     case "local_switch_verify_failed": return "accounts.switchVerifyFailed";
@@ -284,7 +285,11 @@ export function bindLoginGuide(
           } else if (snapshot.alreadyLocal) {
             status.textContent = t("accounts.switchAlreadyLocal", {provider, target: liveTarget});
           } else if (snapshot.localLogin?.switchable === false) {
-            status.textContent = t("accounts.switchUnsupported");
+            status.textContent = t(
+              snapshot.localLogin.reason === "claude_local_config_corrupt"
+                ? "accounts.switchCorruptConfig"
+                : "accounts.switchUnsupported",
+            );
           } else if (isExpired(snapshot)) {
             status.textContent = t("accounts.switchExpired");
           } else {
@@ -343,7 +348,19 @@ export function bindLoginGuide(
             return;
           }
           reloadOnClose = false;
-          await changed();
+          try {
+            await changed();
+          } catch {
+            if (active !== request) return;
+            snapshot = undefined;
+            const refreshFailed = t("accounts.switchRefreshFailed", {provider, target: liveTarget});
+            notify?.("error", refreshFailed);
+            if (dialog.open) {
+              status.textContent = refreshFailed;
+              authorize.hidden = true;
+            }
+            return;
+          }
           if (active !== request) return;
           notify?.("notice", t(result.switched ? "accounts.switched" : "accounts.switchAlreadyLocal", {provider, target: liveTarget}));
           dialog.close();

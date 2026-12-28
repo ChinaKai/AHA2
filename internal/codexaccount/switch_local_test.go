@@ -207,23 +207,41 @@ func TestCodexSwitchLocalFourStartStatesAndRoundTrip(t *testing.T) {
 
 func TestCodexSwitchLocalStoreConfigAndGuards(t *testing.T) {
 	t.Run("unsupported_config_toml_stores", func(t *testing.T) {
-		for _, mode := range []string{"keyring", "auto", "ephemeral"} {
-			t.Run(mode, func(t *testing.T) {
+		cases := []struct {
+			name string
+			toml string
+		}{
+			{"bare_keyring", "cli_auth_credentials_store = \"keyring\"\n"},
+			{"bare_auto", "cli_auth_credentials_store = \"auto\"\n"},
+			{"bare_ephemeral", "cli_auth_credentials_store = \"ephemeral\"\n"},
+			{"double_quoted_key_keyring", "\"cli_auth_credentials_store\" = \"keyring\"\n"},
+			{"single_quoted_key_auto", "'cli_auth_credentials_store' = 'auto'\n"},
+			{"multiline_ephemeral", "cli_auth_credentials_store = \"\"\"ephemeral\"\"\"\n"},
+			{"multiline_before_key", "note = \"\"\"\n[not_a_table]\n\"\"\"\ncli_auth_credentials_store = \"keyring\"\n"},
+			{"non_string_value", "cli_auth_credentials_store = 123\n"},
+			{"malformed_toml", "cli_auth_credentials_store = \"file\"\nbroken = [1, 2\n"},
+			{"duplicate_key", "cli_auth_credentials_store = \"file\"\ncli_auth_credentials_store = \"file\"\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
 				m, store, _, home, _ := setupCodexSwitchManager(t)
 				dir := filepath.Join(home, ".codex")
 				if err := os.MkdirAll(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("cli_auth_credentials_store = \""+mode+"\"\n"), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(tc.toml), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				items, _ := m.List(t.Context())
 				st := m.LocalStatus(items)
-				if st.Switchable || st.Store != mode {
-					t.Fatalf("expected non-switchable %s store, got %+v", mode, st)
+				if st.Switchable {
+					t.Fatalf("expected non-switchable for %s, got %+v", tc.name, st)
 				}
 				if _, err := m.SwitchLocal(t.Context(), "acct-b", confirmCodexSwitch(t, m, store.items["acct-b"])); !errors.Is(err, ErrLocalStoreUnsupported) {
-					t.Fatalf("expected ErrLocalStoreUnsupported, got %v", err)
+					t.Fatalf("%s: expected ErrLocalStoreUnsupported, got %v", tc.name, err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "auth.json")); !os.IsNotExist(err) {
+					t.Fatalf("%s: auth.json should not have been created", tc.name)
 				}
 			})
 		}
@@ -235,12 +253,38 @@ func TestCodexSwitchLocalStoreConfigAndGuards(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cfg := "# comment\ncli_auth_credentials_store = \"file\"\n[other]\ncli_auth_credentials_store = \"keyring\"\n"
+		cfg := "# comment\n\"cli_auth_credentials_store\" = \"file\"\n[other]\ncli_auth_credentials_store = \"keyring\"\n"
 		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := m.SwitchLocal(t.Context(), "acct-b", confirmCodexSwitch(t, m, store.items["acct-b"])); err != nil {
 			t.Fatalf("expected file store to succeed, got %v", err)
+		}
+	})
+
+	t.Run("state_drift_between_confirm_and_switch_does_not_overwrite_or_pollute", func(t *testing.T) {
+		m, store, secrets, home, _ := setupCodexSwitchManager(t)
+		dir := filepath.Join(home, ".codex")
+		_ = os.MkdirAll(dir, 0o700)
+		authPath := filepath.Join(dir, "auth.json")
+		origA := syntheticCodexAuth(t, "a@example.test", "team-a", "a-1", "rt-secret-a", "2026-12-28T10:00:00Z")
+		_ = os.WriteFile(authPath, []byte(origA), 0o600)
+		origStoredA := secrets.items[store.items["acct-a"].CredentialRef]
+
+		conf := confirmCodexSwitch(t, m, store.items["acct-b"])
+
+		// External process changes local login from A to C (with newer timestamp) before SwitchLocal runs.
+		extC := syntheticCodexAuth(t, "c@example.test", "team-c", "c-ext", "rt-external-c", "2026-12-28T11:55:00Z")
+		_ = os.WriteFile(authPath, []byte(extC), 0o600)
+
+		if _, err := m.SwitchLocal(t.Context(), "acct-b", conf); !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged on external A->C drift, got %v", err)
+		}
+		if got, _ := os.ReadFile(authPath); string(got) != extC {
+			t.Fatal("external C login was overwritten on drifted switch")
+		}
+		if secrets.items[store.items["acct-a"].CredentialRef] != origStoredA {
+			t.Fatal("managed account A was polluted during drifted switch")
 		}
 	})
 

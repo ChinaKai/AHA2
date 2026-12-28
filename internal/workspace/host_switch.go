@@ -19,12 +19,16 @@ import (
 )
 
 var (
-	ErrSwitchConfirmationInvalid = errors.New("local login switch confirmation is invalid")
-	ErrSwitchConfirmationExpired = errors.New("local login switch confirmation has expired")
-	ErrSwitchLocalStateChanged   = errors.New("the local login state changed before confirmation completed")
+	ErrSwitchConfirmationInvalid  = errors.New("local login switch confirmation is invalid")
+	ErrSwitchConfirmationExpired  = errors.New("local login switch confirmation has expired")
+	ErrSwitchConfirmationCapacity = errors.New("too many active local login switch confirmations; try again shortly")
+	ErrSwitchLocalStateChanged    = errors.New("the local login state changed before confirmation completed")
 )
 
-const DefaultSwitchConfirmationTTL = 5 * time.Minute
+const (
+	DefaultSwitchConfirmationTTL = 5 * time.Minute
+	defaultMaxConsumedTokens     = 1024
+)
 
 // HostRuntimeInfo identifies the actual host, OS and service user of the
 // running AHA server process. Never derived from browser or remote workspace input.
@@ -72,9 +76,10 @@ type LocalSwitchConfirmation struct {
 // SwitchTokenSigner mints and verifies short-lived, single-use confirmation
 // tokens bound to the server host identity and observed local login snapshot.
 type SwitchTokenSigner struct {
-	key  []byte
-	mu   sync.Mutex
-	used map[string]time.Time
+	key        []byte
+	maxEntries int
+	mu         sync.Mutex
+	used       map[string]time.Time
 }
 
 func NewSwitchTokenSigner() *SwitchTokenSigner {
@@ -84,9 +89,17 @@ func NewSwitchTokenSigner() *SwitchTokenSigner {
 		copy(key, sum[:])
 	}
 	return &SwitchTokenSigner{
-		key:  key,
-		used: map[string]time.Time{},
+		key:        key,
+		maxEntries: defaultMaxConsumedTokens,
+		used:       map[string]time.Time{},
 	}
+}
+
+func (s *SwitchTokenSigner) limit() int {
+	if s.maxEntries > 0 {
+		return s.maxEntries
+	}
+	return defaultMaxConsumedTokens
 }
 
 func (s *SwitchTokenSigner) Issue(provider string, info HostRuntimeInfo, state, accountID, fingerprint string, now time.Time, ttl time.Duration) (string, time.Time) {
@@ -114,13 +127,17 @@ func (s *SwitchTokenSigner) Issue(provider string, info HostRuntimeInfo, state, 
 }
 
 type VerifiedSwitchToken struct {
-	Nonce     string
-	ExpiresAt time.Time
-	State     string
-	AccountID string
+	Nonce       string
+	ExpiresAt   time.Time
+	State       string
+	AccountID   string
+	Fingerprint string
 }
 
-func (s *SwitchTokenSigner) Verify(token, provider string, info HostRuntimeInfo, currentState, currentFingerprint string, now time.Time) (VerifiedSwitchToken, error) {
+// VerifyHeader validates the token's HMAC signature, provider, host/OS/user
+// binding, expiration, and single-use status without checking local state yet.
+// Call MatchesState against the authoritative snapshot before consuming.
+func (s *SwitchTokenSigner) VerifyHeader(token, provider string, info HostRuntimeInfo, now time.Time) (VerifiedSwitchToken, error) {
 	dot := strings.IndexByte(token, '.')
 	if dot <= 0 || dot >= len(token)-1 {
 		return VerifiedSwitchToken{}, ErrSwitchConfirmationInvalid
@@ -157,20 +174,40 @@ func (s *SwitchTokenSigner) Verify(token, provider string, info HostRuntimeInfo,
 	if alreadyUsed {
 		return VerifiedSwitchToken{}, ErrSwitchConfirmationExpired
 	}
-	if tokState != currentState || tokFingerprint != currentFingerprint {
-		return VerifiedSwitchToken{}, ErrSwitchLocalStateChanged
-	}
 	return VerifiedSwitchToken{
-		Nonce:     nonce,
-		ExpiresAt: expiresAt,
-		State:     tokState,
-		AccountID: tokAccountID,
+		Nonce:       nonce,
+		ExpiresAt:   expiresAt,
+		State:       tokState,
+		AccountID:   tokAccountID,
+		Fingerprint: tokFingerprint,
 	}, nil
 }
 
-func (s *SwitchTokenSigner) Consume(nonce string, expiresAt, now time.Time) bool {
+func (v VerifiedSwitchToken) MatchesState(currentState, currentFingerprint string) error {
+	if v.State != currentState || v.Fingerprint != currentFingerprint {
+		return ErrSwitchLocalStateChanged
+	}
+	return nil
+}
+
+func (s *SwitchTokenSigner) Verify(token, provider string, info HostRuntimeInfo, currentState, currentFingerprint string, now time.Time) (VerifiedSwitchToken, error) {
+	v, err := s.VerifyHeader(token, provider, info, now)
+	if err != nil {
+		return VerifiedSwitchToken{}, err
+	}
+	if err := v.MatchesState(currentState, currentFingerprint); err != nil {
+		return VerifiedSwitchToken{}, err
+	}
+	return v, nil
+}
+
+// Consume marks a verified nonce as used until its expiry. Expired entries are
+// pruned first, but unexpired entries are NEVER evicted; if the table remains
+// full of unexpired entries, Consume rejects the request with
+// ErrSwitchConfirmationCapacity so single-use replay protection cannot be bypassed.
+func (s *SwitchTokenSigner) Consume(nonce string, expiresAt, now time.Time) error {
 	if nonce == "" {
-		return false
+		return ErrSwitchConfirmationInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -181,19 +218,13 @@ func (s *SwitchTokenSigner) Consume(nonce string, expiresAt, now time.Time) bool
 		}
 	}
 	if _, exists := s.used[nonce]; exists {
-		return false
+		return ErrSwitchConfirmationExpired
 	}
-	if len(s.used) >= 1024 {
-		// Bounded cleanup to prevent unbounded growth in long-running servers.
-		for key := range s.used {
-			delete(s.used, key)
-			if len(s.used) < 512 {
-				break
-			}
-		}
+	if len(s.used) >= s.limit() {
+		return ErrSwitchConfirmationCapacity
 	}
 	s.used[nonce] = expiresAt
-	return true
+	return nil
 }
 
 func (s *SwitchTokenSigner) sign(encoded string) string {

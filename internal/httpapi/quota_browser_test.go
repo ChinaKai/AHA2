@@ -63,7 +63,7 @@ func TestQuotaBrowser(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s.codexAccounts.SetHTTPEndpoints(upstream.URL+"/token", upstream.URL+"/codex", upstream.URL+"/models")
-	s.claudeAccounts = claudeaccount.New(t.Context(), s.store, vault, filepath.Join(dir, "fixture-cli"), nil, claudeaccount.WithUsageEndpoint(upstream.URL+"/claude"))
+	s.claudeAccounts = claudeaccount.New(t.Context(), s.store, vault, filepath.Join(dir, "fixture-cli"), nil, claudeaccount.WithUsageEndpoint(upstream.URL+"/claude"), claudeaccount.WithFileLocalStore())
 	binary := filepath.Join(dir, "fake-agy")
 	script := `#!/bin/sh
 [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] || exit 2

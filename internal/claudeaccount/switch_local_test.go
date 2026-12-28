@@ -181,7 +181,7 @@ func TestClaudeSwitchLocalFourStartStatesPreservesFieldsAndRoundTrip(t *testing.
 				if err := os.MkdirAll(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(`not-valid-json`), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"unrecognized-token","expiresAt":4102444800000},"mcpOAuth":{"keep":"unknown-start"}}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				return func() {}
@@ -253,18 +253,22 @@ type failingClaudeStore struct {
 	credWrites    int
 }
 
-func (f *failingClaudeStore) WriteCredentials(data []byte) error {
+func (f *failingClaudeStore) WriteCredentials(snap localCredSnapshot, data []byte) error {
 	f.credWrites++
 	if f.failCredWrite {
 		return errors.New("write cred error secret-leak")
 	}
 	if f.corruptCred && f.credWrites == 1 {
-		return f.localCredentialStore.WriteCredentials([]byte(`{"claudeAiOauth":{"accessToken":"wrong-token","refreshToken":"wrong-rt","expiresAt":4102444800000}}`))
+		return f.localCredentialStore.WriteCredentials(snap, []byte(`{"claudeAiOauth":{"accessToken":"wrong-token","refreshToken":"wrong-rt","expiresAt":4102444800000}}`))
 	}
-	if f.failRollback && f.credWrites > 1 {
-		return errors.New("rollback failed")
+	return f.localCredentialStore.WriteCredentials(snap, data)
+}
+
+func (f *failingClaudeStore) RollbackCredentials(snap localCredSnapshot) bool {
+	if f.failRollback {
+		return false
 	}
-	return f.localCredentialStore.WriteCredentials(data)
+	return f.localCredentialStore.RollbackCredentials(snap)
 }
 
 func (f *failingClaudeStore) WriteConfig(data []byte) error {
@@ -272,6 +276,26 @@ func (f *failingClaudeStore) WriteConfig(data []byte) error {
 		return errors.New("write cfg error")
 	}
 	return f.localCredentialStore.WriteConfig(data)
+}
+
+type driftingClaudeStore struct {
+	localCredentialStore
+	driftTo []byte
+	onRead  int
+}
+
+func (d *driftingClaudeStore) SnapshotCredentials() localCredSnapshot {
+	d.onRead++
+	if d.onRead == 2 && len(d.driftTo) > 0 {
+		// Simulate external process switching local login to C mid-probe.
+		return localCredSnapshot{
+			PrimaryData:   d.driftTo,
+			PrimaryExists: true,
+			FileData:      d.driftTo,
+			FileExists:    true,
+		}
+	}
+	return d.localCredentialStore.SnapshotCredentials()
 }
 
 func TestClaudeSwitchLocalIncompleteAndRollbackAndGuards(t *testing.T) {
@@ -307,6 +331,91 @@ func TestClaudeSwitchLocalIncompleteAndRollbackAndGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("pretty_printed_json_preserved_semantically_and_corrupt_json_rejected", func(t *testing.T) {
+		m, home, _, accounts := setupClaudeSwitchManager(t)
+		dir := filepath.Join(home, ".claude")
+		_ = os.MkdirAll(dir, 0o700)
+		// Pretty-printed / indented nested objects must pass JSON semantic readback.
+		prettyCred := "{\n  \"claudeAiOauth\": {\n    \"accessToken\": \"access-a-1\",\n    \"refreshToken\": \"refresh-a-1\",\n    \"expiresAt\": 4102444800000,\n    \"scopes\": [\n      \"user:profile\"\n    ]\n  },\n  \"mcpOAuth\": {\n    \"github\": {\n      \"accessToken\": \"keep-indented-mcp\",\n      \"nested\": {\n        \"a\": 1,\n        \"b\": [2, 3]\n      }\n    }\n  }\n}\n"
+		prettyCfg := "{\n  \"hasCompletedOnboarding\": true,\n  \"projects\": {\n    \"/repo\": {\n      \"allowedTools\": [\n        \"Read\",\n        \"Edit\"\n      ]\n    }\n  },\n  \"oauthAccount\": {\n    \"emailAddress\": \"a@example.test\",\n    \"organizationName\": \"OrgA\"\n  }\n}\n"
+		_ = os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(prettyCred), 0o600)
+		_ = os.WriteFile(filepath.Join(home, ".claude.json"), []byte(prettyCfg), 0o600)
+
+		res, err := m.SwitchLocal(t.Context(), "claude-b", confirmClaudeSwitch(t, m, accounts["claude-b"]))
+		if err != nil || res.AccountID != "claude-b" {
+			t.Fatalf("pretty-printed JSON switch should succeed, got %v %+v", err, res)
+		}
+		gotCred, _ := os.ReadFile(filepath.Join(dir, ".credentials.json"))
+		if !strings.Contains(string(gotCred), "keep-indented-mcp") || !strings.Contains(string(gotCred), "access-b-1") {
+			t.Fatalf("pretty-printed mcpOAuth not preserved: %s", string(gotCred))
+		}
+		gotCfg, _ := os.ReadFile(filepath.Join(home, ".claude.json"))
+		if !strings.Contains(string(gotCfg), `"/repo"`) || !strings.Contains(string(gotCfg), `"b@example.test"`) {
+			t.Fatalf("pretty-printed projects or oauthAccount wrong: %s", string(gotCfg))
+		}
+
+		// Truncated / corrupt .claude.json must be rejected without overwriting.
+		corruptCfg := `{"hasCompletedOnboarding": true, "projects": {`
+		_ = os.WriteFile(filepath.Join(home, ".claude.json"), []byte(corruptCfg), 0o600)
+		if _, err := m.SwitchLocal(t.Context(), "claude-a", confirmClaudeSwitch(t, m, accounts["claude-a"])); !errors.Is(err, ErrLocalConfigCorrupt) {
+			t.Fatalf("expected ErrLocalConfigCorrupt for truncated .claude.json, got %v", err)
+		}
+		if got, _ := os.ReadFile(filepath.Join(home, ".claude.json")); string(got) != corruptCfg {
+			t.Fatal("truncated .claude.json was overwritten")
+		}
+
+		// Corrupt .credentials.json must also be rejected without overwriting.
+		_ = os.WriteFile(filepath.Join(home, ".claude.json"), []byte(prettyCfg), 0o600)
+		corruptCred := `not-valid-json`
+		_ = os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(corruptCred), 0o600)
+		if _, err := m.SwitchLocal(t.Context(), "claude-a", confirmClaudeSwitch(t, m, accounts["claude-a"])); !errors.Is(err, ErrLocalConfigCorrupt) {
+			t.Fatalf("expected ErrLocalConfigCorrupt for corrupt .credentials.json, got %v", err)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, ".credentials.json")); string(got) != corruptCred {
+			t.Fatal("corrupt .credentials.json was overwritten")
+		}
+	})
+
+	t.Run("state_drift_prevents_cross_account_writeback_pollution", func(t *testing.T) {
+		m, home, _, accounts := setupClaudeSwitchManager(t)
+		dir := filepath.Join(home, ".claude")
+		_ = os.MkdirAll(dir, 0o700)
+		credPath := filepath.Join(dir, ".credentials.json")
+		origA := syntheticClaudeCred("access-a-1", "refresh-a-1", 4102444800000)
+		_ = os.WriteFile(credPath, []byte(origA), 0o600)
+		origStoredA, _ := m.secrets.ClaudeCredential(accounts["claude-a"].CredentialRef)
+
+		// Confirmation issued while host is A.
+		conf := confirmClaudeSwitch(t, m, accounts["claude-b"])
+
+		// Case 1: external switch from A to C (with strictly newer expiresAt) before SwitchLocal.
+		newerC := syntheticClaudeCred("access-c-1", "refresh-c-newer", 4102444999999)
+		_ = os.WriteFile(credPath, []byte(newerC), 0o600)
+		if _, err := m.SwitchLocal(t.Context(), "claude-b", conf); !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged on external A->C drift, got %v", err)
+		}
+		if got, _ := os.ReadFile(credPath); string(got) != newerC {
+			t.Fatal("external C credential was overwritten on drifted switch")
+		}
+		if gotA, _ := m.secrets.ClaudeCredential(accounts["claude-a"].CredentialRef); gotA != origStoredA {
+			t.Fatal("managed account A was polluted with C credentials")
+		}
+
+		// Case 2: mid-probe drift (file mutates while hostStatus CLI runs).
+		_ = os.WriteFile(credPath, []byte(origA), 0o600)
+		conf2 := confirmClaudeSwitch(t, m, accounts["claude-b"])
+		m.localStore = &driftingClaudeStore{
+			localCredentialStore: newFileLocalStore(m.home),
+			driftTo:              []byte(newerC),
+		}
+		if _, err := m.SwitchLocal(t.Context(), "claude-b", conf2); !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged on mid-probe drift, got %v", err)
+		}
+		if gotA, _ := m.secrets.ClaudeCredential(accounts["claude-a"].CredentialRef); gotA != origStoredA {
+			t.Fatal("managed account A was polluted during mid-probe drift")
+		}
+	})
+
 	t.Run("rollback_on_write_and_verify_failure", func(t *testing.T) {
 		m, home, _, accounts := setupClaudeSwitchManager(t)
 		dir := filepath.Join(home, ".claude")
@@ -316,7 +425,7 @@ func TestClaudeSwitchLocalIncompleteAndRollbackAndGuards(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(origCred), 0o600)
 		_ = os.WriteFile(filepath.Join(home, ".claude.json"), []byte(origCfg), 0o600)
 
-		base := newDefaultLocalStore(m.home)
+		base := newFileLocalStore(m.home)
 
 		// Config write failure rolls back credentials too.
 		m.localStore = &failingClaudeStore{localCredentialStore: base, failCfgWrite: true}

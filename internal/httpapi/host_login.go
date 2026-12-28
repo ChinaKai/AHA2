@@ -90,8 +90,12 @@ func localSwitchHTTPError(err error) (int, string, string) {
 		return http.StatusBadRequest, "local_switch_confirmation_invalid", workspace.ErrSwitchConfirmationInvalid.Error()
 	case errors.Is(err, workspace.ErrSwitchConfirmationExpired):
 		return http.StatusConflict, "local_switch_expired", workspace.ErrSwitchConfirmationExpired.Error()
+	case errors.Is(err, workspace.ErrSwitchConfirmationCapacity):
+		return http.StatusTooManyRequests, "local_switch_busy", workspace.ErrSwitchConfirmationCapacity.Error()
 	case errors.Is(err, workspace.ErrSwitchLocalStateChanged):
 		return http.StatusConflict, "local_login_changed", workspace.ErrSwitchLocalStateChanged.Error()
+	case errors.Is(err, claudeaccount.ErrLocalConfigCorrupt):
+		return http.StatusConflict, "local_switch_corrupt_config", claudeaccount.ErrLocalConfigCorrupt.Error()
 	case errors.Is(err, codexaccount.ErrLocalSwitchBusy):
 		return http.StatusConflict, "local_switch_busy", codexaccount.ErrLocalSwitchBusy.Error()
 	case errors.Is(err, claudeaccount.ErrLocalSwitchBusy):

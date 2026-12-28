@@ -197,8 +197,8 @@ func sameProfileDirectory(want, got string, windows bool) bool {
 
 func (m *Manager) ImportLocal(ctx context.Context) (domain.ClaudeAccount, error) {
 	store := m.credStore()
-	rawBytes, exists, err := store.ReadCredentials()
-	if err != nil || !exists {
+	credSnap := store.SnapshotCredentials()
+	if credSnap.PrimaryErr != nil || !credSnap.PrimaryExists {
 		return domain.ClaudeAccount{}, ErrLocalUnavailable
 	}
 	// Read only the native CLI's account identity from the default config.
@@ -209,7 +209,7 @@ func (m *Manager) ImportLocal(ctx context.Context) (domain.ClaudeAccount, error)
 	if data, cfgExists, cfgErr := store.ReadConfig(); cfgErr == nil && cfgExists {
 		_ = json.Unmarshal(data, &config)
 	}
-	return m.importCredential(ctx, string(rawBytes), "", config.OAuthAccount)
+	return m.importCredential(ctx, string(credSnap.PrimaryData), "", config.OAuthAccount)
 }
 
 func (m *Manager) ImportJSON(ctx context.Context, raw, label string) (domain.ClaudeAccount, error) {

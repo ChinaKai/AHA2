@@ -92,7 +92,7 @@ printf '%s' '` + fixtureCredential + `' > .credentials.json
 		_, _ = io.WriteString(w, `{"five_hour":{"utilization":5},"seven_day":{"utilization":10}}`)
 	}))
 	t.Cleanup(usage.Close)
-	return New(t.Context(), database, secretStore, binary, nil, WithUsageEndpoint(usage.URL+"/api/oauth/usage")), tmp, secretPath
+	return New(t.Context(), database, secretStore, binary, nil, WithUsageEndpoint(usage.URL+"/api/oauth/usage"), WithFileLocalStore()), tmp, secretPath
 }
 
 func awaitLogin(t *testing.T, m *Manager, id, status string) Login {
