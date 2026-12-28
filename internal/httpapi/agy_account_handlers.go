@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 
 	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/store"
@@ -27,8 +28,9 @@ func (s *Server) listAgyAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "agy_usage_store_failed")
 		return
 	}
+	host, _ := os.Hostname()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "accounts": items, "local_login": login, "local_usage": usage,
+		"ok": true, "accounts": items, "host": host, "switch_supported": s.agyAccounts.CanSwitchLocal(), "local_login": login, "local_usage": usage,
 	})
 }
 

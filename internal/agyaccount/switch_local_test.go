@@ -134,7 +134,7 @@ func TestSwitchLocalTokenComparison(t *testing.T) {
 			original := switchToken(tc.email, tc.access, tc.refresh, tc.expiry)
 			host.token = []byte(original)
 			previous := catalog.tokens["source"]
-			result, err := manager.switchLocal(t.Context(), "target", accounts, catalog)
+			result, err := manager.switchLocal(t.Context(), "target", accounts, catalog, SwitchConfirmation{Source: tc.email, Target: switchTargetEmail})
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("switch error = %v, want %v", err, tc.err)
 			}
@@ -169,7 +169,7 @@ func TestSwitchLocalGuards(t *testing.T) {
 		original := switchToken(switchSourceEmail, "new-access", "new-refresh", switchLaterExpiry)
 		host.token = []byte(original)
 		accounts.listErr = errors.New("the source lookup must be skipped")
-		result, err := manager.switchLocal(t.Context(), "source", accounts, catalog)
+		result, err := manager.switchLocal(t.Context(), "source", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchSourceEmail})
 		if err != nil || result.LocalLogin.AccountID != "source" || result.SwitchedAt != nil ||
 			host.writes != 0 || string(host.token) != original || catalog.puts != 0 {
 			t.Fatal("the current login should be a no-op")
@@ -179,11 +179,22 @@ func TestSwitchLocalGuards(t *testing.T) {
 		manager, host, accounts, catalog, _ := switchFixture()
 		accounts.listErr = errors.New("fixture-private-detail")
 		original := bytes.Clone(host.token)
-		if _, err := manager.switchLocal(t.Context(), "target", accounts, catalog); !errors.Is(err, ErrAccountStore) {
+		if _, err := manager.switchLocal(t.Context(), "target", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchTargetEmail}); !errors.Is(err, ErrAccountStore) {
 			t.Fatalf("switch error = %v, want %v", err, ErrAccountStore)
 		}
 		if host.writes != 0 || !bytes.Equal(host.token, original) || len(catalog.ops) != 0 {
 			t.Fatal("the switch accessed a catalog credential or changed the local credential after a source lookup failure")
+		}
+	})
+	t.Run("target held by a Turn or quota check", func(t *testing.T) {
+		manager, host, accounts, catalog, _ := switchFixture()
+		unlock, err := manager.LockAccount(t.Context(), "target")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		if _, err := manager.switchLocal(t.Context(), "target", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchTargetEmail}); !errors.Is(err, store.ErrAgyAccountInUse) || host.writes != 0 {
+			t.Fatal("the switch should refuse a busy target")
 		}
 	})
 	t.Run("source held by a Turn", func(t *testing.T) {
@@ -193,7 +204,7 @@ func TestSwitchLocalGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer unlock()
-		if _, err := manager.switchLocal(t.Context(), "target", accounts, catalog); !errors.Is(err, store.ErrAgyAccountInUse) || host.writes != 0 {
+		if _, err := manager.switchLocal(t.Context(), "target", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchTargetEmail}); !errors.Is(err, store.ErrAgyAccountInUse) || host.writes != 0 {
 			t.Fatal("the switch should refuse a busy source")
 		}
 	})
@@ -226,7 +237,7 @@ func TestSwitchLocalGuards(t *testing.T) {
 			manager, host, accounts, catalog, _ := switchFixture()
 			tc.change(host, catalog)
 			original := bytes.Clone(host.token)
-			if _, err := manager.switchLocal(t.Context(), "target", accounts, catalog); !errors.Is(err, tc.want) {
+			if _, err := manager.switchLocal(t.Context(), "target", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchTargetEmail}); !errors.Is(err, tc.want) {
 				t.Fatalf("switch error = %v, want %v", err, tc.want)
 			}
 			if host.writes != 0 || !bytes.Equal(host.token, original) {
@@ -281,7 +292,7 @@ func TestSwitchLocalRollback(t *testing.T) {
 				}
 				return nil
 			}
-			if _, err := manager.switchLocal(ctx, "target", accounts, catalog); !errors.Is(err, tc.want) || strings.Contains(err.Error(), "fixture-private-detail") {
+			if _, err := manager.switchLocal(ctx, "target", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchTargetEmail}); !errors.Is(err, tc.want) || strings.Contains(err.Error(), "fixture-private-detail") {
 				t.Fatalf("switch did not return the expected sanitized error %v", tc.want)
 			}
 			restored := bytes.Equal(host.token, original)
@@ -310,7 +321,7 @@ func TestSwitchLocalAndQuotaShareLock(t *testing.T) {
 		checkDone <- err
 	}()
 	<-reading
-	_, switchErr := manager.switchLocal(t.Context(), "target", accounts, catalog)
+	_, switchErr := manager.switchLocal(t.Context(), "target", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchTargetEmail})
 	close(releaseRead)
 	if !errors.Is(switchErr, ErrLocalSwitchBusy) || !errors.Is(<-checkDone, ErrLocalLoginChanged) {
 		t.Fatal("quota check did not exclude the switch")
@@ -325,12 +336,12 @@ func TestSwitchLocalAndQuotaShareLock(t *testing.T) {
 	}
 	switchDone := make(chan error, 1)
 	go func() {
-		_, err := manager.switchLocal(t.Context(), "target", accounts, catalog)
+		_, err := manager.switchLocal(t.Context(), "target", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchTargetEmail})
 		switchDone <- err
 	}()
 	<-writing
 	_, checkErr := manager.CheckLocalUsage(t.Context(), switchSourceEmail)
-	_, duplicateErr := manager.switchLocal(t.Context(), "target", accounts, catalog)
+	_, duplicateErr := manager.switchLocal(t.Context(), "target", accounts, catalog, SwitchConfirmation{Source: switchSourceEmail, Target: switchTargetEmail})
 	close(releaseWrite)
 	if !errors.Is(checkErr, ErrUsageBusy) || !errors.Is(duplicateErr, ErrLocalSwitchBusy) || <-switchDone != nil {
 		t.Fatal("switch did not exclude quota checks and other switches")
@@ -346,7 +357,7 @@ func TestSwitchLocalUnsupportedPlatforms(t *testing.T) {
 		t.Fatal("unsupported switch tried to read the host credential")
 		return nil, nil
 	})
-	if _, err := manager.SwitchLocal(t.Context(), "target"); !errors.Is(err, ErrLocalSwitchUnsupported) {
+	if _, err := manager.SwitchLocal(t.Context(), "target", SwitchConfirmation{}); !errors.Is(err, ErrLocalSwitchUnsupported) {
 		t.Fatalf("switch error = %v, want unsupported", err)
 	}
 }

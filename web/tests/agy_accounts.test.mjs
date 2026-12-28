@@ -47,12 +47,15 @@ test("the local login comes first and an unimported login stays out of the catal
   applyLocale("zh-CN");
   const other = {...account, id: "agy-2", label: "other@example.test", email: "other@example.test"};
   const matched = renderAgyAccounts([other, account], {email: account.email, account_id: account.id});
-  assert.match(matched, /owner@example\.test[\s\S]*本机登录[\s\S]*检测额度[\s\S]*other@example\.test/);
+  assert.match(matched, /owner@example\.test[\s\S]*本机登录[\s\S]*刷新额度[\s\S]*other@example\.test/);
+  assert.equal(matched.match(/data-account-action="refresh"/g)?.length, 2);
+  assert.equal(matched.match(/class="agy-usage-result"/g)?.length, 2);
+  assert.equal(matched.match(/data-managed-usage=/g)?.length, 1);
   assert.equal(matched.match(/id="check-local-agy-usage"/g)?.length, 1);
   assert.equal(matched.match(/data-delete-agy-account=/g)?.length, 2);
 
   const unimported = renderAgyAccounts([other], {email: account.email, import_hint: "import_local_login"});
-  assert.match(unimported, /owner@example\.test[\s\S]*本机登录未导入[\s\S]*导入本机登录[\s\S]*检测额度[\s\S]*other@example\.test/);
+  assert.match(unimported, /owner@example\.test[\s\S]*本机登录未导入[\s\S]*导入本机登录[\s\S]*刷新额度[\s\S]*other@example\.test/);
   assert.equal(unimported.match(/data-delete-agy-account=/g)?.length, 1);
   assert.doesNotMatch(renderAgyAccounts([other]), /id="check-local-agy-usage"/);
 });
@@ -483,14 +486,14 @@ test("JSON import reports created, updated and per-row failures inside the dialo
 test("switch local login confirms the target, prevents duplicates and refreshes the local card", async t => {
   applyLocale("zh-CN");
   const other = {...account, id: "agy/2", label: "target@example.test", email: "target@example.test"};
-  const button = element({dataset: {switchLocalAgyAccount: other.id, email: other.email}});
-  const another = element({dataset: {switchLocalAgyAccount: "agy-3", email: "another@example.test"}});
+  const button = element({dataset: {switchLocalAgyAccount: other.id, email: other.email, source: account.email, host: "host-1"}});
+  const another = element({dataset: {switchLocalAgyAccount: "agy-3", source: account.email, email: "another@example.test"}});
   const unavailable = element({disabled: true, dataset: {switchLocalAgyAccount: "agy-4", email: "missing@example.test", unavailable: ""}});
   const dom = installDocument({"[data-switch-local-agy-account]": [button, another, unavailable]});
   const matched = renderAgyAccounts([other, account], {email: account.email, account_id: account.id});
-  assert.match(matched, /data-switch-local-agy-account="agy\/2"[^>]*>切到本机/);
+  assert.match(matched, /data-switch-local-agy-account="agy\/2"[^>]*aria-label="切到本机"[^>]*><svg/);
   assert.doesNotMatch(matched, /data-switch-local-agy-account="agy-1"/);
-  assert.match(renderAgyAccounts([{...other, credential_configured: false}]), /data-switch-local-agy-account="agy\/2"[^>]* disabled/);
+  assert.match(renderAgyAccounts([{...other, credential_configured: false}], {email: account.email}), /data-switch-local-agy-account="agy\/2"[^>]* disabled/);
   const oldWindow = globalThis.window;
   t.after(() => { dom.restore(); globalThis.window = oldWindow; });
   const confirms = [];
@@ -502,6 +505,7 @@ test("switch local login confirms the target, prevents duplicates and refreshes 
   let page = "";
   t.mock.method(globalThis, "fetch", (path, options) => {
     assert.equal(path, "/api/v1/agy-accounts/agy%2F2/switch-local");
+    assert.deepEqual(JSON.parse(options.body), {source: account.email, target: other.email});
     assert.equal(options.method, "POST");
     calls++;
     return new Promise(resolve => { respond = resolve; });
@@ -519,14 +523,15 @@ test("switch local login confirms the target, prevents duplicates and refreshes 
   assert.equal(confirms.length, 0);
   await button.click();
   assert.equal(calls, 0);
-  assert.match(confirms[0], /默认登录切换为 target@example\.test[\s\S]*先关闭[\s\S]*同步回 AHA[\s\S]*Task 仍使用各自的账号[\s\S]*仍跟随主机/);
+  assert.match(confirms[0], /host-1.*默认登录切换为 target@example\.test[\s\S]*先关闭[\s\S]*同步回 AHA[\s\S]*Task 仍使用各自的账号[\s\S]*仍跟随主机/);
 
   confirmed = true;
   const first = button.click();
   assert.equal(button.disabled, true);
-  assert.equal(button.textContent, "正在切换…");
+  assert.equal(button.getAttribute("title"), "正在切换…");
+  assert.match(button.innerHTML, /icon spin/);
   assert.equal(another.disabled, true);
-  assert.match(renderAgyAccounts([other]), /data-switch-local-agy-account="agy\/2"[^>]* disabled/);
+  assert.match(renderAgyAccounts([other], {email: account.email}), /data-switch-local-agy-account="agy\/2"[^>]* disabled/);
   await button.click();
   await another.click();
   assert.equal(calls, 1);
@@ -544,7 +549,7 @@ test("switch local login confirms the target, prevents duplicates and refreshes 
 
 test("switch local login failures use readable feedback and allow a retry", async t => {
   applyLocale("zh-CN");
-  const button = element({dataset: {switchLocalAgyAccount: account.id, email: account.email}});
+  const button = element({dataset: {switchLocalAgyAccount: account.id, email: account.email, source: "before@example.test"}});
   const dom = installDocument({"[data-switch-local-agy-account]": [button]});
   const oldWindow = globalThis.window;
   globalThis.window = {confirm: () => true};
@@ -560,7 +565,8 @@ test("switch local login failures use readable feedback and allow a retry", asyn
 
   await button.click();
   assert.equal(button.disabled, false);
-  assert.equal(button.textContent, "切到本机");
+  assert.equal(button.getAttribute("title"), "切到本机");
+  assert.match(button.innerHTML, /<svg/);
   assert.equal(messages[0].kind, "error");
   assert.match(messages[0].message, /严重错误[\s\S]*重新登录原账号/);
   assert.doesNotMatch(messages[0].message, /fixture-private-detail/);
@@ -572,7 +578,7 @@ test("managed checks stay on the requested row through concurrent replies, failu
   const missing = {...account, id: "missing", credential_configured: false};
   const html = renderAgyAccounts([account, other, missing], null);
   assert.equal(html.match(/data-managed-usage=/g)?.length, 2);
-  assert.match(html, /data-switch-local-agy-account="b\/id"/);
+  assert.match(html, /data-login-guide="agy" data-id="b\/id"/);
   assert.doesNotMatch(html, /data-managed-usage="missing"|check-local-agy-usage/);
   const row = item => {
     const result = element();

@@ -42,13 +42,20 @@ type agyCredentialStore interface {
 	PutAgyCredential(string, string) error
 }
 
-// SwitchLocal changes the default login of the AHA server user. A Turn using
-// a catalog account still obtains its credential through PrepareProfile.
-func (m *Manager) SwitchLocal(ctx context.Context, targetID string) (LocalSwitch, error) {
-	return m.switchLocal(ctx, targetID, m.store, m.secrets)
+func (m *Manager) CanSwitchLocal() bool { return m.localWriter != nil || localCredentialWriteSupported }
+
+type SwitchConfirmation struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
 }
 
-func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agyAccountReader, credentials agyCredentialStore) (LocalSwitch, error) {
+// SwitchLocal changes the default login of the AHA server user. A Turn using
+// a catalog account still obtains its credential through PrepareProfile.
+func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed SwitchConfirmation) (LocalSwitch, error) {
+	return m.switchLocal(ctx, targetID, m.store, m.secrets, confirmed)
+}
+
+func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agyAccountReader, credentials agyCredentialStore, confirmed SwitchConfirmation) (LocalSwitch, error) {
 	writer := m.localWriter
 	if writer == nil {
 		if !localCredentialWriteSupported {
@@ -61,6 +68,13 @@ func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agy
 	}
 	defer m.usageMu.Unlock()
 
+	// Neither a Turn nor a managed probe may rotate the target under us.
+	release, err := m.lockAccount(ctx, targetID, false)
+	if err != nil {
+		return LocalSwitch{}, err
+	}
+	defer release()
+
 	// Read the target email now to detect a no-op. Read its credential after source sync.
 	target, err := readAvailableAccount(ctx, targetID, accounts)
 	if errors.Is(err, ErrAccountUnavailable) {
@@ -70,7 +84,7 @@ func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agy
 		return LocalSwitch{}, err
 	}
 	targetEmail := normalizeEmail(target.Email)
-	if targetEmail == "" {
+	if targetEmail == "" || targetEmail != normalizeEmail(confirmed.Target) {
 		return LocalSwitch{}, ErrLocalSwitchTarget
 	}
 	original, err := m.localToken()
@@ -87,6 +101,9 @@ func (m *Manager) switchLocal(ctx context.Context, targetID string, accounts agy
 
 	sameLogin := localIdentity.email == targetEmail
 	if !sameLogin {
+		if localIdentity.email != normalizeEmail(confirmed.Source) {
+			return LocalSwitch{}, ErrLocalLoginChanged
+		}
 		source, unlock, err := m.lockAccountByEmail(ctx, localIdentity.email, accounts)
 		if err != nil {
 			return LocalSwitch{}, err

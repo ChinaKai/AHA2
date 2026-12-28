@@ -1,3 +1,4 @@
+import {accountAction, bindLoginGuide, localBadge, loginGuide, updateAction} from "./account_actions.js";
 import {formatDateTime} from "./date_time.js";
 import {api} from "./api.js";
 import {icon} from "./icons.js";
@@ -74,10 +75,10 @@ function quotaWindows(account: CodexAccount): CodexUsageWindow[] {
 
 function quotaLabel(seconds: number): string {
   const days = seconds / (24 * 60 * 60);
-  if (days >= 6 && days <= 8) return "周额度";
-  if (days >= 28 && days <= 31) return "月额度";
-  if (seconds >= 24 * 60 * 60 && Number.isInteger(days)) return `${days} 天额度`;
-  return `${Math.round(seconds / (60 * 60))} 小时额度`;
+  if (days >= 6 && days <= 8) return t("accounts.weekly");
+  if (days >= 28 && days <= 31) return t("accounts.monthly");
+  if (seconds >= 24 * 60 * 60 && Number.isInteger(days)) return t("accounts.days", {n: days});
+  return t("accounts.hours", {n: Math.round(seconds / (60 * 60))});
 }
 
 function usageRow(quota: CodexUsageWindow): string {
@@ -86,8 +87,8 @@ function usageRow(quota: CodexUsageWindow): string {
   const tone = remaining <= 10 ? "bad" : remaining <= 30 ? "warn" : "good";
   const reset = resetLabel(quota.reset_at);
   return `<div class="codex-limit-row ${tone}">
-    <span>${label}</span><progress max="100" value="${remaining}" title="${label}剩余 ${remaining}%"></progress>
-    <strong>${remaining}% 剩余</strong>${reset ? `<small>${escapeHTML(reset)} 重置</small>` : ""}
+    <span>${label}</span><progress max="100" value="${remaining}" title="${t("accounts.bar", {label, percent: remaining})}" aria-label="${t("accounts.bar", {label, percent: remaining})}"></progress>
+    <strong>${t("accounts.remaining", {percent: remaining})}</strong>${reset ? `<small>${t("accounts.reset", {time: escapeHTML(reset)})}</small>` : ""}
   </div>`;
 }
 
@@ -105,6 +106,7 @@ function refreshReason(raw?: string): string {
 }
 
 function refreshFailure(error: unknown): string {
+  if ((error as {code?: string})?.code === "codex_local_login_changed") return t("accounts.changed");
   const status = (error as {status?: number} | null)?.status;
   const reason = status === 429 ? "rate_limit" : status === 408 || status === 504 ? "timeout"
     : error instanceof Error && error.name === "AbortError" ? "cancelled"
@@ -127,7 +129,7 @@ function usageHTML(account: CodexAccount): string {
   const cached = account.usage
     ? `<small data-codex-cache="${escapeHTML(account.id)}">${account.usage_error ? t("codexRefresh.cached") : ""}</small>` : "";
   const error = message ? `<div class="codex-account-error" role="status">${escapeHTML(message)}</div>` : "";
-  return (rows || (!account.usage_error ? '<div class="codex-limit-row empty"><span>额度</span><small>暂不可用</small></div>' : "")) + cached + error;
+  return (rows || (!account.usage_error ? `<div class="codex-limit-row empty"><span>${t("accounts.limit")}</span><small>${t("accounts.empty")}</small></div>` : "")) + cached + error;
 }
 
 function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string {
@@ -137,16 +139,21 @@ function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string 
     const subtitle = account.label && account.label !== displayName
       ? `<small>${escapeHTML(account.label)}</small>` : "";
     const updated = !account.usage_error && account.usage_updated_at && !account.usage_updated_at.startsWith("0001-")
-      ? `，额度更新于 ${formatDateTime(account.usage_updated_at)}` : "";
+      ? ` · ${t("accounts.updated", {time: formatDateTime(account.usage_updated_at)})}` : "";
+    const unavailable = !account.credential_configured && !account.local_login;
+    const refreshTitle = t("accounts.codex") + updated;
+    const refresh = accountAction(`data-refresh-codex-account="${escapeHTML(account.id)}" data-refresh-title="${escapeHTML(refreshTitle)}"${unavailable ? " data-unavailable" : ""}`,
+      t("accounts.codex"), "refresh", refreshingAccounts.has(account.id), unavailable, refreshTitle);
     const credentialStatus = account.credential_configured
       ? account.plan_type || "Ready" : t("codexImport.credentialMissing");
     return `<article class="codex-account-card">
       <div class="codex-account-head">
         <div class="item-title">${icon("model")}<div><strong>${escapeHTML(displayName)}</strong>${subtitle}</div></div>
         <div class="codex-account-meta">
+          ${localBadge(account)}
           <span class="status ${account.credential_configured ? "good" : "warn"}">${escapeHTML(credentialStatus)}</span>
-          ${resetCredits > 0 ? `<span class="codex-reset-credit">重置券 ${resetCredits}</span>` : ""}
-          <span class="row-actions"><button type="button" data-refresh-codex-account="${account.id}" class="icon-button" title="刷新额度和模型${escapeHTML(updated)}"${account.credential_configured ? "" : " disabled"}>${icon("refresh")}</button><button type="button" data-delete-codex-account="${account.id}" class="icon-button" title="删除账号">${icon("close")}</button></span>
+          ${resetCredits > 0 ? `<span class="codex-reset-credit">${t("accounts.credits", {n: resetCredits})}</span>` : ""}
+          <span class="row-actions">${refresh}${loginGuide("Codex", account)}<button type="button" data-delete-codex-account="${escapeHTML(account.id)}" class="icon-button" title="${t("accounts.delete")}" aria-label="${t("accounts.delete")}">${icon("close")}</button></span>
         </div>
       </div>
       ${usageHTML(account)}
@@ -182,6 +189,7 @@ export function bindCodexAccounts(options: {
   onChanged: () => Promise<void>;
   setMessage: (kind: "error" | "notice", message: string) => void;
 }): void {
+  bindLoginGuide("Codex", options.onChanged);
   let loginID = "";
   const status = (message: string, bad = false): void => {
     const node = document.querySelector<HTMLElement>("#codex-login-status");
@@ -204,6 +212,7 @@ export function bindCodexAccounts(options: {
     if (iconOnly) {
       button.innerHTML = icon("spinner", true);
       button.setAttribute("title", label);
+      button.setAttribute("aria-busy", "true");
     } else {
       button.textContent = label;
     }
@@ -215,6 +224,7 @@ export function bindCodexAccounts(options: {
       options.setMessage("error", message);
       onError?.(message);
     } finally {
+      if (iconOnly) button.setAttribute("aria-busy", "false");
       button.removeAttribute("disabled");
       button.innerHTML = original;
       if (originalTitle === null) button.removeAttribute("title");
@@ -230,7 +240,7 @@ export function bindCodexAccounts(options: {
     refreshingAccounts.add(id);
     if (notify) staleRefresher.recordAttempt(id);
     try {
-      const result = await api.refreshCodexAccount(id);
+      const result = await api.refreshCodexAccount(id, options.accounts.find(account => account.id === id)?.local_login);
       if (result.account?.id !== id) throw new Error("failed");
       if (notify) {
         const message = refreshMessage(result.account, result.warnings);
@@ -245,6 +255,12 @@ export function bindCodexAccounts(options: {
       throw error;
     } finally {
       refreshingAccounts.delete(id);
+      // A different row can trigger a list render before this POST settles.
+      for (const live of document.querySelectorAll<HTMLButtonElement>("[data-refresh-codex-account]")) {
+        if (live.dataset.refreshCodexAccount === id && live.getAttribute("aria-busy") === "true") {
+          updateAction(live, "refresh", live.dataset.refreshTitle || t("accounts.codex"), false, live.dataset.unavailable !== undefined);
+        }
+      }
     }
   };
 
@@ -358,7 +374,7 @@ export function bindCodexAccounts(options: {
   }));
   document.querySelectorAll<HTMLElement>("[data-refresh-codex-account]").forEach(button => button.addEventListener("click", () => {
     const id = button.dataset.refreshCodexAccount || "";
-    void busy(button, "刷新中", async () => {
+    void busy(button, t("accounts.busy"), async () => {
       await refreshAccount(id, true);
       await options.onChanged();
     }, undefined, true);

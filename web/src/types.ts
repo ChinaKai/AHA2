@@ -573,6 +573,8 @@ export interface ClaudeModelOption {
 }
 
 export interface ClaudeAccount {
+  host?: string;
+  local_login?: boolean;
   id: string;
   label: string;
   email?: string;
@@ -606,6 +608,8 @@ export interface ClaudeScopedUsageWindow extends ClaudeUsageWindow {
 }
 
 export interface AgyAccount {
+  host?: string;
+  switch_supported?: boolean;
   id: string;
   label: string;
   email: string;
@@ -654,6 +658,8 @@ export interface AgyLogin {
 }
 
 export interface CodexAccount {
+  host?: string;
+  local_login?: boolean;
   id: string;
   label: string;
   email?: string;

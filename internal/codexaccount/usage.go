@@ -42,6 +42,10 @@ func (e *accountHTTPError) Error() string {
 }
 
 func (m *Manager) RefreshAccount(ctx context.Context, id string) (RefreshResult, error) {
+	return m.RefreshFrom(ctx, id, false)
+}
+
+func (m *Manager) RefreshFrom(ctx context.Context, id string, local bool) (RefreshResult, error) {
 	unlock := m.LockAccount(id)
 	defer unlock()
 
@@ -49,13 +53,25 @@ func (m *Manager) RefreshAccount(ctx context.Context, id string) (RefreshResult,
 	if err != nil {
 		return RefreshResult{}, fmt.Errorf("Codex 账号不存在: %w", err)
 	}
-	authJSON, ok := m.secrets.Get(account.CredentialRef)
-	if !ok || strings.TrimSpace(authJSON) == "" {
-		return RefreshResult{}, fmt.Errorf("Codex 账号凭据未配置")
-	}
-	credentials, err := parseAccountCredentials([]byte(authJSON))
-	if err != nil {
-		return RefreshResult{}, err
+	var credentials accountCredentials
+	if local {
+		var email string
+		credentials, email = localCredentials()
+		if !matchesLocal(account, credentials, email) {
+			return RefreshResult{}, ErrLocalChanged
+		}
+	} else {
+		authJSON, ok := m.secrets.Get(account.CredentialRef)
+		if !ok || strings.TrimSpace(authJSON) == "" {
+			return RefreshResult{}, fmt.Errorf("Codex 账号凭据未配置")
+		}
+		credentials, err = parseAccountCredentials([]byte(authJSON))
+		if err != nil {
+			return RefreshResult{}, err
+		}
+		if account.AccountID != "" && credentials.AccountID != account.AccountID {
+			return RefreshResult{}, errors.New("Codex account identity mismatch")
+		}
 	}
 	client, err := m.clientForAccount(ctx, account)
 	if err != nil {
@@ -89,6 +105,12 @@ func (m *Manager) RefreshAccount(ctx context.Context, id string) (RefreshResult,
 	modelsErr := usageErr
 	if credentials.AccessToken != "" {
 		models, modelsErr = m.fetchModels(ctx, client, credentials)
+	}
+	if local {
+		current, email := localCredentials()
+		if !matchesLocal(account, current, email) || credentials.AccessToken != current.AccessToken {
+			return RefreshResult{}, ErrLocalChanged
+		}
 	}
 	now := time.Now().UTC()
 	warnings := make([]string, 0, 2)
@@ -289,6 +311,9 @@ func (m *Manager) refreshCredentials(
 	refreshed, err := m.requestRefresh(ctx, client, credentials)
 	if err != nil {
 		return accountCredentials{}, err
+	}
+	if account.AccountID != "" && refreshed.AccountID != account.AccountID {
+		return accountCredentials{}, errors.New("Codex refresh identity mismatch")
 	}
 	normalized := mustJSON(refreshed.Raw)
 	if err := m.secrets.PutMany(map[string]string{account.CredentialRef: string(normalized)}); err != nil {

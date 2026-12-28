@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,21 +42,26 @@ func fakeWindowsUsage() int {
 		}
 		return 0
 	}
-	if len(os.Args) == 5 {
-		if os.Args[3] != "--gemini-dir" || os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") != "1" {
+	if len(os.Args) != 3 || os.Args[2] != "--json" {
+		return 2
+	}
+	email := "host@example.test"
+	if os.Getenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") == "1" {
+		email = "owner@example.test"
+		if os.Getenv("HOME") == "" || os.Getenv("USERPROFILE") != os.Getenv("HOME") {
 			return 3
 		}
-		token, err := os.ReadFile(filepath.Join(os.Args[4], "antigravity-cli", "antigravity-oauth-token"))
+		token, err := os.ReadFile(filepath.Join(os.Getenv("USERPROFILE"), ".gemini", "antigravity-cli", "antigravity-oauth-token"))
 		if err != nil || string(token) != syntheticToken {
 			return 4
 		}
-	} else if len(os.Args) != 3 {
+	} else if os.Getenv("AHA_TEST_LOCAL") != "yes" {
 		return 5
 	}
 	if exec.Command(os.Args[0], "quota-child").Run() != nil {
 		return 6
 	}
-	fmt.Println(`{"status":"SUCCESS","command":{"name":"usage","data":{"email":"owner@example.test","groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.6}]}]}}}`)
+	fmt.Printf(`{"status":"SUCCESS","command":{"name":"usage","data":{"email":"%s","groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.6}]}]}}}`, email)
 	return 0
 }
 
@@ -67,13 +73,19 @@ func TestWindowsAgyQuotaHiddenTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.SetAgyBinary(binary)
-	m.SetLocalTokenReader(func() ([]byte, error) { return []byte(syntheticToken), nil })
+	const host = "host@example.test"
+	m.SetLocalTokenReader(func() ([]byte, error) {
+		return []byte(strings.Replace(syntheticToken, item.Email, host, 1)), nil
+	})
 	m.SetLocalTokenWriter(func([]byte) error { t.Fatal("unexpected host write"); return nil })
 	t.Setenv("AHA_TEST_QUOTA_CHILD", "")
+	t.Setenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "")
+	t.Setenv("AHA_TEST_LOCAL", "")
 	if _, err := m.CheckManagedUsage(t.Context(), item.ID, item.Email); err != nil {
 		t.Fatalf("managed CLI or child: %v", err)
 	}
-	if _, err := m.CheckLocalUsage(t.Context(), item.Email); err != nil {
+	t.Setenv("AHA_TEST_LOCAL", "yes")
+	if _, err := m.CheckLocalUsage(t.Context(), host); err != nil {
 		t.Fatalf("local CLI or child: %v", err)
 	}
 
@@ -83,7 +95,7 @@ func TestWindowsAgyQuotaHiddenTree(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, err := m.CheckLocalUsage(ctx, item.Email); done <- err }()
+	go func() { _, err := m.CheckLocalUsage(ctx, host); done <- err }()
 	var pid int
 	for pid == 0 {
 		if ctx.Err() != nil {

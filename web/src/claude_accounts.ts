@@ -1,12 +1,12 @@
+import {accountAction, bindLoginGuide, localBadge, loginGuide} from "./account_actions.js";
 import {api} from "./api.js";
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
-import {t} from "./i18n.js";
+import {currentLocale, t} from "./i18n.js";
 import type {ClaudeAccount, ClaudeUsageWindow} from "./types.js";
 
 const base = "/api/v1/claude-accounts";
 const maxImportFileBytes = 256 * 1024;
-const refreshLabel = "刷新额度与校验";
 const escapeHTML = (value: string) => value.replace(/[&<>"']/g, char => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[char]!);
@@ -28,13 +28,23 @@ function accountError(error: unknown): string {
   switch ((error as {code?: string})?.code) {
     case "claude_native_cli_required": return "托管 Claude 账号需要原生 claude CLI，不能使用 claude-share。";
     case "claude_local_login_unavailable": return "AHA 主机上的 Claude Code 没有可导入的本机登录。";
-    case "claude_account_in_use": return "该账号正在运行任务或刷新额度，请稍后重试。";
+    case "claude_account_in_use": return t("accounts.inUse");
     case "claude_account_deletion_pending": return "该 Claude 账号正在删除，请在删除完成后重试。";
     case "claude_account_unavailable": return "该 Claude 账号已不可用。";
     case "claude_login_limit": return "已有太多登录正在进行。";
     case "claude_login_not_accepting_callback": return "当前登录已无法接收授权码。";
     default: return "操作失败，请检查账号凭据或重试。";
   }
+}
+
+function quotaError(message: string): string {
+  if (/^额度查询过于频繁，请稍后重试(（\d+ 秒后）)?$/.test(message)) {
+    return currentLocale() === "zh-CN" ? message : t("accounts.limited");
+  }
+  if (/已过期|拒绝了当前|重新登录/.test(message)) return t("accounts.invalid");
+  if (message.includes("无法连接")) return t("accounts.network");
+  if (message.includes("user:profile")) return t("accounts.scope");
+  return t("accounts.claudeFailed");
 }
 
 function accountReady(account: ClaudeAccount): boolean {
@@ -49,8 +59,8 @@ function usageRow(label: string, window?: ClaudeUsageWindow): string {
   const reset = formatDateTime(window.resets_at, "minute").slice(5);
   const safeLabel = escapeHTML(label);
   return `<div class="codex-limit-row ${tone}">
-    <span>${safeLabel}</span><progress max="100" value="${remaining}" aria-label="${safeLabel}剩余 ${percent}%"></progress>
-    <strong>${percent}% 剩余</strong>${reset ? `<small>${escapeHTML(reset)} 重置</small>` : ""}
+    <span>${safeLabel}</span><progress max="100" value="${remaining}" aria-label="${t("accounts.bar", {label: safeLabel, percent})}"></progress>
+    <strong>${t("accounts.remaining", {percent})}</strong>${reset ? `<small>${t("accounts.reset", {time: escapeHTML(reset)})}</small>` : ""}
   </div>`;
 }
 
@@ -62,9 +72,10 @@ export function renderClaudeAccounts(accounts: ClaudeAccount[]): string {
     const title = account.label.trim() || account.email || account.id;
     const email = account.email !== title ? account.email : "";
     const lastUsed = formatDateTime(account.last_used_at, "minute");
-    const subtitle = escapeHTML([email, lastUsed && `最近使用 ${lastUsed}`].filter(Boolean).join(" · "));
+    const subtitle = escapeHTML([email, lastUsed && t("accounts.used", {time: lastUsed})].filter(Boolean).join(" · "));
     const lastRefresh = formatDateTime(account.usage_updated_at, "minute");
-    const refreshTitle = `${refreshLabel} · ${lastRefresh ? `上次更新 ${lastRefresh}` : "尚未更新额度"}`;
+    const refreshLabel = t("accounts.claude");
+    const refreshTitle = `${refreshLabel} · ${lastRefresh ? t("accounts.last", {time: lastRefresh}) : t("accounts.never")}`;
     const usage = account.usage;
     const seen = new Set<string>();
     const modelLimits = (usage?.model_limits ?? []).map(limit => {
@@ -74,31 +85,35 @@ export function renderClaudeAccounts(accounts: ClaudeAccount[]): string {
       if (row) seen.add(key);
       return row;
     }).join("");
-    const limits = usageRow("5小时", usage?.five_hour) + usageRow("周额度", usage?.seven_day)
+    const limits = usageRow(t("accounts.five"), usage?.five_hour) + usageRow(t("accounts.weekly"), usage?.seven_day)
       + modelLimits
       + (seen.has("opus") ? "" : usageRow("Opus", usage?.seven_day_opus))
       + (seen.has("sonnet") ? "" : usageRow("Sonnet", usage?.seven_day_sonnet))
-      + usageRow("额外用量", usage?.extra_usage);
+      + usageRow(t("accounts.extra"), usage?.extra_usage);
     return `<article class="codex-account-card" data-claude-id="${escapeHTML(account.id)}">
       <div class="codex-account-head">
         <div class="item-title">${icon("model")}<div><strong>${escapeHTML(title)}</strong>
           ${subtitle ? `<small title="${subtitle}">${subtitle}</small>` : ""}
         </div></div>
         <div class="codex-account-meta">
-          <span class="status ${ready ? "good" : "warn"}">${ready ? escapeHTML(account.subscription_type || "可用") : "凭据不可用"}</span>
+          ${localBadge(account)}
+          <span class="status ${ready ? "good" : "warn"}">${ready ? escapeHTML(account.subscription_type || t("accounts.available")) : t("accounts.missing")}</span>
           <span class="row-actions">
-            <button type="button" class="icon-button" data-claude="refresh" data-refresh-title="${escapeHTML(refreshTitle)}" title="${pending === "refresh" ? "刷新中" : escapeHTML(refreshTitle)}" aria-label="${refreshLabel}"${disabled}>${pending === "refresh" ? icon("spinner", true) : icon("refresh")}</button>
-            <button type="button" class="icon-button" data-claude="rename" data-label="${escapeHTML(account.label)}" title="改名" aria-label="改名"${disabled}>${icon("edit")}</button>
-            <button type="button" class="icon-button" data-claude="delete" title="删除" aria-label="删除"${disabled}>${icon("close")}</button>
+            ${accountAction(`data-claude="refresh" data-refresh-title="${escapeHTML(refreshTitle)}"${account.local_login ? " data-local" : ""}${!account.credential_configured ? " data-unavailable" : ""}`,
+              refreshLabel, "refresh", pending === "refresh", Boolean(pending) || !account.credential_configured, refreshTitle)}
+            ${loginGuide("Claude", account, Boolean(pending))}
+            <button type="button" class="icon-button" data-claude="rename" data-label="${escapeHTML(account.label)}" title="${t("accounts.rename")}" aria-label="${t("accounts.rename")}"${disabled}>${icon("edit")}</button>
+            <button type="button" class="icon-button" data-claude="delete" title="${t("accounts.delete")}" aria-label="${t("accounts.delete")}"${disabled}>${icon("close")}</button>
           </span>
         </div>
       </div>
-      ${limits || '<div class="codex-limit-row empty"><span>额度</span><small>暂不可用</small></div>'}
-      ${account.usage_error ? `<div class="codex-account-error" role="status">${escapeHTML(account.usage_error)}</div>` : ""}
+      ${limits || `<div class="codex-limit-row empty"><span>${t("accounts.limit")}</span><small>${t("accounts.empty")}</small></div>`}
+      ${usage ? `<small data-claude-cache>${account.usage_error ? t("codexRefresh.cached") : ""}</small>` : ""}
+      ${account.usage_error ? `<div class="codex-account-error" role="status">${quotaError(account.usage_error)}</div>` : ""}
     </article>`;
   }).join("");
   return `<section class="panel codex-account-panel" id="claude-accounts">
-    <div class="panel-head"><strong>Claude 官方账号</strong><button type="button" id="add-claude-account">${icon("plus")}添加账号</button></div>
+    <div class="panel-head"><strong>${t("accounts.claudeTitle")}</strong><button type="button" id="add-claude-account">${icon("plus")}添加账号</button></div>
     ${rows || '<div class="empty">添加 Claude Code 账号后，可在 Task 与 Agent 配置中选择独立账号。</div>'}
     <p class="field-help detect-status" data-claude-feedback role="status" hidden></p>
   </section>`;
@@ -377,6 +392,7 @@ function openAddAccount(changed: () => Promise<void>): void {
 }
 
 export function bindClaudeAccounts(changed: () => Promise<void>): void {
+  bindLoginGuide("Claude", changed);
   const panel = document.querySelector<HTMLElement>("#claude-accounts");
   if (!panel) return;
   panel.querySelector("#add-claude-account")?.addEventListener("click", () => openAddAccount(changed));
@@ -397,7 +413,8 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
     buttons.forEach(button => { button.disabled = true; });
     if (action === "refresh") {
       button.innerHTML = icon("spinner", true);
-      button.title = "刷新中";
+      button.title = t("accounts.busy");
+      button.setAttribute("aria-busy", "true");
     }
     panelFeedback("");
     let message = "";
@@ -409,8 +426,11 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
           message = "Claude 账号备注已更新。";
           break;
         case "refresh": {
-          const {account} = await post<{account: ClaudeAccount}>(`${path}/refresh`, {});
-          message = account.usage_error ? "" : "Claude 账号额度已刷新。";
+          const {account} = await api.request<{account: ClaudeAccount}>(`${path}/refresh`, {
+            method: "POST", body: "{}", headers: button.hasAttribute("data-local") ? {"X-AHA-Local-Login": "1"} : {},
+          });
+          if (account.id !== id) throw new Error("invalid account");
+          message = account.usage_error ? "" : t("accounts.claudeOK");
           break;
         }
         case "delete":
@@ -421,17 +441,23 @@ export function bindClaudeAccounts(changed: () => Promise<void>): void {
       try { await changed(); }
       catch { message = `${message} 账号列表刷新失败。`.trim(); bad = true; }
     } catch (error) {
-      message = accountError(error);
+      if (action === "refresh") {
+        const cache = row.querySelector<HTMLElement>("[data-claude-cache]");
+        if (cache) cache.textContent = t("codexRefresh.cached");
+      }
+      message = action === "refresh" && (error as {code?: string})?.code === "claude_local_login_unavailable"
+        ? t("accounts.changed") : accountError(error);
       bad = true;
     } finally {
       pendingActions.delete(id);
       // A page render may have replaced the original row while the request was pending.
       const liveRow = document.querySelector(`#claude-accounts [data-claude-id="${CSS.escape(id)}"]`);
-      liveRow?.querySelectorAll<HTMLButtonElement>("button").forEach(button => { button.disabled = false; });
+      liveRow?.querySelectorAll<HTMLButtonElement>("button").forEach(button => { button.disabled = button.hasAttribute("data-unavailable"); });
       const refresh = liveRow?.querySelector<HTMLButtonElement>('[data-claude="refresh"]');
       if (refresh && action === "refresh") {
         refresh.innerHTML = icon("refresh");
-        refresh.title = refresh.dataset.refreshTitle || refreshLabel;
+        refresh.title = refresh.dataset.refreshTitle || t("accounts.claude");
+        refresh.setAttribute("aria-busy", "false");
       }
     }
     panelFeedback(message, bad);

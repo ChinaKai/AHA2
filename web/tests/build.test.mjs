@@ -1630,9 +1630,9 @@ test("built web contains responsive application", async () => {
   assert.match(codexAccounts, /正在校验 Callback 并添加账号/);
   assert.match(codexAccounts, /onError\?\.\(message\)/);
   assert.match(codexAccounts, /limit\.id === "codex"/);
-  assert.match(codexAccounts, /return "月额度"/);
-  assert.match(codexAccounts, /周额度/);
-  assert.match(codexAccounts, /重置券/);
+  assert.match(codexAccounts, /return t\("accounts\.monthly"\)/);
+  assert.match(codexAccounts, /accounts\.weekly/);
+  assert.match(codexAccounts, /accounts\.credits/);
   assert.doesNotMatch(codexAccounts, /codex-quota-grid|flatMap\(limit/);
   assert.match(css, /\.codex-limit-row/);
   assert.match(css, /\.provider-sidebar/);

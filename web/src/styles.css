@@ -581,7 +581,14 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .backend-tagline { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .backend-protocols { display: flex; flex-wrap: wrap; gap: 4px; }
 .backend-proto { padding: 2px 6px; border-radius: var(--radius-pill); background: var(--color-info-soft); color: var(--color-info-ink); font-size: var(--font-size-11); font-weight: 800; }
+#account-login-guide { overflow-wrap: anywhere; }
+#account-login-guide code { font-size: 14px; user-select: all; }
 .agy-account-panel { min-width: 0; }
+@container provider-accounts (max-width: 402px) {
+  .provider-sidebar .agy-account-detail { flex-basis: 100%; }
+  .provider-sidebar .codex-account-head { flex-wrap: wrap; }
+  .provider-sidebar .codex-account-meta { flex-wrap: wrap; max-width: 100%; }
+}
 .agy-account-actions { display: flex; align-items: center; flex-wrap: wrap; max-width: 100%; gap: 8px; }
 .agy-account-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
 .agy-account-row:first-of-type { border-top: 0; }
@@ -590,7 +597,7 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .agy-account-detail small { color: var(--muted); }
 .agy-account-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .agy-usage-result { flex: 0 0 100%; min-width: 0; font-size: 12px; }
-.agy-usage-result:empty, [data-codex-cache]:empty { display: none; }
+.agy-usage-result:empty, [data-claude-cache]:empty, [data-codex-cache]:empty { display: none; }
 .agy-usage-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px 18px; margin-bottom: 6px; }
 .agy-usage-result small { color: var(--muted); }
 .agy-account-help { margin: 10px 14px; }
@@ -2922,7 +2929,7 @@ label.model-add-override { margin-block: 10px 4px; }
   .two { grid-template-columns: 1fr; gap: 0; }
   .codex-account-head { display: grid; grid-template-columns: minmax(0,1fr); align-items: start; gap: 8px; }
   .codex-account-head .item-title { width: 100%; }
-  .codex-account-head .item-title small { white-space: normal; overflow-wrap: anywhere; }
+  .codex-account-head .item-title strong, .codex-account-head .item-title small { white-space: normal; overflow-wrap: anywhere; }
   .codex-account-meta { justify-content: flex-start; width: 100%; min-width: 0; flex-wrap: wrap; gap: 4px; }
   .codex-account-meta .row-actions { margin-left: auto; }
   .codex-limit-row { margin-left: 0; }

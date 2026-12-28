@@ -157,7 +157,7 @@ func (m *Manager) verifyProfile(ctx context.Context, binary, dir string, env map
 func (m *Manager) verifyStatus(ctx context.Context, binary, dir string, env map[string]string) (authStatus, error) {
 	result, err := m.runner.Run(ctx, workspace.Command{
 		Executable: binary, Args: []string{"auth", "status", "--json"}, Dir: dir, Env: env,
-		Timeout: 20 * time.Second, OutputLimit: 32 << 10, KillTree: true,
+		Timeout: 20 * time.Second, OutputLimit: 32 << 10, KillTree: true, HiddenConsole: true,
 	}, nil)
 	var status authStatus
 	if err != nil || ctx.Err() != nil || json.Unmarshal([]byte(result.Stdout), &status) != nil || status.LoggedIn == nil {
@@ -272,7 +272,7 @@ func (m *Manager) save(ctx context.Context, status authStatus, raw, label string
 		return item, err
 	}
 	// Saving the login is complete even if the first quota query fails.
-	if refreshed, err := m.refreshUsage(ctx, item.ID, false); err == nil {
+	if refreshed, err := m.refreshUsage(ctx, item.ID, false, false); err == nil {
 		item = refreshed
 	}
 	return item, nil

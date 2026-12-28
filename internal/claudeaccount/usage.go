@@ -38,10 +38,14 @@ var (
 )
 
 func (m *Manager) Refresh(ctx context.Context, id string) (domain.ClaudeAccount, error) {
-	return m.refreshUsage(ctx, id, true)
+	return m.refreshUsage(ctx, id, true, false)
 }
 
-func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bool) (domain.ClaudeAccount, error) {
+func (m *Manager) RefreshLocal(ctx context.Context, id string) (domain.ClaudeAccount, error) {
+	return m.refreshUsage(ctx, id, false, true)
+}
+
+func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus, local bool) (domain.ClaudeAccount, error) {
 	// Turns and refreshes share the account lock. A busy account fails fast
 	// without starting another query or accessing the active Claude profile.
 	unlock, err := m.lockAccount(ctx, id, false)
@@ -59,7 +63,24 @@ func (m *Manager) refreshUsage(ctx context.Context, id string, validateStatus bo
 	if err != nil {
 		return item, err
 	}
-	usage, status, err := m.usageForCredential(ctx, item, raw, validateStatus)
+	var usage *domain.ClaudeAccountUsage
+	var status string
+	if local {
+		saved, parseErr := parseCredential(raw)
+		before, readErr := m.localCredential()
+		if parseErr != nil || readErr != nil || saved.AccessToken != before.AccessToken {
+			return item, ErrLocalUnavailable
+		}
+		// The host CLI owns renewal. Never run the managed recovery path
+		// on its credential, or mark a managed login invalid on its behalf.
+		usage, err = m.queryUsage(ctx, before)
+		after, readErr := m.localCredential()
+		if readErr != nil || after.AccessToken != before.AccessToken {
+			return item, ErrLocalUnavailable
+		}
+	} else {
+		usage, status, err = m.usageForCredential(ctx, item, raw, validateStatus)
+	}
 	if ctx.Err() != nil {
 		return item, ctx.Err()
 	}
@@ -200,7 +221,7 @@ func (m *Manager) usageClientVersion(ctx context.Context) string {
 	env := make(map[string]string)
 	workspace.ManagedClaudeEnvironment(env)
 	result, err := m.runner.Run(ctx, workspace.Command{
-		Executable: binary, Args: []string{"--version"}, Env: env, OutputLimit: 1024, KillTree: true,
+		Executable: binary, Args: []string{"--version"}, Env: env, OutputLimit: 1024, KillTree: true, HiddenConsole: true,
 	}, nil)
 	if err == nil && result.ExitCode == 0 {
 		if matches := claudeVersion.FindStringSubmatch(strings.TrimSpace(result.Stdout)); matches != nil {

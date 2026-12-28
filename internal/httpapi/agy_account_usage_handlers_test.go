@@ -244,7 +244,8 @@ func TestAgyManagedUsageHandler(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "fake-agy")
 	script := `#!/bin/sh
-[ "$#" = 4 ] && [ "$3" = --gemini-dir ] && [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] || exit 2
+[ "$#" = 2 ] && [ "$1" = usage ] && [ "$2" = --json ] && [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] || exit 2
+grep -q managed@example.test "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || exit 3
 ` + fakeAgyUsageOutput
 	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
 		t.Fatal(err)

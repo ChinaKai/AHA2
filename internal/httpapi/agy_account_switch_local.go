@@ -15,7 +15,12 @@ func (s *Server) switchLocalAgyAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	result, err := s.agyAccounts.SwitchLocal(r.Context(), id)
+	var confirmed agyaccount.SwitchConfirmation
+	if decodeJSONLimit(r, &confirmed, 4096) != nil || confirmed.Source == "" || confirmed.Target == "" {
+		writeError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	result, err := s.agyAccounts.SwitchLocal(r.Context(), id, confirmed)
 	if err != nil {
 		if errors.Is(err, agyaccount.ErrLocalRollback) {
 			s.audit(r.WithContext(context.WithoutCancel(r.Context())), "agy_account.switch_local_rollback_failed", "agy_account", id, nil)
@@ -37,6 +42,8 @@ func agyLocalSwitchError(err error) (int, string, string) {
 	switch {
 	case errors.Is(err, agyaccount.ErrLocalSwitchUnsupported):
 		return http.StatusNotImplemented, "agy_local_switch_unsupported", agyaccount.ErrLocalSwitchUnsupported.Error()
+	case errors.Is(err, agyaccount.ErrLocalLoginChanged):
+		return http.StatusConflict, "agy_local_login_changed", agyaccount.ErrLocalLoginChanged.Error()
 	case errors.Is(err, agyaccount.ErrLocalUnavailable):
 		return http.StatusConflict, "local_login_unavailable", agyaccount.ErrLocalUnavailable.Error()
 	case errors.Is(err, agyaccount.ErrLocalRead):
@@ -46,7 +53,7 @@ func agyLocalSwitchError(err error) (int, string, string) {
 	case errors.Is(err, agyaccount.ErrLocalSwitchSource):
 		return http.StatusConflict, "agy_local_switch_source_invalid", agyaccount.ErrLocalSwitchSource.Error()
 	case errors.Is(err, store.ErrAgyAccountInUse):
-		return http.StatusConflict, "agy_account_in_use", "The current local account is in use by a Task Turn. Retry after it finishes."
+		return http.StatusConflict, "agy_account_in_use", "An account is in use by a Task or quota check. Try again later."
 	case errors.Is(err, agyaccount.ErrLocalSwitchBusy):
 		return http.StatusConflict, "agy_local_switch_busy", agyaccount.ErrLocalSwitchBusy.Error()
 	case errors.Is(err, agyaccount.ErrLocalTokenDiverged):

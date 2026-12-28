@@ -126,6 +126,7 @@ func TestClaudeAccountsAPIIsOwnerOnlyAndRedacted(t *testing.T) {
 	}
 	ctx, dir := t.Context(), t.TempDir()
 	t.Setenv("HOME", dir)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("TMPDIR", dir)
 	db, err := store.Open(ctx, filepath.Join(dir, "aha.db"))
 	if err != nil {
@@ -177,6 +178,7 @@ esac
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar, Timeout: 8 * time.Second}
 	const prefix = "/api/v1/claude-accounts"
+	checkLocal := false
 	call := func(method, endpoint, csrf, body string, want int) []byte {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, method, server.URL+prefix+endpoint, strings.NewReader(body))
@@ -185,6 +187,9 @@ esac
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-CSRF-Token", csrf)
+		if checkLocal {
+			req.Header.Set("X-AHA-Local-Login", "1")
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -225,6 +230,7 @@ esac
 		Account  domain.ClaudeAccount   `json:"account"`
 		Login    claudeaccount.Login    `json:"login"`
 		Accounts []domain.ClaudeAccount `json:"accounts"`
+		Local    string                 `json:"local_account_id"`
 	}
 	if err := json.Unmarshal(call("POST", "/import-local", csrf, "{}", http.StatusOK), &response); err != nil {
 		t.Fatal(err)
@@ -273,12 +279,23 @@ esac
 	if err := json.Unmarshal(call("GET", "", csrf, "", http.StatusOK), &response); err != nil {
 		t.Fatal(err)
 	}
+	if response.Local != id {
+		t.Fatal("missing verified host login")
+	}
 	if len(response.Accounts) != 1 || response.Accounts[0].ID != id || response.Accounts[0].Label != "Work account" || response.Accounts[0].UsageUpdatedAt != lastUpdated {
 		t.Fatal("account import, rename or listing did not preserve metadata")
 	}
 	if got := usageCalls.Load(); got != 3 {
 		t.Fatalf("expected queries only for successful imports and the idle refresh, got %d", got)
 	}
+
+	checkLocal = true
+	call("POST", "/"+id+"/refresh", "", "{}", http.StatusForbidden)
+	assertLimited(call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusOK))
+	if usageCalls.Load() != 4 {
+		t.Fatal("expected exactly one local refresh")
+	}
+	checkLocal = false
 
 	readLogin := func(raw []byte) claudeaccount.Login {
 		t.Helper()
@@ -314,7 +331,7 @@ esac
 	if done.Account == nil || done.Account.ID != id || done.AuthorizationURL != "" {
 		t.Fatal("login failed to replace the same account")
 	}
-	if done.Account.UsageUpdatedAt != lastUpdated || done.Account.UsageError == "" || usageCalls.Load() != 4 {
+	if done.Account.UsageUpdatedAt != lastUpdated || done.Account.UsageError == "" || usageCalls.Load() != 5 {
 		t.Fatal("OAuth login should try usage once and preserve the snapshot on rate limit")
 	}
 	cancelled := readLogin(call("POST", "/login", csrf, "{}", http.StatusAccepted))
@@ -353,7 +370,7 @@ esac
 	if err := json.Unmarshal(call("GET", "", csrf, "", http.StatusOK), &response); err != nil || len(response.Accounts) != 0 {
 		t.Fatalf("deleted account appeared in the API list: %v", err)
 	}
-	if body := call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusNotFound); !strings.Contains(string(body), `"claude_account_unavailable"`) || usageCalls.Load() != 4 {
+	if body := call("POST", "/"+id+"/refresh", csrf, "{}", http.StatusNotFound); !strings.Contains(string(body), `"claude_account_unavailable"`) || usageCalls.Load() != 5 {
 		t.Fatal("refresh accessed a deleted account")
 	}
 	login = readLogin(call("POST", "/login", csrf, "{}", http.StatusAccepted))
@@ -361,7 +378,7 @@ esac
 	poll("awaiting_callback")
 	call("POST", path+"/callback", csrf, `{"callback":"fixture-code#fixture-state"}`, http.StatusAccepted)
 	done = poll("succeeded")
-	if done.Account == nil || done.Account.ID == id || done.Account.Email != "owner@example.test" || usageCalls.Load() != 5 {
+	if done.Account == nil || done.Account.ID == id || done.Account.Email != "owner@example.test" || usageCalls.Load() != 6 {
 		t.Fatal("OAuth login after deletion did not create a new account for the same email")
 	}
 	call("DELETE", "/"+id, csrf, "", http.StatusOK)

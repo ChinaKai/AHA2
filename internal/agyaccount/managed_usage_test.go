@@ -16,10 +16,10 @@ import (
 
 const managedCLI = `#!/bin/sh
 set -eu
-[ "$#" = 4 ] && [ "$1" = usage ] && [ "$2" = --json ] && [ "$3" = --gemini-dir ] || exit 1
-[ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] && [ "$HOME/profile" = "$4" ] && [ "$USERPROFILE" = "$HOME" ] || exit 2
+[ "$#" = 2 ] && [ "$1" = usage ] && [ "$2" = --json ] || exit 2
+[ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] && [ "$HOME" = "$PWD" ] && [ "$USERPROFILE" = "$HOME" ] || exit 2
 [ -z "${AHA2_AGENT_API_TOKEN:-}" ] && [ -z "${AHA2_AGENT_API_URL:-}" ] || exit 3
-token="$4/antigravity-cli/antigravity-oauth-token"
+token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
 if grep -q owner@example.test "$token"; then
   email=owner@example.test
   remaining=0.25

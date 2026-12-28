@@ -21,7 +21,7 @@ var (
 // fresh file profile and a minimal environment. The caller verifies the
 // identity written by agy before saving the resulting credential.
 func BootstrapAgyCredential(ctx context.Context, binary, seed string, limit int) (credential string, err error) {
-	return withAgyFileProfile(binary, seed, limit, func(binary, dir, profileDir string) error {
+	return withAgyFileProfile(binary, seed, "profile", limit, func(binary, dir, profileDir string) error {
 		input := make(chan string, 2)
 		input <- `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"aha2","version":"1"}}}` + "\n"
 		params, _ := json.Marshal(map[string]any{"cwd": dir, "mcpServers": []any{}})
@@ -66,9 +66,10 @@ func BootstrapAgyCredential(ctx context.Context, binary, seed string, limit int)
 // the identity of both the usage output and the possibly rotated credential.
 func RunManagedAgyUsage(ctx context.Context, seed string, limit int, command Command) (Result, string, error) {
 	var result Result
-	credential, err := withAgyFileProfile(command.Executable, seed, limit, func(binary, dir, profileDir string) error {
+	credential, err := withAgyFileProfile(command.Executable, seed, ".gemini", limit, func(binary, dir, _ string) error {
 		command.Executable, command.Dir = binary, dir
-		command.Args = append(command.Args, "--gemini-dir", profileDir)
+		// usage accepts no --gemini-dir. Its default .gemini lives under the
+		// private HOME/USERPROFILE, with OS credential storage disabled.
 		var runErr error
 		result, runErr = runProcess(ctx, command, agyBootstrapEnvironment(dir), nil)
 		return runErr
@@ -76,7 +77,7 @@ func RunManagedAgyUsage(ctx context.Context, seed string, limit int, command Com
 	return result, credential, err
 }
 
-func withAgyFileProfile(binary, seed string, limit int, run func(binary, dir, profileDir string) error) (credential string, err error) {
+func withAgyFileProfile(binary, seed, profileName string, limit int, run func(binary, dir, profileDir string) error) (credential string, err error) {
 	if strings.TrimSpace(binary) == "" {
 		binary = "agy"
 	}
@@ -101,7 +102,7 @@ func withAgyFileProfile(binary, seed string, limit int, run func(binary, dir, pr
 	if err := protectAgyBootstrapDir(dir); err != nil {
 		return "", ErrAgyBootstrapProfile
 	}
-	profileDir := filepath.Join(dir, "profile")
+	profileDir := filepath.Join(dir, profileName)
 	if err := os.Mkdir(profileDir, 0o700); err != nil {
 		return "", ErrAgyBootstrapProfile
 	}

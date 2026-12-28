@@ -44,6 +44,7 @@ func ResolveNativeClaude(ctx context.Context, runner Runner, binary, dir string)
 		command = agyProfileWindowsCommand(windowsScript(nativeClaudeWindows, binary))
 		command.Dir, command.Timeout, command.KillTree = dir, 12*time.Second, true
 	}
+	command.HiddenConsole = true
 	result, err := runner.Run(ctx, command, nil)
 	candidate := strings.TrimSpace(result.Stdout)
 	if err != nil || result.ExitCode != 0 || candidate == "" || strings.ContainsAny(candidate, "\r\n\x00") {
@@ -142,6 +143,7 @@ func EnsurePrivateClaudeDir(ctx context.Context, runner Runner, directory string
 		command = agyProfileWindowsCommand(agyProfileEnsureWindows)
 		command.Env = map[string]string{"AHA2_AGY_PROFILE_PARENT": directory, "AHA2_AGY_PROFILE_DIR": directory, "AHA2_AGY_PROFILE_DATA": directory}
 	}
+	command.HiddenConsole = true
 	result, err := runner.Run(ctx, command, nil)
 	if err != nil || result.ExitCode != 0 {
 		return ErrClaudeProfilePrepare

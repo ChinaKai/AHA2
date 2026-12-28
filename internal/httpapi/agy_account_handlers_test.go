@@ -187,8 +187,14 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	if hostToken.Load() != token {
 		t.Fatal("the rejected request changed the local login")
 	}
+	call(http.MethodPost, switchEndpoint, csrf, "", http.StatusBadRequest)
+	call(http.MethodPost, switchEndpoint, csrf, `{"source":"other@example.test","target":"target@example.test"}`, http.StatusConflict)
+	call(http.MethodPost, switchEndpoint, csrf, `{"source":"test@example.test","target":"other@example.test"}`, http.StatusConflict)
+	if hostToken.Load() != token {
+		t.Fatal("stale confirmation changed the local login")
+	}
 	for _, changed := range []bool{true, false} {
-		data := call(http.MethodPost, switchEndpoint, csrf, "", http.StatusOK)
+		data := call(http.MethodPost, switchEndpoint, csrf, `{"source":"test@example.test","target":"target@example.test"}`, http.StatusOK)
 		var switched struct {
 			OK bool `json:"ok"`
 			agyaccount.LocalSwitch
@@ -208,7 +214,7 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	corruptWrites.Store(true)
-	failure := call(http.MethodPost, "/"+original.ID+"/switch-local", csrf, "", http.StatusInternalServerError)
+	failure := call(http.MethodPost, "/"+original.ID+"/switch-local", csrf, `{"source":"target@example.test","target":"test@example.test"}`, http.StatusInternalServerError)
 	var detail struct{ Error, Message string }
 	if err := json.Unmarshal(failure, &detail); err != nil || detail.Error != "agy_local_switch_rollback_failed" ||
 		!strings.Contains(detail.Message, "sign in again") {

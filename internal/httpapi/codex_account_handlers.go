@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 
 	"github.com/ChinaKai/AHA2/internal/codexaccount"
 )
@@ -19,7 +20,8 @@ func (s *Server) listCodexAccounts(writer http.ResponseWriter, request *http.Req
 		writeError(writer, http.StatusInternalServerError, "list_codex_accounts_failed")
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "accounts": items})
+	host, _ := os.Hostname()
+	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "accounts": items, "host": host, "local_account_id": codexaccount.LocalAccountID(items)})
 }
 
 func (s *Server) importLocalCodexAccount(writer http.ResponseWriter, request *http.Request) {
@@ -195,7 +197,11 @@ func (s *Server) refreshCodexAccount(writer http.ResponseWriter, request *http.R
 		writeError(writer, http.StatusServiceUnavailable, "codex_account_runtime_unavailable")
 		return
 	}
-	result, err := s.codexAccounts.RefreshAccount(request.Context(), request.PathValue("id"))
+	result, err := s.codexAccounts.RefreshFrom(request.Context(), request.PathValue("id"), request.Header.Get("X-AHA-Local-Login") == "1")
+	if errors.Is(err, codexaccount.ErrLocalChanged) {
+		writeError(writer, http.StatusConflict, "codex_local_login_changed")
+		return
+	}
 	if err != nil {
 		writeJSON(writer, http.StatusBadGateway, map[string]any{
 			"ok": false, "error": "codex_account_refresh_failed", "message": "Codex account refresh failed.",

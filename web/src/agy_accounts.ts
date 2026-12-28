@@ -1,3 +1,4 @@
+import {accountAction, bindLoginGuide, loginGuide, updateAction} from "./account_actions.js";
 import {api} from "./api.js";
 import {formatDateTime} from "./date_time.js";
 import {icon} from "./icons.js";
@@ -64,6 +65,7 @@ function errorMessage(code: string): string {
 function switchErrorMessage(code: string): string {
   switch (code) {
     case "local_login_unavailable": return t("agyAccounts.switchNoLogin");
+    case "agy_local_login_changed": return t("agyAccounts.usageLoginChanged");
     case "agy_account_in_use": return t("agyAccounts.switchSourceBusy");
     case "agy_local_switch_unsupported": return t("agyAccounts.switchUnsupported");
     case "agy_local_switch_busy": return t("agyAccounts.switchBusy");
@@ -131,7 +133,7 @@ function usageErrorKey(code: string): string {
 
 let switchingAccountID: string | undefined;
 
-function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLogin): string {
+function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLogin, source?: string): string {
   const label = escapeHTML(account?.label || account?.email || local?.email || "");
   const email = account?.label && account.label !== account.email ? account.email : "";
   const used = account?.last_used_at ? t("agyAccounts.lastUsed", {time: formatDateTime(account.last_used_at)}) : "";
@@ -142,27 +144,26 @@ function renderAgyAccountRow(account: AgyAccount | undefined, local?: AgyLocalLo
   const remove = account ? `<button type="button" class="icon-button" data-delete-agy-account="${escapeHTML(account.id)}" title="${t("agyAccounts.delete")}" aria-label="${t("agyAccounts.delete")}">${icon("close")}</button>` : "";
   const badge = local ? `<span class="status ${account ? "good" : "warn"}">${t(account ? "agyAccounts.localLogin" : "agyAccounts.localUnimported")}</span>` : "";
   const hint = local?.import_hint === "import_local_login" ? `<small>${t("agyAccounts.localImportHint")}</small>` : "";
-  const button = local ? `<button type="button" id="check-local-agy-usage" data-email="${escapeHTML(local.email)}"${usageCheck?.pending ? " disabled" : ""}>${t(usageCheck?.pending ? "agyAccounts.usageChecking" : "agyAccounts.usageCheck")}</button>` : "";
   const managed = account && managedChecks.get(account.id);
-  const managedButton = account?.credential_configured
-    ? `<button type="button" data-managed-usage="${escapeHTML(account.id)}" data-email="${escapeHTML(account.email)}"${managed?.pending ? " disabled" : ""}>${t(managed?.pending ? "agyAccounts.usageChecking" : "agyAccounts.managedCheck")}</button>`
-    : "";
-  const switchButton = account && !local
-    ? `<button type="button" data-switch-local-agy-account="${escapeHTML(account.id)}" data-email="${escapeHTML(account.email)}"${switchingAccountID || !account.credential_configured ? " disabled" : ""}${!account.credential_configured ? ' data-unavailable' : ""}>${t(switchingAccountID === account.id ? "agyAccounts.switching" : "agyAccounts.switchLocal")}</button>`
-    : "";
-  return `<article class="agy-account-row">
+  const check = local ? usageCheck : managed;
+  const refresh = accountAction(local
+    ? `id="check-local-agy-usage" data-email="${escapeHTML(local.email)}"`
+    : account?.credential_configured ? `data-managed-usage="${escapeHTML(account.id)}" data-email="${escapeHTML(account.email)}"` : "",
+    t("accounts.quota"), "refresh", check?.pending, !local && !account?.credential_configured);
+  const switchButton = !account || local ? "" : account.switch_supported === false || !source
+    ? loginGuide("agy", account)
+    : accountAction(`data-switch-local-agy-account="${escapeHTML(account.id)}" data-email="${escapeHTML(account.email)}" data-source="${escapeHTML(source)}" data-host="${escapeHTML(account.host || "")}"${!account.credential_configured ? " data-unavailable" : ""}`,
+      t("agyAccounts.switchLocal"), "swap", switchingAccountID === account.id, Boolean(switchingAccountID) || !account.credential_configured);
+  return `<article class="agy-account-row"${local && account ? ` data-local-account="${escapeHTML(account.id)}"` : ""}>
     <div class="agy-account-detail"><div class="agy-account-name"><strong>${label}</strong>${badge}</div>${subtitle ? `<small>${subtitle}</small>` : ""}${hint}</div>
-    <div class="agy-account-actions">${catalogStatus}${button}${managedButton}${switchButton}${remove}</div>
-    ${local ? `<div class="agy-usage-result" id="local-agy-usage-result" role="status">${renderUsageResult(usageCheck)}</div>` : ""}
-    ${managedButton ? `<div class="agy-usage-result" data-managed-result role="status">${renderManagedUsage(managed)}</div>` : ""}
+    <div class="agy-account-actions">${catalogStatus}${refresh}${switchButton}${remove}</div>
+    <div class="agy-usage-result" ${local ? 'id="local-agy-usage-result"' : "data-managed-result"} role="status">${renderUsage(check)}</div>
   </article>`;
 }
 
-function renderManagedUsage(check?: AgyUsageCheck): string {
-  const result = renderUsageResult(check);
-  if (!result) return "";
+function renderUsage(check?: AgyUsageCheck): string {
   const cached = check?.usage && (check.error || check.pending);
-  return `<small>${t(cached ? "agyAccounts.managedCached" : "agyAccounts.managedQuota")}</small>${result}`;
+  return (cached ? `<small>${t("codexRefresh.cached")}</small>` : "") + renderUsageResult(check);
 }
 
 export function renderAgyAccounts(accounts: AgyAccount[], local?: AgyLocalLogin | null): string {
@@ -172,9 +173,9 @@ export function renderAgyAccounts(accounts: AgyAccount[], local?: AgyLocalLogin 
       managedChecks.delete(id);
     }
   }
-  const matched = local?.account_id ? accounts.find(account => account.id === local.account_id) : undefined;
+  const matched = local?.account_id ? accounts.find(account => account.id === local.account_id && account.email.toLowerCase() === local.email.toLowerCase()) : undefined;
   const localRow = local ? renderAgyAccountRow(matched, local) : "";
-  const rows = localRow + accounts.filter(account => account !== matched).map(account => renderAgyAccountRow(account)).join("");
+  const rows = localRow + accounts.filter(account => account !== matched).map(account => renderAgyAccountRow(account, undefined, local?.email)).join("");
   return `<section class="panel agy-account-panel">
     <div class="panel-head"><strong>${t("agyAccounts.title")}</strong><button type="button" id="add-agy-account">${icon("plus")}${t("agyAccounts.add")}</button></div>
     ${rows || `<div class="empty">${t("agyAccounts.empty")}</div>`}
@@ -195,23 +196,29 @@ export function bindAgyAccounts(options: {
   changed: (operation?: "switch-local") => Promise<void>;
   setMessage: (kind: "notice" | "error", message: string) => void;
 }): void {
+  bindLoginGuide("agy", () => options.changed("switch-local"));
   const switchSelector = "[data-switch-local-agy-account]";
   const updateSwitchButtons = (): void => {
     for (const button of document.querySelectorAll<HTMLButtonElement>(switchSelector)) {
-      button.disabled = Boolean(switchingAccountID) || button.dataset.unavailable !== undefined;
-      button.textContent = t(switchingAccountID === button.dataset.switchLocalAgyAccount ? "agyAccounts.switching" : "agyAccounts.switchLocal");
+      updateAction(button, "swap", t("agyAccounts.switchLocal"), switchingAccountID === button.dataset.switchLocalAgyAccount,
+        Boolean(switchingAccountID) || button.dataset.unavailable !== undefined);
     }
   };
   for (const button of document.querySelectorAll<HTMLButtonElement>(switchSelector)) {
     button.addEventListener("click", async () => {
       const id = button.dataset.switchLocalAgyAccount;
       const email = button.dataset.email;
-      if (!id || !email || button.disabled || switchingAccountID) return;
-      if (!window.confirm(t("agyAccounts.confirmSwitch", {email}))) return;
+      const source = button.dataset.source;
+      if (!id || !email || !source || button.disabled || switchingAccountID) return;
+      if (!window.confirm(t("agyAccounts.confirmSwitch", {email, host: button.dataset.host || t("accounts.host")}))) return;
       switchingAccountID = id;
       updateSwitchButtons();
       try {
-        const result = await api.switchLocalAgyAccount(id);
+        const result = await api.switchLocalAgyAccount(id, source, email);
+        if (result.local_login?.account_id !== id || result.local_login.email !== email) {
+          options.setMessage("error", t("accounts.unverified"));
+          return;
+        }
         try {
           await options.changed("switch-local");
         } catch {
@@ -244,9 +251,8 @@ export function bindAgyAccounts(options: {
           .find(item => item.dataset.managedUsage === id && item.dataset.email === email);
         const result = current?.closest("article")?.querySelector<HTMLElement>("[data-managed-result]");
         if (!current || !result) return;
-        current.disabled = check.pending;
-        current.textContent = t(check.pending ? "agyAccounts.usageChecking" : "agyAccounts.managedCheck");
-        result.innerHTML = renderManagedUsage(check);
+        updateAction(current, "refresh", t("accounts.quota"), check.pending);
+        result.innerHTML = renderUsage(check);
       };
       update();
       try {
@@ -279,13 +285,17 @@ export function bindAgyAccounts(options: {
       const button = document.querySelector<HTMLButtonElement>("#check-local-agy-usage");
       const result = document.querySelector<HTMLElement>("#local-agy-usage-result");
       if (usageCheck !== check || button?.dataset.email !== email || !result) return;
-      button.disabled = check.pending;
-      button.textContent = t(check.pending ? "agyAccounts.usageChecking" : "agyAccounts.usageCheck");
-      result.innerHTML = renderUsageResult(check);
+      updateAction(button, "refresh", t("accounts.quota"), check.pending);
+      result.innerHTML = renderUsage(check);
     };
     update();
     try {
-      check.usage = (await api.checkLocalAgyUsage(email)).usage;
+      const {usage} = await api.checkLocalAgyUsage(email);
+      if (!Array.isArray(usage?.groups) || !Number.isFinite(Date.parse(usage.checked_at))) {
+        check.error = "agyAccounts.usageInvalidOutput";
+      } else if (!check.usage || Date.parse(usage.checked_at) >= Date.parse(check.usage.checked_at)) {
+        check.usage = usage;
+      }
     } catch (error) {
       const code = errorCode(error);
       if (code === "agy_local_login_changed" || code === "local_login_unavailable") check.usage = undefined;

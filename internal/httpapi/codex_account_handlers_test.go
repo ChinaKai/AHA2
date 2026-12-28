@@ -2,18 +2,22 @@ package httpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/auth"
 	"github.com/ChinaKai/AHA2/internal/codexaccount"
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -133,5 +137,81 @@ func TestImportCodexAccountsJSONRoute(t *testing.T) {
 	accounts, err := manager.List(ctx)
 	if err != nil || len(accounts) != 2 || accounts[0].Label != "Legacy" || accounts[1].Label != "Batch" {
 		t.Fatalf("expected both saved accounts with the supplied labels: %v", err)
+	}
+}
+
+func TestCodexHostQuotaOwnerAndIdentity(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	t.Setenv("CODEX_HOME", dir)
+	db, err := store.Open(ctx, filepath.Join(dir, "fixture.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	item := domain.CodexAccount{ID: "a", Email: "a@example.test", AccountID: "team", Label: "B", Status: "ready", CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if err := db.UpsertCodexAccount(ctx, item); err != nil {
+		t.Fatal(err)
+	}
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"email":"a@example.test"}`))
+	path := filepath.Join(dir, "auth.json")
+	if err := os.WriteFile(path, []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"host-fixture","id_token":"x.`+claims+`.x","account_id":"team"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer host-fixture" || r.Header.Get("ChatGPT-Account-Id") != "team" {
+			t.Error("wrong identity")
+		}
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/usage":
+			_, _ = io.WriteString(w, `{"rate_limit":{"primary_window":{"used_percent":12}}}`)
+		case "/models":
+			_, _ = io.WriteString(w, `{"models":[{"slug":"fixture","visibility":"list"}]}`)
+		default:
+			t.Error("unexpected renewal")
+		}
+	}))
+	defer upstream.Close()
+	m := codexaccount.New(ctx, db, nil, "", filepath.Join(dir, "no-cli"))
+	m.SetHTTPEndpoints(upstream.URL+"/token", upstream.URL+"/usage", upstream.URL+"/models")
+	server := httptest.NewServer(New(Config{Store: db, Auth: auth.NewService(db, "setup-test", time.Hour), CodexAccounts: m}).Handler())
+	defer server.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	call := func(method, suffix, csrf string, want int) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, server.URL+"/api/v1/codex-accounts"+suffix, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-CSRF-Token", csrf)
+		req.Header.Set("X-AHA-Local-Login", "1")
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != want || strings.Contains(string(data), "host-fixture") {
+			t.Fatalf("unexpected response or disclosure, status %d", res.StatusCode)
+		}
+		return string(data)
+	}
+	call("GET", "", "", 401)
+	call("POST", "/a/refresh", "", 401)
+	csrf := registerOwner(t, client, server.URL)
+	call("POST", "/a/refresh", "", 403)
+	if !strings.Contains(call("GET", "", csrf, 200), `"local_account_id":"a"`) || calls.Load() != 0 {
+		t.Fatal("unexpected identity or automatic quota query")
+	}
+	call("POST", "/a/refresh", csrf, 200)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/a/refresh", csrf, 409)
+	if calls.Load() != 2 {
+		t.Fatal("wrong number of upstream requests")
 	}
 }

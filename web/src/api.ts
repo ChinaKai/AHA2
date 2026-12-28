@@ -763,12 +763,14 @@ class APIClient {
     return this.request("/api/v1/onboarding/task", {method: "POST", body: JSON.stringify(payload)});
   }
 
-  claudeAccounts(): Promise<{accounts: ClaudeAccount[]}> {
-    return this.request("/api/v1/claude-accounts");
+  async claudeAccounts(): Promise<{accounts: ClaudeAccount[]}> {
+    const result = await this.request<{accounts: ClaudeAccount[]; host?: string; local_account_id?: string}>("/api/v1/claude-accounts");
+    return {...result, accounts: (result.accounts || []).map(account => ({...account, host: result.host, local_login: account.id === result.local_account_id}))};
   }
 
-  agyAccounts(): Promise<{accounts: AgyAccount[]; local_login: AgyLocalLogin | null; local_usage: AgyLocalUsage | null}> {
-    return this.request("/api/v1/agy-accounts");
+  async agyAccounts(): Promise<{accounts: AgyAccount[]; local_login: AgyLocalLogin | null; local_usage: AgyLocalUsage | null}> {
+    const result = await this.request<{accounts: AgyAccount[]; host?: string; switch_supported?: boolean; local_login: AgyLocalLogin | null; local_usage: AgyLocalUsage | null}>("/api/v1/agy-accounts");
+    return {...result, accounts: (result.accounts || []).map(account => ({...account, host: result.host, switch_supported: result.switch_supported}))};
   }
 
   checkLocalAgyUsage(email: string): Promise<{usage: AgyUsage}> {
@@ -779,8 +781,8 @@ class APIClient {
     return this.request(`/api/v1/agy-accounts/${encodeURIComponent(id)}/usage`, {method: "POST", body: JSON.stringify({email})});
   }
 
-  switchLocalAgyAccount(id: string): Promise<{ok: boolean; local_login: AgyLocalLogin; switched_at: string | null}> {
-    return this.request(`/api/v1/agy-accounts/${encodeURIComponent(id)}/switch-local`, {method: "POST"});
+  switchLocalAgyAccount(id: string, source: string, target: string): Promise<{ok: boolean; local_login: AgyLocalLogin; switched_at: string | null}> {
+    return this.request(`/api/v1/agy-accounts/${encodeURIComponent(id)}/switch-local`, {method: "POST", body: JSON.stringify({source, target})});
   }
 
   importAgyAccount(json: string): Promise<AgyImportResult> {
@@ -813,8 +815,9 @@ class APIClient {
     return this.request(`/api/v1/agy-accounts/login/${encodeURIComponent(id)}`, {method: "DELETE"});
   }
 
-  codexAccounts(): Promise<{accounts: CodexAccount[]}> {
-    return this.request("/api/v1/codex-accounts");
+  async codexAccounts(): Promise<{accounts: CodexAccount[]}> {
+    const result = await this.request<{accounts: CodexAccount[]; host?: string; local_account_id?: string}>("/api/v1/codex-accounts");
+    return {...result, accounts: (result.accounts || []).map(account => ({...account, host: result.host, local_login: account.id === result.local_account_id}))};
   }
 
   importLocalCodexAccount(): Promise<{account: CodexAccount}> {
@@ -841,8 +844,9 @@ class APIClient {
     return this.request(`/api/v1/codex-accounts/${encodeURIComponent(id)}`, {method: "DELETE"});
   }
 
-  refreshCodexAccount(id: string): Promise<{account: CodexAccount; warnings?: string[]}> {
+  refreshCodexAccount(id: string, local = false): Promise<{account: CodexAccount; warnings?: string[]}> {
     return this.request(`/api/v1/codex-accounts/${encodeURIComponent(id)}/refresh`, {
+      headers: local ? {"X-AHA-Local-Login": "1"} : {},
       method: "POST", body: "{}",
     });
   }

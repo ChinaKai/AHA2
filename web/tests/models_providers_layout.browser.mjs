@@ -7,7 +7,7 @@ import {pathToFileURL} from "node:url";
 const root = resolve(import.meta.dirname, "../..");
 const types = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"};
 
-function fixture({language, accounts}) {
+function fixture({language, accounts, noLogin}) {
   const now = new Date().toISOString();
   const reset = "2026-12-11T22:00:00Z";
   const windowUsage = utilization => ({utilization, remaining_percent: 100 - utilization, resets_at: reset});
@@ -25,17 +25,20 @@ function fixture({language, accounts}) {
     usage: {five_hour: windowUsage(12), seven_day: windowUsage(59), model_limits: [{display_name: "Fable", ...windowUsage(77.3)}]},
   }));
   const agy = accounts?.[0] ?? {id: "agy-0", label: "Antigravity", email: "agy@example.test", credential_configured: true, last_used_at: now};
-  const local = {email: agy.email, account_id: agy.id};
+  const local = noLogin ? null : {email: agy.email, account_id: agy.id};
   const usage = {checked_at: now, groups: ["Gemini Models", "Claude and GPT models"].map(name => ({
     name, weekly: {remaining_fraction: 0.71, reset_time: reset}, "5h": {remaining_fraction: 0.45, reset_time: reset},
   }))};
   const requests = window.fixtureRequests = [];
   window.finishUsage = {};
+  window.localIDs = noLogin ? {} : {Codex: "codex-0", Claude: "claude-0"};
+  window.localChecks = [];
   window.EventSource = class { close() {} addEventListener() {} };
   window.fetch = async (input, init = {}) => {
     const path = new URL(input instanceof Request ? input.url : input, location.origin).pathname;
     requests.push([path, init.method || "GET"]);
-    const account = accounts?.find(item => path === `/api/v1/agy-accounts/${item.id}/usage`);
+    if (path.endsWith("/refresh")) window.localChecks.push([path, new Headers(init.headers).get("X-AHA-Local-Login")]);
+    const account = (accounts && path.endsWith("/local-usage")) ? agy : accounts?.find(item => path === `/api/v1/agy-accounts/${item.id}/usage`);
     if (account) {
       const remaining_fraction = account === agy ? 0.71 : 0.32;
       await new Promise(resolve => { window.finishUsage[account.id] = resolve; });
@@ -49,10 +52,11 @@ function fixture({language, accounts}) {
       "/api/v1/tasks": {tasks: [], counts: {status: {}, project: {}, device: {}}},
       "/api/v1/providers": {providers: []},
       "/api/v1/models": {models: []},
-      "/api/v1/codex-accounts": {accounts: codex},
+      "/api/v1/codex-accounts": {accounts: codex, host: "fixture-host", local_account_id: window.localIDs.Codex},
       "/api/v1/codex-accounts/codex-0/refresh": {account: codex[0]},
-      "/api/v1/claude-accounts": {accounts: claude},
-      "/api/v1/agy-accounts": {accounts: accounts ?? [agy], local_login: local, local_usage: accounts ? null : {email: agy.email, usage}},
+      "/api/v1/claude-accounts": {accounts: claude, host: "fixture-host", local_account_id: window.localIDs.Claude},
+      "/api/v1/claude-accounts/claude-0/refresh": {account: claude[0]},
+      "/api/v1/agy-accounts": {accounts: accounts ?? [agy], host: "fixture-host", switch_supported: true, local_login: local, local_usage: accounts ? null : {email: agy.email, usage}},
       "/api/v1/agy-accounts/local-usage": {usage},
       "/api/v1/agy-accounts/agy-0/usage": {account_id: agy.id, usage},
     };
@@ -120,11 +124,14 @@ async function verifyAgyRows(browser, url, language) {
     assert.equal(await rows.count(), 2);
     assert.equal(await rows.locator(".agy-account-name .status").innerText(), zh ? "本机登录" : "Local login");
     assert.deepEqual(await rows.locator(".agy-account-actions .status").allInnerTexts(), Array(2).fill(zh ? "已配置" : "Configured"));
-    const managed = rows.locator("[data-managed-usage]");
-    const check = zh ? "查托管额度" : "Check managed quota";
-    assert.deepEqual(await managed.allTextContents(), [check, check]);
-    assert.equal(await rows.first().locator("#check-local-agy-usage").innerText(), zh ? "检测额度" : "Check quota");
-    assert.equal(await rows.last().locator("[data-switch-local-agy-account]").innerText(), zh ? "切到本机" : "Switch local login");
+    const refresh = rows.locator('[data-account-action="refresh"]');
+    const check = zh ? "刷新额度" : "Refresh quota";
+    assert.equal(await rows.getByRole("button", {name: check, exact: true}).count(), 2);
+    assert.equal(await rows.first().locator("#check-local-agy-usage").count(), 1);
+    assert.equal(await rows.first().locator("[data-managed-usage], [data-account-action=swap]").count(), 0);
+    assert.equal(await rows.last().locator("[data-managed-usage]").count(), 1);
+    assert.equal(await rows.last().locator("[data-switch-local-agy-account]").getAttribute("title"), zh ? "切到本机" : "Switch local login");
+    assert.equal(await rows.locator(".agy-usage-result").count(), 2);
     assert.equal(await rows.getByRole("button", {name: zh ? "删除 agy 账号" : "Delete agy account"}).count(), 2);
     for (const [i, account] of accounts.entries()) {
       assert.equal(await rows.nth(i).locator(".agy-account-detail small").innerText(),
@@ -185,24 +192,104 @@ async function verifyAgyRows(browser, url, language) {
       await button.click();
     }
     assert.deepEqual(confirmations, ["confirm", "confirm", "confirm"]);
-    for (const button of await managed.all()) await button.click();
-    const pending = zh ? "正在检测…" : "Checking…";
-    assert.deepEqual(await managed.allTextContents(), [pending, pending]);
-    assert.equal(await rows.locator("[data-managed-usage]:disabled").count(), 2);
+    for (const button of await refresh.all()) await button.click();
+    assert.equal(await rows.locator('[data-account-action="refresh"]:disabled[aria-busy=true] svg.spin').count(), 2);
     await verify("390 pending");
     for (const i of [1, 0]) {
       await page.evaluate(id => window.finishUsage[id](), accounts[i].id);
-      const result = rows.nth(i).locator("[data-managed-result] progress").first();
+      const result = rows.nth(i).locator(".agy-usage-result progress").first();
       await result.waitFor();
       assert.equal(await result.getAttribute("value"), i ? "32" : "71");
-      assert.equal(await managed.nth(i).innerText(), check);
-      assert.ok(await managed.nth(i).isEnabled());
-      if (i) assert.ok(await managed.first().isDisabled());
+      assert.equal(await refresh.nth(i).getAttribute("title"), check);
+      assert.ok(await refresh.nth(i).isEnabled());
+      if (i) assert.ok(await refresh.first().isDisabled());
       await verify(`390 result ${i}`);
     }
+    if (process.env.AHA_BROWSER_SCREENSHOT_DIR) {
+      await panel.screenshot({quality: 82, path: resolve(process.env.AHA_BROWSER_SCREENSHOT_DIR, `usage-${language}-390.jpg`)});
+    }
     assert.deepEqual(await page.evaluate(() => window.fixtureRequests.filter(([path]) => path.startsWith("/api/v1/agy-accounts/"))),
-      accounts.map(account => [`/api/v1/agy-accounts/${account.id}/usage`, "POST"]));
+      [["/api/v1/agy-accounts/local-usage", "POST"], [`/api/v1/agy-accounts/${accounts[1].id}/usage`, "POST"]]);
     assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyGuides(browser, url, language) {
+  const accounts = ["first", "second"].map(id => ({id, email: id + "@example.test", label: id, credential_configured: true}));
+  const page = await browser.newPage({locale: language, timezoneId: "UTC"});
+  page.setDefaultTimeout(6000);
+  const zh = language === "zh-CN";
+  try {
+    await page.addInitScript(fixture, {language, accounts, noLogin: true});
+    await page.goto(url);
+    const sidebar = page.locator(".provider-sidebar");
+    await sidebar.locator("[data-claude-id]").last().waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const rows = sidebar.locator("article");
+    assert.equal(await rows.count(), 8);
+    assert.equal(await sidebar.locator("[data-local-account]").count(), 0);
+    for (const width of [350, 390, 400, 412, 1440]) {
+      await page.setViewportSize({width, height: 1000});
+      for (const row of await rows.all()) {
+        const actions = row.locator("[data-account-action]");
+        assert.deepEqual(await actions.evaluateAll(nodes => nodes.map(n => n.dataset.accountAction)), ["refresh", "swap"]);
+        await row.evaluate(el => el.scrollIntoView({block: "center", behavior: "instant"}));
+        assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && [...el.querySelectorAll("button")].every(b => {
+          const r = b.getBoundingClientRect();
+          return b.title && b.getAttribute("aria-label") && b.querySelector("svg") && !b.innerText &&
+            r.width >= 28 && r.height >= 28 && b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        })), language + " " + width + " action hit");
+      }
+      if ([390, 1440].includes(width) && process.env.AHA_BROWSER_SCREENSHOT_DIR) {
+        await sidebar.screenshot({quality: 55, path: resolve(process.env.AHA_BROWSER_SCREENSHOT_DIR, `accounts-${language}-${width}.jpg`)});
+      }
+    }
+    await page.setViewportSize({width: 390, height: 900});
+    for (const provider of ["Codex", "Claude", "agy"]) {
+      const guide = sidebar.locator(`[data-login-guide="${provider}"]`).first();
+      await guide.press("Enter");
+      const modal = page.locator("#account-login-guide");
+      assert.match(await modal.innerText(), /fixture-host/);
+      assert.match(await modal.innerText(), /@example.test/);
+      assert.equal(await modal.locator("code").innerText(), provider === "Claude" ? "claude auth login" : provider.toLowerCase() + " login");
+      if (provider === "Codex" && process.env.AHA_BROWSER_SCREENSHOT_DIR) {
+        await modal.screenshot({path: resolve(process.env.AHA_BROWSER_SCREENSHOT_DIR, `guide-${language}.png`)});
+      }
+      await page.keyboard.press("Escape");
+      await modal.waitFor({state: "detached"});
+
+      await guide.click();
+      await modal.locator(".primary").click();
+      await modal.getByText(zh ? /未能确认/ : /Could not verify/).waitFor();
+      if (provider === "agy") {
+        const previous = await guide.elementHandle();
+        await page.keyboard.press("Escape");
+        await modal.waitFor({state: "detached"});
+        await page.waitForFunction(node => !node.isConnected, previous);
+        continue;
+      }
+      await page.evaluate(name => { window.localIDs[name] = name.toLowerCase() + "-0"; }, provider);
+      await modal.locator(".primary").click();
+      await modal.getByText(zh ? /已核对/ : /Verified the local/).waitFor();
+      await page.keyboard.press("Escape");
+      await modal.waitFor({state: "detached"});
+      const row = sidebar.locator(`[data-local-account="${provider.toLowerCase()}-0"]`).locator("xpath=ancestor::article");
+      await row.waitFor();
+      assert.equal(await row.locator("[data-account-action=swap]").count(), 0);
+      assert.equal(await row.locator("[data-account-action=refresh]").count(), 1);
+    }
+    assert.equal(await page.evaluate(() => window.fixtureRequests.filter(([path, method]) => method === "POST" && path.includes("-accounts/")).length), 0);
+    const managed = sidebar.locator("[data-managed-usage]");
+    for (const button of await managed.all()) await button.click();
+    for (const i of [1, 0]) {
+      await page.evaluate(id => window.finishUsage[id](), accounts[i].id);
+      const result = sidebar.locator("[data-managed-result]").nth(i).locator("progress").first();
+      await result.waitFor();
+      assert.equal(await result.getAttribute("value"), i ? "32" : "71");
+      if (i) assert.ok(await managed.first().isDisabled());
+    }
   } finally {
     await page.close();
   }
@@ -245,11 +332,11 @@ export async function verifyModelsProvidersLayout(browser) {
           ["codex-account-panel", "agy-account-panel", "claude-accounts"]);
         assert.deepEqual([await codex.count(), await claude.count(), await agy.count()], [3, 3, 1]);
         for (const card of await codex.all()) {
-          assert.deepEqual(await card.locator(".codex-limit-row > span").allTextContents(), ["周额度", "5 小时额度"]);
+          assert.deepEqual(await card.locator(".codex-limit-row > span").allTextContents(), desktop ? ["周额度", "5 小时额度"] : ["Weekly", "5 hours"]);
         }
         for (const card of await claude.all()) {
-          assert.deepEqual(await card.locator(".codex-limit-row > span").allTextContents(), ["5小时", "周额度", "Fable"]);
-          assert.match(await card.locator(".item-title small").innerText(), /^claude\d@example\.test · 最近使用 /);
+          assert.deepEqual(await card.locator(".codex-limit-row > span").allTextContents(), desktop ? ["5小时", "周额度", "Fable"] : ["5 hours", "Weekly", "Fable"]);
+          assert.match(await card.locator(".item-title small").innerText(), desktop ? /^claude\d@example\.test · 最近使用 / : /^claude\d@example\.test · Last used /);
         }
         assert.equal(await agy.getByRole("progressbar").count(), 4);
         assert.match(await agy.locator(".agy-account-detail > small").innerText(), /^agy@example\.test · /);
@@ -306,14 +393,18 @@ export async function verifyModelsProvidersLayout(browser) {
           await page.waitForFunction(() => window.fixtureRequests.some(([path, method]) =>
             path === "/api/v1/agy-accounts/local-usage" && method === "POST"));
           await agy.getByRole("progressbar", {name: /Gemini Models/}).first().waitFor();
-          await agy.locator("[data-managed-usage]").click();
-          await agy.locator("[data-managed-result] progress").first().waitFor();
+          assert.equal(await agy.locator("[data-managed-usage], [data-managed-result]").count(), 0);
           assert.equal(await agy.locator("#local-agy-usage-result progress").count(), 4);
           assert.equal((await requests()).filter(([path, method]) =>
-            path === "/api/v1/agy-accounts/agy-0/usage" && method === "POST").length, 1);
+            path === "/api/v1/agy-accounts/agy-0/usage" && method === "POST").length, 0);
+          await claudeRefresh.press("Enter");
+          await page.waitForFunction(() => window.localChecks.length === 2);
+          assert.deepEqual(await page.evaluate(() => window.localChecks), [
+            ["/api/v1/codex-accounts/codex-0/refresh", "1"], ["/api/v1/claude-accounts/claude-0/refresh", "1"],
+          ]);
         } else {
           assert.ok(measurements.mainTop > measurements.bottom);
-          assert.equal(Math.round((await claude.first().getByRole("button", {name: "改名"}).boundingBox()).height), 36);
+          assert.equal(Math.round((await claude.first().getByRole("button", {name: "Rename"}).boundingBox()).height), 36);
         }
         assert.deepEqual(errors, []);
       } finally {
@@ -321,6 +412,7 @@ export async function verifyModelsProvidersLayout(browser) {
       }
     }
     for (const language of ["zh-CN", "en-US"]) {
+      await verifyGuides(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
       await verifyAgyRows(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
     }
   } finally {
