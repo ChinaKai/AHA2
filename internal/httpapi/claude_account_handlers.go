@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 
 	"github.com/ChinaKai/AHA2/internal/claudeaccount"
 	"github.com/ChinaKai/AHA2/internal/workspace"
@@ -58,12 +57,30 @@ func (s *Server) listClaudeAccounts(w http.ResponseWriter, r *http.Request) {
 		writeClaudeAccountError(w, err)
 		return
 	}
-	host, _ := os.Hostname()
-	var localID string
 	if r.Header.Get("X-AHA-Check-Local") == "1" {
-		localID = s.claudeAccounts.LocalAccountID(r.Context(), items)
+		status, info, switchToken, expiresAt := s.claudeAccounts.IssueSwitchConfirmation(r.Context(), items, true)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                      true,
+			"accounts":                items,
+			"host":                    info.Host,
+			"host_os":                 info.OS,
+			"host_user":               info.User,
+			"local_account_id":        status.AccountID,
+			"local_login":             status,
+			"switch_token":            switchToken,
+			"switch_token_expires_at": expiresAt,
+		})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": items, "host": host, "local_account_id": localID})
+	info := workspace.CurrentHostRuntimeInfo()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"accounts":         items,
+		"host":             info.Host,
+		"host_os":          info.OS,
+		"host_user":        info.User,
+		"local_account_id": "",
+	})
 }
 
 func (s *Server) startClaudeLogin(w http.ResponseWriter, r *http.Request) {

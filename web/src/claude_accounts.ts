@@ -393,7 +393,7 @@ function openAddAccount(changed: () => Promise<void>): void {
 }
 
 export function bindClaudeAccounts(changed: () => Promise<void>): void {
-  bindLoginGuide("Claude", changed);
+  bindLoginGuide("Claude", changed, (kind, message) => panelFeedback(message, kind === "error"));
   const panel = document.querySelector<HTMLElement>("#claude-accounts");
   if (!panel) return;
   panel.querySelector("#add-claude-account")?.addEventListener("click", () => openAddAccount(changed));

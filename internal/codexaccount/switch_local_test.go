@@ -1,0 +1,336 @@
+package codexaccount
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/workspace"
+)
+
+func syntheticCodexAuth(t *testing.T, email, accountID, accessSuffix, refreshToken, lastRefresh string) string {
+	t.Helper()
+	claims := map[string]any{
+		"email": email,
+		"exp":   4102444800,
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": accountID,
+			"chatgpt_plan_type":  "plus",
+		},
+	}
+	idToken := unsignedJWT(t, claims)
+	accessToken := unsignedJWT(t, map[string]any{
+		"email": email,
+		"exp":   4102444800,
+		"sub":   accessSuffix,
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": accountID,
+		},
+	})
+	payload := map[string]any{
+		"auth_mode":      "chatgpt",
+		"OPENAI_API_KEY": nil,
+		"tokens": map[string]any{
+			"id_token":      idToken,
+			"access_token":  accessToken,
+			"refresh_token": refreshToken,
+			"account_id":    accountID,
+		},
+		"last_refresh": lastRefresh,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func setupCodexSwitchManager(t *testing.T) (*Manager, *fakeAccountStore, *fakeSecretStore, string, *fakeClock) {
+	t.Helper()
+	clock := &fakeClock{now: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
+	m, store, secrets := newVersionTestManager(&fakeVersionSource{version: "0.177.3"}, clock)
+	home := t.TempDir()
+	m.home = func() (string, error) { return home, nil }
+	t.Setenv("CODEX_HOME", "")
+
+	addAccount := func(id, email, acctID, suffix, rt, lastRefresh string) {
+		addVersionTestAccount(store, secrets, id)
+		item := store.items[id]
+		item.Email = email
+		item.AccountID = acctID
+		item.CredentialConfigured = true
+		item.Status = "ready"
+		store.items[id] = item
+		secrets.items[item.CredentialRef] = syntheticCodexAuth(t, email, acctID, suffix, rt, lastRefresh)
+	}
+	addAccount("acct-a", "a@example.test", "team-a", "a-1", "rt-secret-a", "2026-12-28T10:00:00Z")
+	addAccount("acct-b", "b@example.test", "team-b", "b-1", "rt-secret-b", "2026-12-28T10:00:00Z")
+	addAccount("acct-c", "c@example.test", "team-c", "c-1", "rt-secret-c", "2026-12-28T10:00:00Z")
+	return m, store, secrets, home, clock
+}
+
+func confirmCodexSwitch(t *testing.T, m *Manager, target domain.CodexAccount) workspace.LocalSwitchConfirmation {
+	t.Helper()
+	items, err := m.List(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, info, token, _ := m.IssueSwitchConfirmation(items)
+	return workspace.LocalSwitchConfirmation{
+		Host:        info.Host,
+		HostOS:      info.OS,
+		HostUser:    info.User,
+		Email:       target.Email,
+		Scope:       target.AccountID,
+		LocalState:  status.State,
+		SwitchToken: token,
+		Confirmed:   true,
+	}
+}
+
+func TestCodexSwitchLocalFourStartStatesAndRoundTrip(t *testing.T) {
+	states := []struct {
+		name      string
+		setup     func(t *testing.T, m *Manager, home string) func()
+		wantState string
+	}{
+		{
+			name:      "no_local_login",
+			setup:     func(t *testing.T, m *Manager, home string) func() { return func() {} },
+			wantState: "none",
+		},
+		{
+			name: "local_a_idle",
+			setup: func(t *testing.T, m *Manager, home string) func() {
+				dir := filepath.Join(home, ".codex")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				auth := syntheticCodexAuth(t, "a@example.test", "team-a", "a-newer", "rt-local-a-newer", "2026-12-28T11:30:00Z")
+				if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(auth), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return func() {}
+			},
+			wantState: "matched",
+		},
+		{
+			name: "local_a_in_use",
+			setup: func(t *testing.T, m *Manager, home string) func() {
+				dir := filepath.Join(home, ".codex")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				auth := syntheticCodexAuth(t, "a@example.test", "team-a", "a-1", "rt-secret-a", "2026-12-28T10:00:00Z")
+				if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(auth), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				releaseHost, err := m.UseHostLogin(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				releaseAcct := m.LockAccount("acct-a")
+				return func() {
+					releaseAcct()
+					releaseHost()
+				}
+			},
+			wantState: "matched",
+		},
+		{
+			name: "local_a_unknown",
+			setup: func(t *testing.T, m *Manager, home string) func() {
+				dir := filepath.Join(home, ".codex")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-api-only"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return func() {}
+			},
+			wantState: "unknown",
+		},
+	}
+
+	for _, tc := range states {
+		t.Run(tc.name, func(t *testing.T) {
+			m, store, secrets, home, _ := setupCodexSwitchManager(t)
+			cleanup := tc.setup(t, m, home)
+			defer cleanup()
+
+			items, _ := m.List(t.Context())
+			before := m.LocalStatus(items)
+			if before.State != tc.wantState {
+				t.Fatalf("got start state %q, want %q", before.State, tc.wantState)
+			}
+
+			// Switch to B.
+			resB, err := m.SwitchLocal(t.Context(), "acct-b", confirmCodexSwitch(t, m, store.items["acct-b"]))
+			if err != nil {
+				t.Fatalf("switch to B failed: %v", err)
+			}
+			if resB.AccountID != "acct-b" || resB.SwitchedAt == nil || resB.LocalLogin.AccountID != "acct-b" || resB.LocalLogin.State != "matched" {
+				t.Fatalf("unexpected switch result: %+v", resB)
+			}
+			// Verify local A's strictly newer token was synced back when A was idle.
+			if tc.name == "local_a_idle" {
+				if !strings.Contains(secrets.items[store.items["acct-a"].CredentialRef], "rt-local-a-newer") {
+					t.Fatal("expected idle strictly-newer local A token to sync back to AHA")
+				}
+			}
+
+			// Verify file permissions are 0600 on Unix.
+			authPath := filepath.Join(home, ".codex", "auth.json")
+			info, err := os.Stat(authPath)
+			if err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("unexpected auth.json mode: %v %v", info, err)
+			}
+
+			// Switch back to A, then to C.
+			resA, err := m.SwitchLocal(t.Context(), "acct-a", confirmCodexSwitch(t, m, store.items["acct-a"]))
+			if err != nil || resA.LocalLogin.AccountID != "acct-a" {
+				t.Fatalf("switch back to A failed: %v %+v", err, resA)
+			}
+			resC, err := m.SwitchLocal(t.Context(), "acct-c", confirmCodexSwitch(t, m, store.items["acct-c"]))
+			if err != nil || resC.LocalLogin.AccountID != "acct-c" {
+				t.Fatalf("switch to C failed: %v %+v", err, resC)
+			}
+		})
+	}
+}
+
+func TestCodexSwitchLocalStoreConfigAndGuards(t *testing.T) {
+	t.Run("unsupported_config_toml_stores", func(t *testing.T) {
+		for _, mode := range []string{"keyring", "auto", "ephemeral"} {
+			t.Run(mode, func(t *testing.T) {
+				m, store, _, home, _ := setupCodexSwitchManager(t)
+				dir := filepath.Join(home, ".codex")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("cli_auth_credentials_store = \""+mode+"\"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				items, _ := m.List(t.Context())
+				st := m.LocalStatus(items)
+				if st.Switchable || st.Store != mode {
+					t.Fatalf("expected non-switchable %s store, got %+v", mode, st)
+				}
+				if _, err := m.SwitchLocal(t.Context(), "acct-b", confirmCodexSwitch(t, m, store.items["acct-b"])); !errors.Is(err, ErrLocalStoreUnsupported) {
+					t.Fatalf("expected ErrLocalStoreUnsupported, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("file_config_toml_store_allowed", func(t *testing.T) {
+		m, store, _, home, _ := setupCodexSwitchManager(t)
+		dir := filepath.Join(home, ".codex")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := "# comment\ncli_auth_credentials_store = \"file\"\n[other]\ncli_auth_credentials_store = \"keyring\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.SwitchLocal(t.Context(), "acct-b", confirmCodexSwitch(t, m, store.items["acct-b"])); err != nil {
+			t.Fatalf("expected file store to succeed, got %v", err)
+		}
+	})
+
+	t.Run("expired_and_replayed_and_stale_confirmation", func(t *testing.T) {
+		m, store, _, home, clock := setupCodexSwitchManager(t)
+		conf := confirmCodexSwitch(t, m, store.items["acct-b"])
+		// Advance past TTL -> expired.
+		clock.now = clock.now.Add(workspace.DefaultSwitchConfirmationTTL + time.Second)
+		if _, err := m.SwitchLocal(t.Context(), "acct-b", conf); !errors.Is(err, workspace.ErrSwitchConfirmationExpired) {
+			t.Fatalf("expected expired confirmation, got %v", err)
+		}
+
+		// Issue fresh token, then mutate local file -> stale state rejected.
+		fresh := confirmCodexSwitch(t, m, store.items["acct-b"])
+		dir := filepath.Join(home, ".codex")
+		_ = os.MkdirAll(dir, 0o700)
+		_ = os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"changed":true}`), 0o600)
+		if _, err := m.SwitchLocal(t.Context(), "acct-b", fresh); !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected stale state error, got %v", err)
+		}
+
+		// Fresh token succeeds once, replay fails.
+		once := confirmCodexSwitch(t, m, store.items["acct-b"])
+		if _, err := m.SwitchLocal(t.Context(), "acct-b", once); err != nil {
+			t.Fatalf("expected switch to succeed, got %v", err)
+		}
+		if _, err := m.SwitchLocal(t.Context(), "acct-b", once); !errors.Is(err, workspace.ErrSwitchConfirmationExpired) {
+			t.Fatalf("expected replay rejection, got %v", err)
+		}
+	})
+
+	t.Run("concurrency_mutex", func(t *testing.T) {
+		m, store, _, _, _ := setupCodexSwitchManager(t)
+		conf := confirmCodexSwitch(t, m, store.items["acct-b"])
+		m.localSwitchMu.Lock()
+		defer m.localSwitchMu.Unlock()
+		if _, err := m.SwitchLocal(t.Context(), "acct-b", conf); !errors.Is(err, ErrLocalSwitchBusy) {
+			t.Fatalf("expected ErrLocalSwitchBusy, got %v", err)
+		}
+	})
+
+	t.Run("write_verify_and_rollback_failures", func(t *testing.T) {
+		m, store, _, home, _ := setupCodexSwitchManager(t)
+		dir := filepath.Join(home, ".codex")
+		_ = os.MkdirAll(dir, 0o700)
+		orig := syntheticCodexAuth(t, "a@example.test", "team-a", "a-1", "rt-secret-a", "2026-12-28T10:00:00Z")
+		authPath := filepath.Join(dir, "auth.json")
+		if err := os.WriteFile(authPath, []byte(orig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: write fails -> original remains intact.
+		m.localWriteFile = func(string, []byte, os.FileMode) error { return errors.New("disk full private-token-leak") }
+		_, err := m.SwitchLocal(t.Context(), "acct-b", confirmCodexSwitch(t, m, store.items["acct-b"]))
+		if !errors.Is(err, ErrLocalWrite) || strings.Contains(err.Error(), "private-token-leak") {
+			t.Fatalf("expected redacted ErrLocalWrite, got %v", err)
+		}
+		if got, _ := os.ReadFile(authPath); string(got) != orig {
+			t.Fatal("original auth.json was mutated on write failure")
+		}
+
+		// Case 2: write writes corrupted bytes -> readback fails -> rollback restores original.
+		writes := 0
+		m.localWriteFile = func(path string, data []byte, perm os.FileMode) error {
+			writes++
+			if writes == 1 {
+				return workspace.WriteFileAtomic(path, []byte(`{"corrupted":true}`), perm)
+			}
+			return workspace.WriteFileAtomic(path, data, perm)
+		}
+		_, err = m.SwitchLocal(t.Context(), "acct-b", confirmCodexSwitch(t, m, store.items["acct-b"]))
+		if !errors.Is(err, ErrLocalVerify) {
+			t.Fatalf("expected ErrLocalVerify, got %v", err)
+		}
+		if got, _ := os.ReadFile(authPath); string(got) != orig {
+			t.Fatal("rollback did not restore exact original auth.json")
+		}
+
+		// Case 3: rollback also fails -> ErrLocalRollback.
+		writes = 0
+		m.localWriteFile = func(path string, data []byte, perm os.FileMode) error {
+			writes++
+			if writes == 1 {
+				return workspace.WriteFileAtomic(path, []byte(`{"corrupted":true}`), perm)
+			}
+			return errors.New("rollback failed")
+		}
+		_, err = m.SwitchLocal(t.Context(), "acct-b", confirmCodexSwitch(t, m, store.items["acct-b"]))
+		if !errors.Is(err, ErrLocalRollback) {
+			t.Fatalf("expected ErrLocalRollback, got %v", err)
+		}
+	})
+}

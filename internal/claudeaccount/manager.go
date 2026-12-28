@@ -49,13 +49,18 @@ type Manager struct {
 	home          func() (string, error)
 	usageEndpoint string
 
-	locksMu    sync.Mutex
-	locks      map[string]*accountLock
-	deletions  map[string]bool
-	importGate chan struct{}
-	loginMu    sync.Mutex
-	logins     map[string]*loginSession
-	loginTTL   time.Duration
+	locksMu       sync.Mutex
+	locks         map[string]*accountLock
+	deletions     map[string]bool
+	importGate    chan struct{}
+	localSwitchMu sync.Mutex
+	switchSigner  *workspace.SwitchTokenSigner
+	switchTTL     time.Duration
+	clock         func() time.Time
+	localStore    localCredentialStore
+	loginMu       sync.Mutex
+	logins        map[string]*loginSession
+	loginTTL      time.Duration
 }
 
 type accountLock struct {

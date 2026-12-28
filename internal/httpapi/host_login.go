@@ -4,78 +4,123 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"os"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/claudeaccount"
+	"github.com/ChinaKai/AHA2/internal/codexaccount"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
 func (s *Server) switchLocalClaudeAccount(w http.ResponseWriter, r *http.Request) {
-	s.hostLogin(w, r, "claude", s.claudeAccounts.CheckHostLogin)
+	w.Header().Set("Cache-Control", "no-store")
+	var confirmed workspace.LocalSwitchConfirmation
+	if !decodeLocalSwitchConfirmation(w, r, &confirmed) {
+		return
+	}
+	id := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	result, err := s.claudeAccounts.SwitchLocal(ctx, id, confirmed)
+	if err != nil {
+		if errors.Is(err, claudeaccount.ErrLocalRollback) {
+			s.audit(r.WithContext(context.WithoutCancel(r.Context())), "claude_account.switch_local_rollback_failed", "claude_account", id, nil)
+		}
+		status, code, message := localSwitchHTTPError(err)
+		writeErrorDetail(w, status, code, message)
+		return
+	}
+	s.audit(r.WithContext(context.WithoutCancel(r.Context())), "claude_account.switch_local", "claude_account", id, map[string]any{"switched": result.SwitchedAt != nil})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"account_id":       result.AccountID,
+		"switched":         result.SwitchedAt != nil,
+		"switched_at":      result.SwitchedAt,
+		"local_account_id": result.LocalLogin.AccountID,
+		"local_state":      result.LocalLogin.State,
+		"store":            result.LocalLogin.Store,
+	})
 }
 
 func (s *Server) switchLocalCodexAccount(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if s.codexAccounts == nil {
 		writeError(w, http.StatusServiceUnavailable, "codex_account_runtime_unavailable")
 		return
 	}
-	s.hostLogin(w, r, "codex", s.codexAccounts.CheckHostLogin)
-}
-
-// Keep the native login tied to the owner request. Browser abort, disconnect
-// and deadline all reach the process tree; no detached sessions or URL relay.
-func (s *Server) hostLogin(w http.ResponseWriter, r *http.Request, provider string, check func(context.Context, string, string, string, bool) error) {
-	w.Header().Set("Cache-Control", "no-store")
-	var input struct {
-		Host      string `json:"host"`
-		Email     string `json:"email"`
-		Scope     string `json:"scope"`
-		Action    string `json:"action"`
-		Confirmed bool   `json:"confirmed"`
-	}
-	host, err := os.Hostname()
-	if decodeJSONLimit(r, &input, 4096) != nil || err != nil || host == "" || input.Host != host || input.Email == "" ||
-		(input.Action != "verify" && input.Action != "authorize") || input.Confirmed != (input.Action == "authorize") {
-		writeError(w, http.StatusBadRequest, "host_login_confirmation_invalid")
+	var confirmed workspace.LocalSwitchConfirmation
+	if !decodeLocalSwitchConfirmation(w, r, &confirmed) {
 		return
-	}
-	if input.Confirmed {
-		interactive := s.hostInteractive
-		if interactive == nil {
-			interactive = workspace.InteractiveHost
-		}
-		if !interactive() {
-			writeError(w, http.StatusConflict, "host_login_no_desktop")
-			return
-		}
 	}
 	id := r.PathValue("id")
-	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	err = check(ctx, id, input.Email, input.Scope, input.Confirmed)
-	code := ""
-	switch {
-	case ctx.Err() != nil:
-		code = "host_login_interrupted"
-	case errors.Is(err, workspace.ErrHostLoginBusy):
-		code = "host_login_busy"
-	case errors.Is(err, workspace.ErrHostLoginUnavailable):
-		code = "host_login_unavailable"
-	case errors.Is(err, workspace.ErrHostLoginTarget):
-		code = "host_login_target_changed"
-	case errors.Is(err, workspace.ErrHostLoginMismatch):
-		code = "host_login_mismatch"
-	case errors.Is(err, workspace.ErrHostLoginUnknown):
-		code = "host_login_unknown"
-	case err != nil:
-		code = "host_login_failed"
-	}
-	if input.Confirmed {
-		s.audit(r.WithContext(context.WithoutCancel(r.Context())), provider+"_account.switch_local", provider+"_account", id, map[string]any{"verified": code == ""})
-	}
-	if code != "" {
-		writeError(w, http.StatusConflict, code)
+	result, err := s.codexAccounts.SwitchLocal(ctx, id, confirmed)
+	if err != nil {
+		if errors.Is(err, codexaccount.ErrLocalRollback) {
+			s.audit(r.WithContext(context.WithoutCancel(r.Context())), "codex_account.switch_local_rollback_failed", "codex_account", id, nil)
+		}
+		status, code, message := localSwitchHTTPError(err)
+		writeErrorDetail(w, status, code, message)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"verified": true, "account_id": id})
+	s.audit(r.WithContext(context.WithoutCancel(r.Context())), "codex_account.switch_local", "codex_account", id, map[string]any{"switched": result.SwitchedAt != nil})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"account_id":       result.AccountID,
+		"switched":         result.SwitchedAt != nil,
+		"switched_at":      result.SwitchedAt,
+		"local_account_id": result.LocalLogin.AccountID,
+		"local_state":      result.LocalLogin.State,
+		"store":            result.LocalLogin.Store,
+	})
+}
+
+func decodeLocalSwitchConfirmation(w http.ResponseWriter, r *http.Request, confirmed *workspace.LocalSwitchConfirmation) bool {
+	if decodeJSONLimit(r, confirmed, 4096) != nil || !confirmed.Confirmed ||
+		confirmed.Host == "" || confirmed.HostOS == "" || confirmed.HostUser == "" || confirmed.SwitchToken == "" {
+		writeErrorDetail(w, http.StatusBadRequest, "local_switch_confirmation_invalid", workspace.ErrSwitchConfirmationInvalid.Error())
+		return false
+	}
+	return true
+}
+
+func localSwitchHTTPError(err error) (int, string, string) {
+	switch {
+	case errors.Is(err, workspace.ErrSwitchConfirmationInvalid):
+		return http.StatusBadRequest, "local_switch_confirmation_invalid", workspace.ErrSwitchConfirmationInvalid.Error()
+	case errors.Is(err, workspace.ErrSwitchConfirmationExpired):
+		return http.StatusConflict, "local_switch_expired", workspace.ErrSwitchConfirmationExpired.Error()
+	case errors.Is(err, workspace.ErrSwitchLocalStateChanged):
+		return http.StatusConflict, "local_login_changed", workspace.ErrSwitchLocalStateChanged.Error()
+	case errors.Is(err, codexaccount.ErrLocalSwitchBusy):
+		return http.StatusConflict, "local_switch_busy", codexaccount.ErrLocalSwitchBusy.Error()
+	case errors.Is(err, claudeaccount.ErrLocalSwitchBusy):
+		return http.StatusConflict, "local_switch_busy", claudeaccount.ErrLocalSwitchBusy.Error()
+	case errors.Is(err, codexaccount.ErrLocalSwitchTarget):
+		return http.StatusConflict, "local_switch_target_changed", codexaccount.ErrLocalSwitchTarget.Error()
+	case errors.Is(err, claudeaccount.ErrLocalSwitchTarget):
+		return http.StatusConflict, "local_switch_target_changed", claudeaccount.ErrLocalSwitchTarget.Error()
+	case errors.Is(err, codexaccount.ErrLocalSwitchIncompleteCredential):
+		return http.StatusConflict, "local_switch_incomplete_credential", codexaccount.ErrLocalSwitchIncompleteCredential.Error()
+	case errors.Is(err, claudeaccount.ErrLocalSwitchIncompleteCredential):
+		return http.StatusConflict, "local_switch_incomplete_credential", claudeaccount.ErrLocalSwitchIncompleteCredential.Error()
+	case errors.Is(err, codexaccount.ErrLocalStoreUnsupported):
+		return http.StatusNotImplemented, "local_switch_unsupported", codexaccount.ErrLocalStoreUnsupported.Error()
+	case errors.Is(err, codexaccount.ErrLocalWrite):
+		return http.StatusInternalServerError, "local_switch_write_failed", codexaccount.ErrLocalWrite.Error()
+	case errors.Is(err, claudeaccount.ErrLocalWrite):
+		return http.StatusInternalServerError, "local_switch_write_failed", claudeaccount.ErrLocalWrite.Error()
+	case errors.Is(err, codexaccount.ErrLocalVerify):
+		return http.StatusInternalServerError, "local_switch_verify_failed", codexaccount.ErrLocalVerify.Error()
+	case errors.Is(err, claudeaccount.ErrLocalVerify):
+		return http.StatusInternalServerError, "local_switch_verify_failed", claudeaccount.ErrLocalVerify.Error()
+	case errors.Is(err, codexaccount.ErrLocalRollback):
+		return http.StatusInternalServerError, "local_switch_rollback_failed", codexaccount.ErrLocalRollback.Error()
+	case errors.Is(err, claudeaccount.ErrLocalRollback):
+		return http.StatusInternalServerError, "local_switch_rollback_failed", claudeaccount.ErrLocalRollback.Error()
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return http.StatusRequestTimeout, "local_switch_cancelled", "The local login switch was cancelled."
+	default:
+		return http.StatusInternalServerError, "local_switch_failed", "Could not switch the local login."
+	}
 }

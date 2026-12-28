@@ -95,11 +95,18 @@ type Manager struct {
 	importValidationTimeout      time.Duration
 	importValidationTotalTimeout time.Duration
 
-	mu       sync.Mutex
-	importMu sync.Mutex
-	logins   map[string]*Login
-	accounts map[string]*sync.Mutex
-	profiles map[profileKey]*Profile
+	mu              sync.Mutex
+	importMu        sync.Mutex
+	localSwitchMu   sync.Mutex
+	switchSigner    *workspace.SwitchTokenSigner
+	switchTTL       time.Duration
+	home            func() (string, error)
+	localReadFile   func(string) ([]byte, bool, error)
+	localWriteFile  func(string, []byte, os.FileMode) error
+	localRemoveFile func(string) error
+	logins          map[string]*Login
+	accounts        map[string]*sync.Mutex
+	profiles        map[profileKey]*Profile
 }
 
 func (m *Manager) SetProxyRuntime(runtime ProxyRuntime) {
@@ -154,11 +161,11 @@ func (m *Manager) List(ctx context.Context) ([]domain.CodexAccount, error) {
 }
 
 func (m *Manager) ImportLocal(ctx context.Context) (domain.CodexAccount, error) {
-	home, err := os.UserHomeDir()
+	dir, err := m.localDir()
 	if err != nil {
 		return domain.CodexAccount{}, err
 	}
-	data, err := os.ReadFile(filepath.Join(home, ".codex", "auth.json"))
+	data, err := os.ReadFile(filepath.Join(dir, "auth.json"))
 	if err != nil {
 		return domain.CodexAccount{}, fmt.Errorf("读取本机 Codex 登录失败: %w", err)
 	}

@@ -584,6 +584,10 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 #account-login-guide { overflow-wrap: anywhere; }
 #account-login-guide [hidden] { display: none !important; }
 #account-login-guide code { font-size: 14px; user-select: all; }
+#account-login-guide .switch-summary { display: grid; gap: 6px; margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-alt, rgba(127,127,127,0.06)); }
+#account-login-guide .switch-summary > div { display: grid; grid-template-columns: minmax(90px, auto) 1fr; gap: 8px; align-items: baseline; }
+#account-login-guide .switch-summary dt { font-size: 12px; color: var(--muted); font-weight: 600; }
+#account-login-guide .switch-summary dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .agy-account-panel { min-width: 0; }
 @container provider-accounts (max-width: 402px) {
   .provider-sidebar .agy-account-detail { flex-basis: 100%; }

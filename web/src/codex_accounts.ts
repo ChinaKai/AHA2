@@ -192,7 +192,7 @@ export function bindCodexAccounts(options: {
   onChanged: () => Promise<void>;
   setMessage: (kind: "error" | "notice", message: string) => void;
 }): void {
-  bindLoginGuide("Codex", options.onChanged);
+  bindLoginGuide("Codex", options.onChanged, options.setMessage);
   let loginID = "";
   const status = (message: string, bad = false): void => {
     const node = document.querySelector<HTMLElement>("#codex-login-status");

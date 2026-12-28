@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 
 	"github.com/ChinaKai/AHA2/internal/codexaccount"
 )
@@ -20,8 +19,18 @@ func (s *Server) listCodexAccounts(writer http.ResponseWriter, request *http.Req
 		writeError(writer, http.StatusInternalServerError, "list_codex_accounts_failed")
 		return
 	}
-	host, _ := os.Hostname()
-	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "accounts": items, "host": host, "local_account_id": codexaccount.LocalAccountID(items)})
+	status, info, switchToken, expiresAt := s.codexAccounts.IssueSwitchConfirmation(items)
+	writeJSON(writer, http.StatusOK, map[string]any{
+		"ok":                      true,
+		"accounts":                items,
+		"host":                    info.Host,
+		"host_os":                 info.OS,
+		"host_user":               info.User,
+		"local_account_id":        status.AccountID,
+		"local_login":             status,
+		"switch_token":            switchToken,
+		"switch_token_expires_at": expiresAt,
+	})
 }
 
 func (s *Server) importLocalCodexAccount(writer http.ResponseWriter, request *http.Request) {
