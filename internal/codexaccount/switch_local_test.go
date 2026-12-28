@@ -219,6 +219,22 @@ func TestCodexSwitchLocalStoreConfigAndGuards(t *testing.T) {
 			{"multiline_ephemeral", "cli_auth_credentials_store = \"\"\"ephemeral\"\"\"\n"},
 			{"multiline_before_key", "note = \"\"\"\n[not_a_table]\n\"\"\"\ncli_auth_credentials_store = \"keyring\"\n"},
 			{"non_string_value", "cli_auth_credentials_store = 123\n"},
+			{"explicit_empty_string", "cli_auth_credentials_store = \"\"\n"},
+			{"explicit_whitespace_string", "cli_auth_credentials_store = \"   \"\n"},
+			{"table_header_target_key", "[cli_auth_credentials_store]\nmode = \"file\"\n"},
+			{"nested_table_header_target_key", "[cli_auth_credentials_store.sub]\nmode = \"file\"\n"},
+			{"array_table_header_target_key", "[[cli_auth_credentials_store]]\nmode = \"file\"\n"},
+			{"duplicate_table_header", "[other]\na = 1\n[other]\nb = 2\n"},
+			{"extend_inline_table_dotted", "t = { a = 1 }\nt.b = 2\n"},
+			{"extend_inline_table_header", "t = { a = 1 }\n[t]\nb = 2\n"},
+			{"invalid_number_double_underscore", "n = 1__0\n"},
+			{"invalid_number_leading_underscore", "n = _1\n"},
+			{"invalid_number_trailing_underscore", "n = 1_\n"},
+			{"invalid_number_leading_zero_int", "n = 01\n"},
+			{"invalid_number_leading_zero_float", "n = 01.5\n"},
+			{"invalid_truncated_date", "d = 2026-12\n"},
+			{"invalid_truncated_time", "t = 12:00\n"},
+			{"invalid_calendar_date", "d = 2026-02-30\n"},
 			{"malformed_toml", "cli_auth_credentials_store = \"file\"\nbroken = [1, 2\n"},
 			{"duplicate_key", "cli_auth_credentials_store = \"file\"\ncli_auth_credentials_store = \"file\"\n"},
 		}
@@ -253,7 +269,20 @@ func TestCodexSwitchLocalStoreConfigAndGuards(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cfg := "# comment\n\"cli_auth_credentials_store\" = \"file\"\n[other]\ncli_auth_credentials_store = \"keyring\"\n"
+		cfg := strings.Join([]string{
+			"# comment",
+			`"cli_auth_credentials_store" = "file"`,
+			`valid_int = 1_000`,
+			`valid_float = 0.05`,
+			`valid_dt = 2026-12-28T12:00:00Z`,
+			`valid_inline = { a = 1, b = "ok" }`,
+			`[super.sub]`,
+			`x = 1`,
+			`[super]`,
+			`y = 2`,
+			`[other]`,
+			`cli_auth_credentials_store = "keyring"`,
+		}, "\n") + "\n"
 		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -285,6 +314,37 @@ func TestCodexSwitchLocalStoreConfigAndGuards(t *testing.T) {
 		}
 		if secrets.items[store.items["acct-a"].CredentialRef] != origStoredA {
 			t.Fatal("managed account A was polluted during drifted switch")
+		}
+
+		// Case 2: external switch to C happens AFTER token verification & consumption
+		// (immediately before write) -> pre-write recheck aborts without overwriting C.
+		_ = os.WriteFile(authPath, []byte(origA), 0o600)
+		conf2 := confirmCodexSwitch(t, m, store.items["acct-b"])
+		m.beforeWriteHook = func() {
+			_ = os.WriteFile(authPath, []byte(extC), 0o600)
+		}
+		_, err := m.SwitchLocal(t.Context(), "acct-b", conf2)
+		m.beforeWriteHook = nil
+		if !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged on pre-write A->C race, got %v", err)
+		}
+		if got, _ := os.ReadFile(authPath); string(got) != extC {
+			t.Fatal("external C login was overwritten on pre-write race")
+		}
+
+		// Case 3: external switch to C happens during write/verify -> rollback must NOT clobber C.
+		_ = os.WriteFile(authPath, []byte(origA), 0o600)
+		conf3 := confirmCodexSwitch(t, m, store.items["acct-b"])
+		m.localWriteFile = func(path string, _ []byte, perm os.FileMode) error {
+			return workspace.WriteFileAtomic(path, []byte(extC), perm)
+		}
+		_, err = m.SwitchLocal(t.Context(), "acct-b", conf3)
+		m.localWriteFile = nil
+		if !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged when external C detected before rollback, got %v", err)
+		}
+		if got, _ := os.ReadFile(authPath); string(got) != extC {
+			t.Fatal("rollback clobbered externally switched C login")
 		}
 	})
 

@@ -105,11 +105,29 @@ func claudeConfigAuthSummary(cfgBytes []byte, exists bool, readErr error) []byte
 }
 
 func claudeSnapshotFingerprint(storeKind, state, accountID string, cred localCredSnapshot, cfgBytes []byte, cfgExists bool, cfgErr error) string {
+	kcTag := "kc:0"
+	if cred.KeychainExists {
+		if cred.KeychainErr != nil {
+			kcTag = "kc:err"
+		} else {
+			kcTag = "kc:1"
+		}
+	}
+	fileTag := "f:0"
+	if cred.FileExists {
+		if cred.FileErr != nil {
+			fileTag = "f:err"
+		} else {
+			fileTag = "f:1"
+		}
+	}
 	return workspace.LocalStateFingerprint(
 		[]byte(storeKind),
 		[]byte(state),
 		[]byte(accountID),
+		[]byte(kcTag),
 		cred.KeychainData,
+		[]byte(fileTag),
 		cred.FileData,
 		claudeConfigAuthSummary(cfgBytes, cfgExists, cfgErr),
 	)
@@ -119,6 +137,9 @@ func sameLocalCredSnapshot(a, b localCredSnapshot) bool {
 	return a.PrimaryExists == b.PrimaryExists &&
 		a.KeychainExists == b.KeychainExists &&
 		a.FileExists == b.FileExists &&
+		(a.PrimaryErr == nil) == (b.PrimaryErr == nil) &&
+		(a.KeychainErr == nil) == (b.KeychainErr == nil) &&
+		(a.FileErr == nil) == (b.FileErr == nil) &&
 		bytes.Equal(a.PrimaryData, b.PrimaryData) &&
 		bytes.Equal(a.KeychainData, b.KeychainData) &&
 		bytes.Equal(a.FileData, b.FileData)
@@ -139,10 +160,14 @@ func (m *Manager) snapshotLocal(ctx context.Context, items []domain.ClaudeAccoun
 		},
 	}
 
-	// Refuse switching when an existing JSON file is corrupt/non-object so we
-	// never overwrite truncated user configuration as if it were empty.
-	if (cred.PrimaryExists && cred.PrimaryErr == nil && !isValidJSONObject(cred.PrimaryData)) ||
-		(cfgExists && cfgErr == nil && !isValidJSONObject(cfgBytes)) {
+	// Any existing store with a read error (oversized, symlink, permissions)
+	// or invalid JSON object blocks switching immediately.
+	if cred.HasReadError() || (cfgExists && cfgErr != nil) {
+		snap.status.Switchable = false
+		snap.status.Reason = "claude_local_unreadable"
+	} else if (cred.KeychainExists && !isValidJSONObject(cred.KeychainData)) ||
+		(cred.FileExists && !isValidJSONObject(cred.FileData)) ||
+		(cfgExists && !isValidJSONObject(cfgBytes)) {
 		snap.status.Switchable = false
 		snap.status.Reason = "claude_local_config_corrupt"
 	}
@@ -269,9 +294,8 @@ func (m *Manager) IssueSwitchConfirmation(ctx context.Context, items []domain.Cl
 
 // SwitchLocal writes the selected AHA managed Claude account's OAuth credential
 // back to the AHA server user's default Claude Code location (reverse of
-// ImportLocal), preserving all unrelated fields in .credentials.json and
-// .claude.json. All verification, optional source sync, merging and rollback
-// backup use a single consistent snapshot taken under localSwitchMu.
+// ImportLocal), independently preserving unrelated fields in every active store
+// (Keychain, .credentials.json, .claude.json).
 func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed workspace.LocalSwitchConfirmation) (LocalSwitchResult, error) {
 	if !m.localSwitchMu.TryLock() {
 		return LocalSwitchResult{}, ErrLocalSwitchBusy
@@ -314,7 +338,7 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 	}
 
 	// Single authoritative snapshot used for confirmation fingerprint verification,
-	// optional source sync, JSON merging, and rollback backup.
+	// optional source sync, independent per-store JSON merging, and rollback backup.
 	snap := m.snapshotLocal(ctx, items, true)
 	if snap.drifted {
 		return LocalSwitchResult{}, workspace.ErrSwitchLocalStateChanged
@@ -325,11 +349,11 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 	if confirmed.LocalState != "" && confirmed.LocalState != snap.status.State {
 		return LocalSwitchResult{}, workspace.ErrSwitchLocalStateChanged
 	}
-	if (snap.cred.PrimaryExists && snap.cred.PrimaryErr != nil) || (snap.cfgExists && snap.cfgErr != nil) {
+	if snap.cred.HasReadError() || (snap.cfgExists && snap.cfgErr != nil) {
 		return LocalSwitchResult{}, ErrLocalWrite
 	}
 
-	nextCred, preservedCredKeys, err := mergeClaudeCredentials(snap.cred.PrimaryData, snap.cred.PrimaryExists, targetOAuthRaw)
+	plan, err := buildClaudeWritePlan(snap.cred, targetOAuthRaw)
 	if err != nil {
 		return LocalSwitchResult{}, err
 	}
@@ -352,10 +376,20 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 		return LocalSwitchResult{}, err
 	}
 
+	if m.beforeWriteHook != nil {
+		m.beforeWriteHook()
+	}
+
+	// Pre-write recheck: abort without touching host storage if an external
+	// process modified credentials or .claude.json after snapshot/consumption.
 	store := m.credStore()
+	if !m.preWriteMatchesSnapshot(store, snap) {
+		return LocalSwitchResult{}, workspace.ErrSwitchLocalStateChanged
+	}
+
 	if err := m.replaceLocalClaude(
 		ctx, store,
-		snap.cred, nextCred, preservedCredKeys,
+		snap.cred, plan,
 		bytes.Clone(snap.cfgBytes), snap.cfgExists, nextCfg, preservedCfgKeys, updateCfg,
 		targetOAuth, target, items,
 	); err != nil {
@@ -369,6 +403,55 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 		LocalLogin: afterStatus,
 		SwitchedAt: &now,
 	}, nil
+}
+
+func (m *Manager) preWriteMatchesSnapshot(store localCredentialStore, snap claudeLocalSnapshot) bool {
+	curCred := store.SnapshotCredentials()
+	if !sameLocalCredSnapshot(snap.cred, curCred) {
+		return false
+	}
+	curCfg, curCfgExists, curCfgErr := store.ReadConfig()
+	if curCfgExists != snap.cfgExists || (curCfgErr == nil) != (snap.cfgErr == nil) {
+		return false
+	}
+	return bytes.Equal(curCfg, snap.cfgBytes)
+}
+
+// buildClaudeWritePlan validates every existing store independently and builds
+// separate merged payloads so Keychain and .credentials.json each retain their
+// own unrelated keys (such as distinct mcpOAuth entries).
+func buildClaudeWritePlan(cred localCredSnapshot, targetOAuth json.RawMessage) (claudeWritePlan, error) {
+	if cred.HasReadError() {
+		return claudeWritePlan{}, ErrLocalWrite
+	}
+	var plan claudeWritePlan
+	if cred.HasKeychain && cred.KeychainAvailable {
+		kcData, kcPreserved, err := mergeClaudeCredentials(cred.KeychainData, cred.KeychainExists, targetOAuth)
+		if err != nil {
+			return claudeWritePlan{}, err
+		}
+		plan.WriteKeychain = true
+		plan.KeychainData = kcData
+		plan.KeychainPreserved = kcPreserved
+		if cred.FileExists {
+			fData, fPreserved, err := mergeClaudeCredentials(cred.FileData, true, targetOAuth)
+			if err != nil {
+				return claudeWritePlan{}, err
+			}
+			plan.WriteFile = true
+			plan.FileData = fData
+			plan.FilePreserved = fPreserved
+		}
+		return plan, nil
+	}
+	fData, fPreserved, err := mergeClaudeCredentials(cred.FileData, cred.FileExists, targetOAuth)
+	if err != nil {
+		return claudeWritePlan{}, err
+	}
+	plan.WriteFile = true
+	plan.FileData = fData
+	plan.FilePreserved = fPreserved
+	return plan, nil
 }
 
 // extractReversibleClaudeOAuth validates that a managed credential has a
@@ -533,20 +616,44 @@ func (m *Manager) trySyncLocalSourceBack(ctx context.Context, snap claudeLocalSn
 	}
 }
 
+// isOtherManagedClaudeCredential detects whether current bytes belong to a
+// different AHA-managed Claude account (e.g. an external switch to C occurred
+// after our write), so rollback does not clobber the external login.
+func (m *Manager) isOtherManagedClaudeCredential(raw []byte, targetID string, items []domain.ClaudeAccount) bool {
+	got, err := parseCredential(string(raw))
+	if err != nil || got.RefreshToken == "" {
+		return false
+	}
+	for _, item := range items {
+		if item.ID == targetID || item.DeletionPending || item.Status == domain.ClaudeAccountDeleted {
+			continue
+		}
+		stored, ok := m.secrets.ClaudeCredential(item.CredentialRef)
+		if !ok {
+			continue
+		}
+		candidate, err := parseCredential(stored)
+		if err == nil && (candidate.AccessToken == got.AccessToken || (candidate.RefreshToken != "" && candidate.RefreshToken == got.RefreshToken)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) replaceLocalClaude(
 	ctx context.Context,
 	store localCredentialStore,
-	origCred localCredSnapshot, nextCred []byte, preservedCred map[string]json.RawMessage,
+	origCred localCredSnapshot, plan claudeWritePlan,
 	origCfg []byte, hadOrigCfg bool, nextCfg []byte, preservedCfg map[string]json.RawMessage, updateCfg bool,
 	targetOAuth oauthCredential, target domain.ClaudeAccount, items []domain.ClaudeAccount,
 ) error {
-	writeErr := store.WriteCredentials(origCred, nextCred)
+	writeErr := store.WriteCredentials(origCred, plan)
 	if writeErr == nil && updateCfg {
 		writeErr = store.WriteConfig(nextCfg)
 	}
 	verified := false
 	if writeErr == nil {
-		verified = m.verifyLocalClaudeReadback(ctx, store, origCred, targetOAuth, preservedCred, preservedCfg, updateCfg, target, items)
+		verified = m.verifyLocalClaudeReadback(ctx, store, origCred, plan, targetOAuth, preservedCfg, updateCfg, target, items)
 	}
 	if writeErr == nil && verified {
 		return nil
@@ -557,16 +664,38 @@ func (m *Manager) replaceLocalClaude(
 		failure = ErrLocalWrite
 	}
 
-	// Complete rollback even when the HTTP request was cancelled.
-	credRestored := store.RollbackCredentials(origCred)
+	isExternal := func(current []byte) bool {
+		return m.isOtherManagedClaudeCredential(current, target.ID, items)
+	}
+
+	// Complete rollback even when the HTTP request was cancelled, without
+	// overwriting an externally switched account.
+	credRestored, credExternal := store.RollbackCredentials(origCred, plan, isExternal)
+	if credExternal {
+		return workspace.ErrSwitchLocalStateChanged
+	}
 	cfgRestored := true
 	if updateCfg {
-		if hadOrigCfg {
-			_ = store.WriteConfig(origCfg)
-		} else {
-			_ = store.RemoveConfig()
+		curCfg, curCfgExists, curCfgErr := store.ReadConfig()
+		skipCfg := false
+		if curCfgErr == nil {
+			if hadOrigCfg && curCfgExists && bytes.Equal(curCfg, origCfg) {
+				skipCfg = true
+			} else if !hadOrigCfg && !curCfgExists {
+				skipCfg = true
+			} else if curCfgExists && !bytes.Equal(curCfg, nextCfg) {
+				// Another process modified .claude.json after our write; do not clobber it.
+				return workspace.ErrSwitchLocalStateChanged
+			}
 		}
-		cfgRestored = verifyClaudeConfigRollback(store, origCfg, hadOrigCfg)
+		if !skipCfg {
+			if hadOrigCfg {
+				_ = store.WriteConfig(origCfg)
+			} else {
+				_ = store.RemoveConfig()
+			}
+			cfgRestored = verifyClaudeConfigRollback(store, origCfg, hadOrigCfg)
+		}
 	}
 	if !credRestored || !cfgRestored {
 		return ErrLocalRollback
@@ -578,19 +707,20 @@ func (m *Manager) verifyLocalClaudeReadback(
 	ctx context.Context,
 	store localCredentialStore,
 	origCred localCredSnapshot,
+	plan claudeWritePlan,
 	targetOAuth oauthCredential,
-	preservedCred, preservedCfg map[string]json.RawMessage,
+	preservedCfg map[string]json.RawMessage,
 	updateCfg bool,
 	target domain.ClaudeAccount,
 	items []domain.ClaudeAccount,
 ) bool {
-	credOK := store.VerifyCredentialsWritten(origCred, func(credBytes []byte) bool {
+	credOK := store.VerifyCredentialsWritten(origCred, plan, func(credBytes []byte, preserved map[string]json.RawMessage) bool {
 		gotOAuth, err := parseCredential(string(credBytes))
 		if err != nil || gotOAuth.AccessToken != targetOAuth.AccessToken ||
 			gotOAuth.RefreshToken != targetOAuth.RefreshToken || gotOAuth.ExpiresAt != targetOAuth.ExpiresAt {
 			return false
 		}
-		return containsPreservedKeys(credBytes, preservedCred)
+		return containsPreservedKeys(credBytes, preserved)
 	})
 	if !credOK {
 		return false

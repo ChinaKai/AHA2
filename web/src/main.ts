@@ -8819,8 +8819,12 @@ function bindCommon(): void {
   if (state.view === "models") {
     void prepareModelAddDialog();
     const claudePanel = claudeAccountsPage.loaded();
-    if (claudePanel) claudePanel.bindClaudeAccounts(async () => {
+    if (claudePanel) claudePanel.bindClaudeAccounts(async operation => {
+      if (operation === "switch-local") await resourceRequests.get("claude-accounts");
       await loadResource("claude-accounts", true, loadClaudeAccountList);
+      if (operation === "switch-local" && resourceStates["claude-accounts"].error) {
+        throw new Error(resourceStates["claude-accounts"].error);
+      }
       window.dispatchEvent(new CustomEvent("aha:accounts-changed"));
       render();
     });
@@ -8841,7 +8845,14 @@ function bindCommon(): void {
   });
   if (state.view === "models") bindCodexAccounts({
     accounts: state.codexAccounts,
-    onChanged: async () => { await accountsChanged(); render(); },
+    onChanged: async operation => {
+      if (operation === "switch-local") await resourceRequests.get("accounts");
+      await accountsChanged();
+      if (operation === "switch-local" && resourceStates.accounts.error) {
+        throw new Error(resourceStates.accounts.error);
+      }
+      render();
+    },
     setMessage,
   });
   if (state.view === "proxy") bindProxySettings({

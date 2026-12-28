@@ -102,9 +102,13 @@ test("local switch success followed by list refresh failure reports refresh erro
   });
 
   const notices = [];
+  const operations = [];
   bindLoginGuide(
     "Codex",
-    async () => { throw new Error("refresh network error"); },
+    async operation => {
+      operations.push(operation);
+      throw new Error("refresh network error");
+    },
     (kind, message) => notices.push([kind, message]),
   );
 
@@ -118,6 +122,7 @@ test("local switch success followed by list refresh failure reports refresh erro
   await new Promise(resolve => setTimeout(resolve, 20));
 
   assert.equal(switchPosts, 1);
+  assert.deepEqual(operations, ["switch-local"]);
   assert.equal(notices.length, 1);
   assert.equal(notices[0][0], "error");
   assert.match(notices[0][1], /已切换为.*刷新列表失败/);
@@ -125,6 +130,7 @@ test("local switch success followed by list refresh failure reports refresh erro
   assert.equal(nodes['[role="status"]'].textContent, notices[0][1]);
   assert.equal(nodes["[data-authorize]"].hidden, true);
   assert.equal(nodes["[data-authorize]"].disabled, true);
+  assert.equal(trigger.disabled, true);
 
   // Clicking confirm again must NOT send a duplicate switch POST.
   nodes["[data-authorize]"].onclick();

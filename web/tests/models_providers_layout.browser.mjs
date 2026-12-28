@@ -56,7 +56,14 @@ function fixture({language, accounts, noLogin}) {
         return Response.json({error: window.loginFailure, message: "private-marker"}, {status: 409});
       }
       localIDs[provider] = item.id;
+      if (window.failListAfterSwitch === provider) {
+        window.listRefresh503 = provider;
+      }
       return Response.json({ok: true, account_id: item.id, switched: true, switched_at: now, local_account_id: item.id, local_state: "matched", store: "file"});
+    }
+    if ((path === "/api/v1/codex-accounts" && window.listRefresh503 === "Codex") ||
+        (path === "/api/v1/claude-accounts" && window.listRefresh503 === "Claude")) {
+      return Response.json({error: "service_unavailable"}, {status: 503});
     }
     const account = (accounts && path.endsWith("/local-usage")) ? agy : accounts?.find(item => path === `/api/v1/agy-accounts/${item.id}/usage`);
     if (account) {
@@ -384,6 +391,49 @@ async function verifyGuides(browser, url, language) {
   }
 }
 
+async function verifySwitchRefreshFailure(browser, url, language) {
+  const zh = language === "zh-CN";
+  for (const provider of ["Codex", "Claude"]) {
+    const page = await browser.newPage({viewport: {width: 1440, height: 900}, locale: language, timezoneId: "UTC"});
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    try {
+      await page.addInitScript(fixture, {language, noLogin: true});
+      await page.goto(url);
+      const sidebar = page.locator(".provider-sidebar");
+      await sidebar.locator("[data-claude-id]").last().waitFor();
+      const targetID = `${provider.toLowerCase()}-0`;
+      const trigger = sidebar.locator(`[data-login-guide="${provider}"][data-id="${targetID}"]`);
+      await trigger.waitFor();
+      await trigger.click();
+      const modal = page.locator("#account-login-guide");
+      await modal.waitFor();
+      const consent = modal.locator("[data-authorize]");
+      await page.waitForFunction(() => {
+        const btn = document.querySelector("#account-login-guide [data-authorize]");
+        return Boolean(btn && !btn.disabled);
+      });
+      await page.evaluate(p => { window.failListAfterSwitch = p; }, provider);
+      await consent.click();
+      const refreshPattern = zh ? /已切换为.*刷新列表失败/ : /switched to.*refreshing the account list failed/i;
+      const failedPattern = zh ? /切换本机登录失败/ : /Could not switch the local login/i;
+      await modal.getByText(refreshPattern).waitFor();
+      assert.doesNotMatch(await modal.innerText(), failedPattern);
+      assert.ok(await consent.isHidden() || await consent.isDisabled());
+      const postsAfter = await page.evaluate(() => window.fixtureRequests.filter(([path, method]) =>
+        method === "POST" && path.endsWith("/switch-local")).length);
+      assert.equal(postsAfter, 1);
+      await modal.locator("[data-close-dialog]").click();
+      await modal.waitFor({state: "detached"});
+      assert.ok(await trigger.isDisabled(), `${provider} (${language}) stale swap trigger must stay disabled after 503 refresh failure`);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  }
+}
+
 export async function verifyModelsProvidersLayout(browser) {
   const server = createServer(async (request, response) => {
     try {
@@ -502,6 +552,7 @@ export async function verifyModelsProvidersLayout(browser) {
     }
     for (const language of ["zh-CN", "en-US"]) {
       await verifyGuides(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
+      await verifySwitchRefreshFailure(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
       await verifyAgyRows(browser, `http://127.0.0.1:${server.address().port}/#models`, language);
     }
   } finally {

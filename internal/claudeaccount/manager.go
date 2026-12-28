@@ -53,11 +53,12 @@ type Manager struct {
 	locks         map[string]*accountLock
 	deletions     map[string]bool
 	importGate    chan struct{}
-	localSwitchMu sync.Mutex
-	switchSigner  *workspace.SwitchTokenSigner
-	switchTTL     time.Duration
-	clock         func() time.Time
-	localStore    localCredentialStore
+	localSwitchMu   sync.Mutex
+	switchSigner    *workspace.SwitchTokenSigner
+	switchTTL       time.Duration
+	clock           func() time.Time
+	localStore      localCredentialStore
+	beforeWriteHook func()
 	loginMu       sync.Mutex
 	logins        map[string]*loginSession
 	loginTTL      time.Duration

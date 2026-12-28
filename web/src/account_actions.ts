@@ -67,12 +67,25 @@ export function updateAction(button: HTMLButtonElement, name: "refresh" | "swap"
   button.innerHTML = icon(busy ? "spinner" : name, busy);
 }
 
+const switchedPendingRefresh = new Set<string>();
+
+function clearSwitchedPendingRefresh(provider: Provider): void {
+  const prefix = `${provider}:`;
+  for (const key of switchedPendingRefresh) {
+    if (key.startsWith(prefix)) switchedPendingRefresh.delete(key);
+  }
+}
+
 export function localBadge(account: Account): string {
   return account.local_login ? `<span class="status good" data-local-account="${escape(account.id)}">${t("agyAccounts.localLogin")}</span>` : "";
 }
 
 export function loginGuide(provider: Provider, account: Account, disabled = false): string {
-  if (account.local_login) return "";
+  const key = `${provider}:${account.id}`;
+  if (account.local_login) {
+    switchedPendingRefresh.delete(key);
+    return "";
+  }
   const scope = account.account_id || account.org_name || "";
   const unavailable = provider !== "agy" && (account.credential_configured === false || (provider === "Claude" && account.status !== undefined && account.status !== "ready"));
   return accountAction(
@@ -80,7 +93,7 @@ export function loginGuide(provider: Provider, account: Account, disabled = fals
     t(provider === "agy" ? "accounts.guide" : "accounts.switch", {provider}),
     "swap",
     false,
-    disabled || unavailable,
+    disabled || unavailable || switchedPendingRefresh.has(key),
   );
 }
 
@@ -108,7 +121,7 @@ function switchErrorKey(code: string): string {
 
 export function bindLoginGuide(
   provider: Provider,
-  changed: () => Promise<void>,
+  changed: (operation?: "switch-local") => Promise<void>,
   notify?: (kind: "notice" | "error", message: string) => void,
 ): void {
   for (const button of document.querySelectorAll<HTMLButtonElement>(`[data-login-guide="${provider}"]`)) {
@@ -349,12 +362,17 @@ export function bindLoginGuide(
           }
           reloadOnClose = false;
           try {
-            await changed();
+            await changed("switch-local");
           } catch {
             if (active !== request) return;
             snapshot = undefined;
+            switchedPendingRefresh.add(`${provider}:${id}`);
+            button.disabled = true;
             const refreshFailed = t("accounts.switchRefreshFailed", {provider, target: liveTarget});
             notify?.("error", refreshFailed);
+            for (const live of document.querySelectorAll<HTMLButtonElement>(`[data-login-guide="${provider}"]`)) {
+              if (live.dataset.id === id) live.disabled = true;
+            }
             if (dialog.open) {
               status.textContent = refreshFailed;
               authorize.hidden = true;
@@ -362,6 +380,7 @@ export function bindLoginGuide(
             return;
           }
           if (active !== request) return;
+          clearSwitchedPendingRefresh(provider);
           notify?.("notice", t(result.switched ? "accounts.switched" : "accounts.switchAlreadyLocal", {provider, target: liveTarget}));
           dialog.close();
         } catch (error) {

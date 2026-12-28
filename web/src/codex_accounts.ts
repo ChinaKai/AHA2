@@ -191,7 +191,7 @@ export function renderCodexAccounts(accounts: CodexAccount[], footer = ""): stri
 
 export function bindCodexAccounts(options: {
   accounts: CodexAccount[];
-  onChanged: () => Promise<void>;
+  onChanged: (operation?: "switch-local") => Promise<void>;
   setMessage: (kind: "error" | "notice", message: string) => void;
 }): void {
   bindLoginGuide("Codex", options.onChanged, options.setMessage);

@@ -392,7 +392,7 @@ function openAddAccount(changed: () => Promise<void>): void {
   startLogin();
 }
 
-export function bindClaudeAccounts(changed: () => Promise<void>): void {
+export function bindClaudeAccounts(changed: (operation?: "switch-local") => Promise<void>): void {
   bindLoginGuide("Claude", changed, (kind, message) => panelFeedback(message, kind === "error"));
   const panel = document.querySelector<HTMLElement>("#claude-accounts");
   if (!panel) return;

@@ -9,38 +9,67 @@ import (
 
 var errInvalidTOML = errors.New("invalid TOML document")
 
+type tomlNodeKind int
+
+const (
+	tomlScalar tomlNodeKind = iota
+	tomlTable               // explicitly defined via [table] or document root
+	tomlImplicitTable       // created as a super-table by [a.b] (may be explicitly opened later via [a])
+	tomlDottedTable         // created implicitly by a dotted key a.b = 1 (may NOT be opened via [a])
+	tomlInlineTable         // immutable inline table { ... }
+	tomlArrayOfTables       // array of tables defined via [[table]]
+)
+
+type tomlNode struct {
+	kind     tomlNodeKind
+	scalar   any
+	children map[string]*tomlNode
+	items    []*tomlNode
+}
+
+func newTOMLTable(kind tomlNodeKind) *tomlNode {
+	return &tomlNode{
+		kind:     kind,
+		children: map[string]*tomlNode{},
+	}
+}
+
 // parseTOMLTopLevelKey validates the full TOML v1.0 document structure and
 // extracts the top-level root value for targetKey (if present). Any syntax
-// error, duplicate key, or unsupported construct fails closed with an error so
-// AHA never silently bypasses a non-file cli_auth_credentials_store setting.
+// error, duplicate key/table, inline-table mutation, malformed number/datetime,
+// or unsupported construct fails closed with an error so AHA never silently
+// bypasses a non-file cli_auth_credentials_store setting.
 func parseTOMLTopLevelKey(content, targetKey string) (val any, found bool, err error) {
 	if !utf8.ValidString(content) {
 		return nil, false, errInvalidTOML
 	}
 	content = strings.TrimPrefix(content, "\uFEFF")
+	root := newTOMLTable(tomlTable)
 	p := &tomlParser{
-		src:          content,
-		root:         map[string]any{},
-		explicitRoot: map[string]bool{},
-		tables:       map[string]bool{},
+		src:     content,
+		root:    root,
+		current: root,
 	}
-	p.current = p.root
-	p.inRoot = true
 	if err := p.parseDocument(); err != nil {
 		return nil, false, err
 	}
-	v, ok := p.root[targetKey]
-	return v, ok, nil
+	node, ok := p.root.children[targetKey]
+	if !ok {
+		return nil, false, nil
+	}
+	if node.kind == tomlScalar {
+		return node.scalar, true, nil
+	}
+	// Non-scalar top-level entry (table, array-of-tables, inline table, etc.)
+	// is returned as a non-string marker so callers know the key was declared.
+	return node, true, nil
 }
 
 type tomlParser struct {
-	src          string
-	pos          int
-	root         map[string]any
-	current      map[string]any
-	inRoot       bool
-	explicitRoot map[string]bool
-	tables       map[string]bool
+	src     string
+	pos     int
+	root    *tomlNode
+	current *tomlNode
 }
 
 func (p *tomlParser) eof() bool { return p.pos >= len(p.src) }
@@ -141,7 +170,7 @@ func (p *tomlParser) parseDocument() error {
 				return err
 			}
 		} else {
-			if err := p.parseKeyValue(p.current, p.inRoot); err != nil {
+			if err := p.parseKeyValue(p.current); err != nil {
 				return err
 			}
 		}
@@ -174,17 +203,65 @@ func (p *tomlParser) parseTableHeader() error {
 		}
 		p.pos++
 	}
-	// If a top-level table redefines a root key that already holds a non-table
-	// scalar value (e.g., [cli_auth_credentials_store]), reject as invalid TOML.
-	if len(keys) > 0 {
-		if existing, exists := p.root[keys[0]]; exists {
-			if _, isMap := existing.(map[string]any); !isMap {
+
+	cur := p.root
+	for i := 0; i < len(keys)-1; i++ {
+		k := keys[i]
+		existing, exists := cur.children[k]
+		if !exists {
+			sub := newTOMLTable(tomlImplicitTable)
+			cur.children[k] = sub
+			cur = sub
+			continue
+		}
+		switch existing.kind {
+		case tomlTable, tomlImplicitTable, tomlDottedTable:
+			cur = existing
+		case tomlArrayOfTables:
+			if len(existing.items) == 0 {
 				return errInvalidTOML
 			}
+			cur = existing.items[len(existing.items)-1]
+		default:
+			// Cannot traverse through a scalar or immutable inline table.
+			return errInvalidTOML
 		}
 	}
-	p.inRoot = false
-	p.current = map[string]any{}
+
+	last := keys[len(keys)-1]
+	existing, exists := cur.children[last]
+	if isArray {
+		if !exists {
+			arr := &tomlNode{kind: tomlArrayOfTables}
+			elem := newTOMLTable(tomlTable)
+			arr.items = append(arr.items, elem)
+			cur.children[last] = arr
+			p.current = elem
+			return nil
+		}
+		if existing.kind != tomlArrayOfTables {
+			return errInvalidTOML
+		}
+		elem := newTOMLTable(tomlTable)
+		existing.items = append(existing.items, elem)
+		p.current = elem
+		return nil
+	}
+
+	if !exists {
+		tbl := newTOMLTable(tomlTable)
+		cur.children[last] = tbl
+		p.current = tbl
+		return nil
+	}
+	// Only an implicitly created super-table (from [a.b]) may later be opened
+	// explicitly via [a]. Duplicate [a], dotted-key tables, inline tables,
+	// array-of-tables, and scalars are all rejected per TOML v1.0.
+	if existing.kind != tomlImplicitTable {
+		return errInvalidTOML
+	}
+	existing.kind = tomlTable
+	p.current = existing
 	return nil
 }
 
@@ -238,7 +315,7 @@ func isTOMLBareKeyChar(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
 
-func (p *tomlParser) parseKeyValue(target map[string]any, isRoot bool) error {
+func (p *tomlParser) parseKeyValue(target *tomlNode) error {
 	keys, err := p.parseDottedKey()
 	if err != nil {
 		return err
@@ -256,51 +333,74 @@ func (p *tomlParser) parseKeyValue(target map[string]any, isRoot bool) error {
 	cur := target
 	for i := 0; i < len(keys)-1; i++ {
 		k := keys[i]
-		next, exists := cur[k]
+		existing, exists := cur.children[k]
 		if !exists {
-			sub := map[string]any{}
-			cur[k] = sub
+			sub := newTOMLTable(tomlDottedTable)
+			cur.children[k] = sub
 			cur = sub
 			continue
 		}
-		sub, ok := next.(map[string]any)
-		if !ok {
+		// Per TOML v1.0, dotted keys may only extend dotted tables (never
+		// inline tables, already-defined [table] headers, array-of-tables, or
+		// scalars).
+		if existing.kind != tomlDottedTable {
 			return errInvalidTOML
 		}
-		cur = sub
+		cur = existing
 	}
 	last := keys[len(keys)-1]
-	if _, exists := cur[last]; exists {
+	if _, exists := cur.children[last]; exists {
 		return errInvalidTOML
 	}
-	cur[last] = val
-	if isRoot && len(keys) == 1 {
-		p.explicitRoot[last] = true
-	}
+	cur.children[last] = val
 	return nil
 }
 
-func (p *tomlParser) parseValue() (any, error) {
+func (p *tomlParser) parseValue() (*tomlNode, error) {
 	if p.eof() {
 		return nil, errInvalidTOML
 	}
 	switch p.peek() {
 	case '"':
 		if strings.HasPrefix(p.src[p.pos:], `"""`) {
-			return p.parseMultilineBasicString()
+			s, err := p.parseMultilineBasicString()
+			if err != nil {
+				return nil, err
+			}
+			return &tomlNode{kind: tomlScalar, scalar: s}, nil
 		}
-		return p.parseBasicString()
+		s, err := p.parseBasicString()
+		if err != nil {
+			return nil, err
+		}
+		return &tomlNode{kind: tomlScalar, scalar: s}, nil
 	case '\'':
 		if strings.HasPrefix(p.src[p.pos:], `'''`) {
-			return p.parseMultilineLiteralString()
+			s, err := p.parseMultilineLiteralString()
+			if err != nil {
+				return nil, err
+			}
+			return &tomlNode{kind: tomlScalar, scalar: s}, nil
 		}
-		return p.parseLiteralString()
+		s, err := p.parseLiteralString()
+		if err != nil {
+			return nil, err
+		}
+		return &tomlNode{kind: tomlScalar, scalar: s}, nil
 	case '[':
-		return p.parseArray()
+		arr, err := p.parseArray()
+		if err != nil {
+			return nil, err
+		}
+		return &tomlNode{kind: tomlScalar, scalar: arr}, nil
 	case '{':
 		return p.parseInlineTable()
 	default:
-		return p.parseBareValue()
+		v, err := p.parseBareValue()
+		if err != nil {
+			return nil, err
+		}
+		return &tomlNode{kind: tomlScalar, scalar: v}, nil
 	}
 }
 
@@ -347,7 +447,7 @@ func (p *tomlParser) parseMultilineBasicString() (string, error) {
 	var b strings.Builder
 	for !p.eof() {
 		if strings.HasPrefix(p.src[p.pos:], `"""`) {
-			// Up to two extra quotes may precede the closing delimiter (e.g. `""""""` -> `""` + close, max 5 total).
+			// Up to two extra quotes may precede the closing delimiter (max 5 total).
 			quotes := 0
 			for p.pos+quotes < len(p.src) && p.src[p.pos+quotes] == '"' {
 				quotes++
@@ -527,9 +627,9 @@ func (p *tomlParser) parseMultilineLiteralString() (string, error) {
 	return "", errInvalidTOML
 }
 
-func (p *tomlParser) parseArray() ([]any, error) {
+func (p *tomlParser) parseArray() ([]*tomlNode, error) {
 	p.pos++ // consume '['
-	var items []any
+	var items []*tomlNode
 	for {
 		if err := p.skipWSAndNewlines(); err != nil {
 			return nil, err
@@ -564,9 +664,9 @@ func (p *tomlParser) parseArray() ([]any, error) {
 	}
 }
 
-func (p *tomlParser) parseInlineTable() (map[string]any, error) {
+func (p *tomlParser) parseInlineTable() (*tomlNode, error) {
 	p.pos++ // consume '{'
-	tbl := map[string]any{}
+	tbl := newTOMLTable(tomlInlineTable)
 	p.skipWS()
 	if !p.eof() && p.peek() == '}' {
 		p.pos++
@@ -574,7 +674,7 @@ func (p *tomlParser) parseInlineTable() (map[string]any, error) {
 	}
 	for {
 		p.skipWS()
-		if err := p.parseKeyValue(tbl, false); err != nil {
+		if err := p.parseKeyValue(tbl); err != nil {
 			return nil, err
 		}
 		p.skipWS()
@@ -587,9 +687,23 @@ func (p *tomlParser) parseInlineTable() (map[string]any, error) {
 		}
 		if p.peek() == '}' {
 			p.pos++
+			// Freeze any nested dotted tables created inside the inline table so
+			// nothing outside can ever extend them.
+			freezeInlineTables(tbl)
 			return tbl, nil
 		}
 		return nil, errInvalidTOML
+	}
+}
+
+func freezeInlineTables(node *tomlNode) {
+	for _, child := range node.children {
+		if child.kind == tomlDottedTable {
+			child.kind = tomlInlineTable
+		}
+		if len(child.children) > 0 {
+			freezeInlineTables(child)
+		}
 	}
 }
 
@@ -600,18 +714,22 @@ func (p *tomlParser) parseBareValue() (any, error) {
 		if c == '#' || c == ',' || c == ']' || c == '}' || c == '\n' || c == '\r' {
 			break
 		}
-		if c == ' ' || c == '\t' {
-			// Allow a single space separating date and time in TOML datetimes
-			// (e.g. `1979-05-27 07:32:00Z`), otherwise stop.
-			if p.pos+1 < len(p.src) && p.src[p.pos+1] >= '0' && p.src[p.pos+1] <= '9' && strings.Contains(p.src[start:p.pos], "-") {
+		if c == ' ' {
+			// Allow a single space separating YYYY-MM-DD and HH:MM:SS in TOML
+			// datetimes (e.g. `1979-05-27 07:32:00Z`), otherwise stop.
+			prefix := p.src[start:p.pos]
+			if len(prefix) == 10 && isValidTOMLDate(prefix) && p.pos+1 < len(p.src) && p.src[p.pos+1] >= '0' && p.src[p.pos+1] <= '9' {
 				p.pos++
 				continue
 			}
 			break
 		}
+		if c == '\t' {
+			break
+		}
 		p.pos++
 	}
-	token := strings.TrimSpace(p.src[start:p.pos])
+	token := p.src[start:p.pos]
 	if token == "" {
 		return nil, errInvalidTOML
 	}
@@ -623,44 +741,253 @@ func (p *tomlParser) parseBareValue() (any, error) {
 	case "inf", "+inf", "-inf", "nan", "+nan", "-nan":
 		return token, nil
 	}
-	if isValidTOMLNumberOrDatetime(token) {
+	if isValidTOMLInteger(token) || isValidTOMLFloat(token) || isValidTOMLDateTime(token) {
 		return token, nil
 	}
 	return nil, errInvalidTOML
 }
 
-func isValidTOMLNumberOrDatetime(tok string) bool {
-	// Hex / Octal / Binary integers.
+func isDigit(c byte) bool    { return c >= '0' && c <= '9' }
+func isHexDigit(c byte) bool { return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+func isOctDigit(c byte) bool { return c >= '0' && c <= '7' }
+func isBinDigit(c byte) bool { return c == '0' || c == '1' }
+
+// stripValidUnderscores verifies TOML v1.0 underscore rules (no leading/trailing
+// underscore, no consecutive underscores, every character matches validDigit)
+// and returns the digit string with underscores removed.
+func stripValidUnderscores(s string, validDigit func(byte) bool) (string, bool) {
+	if s == "" || s[0] == '_' || s[len(s)-1] == '_' {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	prevUnderscore := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' {
+			if prevUnderscore {
+				return "", false
+			}
+			prevUnderscore = true
+			continue
+		}
+		if !validDigit(c) {
+			return "", false
+		}
+		prevUnderscore = false
+		b.WriteByte(c)
+	}
+	if b.Len() == 0 {
+		return "", false
+	}
+	return b.String(), true
+}
+
+func isValidTOMLInteger(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	// Prefixed integers (hex/octal/binary) do NOT allow a leading sign.
 	if strings.HasPrefix(tok, "0x") || strings.HasPrefix(tok, "0o") || strings.HasPrefix(tok, "0b") {
-		digits := strings.ReplaceAll(tok[2:], "_", "")
-		if digits == "" {
+		var check func(byte) bool
+		var base int
+		switch tok[1] {
+		case 'x':
+			check, base = isHexDigit, 16
+		case 'o':
+			check, base = isOctDigit, 8
+		case 'b':
+			check, base = isBinDigit, 2
+		}
+		clean, ok := stripValidUnderscores(tok[2:], check)
+		if !ok {
 			return false
 		}
-		base := 16
-		if tok[1] == 'o' {
-			base = 8
-		} else if tok[1] == 'b' {
-			base = 2
-		}
-		_, err := strconv.ParseUint(digits, base, 64)
+		_, err := strconv.ParseUint(clean, base, 64)
 		return err == nil
 	}
+	sign := ""
+	body := tok
+	if body[0] == '+' || body[0] == '-' {
+		sign = body[:1]
+		body = body[1:]
+	}
+	clean, ok := stripValidUnderscores(body, isDigit)
+	if !ok {
+		return false
+	}
+	// Leading zeros are forbidden in TOML decimal integers (01, 00, 0_1).
+	if len(body) > 1 && body[0] == '0' {
+		return false
+	}
+	_, err := strconv.ParseInt(sign+clean, 10, 64)
+	return err == nil
+}
+
+func isValidTOMLFloat(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	body := tok
+	if body[0] == '+' || body[0] == '-' {
+		body = body[1:]
+	}
+	if body == "" {
+		return false
+	}
+	dotIdx := strings.IndexByte(body, '.')
+	expIdx := strings.IndexAny(body, "eE")
+	if dotIdx == -1 && expIdx == -1 {
+		return false
+	}
+	if dotIdx != -1 && expIdx != -1 && dotIdx > expIdx {
+		return false
+	}
+
+	var intPart, fracPart, expPart string
+	if dotIdx != -1 {
+		intPart = body[:dotIdx]
+		if expIdx != -1 {
+			fracPart = body[dotIdx+1 : expIdx]
+			expPart = body[expIdx+1:]
+		} else {
+			fracPart = body[dotIdx+1:]
+		}
+	} else {
+		intPart = body[:expIdx]
+		expPart = body[expIdx+1:]
+	}
+
+	// Integer part follows decimal integer rules (non-empty, no leading zeros, valid underscores).
+	if _, ok := stripValidUnderscores(intPart, isDigit); !ok {
+		return false
+	}
+	if len(intPart) > 1 && intPart[0] == '0' {
+		return false
+	}
+	// Fractional part (if present) must be non-empty digits with valid underscores.
+	if dotIdx != -1 {
+		if _, ok := stripValidUnderscores(fracPart, isDigit); !ok {
+			return false
+		}
+	}
+	// Exponent part (if present) has optional sign + non-empty digits with valid underscores.
+	if expIdx != -1 {
+		if expPart == "" {
+			return false
+		}
+		if expPart[0] == '+' || expPart[0] == '-' {
+			expPart = expPart[1:]
+		}
+		if _, ok := stripValidUnderscores(expPart, isDigit); !ok {
+			return false
+		}
+	}
 	clean := strings.ReplaceAll(tok, "_", "")
-	if _, err := strconv.ParseInt(clean, 10, 64); err == nil {
+	_, err := strconv.ParseFloat(clean, 64)
+	return err == nil
+}
+
+func parseFixedDigits(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if !isDigit(s[i]) {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, true
+}
+
+func daysInMonth(year, month int) int {
+	switch month {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 0
+	}
+}
+
+func isValidTOMLDate(s string) bool {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	year, okY := parseFixedDigits(s[0:4])
+	month, okM := parseFixedDigits(s[5:7])
+	day, okD := parseFixedDigits(s[8:10])
+	if !okY || !okM || !okD || month < 1 || month > 12 {
+		return false
+	}
+	return day >= 1 && day <= daysInMonth(year, month)
+}
+
+func isValidTOMLTime(s string) bool {
+	if len(s) < 8 || s[2] != ':' || s[5] != ':' {
+		return false
+	}
+	hour, okH := parseFixedDigits(s[0:2])
+	min, okM := parseFixedDigits(s[3:5])
+	sec, okS := parseFixedDigits(s[6:8])
+	if !okH || !okM || !okS || hour > 23 || min > 59 || sec > 59 {
+		return false
+	}
+	if len(s) == 8 {
 		return true
 	}
-	if _, err := strconv.ParseFloat(clean, 64); err == nil {
-		return true
+	if s[8] != '.' || len(s) == 9 {
+		return false
 	}
-	// Accept ISO 8601 / RFC 3339 date/time tokens (e.g. 2026-12-28, 12:00:00, 2026-12-28T12:00:00Z).
-	if len(tok) >= 8 && (strings.Contains(tok, "-") || strings.Contains(tok, ":")) {
-		for i := 0; i < len(tok); i++ {
-			c := tok[i]
-			if !((c >= '0' && c <= '9') || c == '-' || c == ':' || c == '.' || c == 'T' || c == 't' || c == 'Z' || c == 'z' || c == '+' || c == ' ') {
+	for i := 9; i < len(s); i++ {
+		if !isDigit(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidTOMLDateTime(tok string) bool {
+	// Local Date: YYYY-MM-DD
+	if len(tok) == 10 {
+		return isValidTOMLDate(tok)
+	}
+	// Local Time: HH:MM:SS(.frac)?
+	if len(tok) >= 8 && tok[2] == ':' {
+		return isValidTOMLTime(tok)
+	}
+	// Date-Time: YYYY-MM-DD(T|t| )HH:MM:SS(.frac)?(Z|z|(+|-)HH:MM)?
+	if len(tok) < 19 || !isValidTOMLDate(tok[:10]) {
+		return false
+	}
+	sep := tok[10]
+	if sep != 'T' && sep != 't' && sep != ' ' {
+		return false
+	}
+	rest := tok[11:]
+	// Check for optional timezone suffix.
+	last := rest[len(rest)-1]
+	if last == 'Z' || last == 'z' {
+		return isValidTOMLTime(rest[:len(rest)-1])
+	}
+	if len(rest) >= 14 {
+		offIdx := len(rest) - 6
+		if offIdx >= 8 && (rest[offIdx] == '+' || rest[offIdx] == '-') && rest[offIdx+3] == ':' {
+			oh, okH := parseFixedDigits(rest[offIdx+1 : offIdx+3])
+			om, okM := parseFixedDigits(rest[offIdx+4 : offIdx+6])
+			if !okH || !okM || oh > 23 || om > 59 {
 				return false
 			}
+			return isValidTOMLTime(rest[:offIdx])
 		}
-		return true
 	}
-	return false
+	return isValidTOMLTime(rest)
 }

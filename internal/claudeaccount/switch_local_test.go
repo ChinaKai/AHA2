@@ -246,29 +246,39 @@ func TestClaudeSwitchLocalFourStartStatesPreservesFieldsAndRoundTrip(t *testing.
 
 type failingClaudeStore struct {
 	localCredentialStore
-	failCredWrite bool
-	failCfgWrite  bool
-	corruptCred   bool
-	failRollback  bool
-	credWrites    int
+	failCredWrite  bool
+	failCfgWrite   bool
+	corruptCred    bool
+	failRollback   bool
+	externalSwitch []byte
+	credWrites     int
 }
 
-func (f *failingClaudeStore) WriteCredentials(snap localCredSnapshot, data []byte) error {
+func (f *failingClaudeStore) WriteCredentials(snap localCredSnapshot, plan claudeWritePlan) error {
 	f.credWrites++
 	if f.failCredWrite {
 		return errors.New("write cred error secret-leak")
 	}
 	if f.corruptCred && f.credWrites == 1 {
-		return f.localCredentialStore.WriteCredentials(snap, []byte(`{"claudeAiOauth":{"accessToken":"wrong-token","refreshToken":"wrong-rt","expiresAt":4102444800000}}`))
+		badPlan := plan
+		badPlan.FileData = []byte(`{"claudeAiOauth":{"accessToken":"wrong-token","refreshToken":"wrong-rt","expiresAt":4102444800000}}`)
+		badPlan.KeychainData = badPlan.FileData
+		return f.localCredentialStore.WriteCredentials(snap, badPlan)
 	}
-	return f.localCredentialStore.WriteCredentials(snap, data)
+	if len(f.externalSwitch) > 0 && f.credWrites == 1 {
+		extPlan := plan
+		extPlan.FileData = f.externalSwitch
+		extPlan.KeychainData = f.externalSwitch
+		return f.localCredentialStore.WriteCredentials(snap, extPlan)
+	}
+	return f.localCredentialStore.WriteCredentials(snap, plan)
 }
 
-func (f *failingClaudeStore) RollbackCredentials(snap localCredSnapshot) bool {
+func (f *failingClaudeStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan, isExternal func([]byte) bool) (bool, bool) {
 	if f.failRollback {
-		return false
+		return false, false
 	}
-	return f.localCredentialStore.RollbackCredentials(snap)
+	return f.localCredentialStore.RollbackCredentials(snap, plan, isExternal)
 }
 
 func (f *failingClaudeStore) WriteConfig(data []byte) error {
@@ -413,6 +423,37 @@ func TestClaudeSwitchLocalIncompleteAndRollbackAndGuards(t *testing.T) {
 		}
 		if gotA, _ := m.secrets.ClaudeCredential(accounts["claude-a"].CredentialRef); gotA != origStoredA {
 			t.Fatal("managed account A was polluted during mid-probe drift")
+		}
+
+		// Case 3: external switch to C occurs AFTER verification & token consumption
+		// (immediately before actual write) -> pre-write recheck aborts without overwriting C.
+		m.localStore = newFileLocalStore(m.home)
+		_ = os.WriteFile(credPath, []byte(origA), 0o600)
+		conf3 := confirmClaudeSwitch(t, m, accounts["claude-b"])
+		m.beforeWriteHook = func() {
+			_ = os.WriteFile(credPath, []byte(newerC), 0o600)
+		}
+		_, err := m.SwitchLocal(t.Context(), "claude-b", conf3)
+		m.beforeWriteHook = nil
+		if !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged on pre-write A->C race, got %v", err)
+		}
+		if got, _ := os.ReadFile(credPath); string(got) != newerC {
+			t.Fatalf("external C was overwritten on pre-write race: %s", string(got))
+		}
+
+		// Case 4: external switch to C happens during write/verify -> rollback must NOT clobber C.
+		_ = os.WriteFile(credPath, []byte(origA), 0o600)
+		conf4 := confirmClaudeSwitch(t, m, accounts["claude-b"])
+		m.localStore = &failingClaudeStore{
+			localCredentialStore: newFileLocalStore(m.home),
+			externalSwitch:       []byte(newerC),
+		}
+		if _, err := m.SwitchLocal(t.Context(), "claude-b", conf4); !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged when external C detected before rollback, got %v", err)
+		}
+		if got, _ := os.ReadFile(credPath); string(got) != newerC {
+			t.Fatalf("rollback clobbered externally switched C: %s", string(got))
 		}
 	})
 

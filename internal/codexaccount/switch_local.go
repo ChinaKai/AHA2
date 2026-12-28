@@ -123,8 +123,11 @@ func parseCodexCredentialsStore(dir string) (store string, supported bool, reaso
 		return "unknown", false, "codex_local_config_unreadable"
 	}
 	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode == "" || mode == "file" {
+	if mode == "file" {
 		return "file", true, ""
+	}
+	if mode == "" {
+		return "empty", false, "codex_local_store_unsupported"
 	}
 	return mode, false, "codex_local_store_unsupported"
 }
@@ -367,6 +370,16 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 		return LocalSwitchResult{}, err
 	}
 
+	if m.beforeWriteHook != nil {
+		m.beforeWriteHook()
+	}
+
+	// Pre-write recheck: abort without touching auth.json if an external
+	// process modified config.toml or auth.json after snapshot/consumption.
+	if !m.preWriteMatchesSnapshot(snap) {
+		return LocalSwitchResult{}, workspace.ErrSwitchLocalStateChanged
+	}
+
 	if err := m.replaceLocalAuth(snap.authPath, bytes.Clone(snap.raw), snap.exists, targetBytes, target, items); err != nil {
 		return LocalSwitchResult{}, err
 	}
@@ -378,6 +391,21 @@ func (m *Manager) SwitchLocal(ctx context.Context, targetID string, confirmed wo
 		LocalLogin: afterStatus,
 		SwitchedAt: &now,
 	}, nil
+}
+
+func (m *Manager) preWriteMatchesSnapshot(snap codexLocalSnapshot) bool {
+	storeMode, supported, _ := parseCodexCredentialsStore(filepath.Dir(snap.authPath))
+	if !supported || storeMode != snap.status.Store {
+		return false
+	}
+	raw, exists, err := m.readLocalAuthFile(snap.authPath)
+	if err != nil {
+		return false
+	}
+	if !snap.exists {
+		return !exists
+	}
+	return exists && bytes.Equal(raw, snap.raw)
 }
 
 func (m *Manager) prepareTargetAuthJSON(target domain.CodexAccount) ([]byte, error) {
@@ -499,6 +527,10 @@ func (m *Manager) replaceLocalAuth(path string, original []byte, hadOriginal boo
 			return failure
 		}
 	}
+	if readErr == nil && exists && isExternalCodexSwitch(readback, original, hadOriginal, targetBytes, target) {
+		// Another process switched the local login concurrently; do not clobber it.
+		return workspace.ErrSwitchLocalStateChanged
+	}
 
 	// Complete rollback regardless of request cancellation.
 	if hadOriginal {
@@ -538,4 +570,18 @@ func matchesOriginalCodexState(readback []byte, exists bool, readErr error, orig
 		return readErr == nil && !exists
 	}
 	return readErr == nil && exists && bytes.Equal(readback, original)
+}
+
+func isExternalCodexSwitch(readback, original []byte, hadOriginal bool, targetBytes []byte, target domain.CodexAccount) bool {
+	if bytes.Equal(readback, targetBytes) {
+		return false
+	}
+	if hadOriginal && bytes.Equal(readback, original) {
+		return false
+	}
+	creds, email, ok := parseLocalAuthBytes(readback)
+	if !ok {
+		return false
+	}
+	return !matchesLocal(target, creds, email)
 }

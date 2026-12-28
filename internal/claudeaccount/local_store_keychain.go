@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -31,12 +32,42 @@ type localCredSnapshot struct {
 	FileErr    error
 }
 
+// HasReadError returns true if any existing credential store failed to read
+// (e.g., oversized > MaxCredentialBytes, symlink, permission error, IO error).
+// Unavailability of Keychain itself when no Keychain entry was observed is
+// allowed to fall back to the file store.
+func (s localCredSnapshot) HasReadError() bool {
+	if s.PrimaryExists && s.PrimaryErr != nil {
+		return true
+	}
+	if s.KeychainExists && s.KeychainErr != nil {
+		return true
+	}
+	if s.FileExists && s.FileErr != nil {
+		return true
+	}
+	return false
+}
+
+// claudeWritePlan holds independently merged JSON payloads and preserved keys
+// for each target store so Keychain and .credentials.json each keep their own
+// distinct unrelated fields (e.g. mcpOAuth).
+type claudeWritePlan struct {
+	WriteKeychain     bool
+	KeychainData      []byte
+	KeychainPreserved map[string]json.RawMessage
+
+	WriteFile     bool
+	FileData      []byte
+	FilePreserved map[string]json.RawMessage
+}
+
 type localCredentialStore interface {
 	StoreKind() string
 	SnapshotCredentials() localCredSnapshot
-	WriteCredentials(snap localCredSnapshot, nextData []byte) error
-	VerifyCredentialsWritten(snap localCredSnapshot, check func([]byte) bool) bool
-	RollbackCredentials(snap localCredSnapshot) bool
+	WriteCredentials(snap localCredSnapshot, plan claudeWritePlan) error
+	VerifyCredentialsWritten(snap localCredSnapshot, plan claudeWritePlan, check func(raw []byte, preserved map[string]json.RawMessage) bool) bool
+	RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan, allowExternalGuard func(current []byte) bool) (restored bool, externalChanged bool)
 	ReadConfig() ([]byte, bool, error)
 	WriteConfig([]byte) error
 	RemoveConfig() error
@@ -104,16 +135,41 @@ func (s *fileLocalStore) SnapshotCredentials() localCredSnapshot {
 	}
 }
 
-func (s *fileLocalStore) WriteCredentials(_ localCredSnapshot, nextData []byte) error {
-	return s.writeFileCredentials(nextData)
+func (s *fileLocalStore) WriteCredentials(_ localCredSnapshot, plan claudeWritePlan) error {
+	if !plan.WriteFile {
+		return nil
+	}
+	return s.writeFileCredentials(plan.FileData)
 }
 
-func (s *fileLocalStore) VerifyCredentialsWritten(_ localCredSnapshot, check func([]byte) bool) bool {
+func (s *fileLocalStore) VerifyCredentialsWritten(_ localCredSnapshot, plan claudeWritePlan, check func([]byte, map[string]json.RawMessage) bool) bool {
+	if !plan.WriteFile {
+		return true
+	}
 	data, exists, err := s.readFileCredentials()
-	return err == nil && exists && check(data)
+	return err == nil && exists && check(data, plan.FilePreserved)
 }
 
-func (s *fileLocalStore) RollbackCredentials(snap localCredSnapshot) bool {
+func (s *fileLocalStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan, isExternalSwitch func([]byte) bool) (bool, bool) {
+	if !plan.WriteFile {
+		return true, false
+	}
+	// Never overwrite a file whose original bytes were not safely backed up.
+	if snap.FileExists && (snap.FileErr != nil || len(snap.FileData) == 0) {
+		return false, false
+	}
+	cur, curExists, curErr := s.readFileCredentials()
+	if curErr == nil {
+		if snap.FileExists && curExists && bytes.Equal(cur, snap.FileData) {
+			return true, false
+		}
+		if !snap.FileExists && !curExists {
+			return true, false
+		}
+		if curExists && !bytes.Equal(cur, plan.FileData) && isExternalSwitch != nil && isExternalSwitch(cur) {
+			return false, true
+		}
+	}
 	if snap.FileExists {
 		_ = s.writeFileCredentials(snap.FileData)
 	} else {
@@ -121,12 +177,12 @@ func (s *fileLocalStore) RollbackCredentials(snap localCredSnapshot) bool {
 	}
 	got, exists, err := s.readFileCredentials()
 	if err != nil {
-		return false
+		return false, false
 	}
 	if snap.FileExists {
-		return exists && bytes.Equal(got, snap.FileData)
+		return exists && bytes.Equal(got, snap.FileData), false
 	}
-	return !exists
+	return !exists, false
 }
 
 func (s *fileLocalStore) ReadConfig() ([]byte, bool, error) {
@@ -175,8 +231,8 @@ func readBoundedRegularFile(path string, limit int64) ([]byte, bool, error) {
 }
 
 // keychainClient abstracts macOS Keychain operations so the dual-store snapshot,
-// error propagation, and independent rollback logic can be unit-tested across
-// all platforms without touching a real OS keychain.
+// independent merge, error propagation, and independent rollback logic can be
+// unit-tested across all platforms without touching a real OS keychain.
 type keychainClient interface {
 	Read() (data []byte, exists bool, available bool, err error)
 	Write(data []byte) error
@@ -191,8 +247,8 @@ type keychainDualStore struct {
 func (s *keychainDualStore) StoreKind() string { return "keychain" }
 
 // SnapshotCredentials captures Keychain and fallback .credentials.json
-// independently so differing contents can be preserved and rolled back
-// separately.
+// independently so differing contents can be validated, merged, and rolled
+// back separately without losing either store's unrelated fields.
 func (s *keychainDualStore) SnapshotCredentials() localCredSnapshot {
 	kcData, kcExists, kcAvail, kcErr := s.keychain.Read()
 	fData, fExists, fErr := s.file.readFileCredentials()
@@ -222,59 +278,83 @@ func (s *keychainDualStore) SnapshotCredentials() localCredSnapshot {
 	return snap
 }
 
-// WriteCredentials updates Keychain (when available) and also synchronizes any
-// existing fallback .credentials.json file without swallowing file write errors.
-func (s *keychainDualStore) WriteCredentials(snap localCredSnapshot, nextData []byte) error {
-	if snap.KeychainAvailable {
-		if err := s.keychain.Write(nextData); err != nil {
+// WriteCredentials updates Keychain (when planned) and synchronizes any
+// existing fallback .credentials.json with its own independently merged payload
+// without swallowing errors.
+func (s *keychainDualStore) WriteCredentials(_ localCredSnapshot, plan claudeWritePlan) error {
+	if plan.WriteKeychain {
+		if err := s.keychain.Write(plan.KeychainData); err != nil {
 			return err
 		}
-		if snap.FileExists {
-			if err := s.file.writeFileCredentials(nextData); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
-	// Keychain unavailable (e.g. headless SSH): fall back to .credentials.json.
-	return s.file.writeFileCredentials(nextData)
+	if plan.WriteFile {
+		if err := s.file.writeFileCredentials(plan.FileData); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (s *keychainDualStore) VerifyCredentialsWritten(snap localCredSnapshot, check func([]byte) bool) bool {
-	if snap.KeychainAvailable {
+func (s *keychainDualStore) VerifyCredentialsWritten(_ localCredSnapshot, plan claudeWritePlan, check func([]byte, map[string]json.RawMessage) bool) bool {
+	if plan.WriteKeychain {
 		kcData, kcExists, kcAvail, kcErr := s.keychain.Read()
-		if !kcAvail || kcErr != nil || !kcExists || !check(kcData) {
+		if !kcAvail || kcErr != nil || !kcExists || !check(kcData, plan.KeychainPreserved) {
 			return false
 		}
-		if snap.FileExists {
-			fData, fExists, fErr := s.file.readFileCredentials()
-			if fErr != nil || !fExists || !check(fData) {
-				return false
-			}
-		}
-		return true
 	}
-	fData, fExists, fErr := s.file.readFileCredentials()
-	return fErr == nil && fExists && check(fData)
+	if plan.WriteFile {
+		fData, fExists, fErr := s.file.readFileCredentials()
+		if fErr != nil || !fExists || !check(fData, plan.FilePreserved) {
+			return false
+		}
+	}
+	return true
 }
 
 // RollbackCredentials restores Keychain and .credentials.json independently to
-// their exact pre-switch existence and byte contents and verifies both.
-func (s *keychainDualStore) RollbackCredentials(snap localCredSnapshot) bool {
+// their exact pre-switch existence and byte contents, refusing to overwrite
+// unread/unbacked-up files or externally switched logins.
+func (s *keychainDualStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan, isExternalSwitch func([]byte) bool) (bool, bool) {
 	kcOK := true
-	if snap.KeychainAvailable {
-		if snap.KeychainExists {
-			_ = s.keychain.Write(snap.KeychainData)
-			got, exists, avail, err := s.keychain.Read()
-			kcOK = avail && err == nil && exists && bytes.Equal(got, snap.KeychainData)
+	kcExternal := false
+	if plan.WriteKeychain && snap.KeychainAvailable {
+		if snap.KeychainExists && (snap.KeychainErr != nil || len(snap.KeychainData) == 0) {
+			kcOK = false
 		} else {
-			_ = s.keychain.Delete()
-			_, exists, avail, err := s.keychain.Read()
-			kcOK = avail && err == nil && !exists
+			curKC, curKCExists, curKCAvail, curKCErr := s.keychain.Read()
+			skipKC := false
+			if curKCAvail && curKCErr == nil {
+				if snap.KeychainExists && curKCExists && bytes.Equal(curKC, snap.KeychainData) {
+					skipKC = true
+				} else if !snap.KeychainExists && !curKCExists {
+					skipKC = true
+				} else if curKCExists && !bytes.Equal(curKC, plan.KeychainData) && isExternalSwitch != nil && isExternalSwitch(curKC) {
+					kcOK = false
+					kcExternal = true
+					skipKC = true
+				}
+			}
+			if !skipKC {
+				if snap.KeychainExists {
+					_ = s.keychain.Write(snap.KeychainData)
+					got, exists, avail, err := s.keychain.Read()
+					kcOK = avail && err == nil && exists && bytes.Equal(got, snap.KeychainData)
+				} else {
+					_ = s.keychain.Delete()
+					_, exists, avail, err := s.keychain.Read()
+					kcOK = avail && err == nil && !exists
+				}
+			}
 		}
 	}
-	fileOK := s.file.RollbackCredentials(snap)
-	return kcOK && fileOK
+	if kcExternal {
+		return false, true
+	}
+	fileOK, fileExternal := s.file.RollbackCredentials(snap, plan, isExternalSwitch)
+	if fileExternal {
+		return false, true
+	}
+	return kcOK && fileOK, false
 }
 
 func (s *keychainDualStore) ReadConfig() ([]byte, bool, error) { return s.file.ReadConfig() }

@@ -104,6 +104,7 @@ type Manager struct {
 	localReadFile   func(string) ([]byte, bool, error)
 	localWriteFile  func(string, []byte, os.FileMode) error
 	localRemoveFile func(string) error
+	beforeWriteHook func()
 	logins          map[string]*Login
 	accounts        map[string]*sync.Mutex
 	profiles        map[profileKey]*Profile
