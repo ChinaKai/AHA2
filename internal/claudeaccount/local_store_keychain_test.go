@@ -19,6 +19,40 @@ func (noCLIRunner) Run(context.Context, workspace.Command, workspace.LineHandler
 	return workspace.Result{ExitCode: 1}, workspace.ErrNativeClaudeRequired
 }
 
+// mismatchCLIRunner reports a valid native CLI whose auth status disagrees with
+// the switched target so verifyLocalClaudeReadback fails while the on-disk /
+// Keychain bytes still hold the exact planned write.
+type mismatchCLIRunner struct {
+	failAfter int
+	statusRun int
+}
+
+func (r *mismatchCLIRunner) Run(_ context.Context, cmd workspace.Command, onLine workspace.LineHandler) (workspace.Result, error) {
+	if cmd.Executable == "sh" || (len(cmd.Args) > 0 && cmd.Args[0] == "-c") {
+		out := "/fake/claude\n"
+		if onLine != nil {
+			onLine(out)
+		}
+		return workspace.Result{ExitCode: 0, Stdout: out}, nil
+	}
+	if len(cmd.Args) == 1 && cmd.Args[0] == "--version" {
+		out := "2.1.337 (Claude Code)\n"
+		if onLine != nil {
+			onLine(out)
+		}
+		return workspace.Result{ExitCode: 0, Stdout: out}, nil
+	}
+	r.statusRun++
+	out := `{"loggedIn":true,"authMethod":"claude.ai","email":"a@example.test","orgName":"OrgA","subscriptionType":"max"}` + "\n"
+	if r.statusRun > r.failAfter {
+		out = `{"loggedIn":true,"authMethod":"claude.ai","email":"mismatch@example.test","orgName":"WrongOrg","subscriptionType":"max"}` + "\n"
+	}
+	if onLine != nil {
+		onLine(out)
+	}
+	return workspace.Result{ExitCode: 0, Stdout: out}, nil
+}
+
 type mockKeychain struct {
 	available        bool
 	exists           bool
@@ -114,13 +148,13 @@ func TestKeychainDualStoreIndependentSnapshotErrorAndRollback(t *testing.T) {
 		if err := os.WriteFile(credPath, origFile, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		kc := &mockKeychain{available: true, exists: true, data: bytes.Clone(origKC), corruptWrite: true}
+		kc := &mockKeychain{available: true, exists: true, data: bytes.Clone(origKC)}
 		m.localStore = &keychainDualStore{keychain: kc, file: newFileLocalStore(m.home)}
-		m.runner = noCLIRunner{}
+		m.runner = &mismatchCLIRunner{failAfter: 2}
 
 		_, err := m.SwitchLocal(t.Context(), "claude-b", confirmClaudeSwitch(t, m, accounts["claude-b"]))
 		if !errors.Is(err, ErrLocalVerify) {
-			t.Fatalf("expected ErrLocalVerify on keychain readback mismatch, got %v", err)
+			t.Fatalf("expected ErrLocalVerify on CLI readback mismatch, got %v", err)
 		}
 		if !kc.exists || !bytes.Equal(kc.data, origKC) {
 			t.Fatalf("keychain not rolled back to distinct original: %s", string(kc.data))
@@ -142,9 +176,9 @@ func TestKeychainDualStoreIndependentSnapshotErrorAndRollback(t *testing.T) {
 		if err := os.WriteFile(credPath, origFile, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		kc := &mockKeychain{available: true, exists: false, corruptWrite: true}
+		kc := &mockKeychain{available: true, exists: false}
 		m.localStore = &keychainDualStore{keychain: kc, file: newFileLocalStore(m.home)}
-		m.runner = noCLIRunner{}
+		m.runner = &mismatchCLIRunner{failAfter: 2}
 
 		_, err := m.SwitchLocal(t.Context(), "claude-b", confirmClaudeSwitch(t, m, accounts["claude-b"]))
 		if !errors.Is(err, ErrLocalVerify) {
@@ -162,13 +196,42 @@ func TestKeychainDualStoreIndependentSnapshotErrorAndRollback(t *testing.T) {
 	t.Run("keychain_rollback_failure_returns_ErrLocalRollback", func(t *testing.T) {
 		m, _, _, accounts := setupClaudeSwitchManager(t)
 		origKC := []byte(`{"claudeAiOauth":{"accessToken":"access-a-1","refreshToken":"refresh-a-1","expiresAt":4102444800000}}`)
-		kc := &mockKeychain{available: true, exists: true, data: bytes.Clone(origKC), corruptWrite: true, failWriteOnCall: 2}
+		kc := &mockKeychain{available: true, exists: true, data: bytes.Clone(origKC), failWriteOnCall: 2}
 		m.localStore = &keychainDualStore{keychain: kc, file: newFileLocalStore(m.home)}
-		m.runner = noCLIRunner{}
+		m.runner = &mismatchCLIRunner{failAfter: 2}
 
 		_, err := m.SwitchLocal(t.Context(), "claude-b", confirmClaudeSwitch(t, m, accounts["claude-b"]))
 		if !errors.Is(err, ErrLocalRollback) {
 			t.Fatalf("expected ErrLocalRollback when keychain restore fails, got %v", err)
+		}
+	})
+
+	t.Run("external_keychain_mutation_with_unmanaged_tokens_skips_all_rollback", func(t *testing.T) {
+		m, home, _, accounts := setupClaudeSwitchManager(t)
+		dir := filepath.Join(home, ".claude")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origKC := []byte(`{"claudeAiOauth":{"accessToken":"access-a-1","refreshToken":"refresh-a-1","expiresAt":4102444800000},"kcOnly":true}`)
+		origFile := []byte(`{"claudeAiOauth":{"accessToken":"access-a-1","refreshToken":"refresh-a-1","expiresAt":4102444800000},"fileOnly":true}`)
+		origCfg := []byte(`{"hasCompletedOnboarding":true,"oauthAccount":{"emailAddress":"a@example.test","organizationName":"OrgA"}}`)
+		credPath := filepath.Join(dir, credentialName)
+		cfgPath := filepath.Join(home, ".claude.json")
+		_ = os.WriteFile(credPath, origFile, 0o600)
+		_ = os.WriteFile(cfgPath, origCfg, 0o600)
+		kc := &mockKeychain{available: true, exists: true, data: bytes.Clone(origKC), corruptWrite: true}
+		m.localStore = &keychainDualStore{keychain: kc, file: newFileLocalStore(m.home)}
+		m.runner = noCLIRunner{}
+
+		_, err := m.SwitchLocal(t.Context(), "claude-b", confirmClaudeSwitch(t, m, accounts["claude-b"]))
+		if !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged when keychain holds unknown external bytes, got %v", err)
+		}
+		if kc.writeCalls != 1 {
+			t.Fatalf("expected no rollback write to keychain, got %d writes", kc.writeCalls)
+		}
+		if gotFile, _ := os.ReadFile(credPath); bytes.Equal(gotFile, origFile) {
+			t.Fatal("secondary file should not have been rolled back to A after external keychain divergence")
 		}
 	})
 
@@ -290,7 +353,7 @@ func TestKeychainDualStoreIndependentSnapshotErrorAndRollback(t *testing.T) {
 					if !snap.HasReadError() || !snap.FileExists || snap.FileErr == nil || len(snap.FileData) != 0 {
 						t.Fatalf("unexpected oversized snapshot: exists=%v err=%v len=%d", snap.FileExists, snap.FileErr, len(snap.FileData))
 					}
-					ok, _ := dual.RollbackCredentials(snap, claudeWritePlan{WriteKeychain: true, WriteFile: true}, nil)
+					ok := dual.RollbackCredentials(snap, claudeWritePlan{WriteKeychain: true, WriteFile: true})
 					if ok {
 						t.Fatal("rollback must refuse to report success for unbacked-up oversized file")
 					}

@@ -616,28 +616,63 @@ func (m *Manager) trySyncLocalSourceBack(ctx context.Context, snap claudeLocalSn
 	}
 }
 
-// isOtherManagedClaudeCredential detects whether current bytes belong to a
-// different AHA-managed Claude account (e.g. an external switch to C occurred
-// after our write), so rollback does not clobber the external login.
-func (m *Manager) isOtherManagedClaudeCredential(raw []byte, targetID string, items []domain.ClaudeAccount) bool {
-	got, err := parseCredential(string(raw))
-	if err != nil || got.RefreshToken == "" {
-		return false
+// matchesOrigOrTarget checks whether a single store's current state equals
+// either its pre-switch snapshot or the exact bytes we planned to write.
+func matchesOrigOrTarget(curData []byte, curExists bool, curErr error, origData []byte, origExists bool, targetData []byte, wroteTarget bool) (matches bool, readFailed bool) {
+	if curErr != nil {
+		return false, true
 	}
-	for _, item := range items {
-		if item.ID == targetID || item.DeletionPending || item.Status == domain.ClaudeAccountDeleted {
-			continue
-		}
-		stored, ok := m.secrets.ClaudeCredential(item.CredentialRef)
-		if !ok {
-			continue
-		}
-		candidate, err := parseCredential(stored)
-		if err == nil && (candidate.AccessToken == got.AccessToken || (candidate.RefreshToken != "" && candidate.RefreshToken == got.RefreshToken)) {
-			return true
+	isOrig := (!origExists && !curExists) || (origExists && curExists && bytes.Equal(curData, origData))
+	isTarget := wroteTarget && curExists && bytes.Equal(curData, targetData)
+	return isOrig || isTarget, false
+}
+
+// inspectPreRollbackState reads every relevant store (Keychain,
+// .credentials.json, .claude.json) BEFORE any rollback write is performed.
+// If any store holds content that is neither our pre-switch snapshot nor our
+// planned target payload, an external change occurred (regardless of whether
+// the external account is managed or rotated its tokens) and rollback MUST be
+// skipped across ALL stores to avoid partial/mixed-account corruption.
+func inspectPreRollbackState(
+	origCred localCredSnapshot, plan claudeWritePlan, curCred localCredSnapshot,
+	origCfg []byte, hadOrigCfg bool, nextCfg []byte, updateCfg bool,
+	curCfg []byte, curCfgExists bool, curCfgErr error,
+) (externalChanged bool, readFailed bool) {
+	if origCred.HasKeychain && origCred.KeychainAvailable {
+		if !curCred.KeychainAvailable {
+			readFailed = true
+		} else {
+			ok, failed := matchesOrigOrTarget(
+				curCred.KeychainData, curCred.KeychainExists, curCred.KeychainErr,
+				origCred.KeychainData, origCred.KeychainExists,
+				plan.KeychainData, plan.WriteKeychain,
+			)
+			if failed {
+				readFailed = true
+			} else if !ok {
+				return true, false
+			}
 		}
 	}
-	return false
+	if ok, failed := matchesOrigOrTarget(
+		curCred.FileData, curCred.FileExists, curCred.FileErr,
+		origCred.FileData, origCred.FileExists,
+		plan.FileData, plan.WriteFile,
+	); failed {
+		readFailed = true
+	} else if !ok {
+		return true, false
+	}
+	if ok, failed := matchesOrigOrTarget(
+		curCfg, curCfgExists, curCfgErr,
+		origCfg, hadOrigCfg,
+		nextCfg, updateCfg,
+	); failed {
+		readFailed = true
+	} else if !ok {
+		return true, false
+	}
+	return false, readFailed
 }
 
 func (m *Manager) replaceLocalClaude(
@@ -664,31 +699,29 @@ func (m *Manager) replaceLocalClaude(
 		failure = ErrLocalWrite
 	}
 
-	isExternal := func(current []byte) bool {
-		return m.isOtherManagedClaudeCredential(current, target.ID, items)
-	}
-
-	// Complete rollback even when the HTTP request was cancelled, without
-	// overwriting an externally switched account.
-	credRestored, credExternal := store.RollbackCredentials(origCred, plan, isExternal)
-	if credExternal {
+	// Unified pre-rollback check across ALL relevant stores (Keychain,
+	// .credentials.json, .claude.json) BEFORE touching any of them.
+	curCred := store.SnapshotCredentials()
+	curCfg, curCfgExists, curCfgErr := store.ReadConfig()
+	externalChanged, readFailed := inspectPreRollbackState(
+		origCred, plan, curCred,
+		origCfg, hadOrigCfg, nextCfg, updateCfg,
+		curCfg, curCfgExists, curCfgErr,
+	)
+	if externalChanged {
 		return workspace.ErrSwitchLocalStateChanged
 	}
+	if readFailed {
+		return ErrLocalRollback
+	}
+
+	// All stores still contain only our pre-switch snapshot or our planned
+	// write; complete rollback even when the HTTP request was cancelled.
+	credRestored := store.RollbackCredentials(origCred, plan)
 	cfgRestored := true
 	if updateCfg {
-		curCfg, curCfgExists, curCfgErr := store.ReadConfig()
-		skipCfg := false
-		if curCfgErr == nil {
-			if hadOrigCfg && curCfgExists && bytes.Equal(curCfg, origCfg) {
-				skipCfg = true
-			} else if !hadOrigCfg && !curCfgExists {
-				skipCfg = true
-			} else if curCfgExists && !bytes.Equal(curCfg, nextCfg) {
-				// Another process modified .claude.json after our write; do not clobber it.
-				return workspace.ErrSwitchLocalStateChanged
-			}
-		}
-		if !skipCfg {
+		cfgAlreadyOrig := (hadOrigCfg && curCfgExists && bytes.Equal(curCfg, origCfg)) || (!hadOrigCfg && !curCfgExists)
+		if !cfgAlreadyOrig {
 			if hadOrigCfg {
 				_ = store.WriteConfig(origCfg)
 			} else {

@@ -248,8 +248,8 @@ type failingClaudeStore struct {
 	localCredentialStore
 	failCredWrite  bool
 	failCfgWrite   bool
-	corruptCred    bool
 	failRollback   bool
+	afterCfgWrite  func()
 	externalSwitch []byte
 	credWrites     int
 }
@@ -258,12 +258,6 @@ func (f *failingClaudeStore) WriteCredentials(snap localCredSnapshot, plan claud
 	f.credWrites++
 	if f.failCredWrite {
 		return errors.New("write cred error secret-leak")
-	}
-	if f.corruptCred && f.credWrites == 1 {
-		badPlan := plan
-		badPlan.FileData = []byte(`{"claudeAiOauth":{"accessToken":"wrong-token","refreshToken":"wrong-rt","expiresAt":4102444800000}}`)
-		badPlan.KeychainData = badPlan.FileData
-		return f.localCredentialStore.WriteCredentials(snap, badPlan)
 	}
 	if len(f.externalSwitch) > 0 && f.credWrites == 1 {
 		extPlan := plan
@@ -274,18 +268,24 @@ func (f *failingClaudeStore) WriteCredentials(snap localCredSnapshot, plan claud
 	return f.localCredentialStore.WriteCredentials(snap, plan)
 }
 
-func (f *failingClaudeStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan, isExternal func([]byte) bool) (bool, bool) {
+func (f *failingClaudeStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan) bool {
 	if f.failRollback {
-		return false, false
+		return false
 	}
-	return f.localCredentialStore.RollbackCredentials(snap, plan, isExternal)
+	return f.localCredentialStore.RollbackCredentials(snap, plan)
 }
 
 func (f *failingClaudeStore) WriteConfig(data []byte) error {
 	if f.failCfgWrite {
 		return errors.New("write cfg error")
 	}
-	return f.localCredentialStore.WriteConfig(data)
+	if err := f.localCredentialStore.WriteConfig(data); err != nil {
+		return err
+	}
+	if f.afterCfgWrite != nil {
+		f.afterCfgWrite()
+	}
+	return nil
 }
 
 type driftingClaudeStore struct {
@@ -442,18 +442,74 @@ func TestClaudeSwitchLocalIncompleteAndRollbackAndGuards(t *testing.T) {
 			t.Fatalf("external C was overwritten on pre-write race: %s", string(got))
 		}
 
-		// Case 4: external switch to C happens during write/verify -> rollback must NOT clobber C.
+		// Case 4: write completes, then BEFORE readback an external process switches
+		// BOTH .credentials.json (with brand-new unmanaged/rotated access+refresh
+		// tokens NOT present in AHA's vault) AND .claude.json to account C.
+		// Unified pre-rollback check must skip ALL rollback writes so C's creds
+		// and config stay intact, the fake CLI recognizes C, and managed A stays untouched.
+		cfgPath := filepath.Join(home, ".claude.json")
+		origCfgA := `{"hasCompletedOnboarding":true,"oauthAccount":{"emailAddress":"a@example.test","organizationName":"OrgA"}}`
+		extCredC := `{"claudeAiOauth":{"accessToken":"access-c-brand-new-rotated","refreshToken":"refresh-c-brand-new-rotated","expiresAt":4102449999000,"scopes":["user:inference","user:profile"],"subscriptionType":"max"},"mcpOAuth":{"ext":"keep-c"}}`
+		extCfgC := `{"hasCompletedOnboarding":true,"externalSwitch":true,"oauthAccount":{"emailAddress":"c@example.test","organizationName":"OrgC"}}`
 		_ = os.WriteFile(credPath, []byte(origA), 0o600)
+		_ = os.WriteFile(cfgPath, []byte(origCfgA), 0o600)
+		m.localStore = newFileLocalStore(m.home)
 		conf4 := confirmClaudeSwitch(t, m, accounts["claude-b"])
+		extApplied := false
 		m.localStore = &failingClaudeStore{
 			localCredentialStore: newFileLocalStore(m.home),
-			externalSwitch:       []byte(newerC),
+			afterCfgWrite: func() {
+				if extApplied {
+					return
+				}
+				extApplied = true
+				_ = os.WriteFile(credPath, []byte(extCredC), 0o600)
+				_ = os.WriteFile(cfgPath, []byte(extCfgC), 0o600)
+			},
 		}
 		if _, err := m.SwitchLocal(t.Context(), "claude-b", conf4); !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
-			t.Fatalf("expected ErrSwitchLocalStateChanged when external C detected before rollback, got %v", err)
+			t.Fatalf("expected ErrSwitchLocalStateChanged when external C (fresh rotated tokens) detected before rollback, got %v", err)
 		}
-		if got, _ := os.ReadFile(credPath); string(got) != newerC {
-			t.Fatalf("rollback clobbered externally switched C: %s", string(got))
+		if got, _ := os.ReadFile(credPath); string(got) != extCredC {
+			t.Fatalf("rollback clobbered externally switched C credentials: %s", string(got))
+		}
+		if got, _ := os.ReadFile(cfgPath); string(got) != extCfgC {
+			t.Fatalf("rollback clobbered externally switched C .claude.json: %s", string(got))
+		}
+		// Verify fake CLI recognizes C cleanly.
+		cliStatus, cliErr := m.hostStatus(t.Context(), m.binary, home)
+		if cliErr != nil || cliStatus.Email != "c@example.test" || cliStatus.OrgName != "OrgC" {
+			t.Fatalf("expected fake CLI to recognize external C after skipped rollback, got %+v err=%v", cliStatus, cliErr)
+		}
+		if gotA, _ := m.secrets.ClaudeCredential(accounts["claude-a"].CredentialRef); gotA != origStoredA {
+			t.Fatal("managed account A was modified during external C post-write switch")
+		}
+
+		// Case 5: only .claude.json is externally modified after writes complete ->
+		// unified pre-rollback check still skips rollback on BOTH files (never produces A cred + C config).
+		_ = os.WriteFile(credPath, []byte(origA), 0o600)
+		_ = os.WriteFile(cfgPath, []byte(origCfgA), 0o600)
+		m.localStore = newFileLocalStore(m.home)
+		conf5 := confirmClaudeSwitch(t, m, accounts["claude-b"])
+		cfgOnlyApplied := false
+		m.localStore = &failingClaudeStore{
+			localCredentialStore: newFileLocalStore(m.home),
+			afterCfgWrite: func() {
+				if cfgOnlyApplied {
+					return
+				}
+				cfgOnlyApplied = true
+				_ = os.WriteFile(cfgPath, []byte(extCfgC), 0o600)
+			},
+		}
+		if _, err := m.SwitchLocal(t.Context(), "claude-b", conf5); !errors.Is(err, workspace.ErrSwitchLocalStateChanged) {
+			t.Fatalf("expected ErrSwitchLocalStateChanged when external .claude.json drift detected before rollback, got %v", err)
+		}
+		if got, _ := os.ReadFile(credPath); string(got) == origA {
+			t.Fatal("credentials must NOT be rolled back to A when .claude.json was externally changed to C")
+		}
+		if got, _ := os.ReadFile(cfgPath); string(got) != extCfgC {
+			t.Fatalf("external .claude.json was overwritten: %s", string(got))
 		}
 	})
 
@@ -481,8 +537,9 @@ func TestClaudeSwitchLocalIncompleteAndRollbackAndGuards(t *testing.T) {
 			t.Fatal("config was mutated after config write failure")
 		}
 
-		// Readback mismatch rolls back both files.
-		m.localStore = &failingClaudeStore{localCredentialStore: base, corruptCred: true}
+		// Readback CLI verification mismatch (while files hold exact target bytes) rolls back both files.
+		m.localStore = base
+		m.runner = &mismatchCLIRunner{failAfter: 2}
 		_, err = m.SwitchLocal(t.Context(), "claude-b", confirmClaudeSwitch(t, m, accounts["claude-b"]))
 		if !errors.Is(err, ErrLocalVerify) {
 			t.Fatalf("expected ErrLocalVerify, got %v", err)
@@ -495,7 +552,8 @@ func TestClaudeSwitchLocalIncompleteAndRollbackAndGuards(t *testing.T) {
 		}
 
 		// Rollback failure returns ErrLocalRollback.
-		m.localStore = &failingClaudeStore{localCredentialStore: base, corruptCred: true, failRollback: true}
+		m.localStore = &failingClaudeStore{localCredentialStore: base, failRollback: true}
+		m.runner = &mismatchCLIRunner{failAfter: 2}
 		_, err = m.SwitchLocal(t.Context(), "claude-b", confirmClaudeSwitch(t, m, accounts["claude-b"]))
 		if !errors.Is(err, ErrLocalRollback) {
 			t.Fatalf("expected ErrLocalRollback, got %v", err)

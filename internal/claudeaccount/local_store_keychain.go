@@ -67,7 +67,7 @@ type localCredentialStore interface {
 	SnapshotCredentials() localCredSnapshot
 	WriteCredentials(snap localCredSnapshot, plan claudeWritePlan) error
 	VerifyCredentialsWritten(snap localCredSnapshot, plan claudeWritePlan, check func(raw []byte, preserved map[string]json.RawMessage) bool) bool
-	RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan, allowExternalGuard func(current []byte) bool) (restored bool, externalChanged bool)
+	RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan) bool
 	ReadConfig() ([]byte, bool, error)
 	WriteConfig([]byte) error
 	RemoveConfig() error
@@ -150,24 +150,21 @@ func (s *fileLocalStore) VerifyCredentialsWritten(_ localCredSnapshot, plan clau
 	return err == nil && exists && check(data, plan.FilePreserved)
 }
 
-func (s *fileLocalStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan, isExternalSwitch func([]byte) bool) (bool, bool) {
+func (s *fileLocalStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan) bool {
 	if !plan.WriteFile {
-		return true, false
+		return true
 	}
 	// Never overwrite a file whose original bytes were not safely backed up.
 	if snap.FileExists && (snap.FileErr != nil || len(snap.FileData) == 0) {
-		return false, false
+		return false
 	}
 	cur, curExists, curErr := s.readFileCredentials()
 	if curErr == nil {
 		if snap.FileExists && curExists && bytes.Equal(cur, snap.FileData) {
-			return true, false
+			return true
 		}
 		if !snap.FileExists && !curExists {
-			return true, false
-		}
-		if curExists && !bytes.Equal(cur, plan.FileData) && isExternalSwitch != nil && isExternalSwitch(cur) {
-			return false, true
+			return true
 		}
 	}
 	if snap.FileExists {
@@ -177,12 +174,12 @@ func (s *fileLocalStore) RollbackCredentials(snap localCredSnapshot, plan claude
 	}
 	got, exists, err := s.readFileCredentials()
 	if err != nil {
-		return false, false
+		return false
 	}
 	if snap.FileExists {
-		return exists && bytes.Equal(got, snap.FileData), false
+		return exists && bytes.Equal(got, snap.FileData)
 	}
-	return !exists, false
+	return !exists
 }
 
 func (s *fileLocalStore) ReadConfig() ([]byte, bool, error) {
@@ -313,10 +310,10 @@ func (s *keychainDualStore) VerifyCredentialsWritten(_ localCredSnapshot, plan c
 
 // RollbackCredentials restores Keychain and .credentials.json independently to
 // their exact pre-switch existence and byte contents, refusing to overwrite
-// unread/unbacked-up files or externally switched logins.
-func (s *keychainDualStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan, isExternalSwitch func([]byte) bool) (bool, bool) {
+// unread/unbacked-up files. External-change detection across all stores is
+// performed atomically before RollbackCredentials is invoked.
+func (s *keychainDualStore) RollbackCredentials(snap localCredSnapshot, plan claudeWritePlan) bool {
 	kcOK := true
-	kcExternal := false
 	if plan.WriteKeychain && snap.KeychainAvailable {
 		if snap.KeychainExists && (snap.KeychainErr != nil || len(snap.KeychainData) == 0) {
 			kcOK = false
@@ -327,10 +324,6 @@ func (s *keychainDualStore) RollbackCredentials(snap localCredSnapshot, plan cla
 				if snap.KeychainExists && curKCExists && bytes.Equal(curKC, snap.KeychainData) {
 					skipKC = true
 				} else if !snap.KeychainExists && !curKCExists {
-					skipKC = true
-				} else if curKCExists && !bytes.Equal(curKC, plan.KeychainData) && isExternalSwitch != nil && isExternalSwitch(curKC) {
-					kcOK = false
-					kcExternal = true
 					skipKC = true
 				}
 			}
@@ -347,14 +340,8 @@ func (s *keychainDualStore) RollbackCredentials(snap localCredSnapshot, plan cla
 			}
 		}
 	}
-	if kcExternal {
-		return false, true
-	}
-	fileOK, fileExternal := s.file.RollbackCredentials(snap, plan, isExternalSwitch)
-	if fileExternal {
-		return false, true
-	}
-	return kcOK && fileOK, false
+	fileOK := s.file.RollbackCredentials(snap, plan)
+	return kcOK && fileOK
 }
 
 func (s *keychainDualStore) ReadConfig() ([]byte, bool, error) { return s.file.ReadConfig() }
