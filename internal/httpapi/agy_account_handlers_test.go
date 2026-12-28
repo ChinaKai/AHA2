@@ -93,8 +93,11 @@ func TestAgyAccountsAPIIsOwnerOnlyAndDoesNotExposeCredentials(t *testing.T) {
 	const body = `[{"email":"TEST@example.test","refresh_token":"fixture-refresh-marker"},{"email":"bad","refresh_token":"fixture-refresh-marker"}]`
 	call(http.MethodGet, "", "", "", http.StatusUnauthorized)
 	call(http.MethodPost, "/local-usage", "", "", http.StatusUnauthorized)
+	call(http.MethodPost, "/placeholder/usage", "", "", http.StatusUnauthorized)
 	call(http.MethodPost, "/placeholder/switch-local", "", "", http.StatusUnauthorized)
 	csrf := registerOwner(t, client, server.URL)
+	call(http.MethodPost, "/placeholder/usage", "", "", http.StatusForbidden)
+	call(http.MethodPost, "/placeholder/usage", csrf, `{"email":"test@example.test"}`, http.StatusNotFound)
 	call(http.MethodPost, "/import-json", "", body, http.StatusForbidden)
 	call(http.MethodPost, "/import-local", "", "", http.StatusForbidden)
 	call(http.MethodPost, "/import-local", csrf, "", http.StatusConflict)

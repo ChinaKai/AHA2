@@ -198,7 +198,7 @@ func (s *Server) refreshCodexAccount(writer http.ResponseWriter, request *http.R
 	result, err := s.codexAccounts.RefreshAccount(request.Context(), request.PathValue("id"))
 	if err != nil {
 		writeJSON(writer, http.StatusBadGateway, map[string]any{
-			"ok": false, "error": "codex_account_refresh_failed", "message": err.Error(),
+			"ok": false, "error": "codex_account_refresh_failed", "message": "Codex account refresh failed.",
 		})
 		return
 	}

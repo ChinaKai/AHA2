@@ -21,6 +21,62 @@ var (
 // fresh file profile and a minimal environment. The caller verifies the
 // identity written by agy before saving the resulting credential.
 func BootstrapAgyCredential(ctx context.Context, binary, seed string, limit int) (credential string, err error) {
+	return withAgyFileProfile(binary, seed, limit, func(binary, dir, profileDir string) error {
+		input := make(chan string, 2)
+		input <- `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"aha2","version":"1"}}}` + "\n"
+		params, _ := json.Marshal(map[string]any{"cwd": dir, "mcpServers": []any{}})
+		command := Command{
+			Executable: binary, Dir: dir, Input: input, Timeout: 20 * time.Second,
+			Args: append(AgyACPArgs(IsWindowsRunner(LocalRunner{})), "--gemini-dir", profileDir,
+				"--disable-telemetry", "--include-default-customizations=false"),
+			KillTree: true, OutputLimit: 1024, StdoutLineLimit: 256 * 1024,
+		}
+		nextID, accepted := "1", false
+		result, runErr := runProcess(ctx, command, agyBootstrapEnvironment(dir), func(line string) {
+			if nextID == "" {
+				return
+			}
+			var response agyProbeResponse
+			if json.Unmarshal([]byte(line), &response) != nil || response.JSONRPC != "2.0" || string(response.ID) != nextID {
+				return
+			}
+			if nextID == "1" && response.Error == nil {
+				var initialize struct {
+					Version int `json:"protocolVersion"`
+				}
+				if json.Unmarshal(response.Result, &initialize) == nil && initialize.Version == 1 {
+					nextID = "2"
+					input <- `{"jsonrpc":"2.0","id":2,"method":"session/new","params":` + string(params) + "}\n"
+					return
+				}
+			}
+			accepted = nextID == "2" && response.Error == nil && len(response.Result) > 0
+			nextID = ""
+			close(input)
+		})
+		if runErr != nil || result.ExitCode != 0 || !accepted {
+			// CLI errors may contain provider payloads and cannot be returned.
+			return ErrAgyBootstrapFailed
+		}
+		return nil
+	})
+}
+
+// RunManagedAgyUsage never falls back to the host login. The caller checks
+// the identity of both the usage output and the possibly rotated credential.
+func RunManagedAgyUsage(ctx context.Context, seed string, limit int, command Command) (Result, string, error) {
+	var result Result
+	credential, err := withAgyFileProfile(command.Executable, seed, limit, func(binary, dir, profileDir string) error {
+		command.Executable, command.Dir = binary, dir
+		command.Args = append(command.Args, "--gemini-dir", profileDir)
+		var runErr error
+		result, runErr = runProcess(ctx, command, agyBootstrapEnvironment(dir), nil)
+		return runErr
+	})
+	return result, credential, err
+}
+
+func withAgyFileProfile(binary, seed string, limit int, run func(binary, dir, profileDir string) error) (credential string, err error) {
 	if strings.TrimSpace(binary) == "" {
 		binary = "agy"
 	}
@@ -58,41 +114,12 @@ func BootstrapAgyCredential(ctx context.Context, binary, seed string, limit int)
 		return "", ErrAgyBootstrapProfile
 	}
 
-	input := make(chan string, 2)
-	input <- `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"aha2","version":"1"}}}` + "\n"
-	params, _ := json.Marshal(map[string]any{"cwd": dir, "mcpServers": []any{}})
-	command := Command{
-		Executable: binary, Dir: dir, Input: input, Timeout: 20 * time.Second,
-		Args: append(AgyACPArgs(IsWindowsRunner(LocalRunner{})), "--gemini-dir", profileDir,
-			"--disable-telemetry", "--include-default-customizations=false"),
-		KillTree: true, OutputLimit: 1024, StdoutLineLimit: 256 * 1024,
+	if err := run(binary, dir, profileDir); err != nil {
+		return "", err
 	}
-	nextID, accepted := "1", false
-	result, runErr := runProcess(ctx, command, agyBootstrapEnvironment(dir), func(line string) {
-		if nextID == "" {
-			return
-		}
-		var response agyProbeResponse
-		if json.Unmarshal([]byte(line), &response) != nil || response.JSONRPC != "2.0" || string(response.ID) != nextID {
-			return
-		}
-		if nextID == "1" && response.Error == nil {
-			var initialize struct {
-				Version int `json:"protocolVersion"`
-			}
-			if json.Unmarshal(response.Result, &initialize) == nil && initialize.Version == 1 {
-				nextID = "2"
-				input <- `{"jsonrpc":"2.0","id":2,"method":"session/new","params":` + string(params) + "}\n"
-				return
-			}
-		}
-		accepted = nextID == "2" && response.Error == nil && len(response.Result) > 0
-		nextID = ""
-		close(input)
-	})
-	if runErr != nil || result.ExitCode != 0 || !accepted {
-		// CLI errors may contain provider payloads and cannot be returned.
-		return "", ErrAgyBootstrapFailed
+	info, err := os.Lstat(tokenPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", ErrAgyBootstrapProfile
 	}
 	file, err := os.Open(tokenPath)
 	if err != nil {

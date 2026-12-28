@@ -91,12 +91,43 @@ function usageRow(quota: CodexUsageWindow): string {
   </div>`;
 }
 
+// Old servers and previously cached rows can still send arbitrary text.
+// Only a known reason can select a translation. Never echo the input.
+function refreshReason(raw?: string): string {
+  if (!raw) return "";
+  if (/^(timeout|network|auth|forbidden|rate_limit|cancelled|failed)$/.test(raw)) return raw;
+  if (/timeout|timed out|deadline exceeded|did not properly respond after a period of time/i.test(raw)) return "timeout";
+  if (/^HTTP 401\b/i.test(raw)) return "auth";
+  if (/^HTTP 403\b/i.test(raw)) return "forbidden";
+  if (/^HTTP 429\b/i.test(raw)) return "rate_limit";
+  if (/dial tcp|connectex|no such host|failed to fetch/i.test(raw)) return "network";
+  return "failed";
+}
+
+function refreshFailure(error: unknown): string {
+  const status = (error as {status?: number} | null)?.status;
+  const reason = status === 429 ? "rate_limit" : status === 408 || status === 504 ? "timeout"
+    : error instanceof Error && error.name === "AbortError" ? "cancelled"
+    : error instanceof Error ? refreshReason(error.message) || "failed" : "failed";
+  return t(`codexRefresh.${reason}`, {target: t("codexRefresh.both")});
+}
+
+function refreshMessage(account: CodexAccount, warnings?: string[]): string {
+  const usage = refreshReason(account.usage_error);
+  const models = refreshReason(account.models_error);
+  const message = (reason: string, scope: string) => t(`codexRefresh.${reason}`, {target: t(`codexRefresh.${scope}`)});
+  if (!usage && !models) return warnings?.length ? message("failed", "both") : "";
+  if (usage === models) return message(usage, "both");
+  return [usage && message(usage, "usage"), models && message(models, "models")].filter(Boolean).join(" ");
+}
+
 function usageHTML(account: CodexAccount): string {
   const rows = quotaWindows(account).map(usageRow).join("");
-  const error = account.usage_error
-    ? `<div class="codex-account-error">${escapeHTML(account.usage_error)}</div>`
-    : "";
-  return (rows || (!error ? '<div class="codex-limit-row empty"><span>额度</span><small>暂不可用</small></div>' : "")) + error;
+  const message = refreshMessage(account);
+  const cached = account.usage
+    ? `<small data-codex-cache="${escapeHTML(account.id)}">${account.usage_error ? t("codexRefresh.cached") : ""}</small>` : "";
+  const error = message ? `<div class="codex-account-error" role="status">${escapeHTML(message)}</div>` : "";
+  return (rows || (!account.usage_error ? '<div class="codex-limit-row empty"><span>额度</span><small>暂不可用</small></div>' : "")) + cached + error;
 }
 
 function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string {
@@ -105,7 +136,7 @@ function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string 
     const displayName = account.email || accountIdentity(account);
     const subtitle = account.label && account.label !== displayName
       ? `<small>${escapeHTML(account.label)}</small>` : "";
-    const updated = account.usage_updated_at
+    const updated = !account.usage_error && account.usage_updated_at && !account.usage_updated_at.startsWith("0001-")
       ? `，额度更新于 ${formatDateTime(account.usage_updated_at)}` : "";
     const credentialStatus = account.credential_configured
       ? account.plan_type || "Ready" : t("codexImport.credentialMissing");
@@ -119,7 +150,6 @@ function renderCodexAccountsBase(accounts: CodexAccount[], footer = ""): string 
         </div>
       </div>
       ${usageHTML(account)}
-      ${account.models_error ? `<div class="codex-account-error">模型目录：${escapeHTML(account.models_error)}</div>` : ""}
     </article>`;
   }).join("");
   return `<section class="panel codex-account-panel">
@@ -180,7 +210,8 @@ export function bindCodexAccounts(options: {
     try {
       await action();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = iconOnly ? refreshFailure(error)
+        : error instanceof Error ? error.message : String(error);
       options.setMessage("error", message);
       onError?.(message);
     } finally {
@@ -197,13 +228,21 @@ export function bindCodexAccounts(options: {
   const refreshAccount = async (id: string, notify: boolean): Promise<boolean> => {
     if (!id || refreshingAccounts.has(id)) return false;
     refreshingAccounts.add(id);
+    if (notify) staleRefresher.recordAttempt(id);
     try {
       const result = await api.refreshCodexAccount(id);
+      if (result.account?.id !== id) throw new Error("failed");
       if (notify) {
-        options.setMessage(result.warnings?.length ? "error" : "notice",
-          result.warnings?.join("；") || "账号额度和模型目录已刷新");
+        const message = refreshMessage(result.account, result.warnings);
+        options.setMessage(message ? "error" : "notice", message || t("codexRefresh.success"));
       }
       return true;
+    } catch (error) {
+      // A rejected POST leaves no persisted warning to show on the card.
+      for (const label of document.querySelectorAll<HTMLElement>("[data-codex-cache]")) {
+        if (label.dataset.codexCache === id) label.textContent = t("codexRefresh.cached");
+      }
+      throw error;
     } finally {
       refreshingAccounts.delete(id);
     }
@@ -280,13 +319,14 @@ export function bindCodexAccounts(options: {
       const imported = await api.importLocalCodexAccount();
       let refreshError = "";
       try {
-        await api.refreshCodexAccount(imported.account.id);
+        const result = await api.refreshCodexAccount(imported.account.id);
+        refreshError = refreshMessage(result.account, result.warnings);
       } catch (error) {
-        refreshError = error instanceof Error ? error.message : String(error);
+        refreshError = refreshFailure(error);
       }
       document.querySelector<HTMLDialogElement>("#codex-account-dialog")?.close();
       options.setMessage(refreshError ? "error" : "notice", refreshError
-        ? `Codex 账号已导入，但模型刷新失败：${refreshError}`
+        ? t("codexRefresh.imported", {message: refreshError})
         : "本机 Codex 登录已导入");
       await options.onChanged();
     }, message => status(message, true));
@@ -326,7 +366,7 @@ export function bindCodexAccounts(options: {
   staleRefresher.run(options.accounts, {
     refresh: id => refreshAccount(id, false),
     onChanged: options.onChanged,
-  })?.catch(error => options.setMessage("error", error instanceof Error ? error.message : String(error)));
+  })?.catch(error => options.setMessage("error", refreshFailure(error)));
 }
 
 const STALE_ACCOUNT_MS = 5 * 60 * 1000;
@@ -351,6 +391,7 @@ export function createStaleCodexRefresher(retryMs = STALE_ACCOUNT_MS, now: () =>
   const attempts = new Map<string, number>();
   let batch: Promise<void> | null = null;
   return {
+    recordAttempt(id: string) { attempts.set(id, now()); },
     run(accounts: CodexAccount[], deps: {refresh: (id: string) => Promise<boolean>; onChanged: () => Promise<void>}): Promise<void> | null {
       if (batch) return null;
       const at = now();

@@ -70,7 +70,7 @@ func detectCodexClientVersion(ctx context.Context, binary string) (string, error
 		Executable: binary,
 		Args:       []string{"--version"},
 		Env:        map[string]string{"AHA2_AGENT_API_TOKEN": "", "AHA2_AGENT_API_URL": ""},
-		Timeout:    codexVersionProbeTimeout, KillTree: true,
+		Timeout:    codexVersionProbeTimeout, KillTree: true, HiddenConsole: true,
 		OutputLimit: codexVersionOutputLimit, StdoutLineLimit: codexVersionOutputLimit,
 	}, nil)
 	if err != nil {

@@ -25,7 +25,7 @@ func TestParseAgyUsage(t *testing.T) {
 	    ]}
 	  ]}}
 	}`
-	groups, err := parseUsage(output)
+	groups, err := parseUsage(output, "owner@example.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestParseAgyUsage(t *testing.T) {
 	}
 
 	const partial = `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","disabled":true}]}]}}}`
-	groups, err = parseUsage(partial)
+	groups, err = parseUsage(partial, "owner@example.test")
 	if err != nil || len(groups) != 1 || groups[0].Weekly == nil || !groups[0].Weekly.Disabled || groups[0].FiveH != nil {
 		t.Fatalf("parsed partial quota = %#v, %v", groups, err)
 	}
@@ -56,7 +56,7 @@ func TestParseAgyUsageRejectsAbnormalOutput(t *testing.T) {
 		"extra value":   `{"status":"SUCCESS"} {}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := parseUsage(output); !errors.Is(err, ErrUsageOutput) {
+			if _, err := parseUsage(output, "owner@example.test"); !errors.Is(err, ErrUsageOutput) {
 				t.Fatal("expected sanitized quota output error")
 			}
 		})
@@ -88,5 +88,12 @@ func TestAgyLocalLoginEmail(t *testing.T) {
 	m.SetLocalTokenReader(func() ([]byte, error) { return nil, ErrLocalUnavailable })
 	if m.LocalLogin(nil) != nil {
 		t.Fatal("missing credential produced a local login")
+	}
+}
+
+func TestUsageRejectsConflictingIdentity(t *testing.T) {
+	const data = `{"status":"SUCCESS","email":"OWNER@example.test","command":{"name":"usage","data":{"account":{"email":"other@example.test"},"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":1}]}]}}}`
+	if groups, err := parseUsage(data, "owner@example.test"); !errors.Is(err, ErrProfileIdentityMismatch) || len(groups) != 0 {
+		t.Fatal("accepted a conflicting account from the CLI")
 	}
 }

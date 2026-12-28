@@ -15,6 +15,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/agyaccount"
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/secrets"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
 
@@ -234,4 +235,60 @@ func TestAgyLocalUsageHandlerDiscardsResultAfterLoginChange(t *testing.T) {
 	})
 	response := callLocalAgyUsage(t.Context(), server, "local@example.test")
 	assertLocalAgyUsageResponse(t, response, http.StatusConflict, "agy_local_login_changed")
+}
+
+func TestAgyManagedUsageHandler(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake CLI")
+	}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "fake-agy")
+	script := `#!/bin/sh
+[ "$#" = 4 ] && [ "$3" = --gemini-dir ] && [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] || exit 2
+` + fakeAgyUsageOutput
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	server := openLocalAgyUsageHandler(t, binary)
+	vault, err := secrets.Open(filepath.Join(dir, "synthetic.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := agyaccount.New(server.store, vault, nil)
+	server.agyAccounts = m
+	m.SetAgyBinary(binary)
+	m.SetLocalTokenWriter(func([]byte) error { t.Fatal("unexpected local switch"); return nil })
+	account, _, err := m.ImportNative(t.Context(), []byte(strings.ReplaceAll(fakeLocalAgyToken, "local@", "managed@")), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(email string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"email": email})
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/agy-accounts/"+account.ID+"/usage", strings.NewReader(string(body)))
+		request.SetPathValue("id", account.ID)
+		response := httptest.NewRecorder()
+		server.checkManagedAgyUsage(response, request)
+		return response
+	}
+	for _, hasLocal := range []bool{false, true} {
+		m.SetLocalTokenReader(func() ([]byte, error) {
+			if !hasLocal {
+				return nil, agyaccount.ErrLocalUnavailable
+			}
+			return []byte(fakeLocalAgyToken), nil
+		})
+		response := call(account.Email)
+		assertLocalAgyUsageResponse(t, response, http.StatusOK, "")
+		var got struct {
+			ID    string `json:"account_id"`
+			Usage domain.AgyUsage
+		}
+		if json.Unmarshal(response.Body.Bytes(), &got) != nil || got.ID != account.ID || len(got.Usage.Groups) != 2 {
+			t.Fatal("missing scoped usage")
+		}
+		if readLocalAgyUsage(t, server) != nil {
+			t.Fatal("local quota overwritten")
+		}
+	}
+	assertLocalAgyUsageResponse(t, call("local@example.test"), http.StatusConflict, "agy_usage_identity")
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ChinaKai/AHA2/internal/domain"
+	"github.com/ChinaKai/AHA2/internal/store"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -91,29 +92,9 @@ func (m *Manager) CheckLocalUsage(ctx context.Context, expectedEmail string) (do
 		return domain.AgyUsage{}, err
 	}
 
-	binary := strings.TrimSpace(m.agyBinary)
-	if binary == "" {
-		binary = "agy"
-	}
 	m.lastUsageStarted = time.Now()
-	result, err := (workspace.LocalRunner{}).Run(ctx, workspace.Command{
-		Executable: binary,
-		Args:       []string{"usage", "--json"},
-		Env:        map[string]string{"AHA2_AGENT_API_TOKEN": "", "AHA2_AGENT_API_URL": ""},
-		Timeout:    usageTimeout, KillTree: true,
-		OutputLimit: usageOutputLimit, StdoutLineLimit: usageOutputLimit,
-	}, nil)
-	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return domain.AgyUsage{}, err
-	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
-		return domain.AgyUsage{}, ErrUsageUnavailable
-	case err != nil, result.ExitCode != 0:
-		return domain.AgyUsage{}, ErrUsageFailed
-	case len(result.Stdout) >= usageOutputLimit:
-		return domain.AgyUsage{}, ErrUsageOutput
-	}
-	groups, err := parseUsage(result.Stdout)
+	result, err := (workspace.LocalRunner{}).Run(ctx, m.usageCommand(), nil)
+	groups, err := usageResult(result, err, email)
 	if err != nil {
 		return domain.AgyUsage{}, err
 	}
@@ -132,12 +113,134 @@ func (m *Manager) CheckLocalUsage(ctx context.Context, expectedEmail string) (do
 	return usage, nil
 }
 
-func parseUsage(stdout string) ([]domain.AgyUsageGroup, error) {
+// CheckManagedUsage shares the Turn lock, never a Turn profile or the
+// singleton local usage cache. Do not queue a probe behind a running Task.
+func (m *Manager) CheckManagedUsage(ctx context.Context, id, email string) (domain.AgyUsage, error) {
+	unlock, err := m.lockAccount(ctx, id, false)
+	if errors.Is(err, store.ErrAgyAccountInUse) {
+		return domain.AgyUsage{}, ErrUsageBusy
+	}
+	if err != nil {
+		return domain.AgyUsage{}, err
+	}
+	defer unlock()
+	item, seed, err := m.accountCredential(ctx, id)
+	if err != nil {
+		return domain.AgyUsage{}, err
+	}
+	before, err := parseToken([]byte(seed))
+	if err != nil || before.email != item.Email || before.email != normalizeEmail(email) {
+		return domain.AgyUsage{}, ErrProfileIdentityMismatch
+	}
+	command := m.usageCommand()
+	result, current, err := workspace.RunManagedAgyUsage(ctx, seed, MaxTokenBytes, command)
+	groups, err := usageResult(result, err, before.email)
+	if err != nil {
+		return domain.AgyUsage{}, err
+	}
+	after, err := parseToken([]byte(current))
+	if err != nil || after.email != before.email || after.expiry.Before(before.expiry) {
+		return domain.AgyUsage{}, ErrProfileIdentityMismatch
+	}
+	if err := ctx.Err(); err != nil {
+		return domain.AgyUsage{}, err
+	}
+	// A quota probe must not mark the account used by a Task. Only commit
+	// a rotation if the catalog still points at the original credential.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	live, previous, err := m.accountCredential(ctx, id)
+	if err != nil {
+		return domain.AgyUsage{}, err
+	}
+	if live.CredentialRef != item.CredentialRef || live.Email != before.email || previous != seed {
+		return domain.AgyUsage{}, ErrProfileIdentityMismatch
+	}
+	if current != seed {
+		if err := m.secrets.PutAgyCredential(item.CredentialRef, current); err != nil {
+			return domain.AgyUsage{}, ErrAccountStore
+		}
+		if err := m.noteProfileRefresh(context.WithoutCancel(ctx), item, seed, current); err != nil {
+			return domain.AgyUsage{}, err
+		}
+	}
+	return domain.AgyUsage{Groups: groups, CheckedAt: time.Now().UTC()}, nil
+}
+
+func (m *Manager) usageCommand() workspace.Command {
+	binary := strings.TrimSpace(m.agyBinary)
+	if binary == "" {
+		binary = "agy"
+	}
+	return workspace.Command{
+		Executable: binary, Args: []string{"usage", "--json"},
+		Env:     map[string]string{"AHA2_AGENT_API_TOKEN": "", "AHA2_AGENT_API_URL": ""},
+		Timeout: usageTimeout, KillTree: true, HiddenConsole: true,
+		OutputLimit: usageOutputLimit, StdoutLineLimit: usageOutputLimit,
+	}
+}
+
+func usageResult(result workspace.Result, err error, email string) ([]domain.AgyUsageGroup, error) {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return nil, err
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist), errors.Is(err, workspace.ErrAgyBootstrapUnavailable):
+		return nil, ErrUsageUnavailable
+	case err != nil, result.ExitCode != 0:
+		return nil, ErrUsageFailed
+	case len(result.Stdout) >= usageOutputLimit:
+		return nil, ErrUsageOutput
+	}
+	return parseUsage(result.Stdout, email)
+}
+
+// Some versions return only groups. Check every reported identity in
+// addition to checking the file credential before and after execution.
+type usageIdentity struct {
+	Email        string          `json:"email"`
+	AccountEmail string          `json:"account_email"`
+	UserEmail    string          `json:"user_email"`
+	TokenEmail   string          `json:"id_token_email"`
+	Account      json.RawMessage `json:"account"`
+	User         json.RawMessage `json:"user"`
+}
+
+func (id usageIdentity) matches(expected string) bool {
+	for _, email := range []string{id.Email, id.AccountEmail, id.UserEmail, id.TokenEmail} {
+		if email != "" && normalizeEmail(email) != expected {
+			return false
+		}
+	}
+	for _, field := range []json.RawMessage{id.Account, id.User} {
+		if len(field) == 0 {
+			continue
+		}
+		var email string
+		if json.Unmarshal(field, &email) != nil {
+			var object struct {
+				Email string `json:"email"`
+			}
+			if json.Unmarshal(field, &object) != nil {
+				return false
+			}
+			email = object.Email
+		}
+		if normalizeEmail(email) != expected {
+			return false
+		}
+	}
+	return true
+}
+
+func parseUsage(stdout, email string) ([]domain.AgyUsageGroup, error) {
 	var envelope struct {
+		usageIdentity
 		Status  string `json:"status"`
 		Command struct {
+			usageIdentity
 			Name string `json:"name"`
 			Data struct {
+				usageIdentity
 				Groups []struct {
 					Buckets []struct {
 						ID string `json:"id"`
@@ -150,6 +253,10 @@ func parseUsage(stdout string) ([]domain.AgyUsageGroup, error) {
 	if json.Unmarshal([]byte(stdout), &envelope) != nil ||
 		envelope.Status != "SUCCESS" || envelope.Command.Name != "usage" {
 		return nil, ErrUsageOutput
+	}
+
+	if !envelope.matches(email) || !envelope.Command.matches(email) || !envelope.Command.Data.matches(email) {
+		return nil, ErrProfileIdentityMismatch
 	}
 
 	// Only these quota bucket IDs and typed values reach the API. CLI summary

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/workspace"
 )
 
@@ -53,15 +54,9 @@ func (m *Manager) SyncProfile(ctx context.Context, accountID string, profile wor
 			// Preserve the host's refreshed copy if encrypted storage failed.
 			return ErrAccountStore
 		}
-		// Reformatting the file or changing a device-only field cannot
-		// make an older refresh token newer than a peer's rotation.
-		before, _, _, _ := PortableCredential(previous, item.Email, "")
-		after, _, _, _ := PortableCredential(current, item.Email, "")
-		if before != after {
-			if err := m.store.NoteNativeRefresh(ctx, "agy", item.ID, item.CredentialRef, time.Now().UTC()); err != nil {
-				m.mu.Unlock()
-				return errors.Join(ErrAccountStore, profile.RemoveToken(ctx))
-			}
+		if err := m.noteProfileRefresh(ctx, item, previous, current); err != nil {
+			m.mu.Unlock()
+			return errors.Join(err, profile.RemoveToken(ctx))
 		}
 	}
 	err = m.store.TouchAgyAccount(ctx, item.ID, time.Now().UTC())
@@ -70,4 +65,16 @@ func (m *Manager) SyncProfile(ctx context.Context, accountID string, profile wor
 		err = ErrAccountStore
 	}
 	return errors.Join(err, profile.RemoveToken(ctx))
+}
+
+// Reformatting or changing a device-only field is not a token rotation.
+func (m *Manager) noteProfileRefresh(ctx context.Context, item domain.AgyAccount, previous, current string) error {
+	before, _, _, _ := PortableCredential(previous, item.Email, "")
+	after, _, _, _ := PortableCredential(current, item.Email, "")
+	if before != after {
+		if err := m.store.NoteNativeRefresh(ctx, "agy", item.ID, item.CredentialRef, time.Now().UTC()); err != nil {
+			return ErrAccountStore
+		}
+	}
+	return nil
 }

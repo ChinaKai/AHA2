@@ -554,6 +554,7 @@ func (s *Server) routeMux() *http.ServeMux {
 	mux.Handle("DELETE /api/v1/claude-accounts/{id}", s.withAuth(s.withClaudeAccounts(s.deleteClaudeAccount)))
 	mux.Handle("GET /api/v1/agy-accounts", s.withAuth(http.HandlerFunc(s.listAgyAccounts)))
 	mux.Handle("POST /api/v1/agy-accounts/local-usage", s.withAuth(http.HandlerFunc(s.checkLocalAgyUsage)))
+	mux.Handle("POST /api/v1/agy-accounts/{id}/usage", s.withAuth(http.HandlerFunc(s.checkManagedAgyUsage)))
 	mux.Handle("POST /api/v1/agy-accounts/{id}/switch-local", s.withAuth(http.HandlerFunc(s.switchLocalAgyAccount)))
 	mux.Handle("POST /api/v1/agy-accounts/import-json", s.withAuth(http.HandlerFunc(s.importAgyAccount)))
 	mux.Handle("POST /api/v1/agy-accounts/import-local", s.withAuth(http.HandlerFunc(s.importLocalAgyAccount)))
