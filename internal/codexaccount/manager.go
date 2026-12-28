@@ -25,6 +25,7 @@ import (
 
 type AccountStore interface {
 	TouchCodexAccount(context.Context, domain.CodexAccount, time.Time) error
+	UpdateCodexLogin(context.Context, domain.CodexAccount, domain.CodexAccount) error
 	UpdateCodexRefresh(context.Context, domain.CodexAccount, domain.CodexAccount) error
 	UpsertCodexAccount(context.Context, domain.CodexAccount) error
 	CodexAccount(context.Context, string) (domain.CodexAccount, error)
@@ -224,7 +225,8 @@ func (m *Manager) saveImportedAccount(
 	legacyData []byte,
 	label string,
 	proxyEnabled *bool,
-	expectedExistingID *string, login *Login,
+	expectedExistingID *string,
+	login *Login,
 ) (domain.CodexAccount, bool, error) {
 	m.importMu.Lock()
 	defer m.importMu.Unlock()
@@ -335,7 +337,12 @@ func (m *Manager) saveImportedAccount(
 	if err != nil {
 		return domain.CodexAccount{}, false, fmt.Errorf("保存 Codex 凭据失败: %w", err)
 	}
-	if err := m.store.UpsertCodexAccount(ctx, account); err != nil {
+	if login != nil && existing != nil {
+		err = m.store.UpdateCodexLogin(ctx, *existing, account)
+	} else {
+		err = m.store.UpsertCodexAccount(ctx, account)
+	}
+	if err != nil {
 		if hadCredential {
 			_ = m.secrets.ReplaceIfVersion(account.CredentialRef, version+1, previous)
 		} else {
@@ -425,6 +432,7 @@ func (m *Manager) SubmitCallback(ctx context.Context, id, callbackURL, label str
 		return Login{}, fmt.Errorf("登录任务当前状态不允许提交 Callback: %s", login.Status)
 	}
 	if time.Now().After(login.expiresAt) {
+		login.sources = nil
 		login.Status = "expired"
 		login.UpdatedAt = time.Now().UTC()
 		m.mu.Unlock()
@@ -432,6 +440,7 @@ func (m *Manager) SubmitCallback(ctx context.Context, id, callbackURL, label str
 	}
 	query := parsed.Query()
 	if oauthError := strings.TrimSpace(query.Get("error")); oauthError != "" {
+		login.sources = nil
 		login.Status = "failed"
 		login.Error = oauthError
 		login.UpdatedAt = time.Now().UTC()
@@ -496,6 +505,7 @@ func (m *Manager) CancelLogin(id string) error {
 		return fmt.Errorf("登录任务不存在")
 	}
 	if item.Status == "awaiting_callback" || item.Status == "exchanging" {
+		item.sources = nil
 		item.Status = "cancelled"
 		item.state = ""
 		item.codeVerifier = ""

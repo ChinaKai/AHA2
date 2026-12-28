@@ -400,6 +400,7 @@ func TestPrepareLocalProfileUsesIsolatedCodexHome(t *testing.T) {
 	store := &fakeAccountStore{items: map[string]domain.CodexAccount{}}
 	secrets := &fakeSecretStore{items: map[string]string{}}
 	manager := New(context.Background(), store, secrets, "", "")
+	manager.detectVersion = func(context.Context, string) (string, error) { return "0.177.3", nil }
 	configureImportValidation(t, manager)
 	auth := `{"auth_mode":"chatgpt","tokens":{"access_token":"access","refresh_token":"refresh","account_id":"account-1"}}`
 	account, err := manager.Import(context.Background(), []byte(auth), "Local")
@@ -436,11 +437,9 @@ func unsignedJWT(t *testing.T, claims map[string]any) string {
 }
 
 func (s *fakeSecretStore) Revision(key string) uint64 {
-
 	return s.revisions[key]
 }
 func (s *fakeSecretStore) ReplaceIfVersion(key string, rev uint64, v string) error {
-
 	if s.revisions[key] != rev || s.items[key] == "" {
 		return context.Canceled
 	}
@@ -466,4 +465,8 @@ func (s *fakeAccountStore) UpdateCodexRefresh(_ context.Context, before, a domai
 	}
 	s.items[before.ID] = a
 	return nil
+}
+
+func (s *fakeAccountStore) UpdateCodexLogin(ctx context.Context, before, next domain.CodexAccount) error {
+	return s.UpdateCodexRefresh(ctx, before, next)
 }

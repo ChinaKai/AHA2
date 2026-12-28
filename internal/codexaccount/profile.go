@@ -162,7 +162,7 @@ func (m *Manager) SyncProfile(ctx context.Context, id string, item domain.Worksp
 }
 
 func matchesProfile(a domain.CodexAccount, meta parsedAuth) bool {
-	if a.AccountID == "" || a.AccountID != meta.AccountID || (a.Email != "" && !strings.EqualFold(a.Email, meta.Email)) {
+	if a.AccountID == "" || a.AccountID != meta.AccountID || a.Email == "" || !strings.EqualFold(a.Email, meta.Email) {
 		return false
 	}
 	if mode := stringClaim(meta.Raw, "auth_mode"); mode != "" && mode != "chatgpt" {

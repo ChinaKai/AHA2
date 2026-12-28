@@ -3,6 +3,7 @@ package codexaccount
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -20,7 +21,8 @@ import (
 )
 
 func profileMarker(version string) string {
-	return `{"tokens":{"access_token":"fixture-` + version + `","account_id":"scope-B"}}`
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"email":"b@example.test"}`))
+	return `{"tokens":{"access_token":"fixture-` + version + `","account_id":"scope-B","id_token":"fixture.` + claims + `.fixture"}}`
 }
 func profileGuardFixture(t *testing.T) (*Manager, *store.Store, *secrets.FileStore, domain.CodexAccount) {
 	t.Helper()
@@ -34,7 +36,7 @@ func profileGuardFixture(t *testing.T) (*Manager, *store.Store, *secrets.FileSto
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := domain.CodexAccount{ID: "B", Label: "B", AccountID: "scope-B", Status: "ready", CredentialRef: credentialRef("B"), CredentialConfigured: true, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	a := domain.CodexAccount{ID: "B", Label: "B", Email: "b@example.test", AccountID: "scope-B", Status: "ready", CredentialRef: credentialRef("B"), CredentialConfigured: true, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
 	if db.UpsertCodexAccount(t.Context(), a) != nil || v.PutMany(map[string]string{a.CredentialRef: profileMarker("1")}) != nil {
 		t.Fatal("seed")
 	}
@@ -139,7 +141,7 @@ func TestCodexCallbackRejectedAfterExchange(t *testing.T) {
 			}
 			u, _ := url.Parse(login.AuthURL)
 			callback := oauthRedirectURI + "?code=fixture&state=" + url.QueryEscape(u.Query().Get("state"))
-			claims := map[string]any{"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": a.AccountID}}
+			claims := map[string]any{"email": a.Email, "https://api.openai.com/auth": map[string]any{"chatgpt_account_id": a.AccountID}}
 			reply := unsignedJWT(t, claims)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				switch scenario {
@@ -188,7 +190,7 @@ func TestCodexCallbackRejectedAfterExchange(t *testing.T) {
 func TestCodexProfileRejectsLateRefreshAndDeletedMetadata(t *testing.T) {
 	m, db, v, a := profileGuardFixture(t)
 	ctx := t.Context()
-	initial := strings.Replace(profileMarker("1"), "scope-B\"", "scope-B\",\"refresh_token\":\"fixture\"", 1)
+	initial := strings.Replace(profileMarker("1"), `"tokens":{`, `"tokens":{"refresh_token":"fixture",`, 1)
 	if v.PutMany(map[string]string{a.CredentialRef: initial}) != nil {
 		t.Fatal("seed")
 	}
@@ -214,7 +216,7 @@ func TestCodexProfileRejectsLateRefreshAndDeletedMetadata(t *testing.T) {
 	if m.Delete(ctx, a.ID) != nil {
 		t.Fatal("delete")
 	}
-	if db.TouchCodexAccount(ctx, a, time.Now()) == nil || db.UpdateCodexRefresh(ctx, a, a) == nil {
+	if db.TouchCodexAccount(ctx, a, time.Now()) == nil || db.UpdateCodexRefresh(ctx, a, a) == nil || db.UpdateCodexLogin(ctx, a, a) == nil {
 		t.Fatal("updated a deleted row")
 	}
 	if _, err := db.CodexAccount(ctx, a.ID); !errors.Is(err, sql.ErrNoRows) {

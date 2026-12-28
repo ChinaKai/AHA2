@@ -157,3 +157,14 @@ func codexUpdateResult(result sql.Result, err error) error {
 	}
 	return err
 }
+
+// A returning OAuth flow may update an existing identity, but it cannot
+// re-create that identity after the sync engine applied a tombstone.
+func (s *Store) UpdateCodexLogin(ctx context.Context, before, next domain.CodexAccount) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE codex_accounts
+ SET label=?,email=?,account_id=?,plan_type=?,status=?,proxy_enabled=?,credential_configured=?,last_used_at=?,updated_at=?
+ WHERE id=? AND credential_ref=? AND account_id=? AND created_at=? AND updated_at=?`,
+		next.Label, next.Email, next.AccountID, next.PlanType, next.Status, boolInt(next.ProxyEnabled), boolInt(next.CredentialConfigured), timeString(next.LastUsedAt), timeString(next.UpdatedAt),
+		before.ID, before.CredentialRef, before.AccountID, timeString(before.CreatedAt), timeString(before.UpdatedAt))
+	return codexUpdateResult(result, err)
+}
