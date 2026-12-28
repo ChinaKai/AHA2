@@ -496,3 +496,16 @@ func readBody(t *testing.T, response *http.Response) string {
 	}
 	return string(value)
 }
+
+func TestSyncErrorsOmitRawRequestsAndAccounts(t *testing.T) {
+	for raw, want := range map[string]string{
+		"Get /v1/sync/pull?device_id=private: context deadline exceeded": "context deadline exceeded",
+		"sync server returned 503: private@example.test":                 "sync server returned 503",
+		"private@example.test": "sync failed",
+		"":                     "",
+	} {
+		if publicSyncError(raw) != want {
+			t.Fatal("unsafe status error")
+		}
+	}
+}

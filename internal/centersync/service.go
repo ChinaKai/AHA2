@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS device_cursors (
  device_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sync_events_sequence ON sync_events(sequence);
+CREATE INDEX IF NOT EXISTS idx_sync_native_sequence ON sync_events(sequence)
+ WHERE object_type='secret_bundle' AND object_id GLOB 'native-account-*';
 `)
 	if err != nil {
 		return fmt.Errorf("migrate sync database: %w", err)
@@ -404,7 +406,24 @@ func (s *Store) Pull(ctx context.Context, deviceID string, after int64, limit in
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT sequence,device_id,event_id,object_id,object_type,operation,payload,encrypted_bundle,version,source_version,created_at FROM sync_events WHERE sequence>? ORDER BY sequence LIMIT ?`, after, limit)
+	events, cursor, err := s.readEvents(ctx, after, 0, limit)
+	if err != nil {
+		return nil, after, err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO device_cursors(device_id,cursor,updated_at) VALUES(?,?,?) ON CONFLICT(device_id) DO UPDATE SET cursor=MAX(device_cursors.cursor,excluded.cursor),updated_at=excluded.updated_at`, deviceID, cursor, time.Now().UTC().Format(time.RFC3339Nano))
+	return events, cursor, err
+}
+
+// A bounded native history read is independent of device_cursors. The partial
+// index avoids visiting unrelated payloads even when the first match is late.
+func (s *Store) readEvents(ctx context.Context, after, nativeUntil int64, limit int) ([]Event, int64, error) {
+	query := `SELECT sequence,device_id,event_id,object_id,object_type,operation,payload,encrypted_bundle,version,source_version,created_at FROM sync_events WHERE sequence>?`
+	args := []any{after}
+	if nativeUntil > 0 {
+		query += ` AND sequence<=? AND object_type='secret_bundle' AND object_id GLOB 'native-account-*'`
+		args = append(args, nativeUntil)
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY sequence LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, after, err
 	}
@@ -426,8 +445,7 @@ func (s *Store) Pull(ctx context.Context, deviceID string, after int64, limit in
 	if err := rows.Err(); err != nil {
 		return nil, after, err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO device_cursors(device_id,cursor,updated_at) VALUES(?,?,?) ON CONFLICT(device_id) DO UPDATE SET cursor=MAX(device_cursors.cursor,excluded.cursor),updated_at=excluded.updated_at`, deviceID, cursor, time.Now().UTC().Format(time.RFC3339Nano))
-	return events, cursor, err
+	return events, cursor, nil
 }
 
 func (s *Store) Handler() http.Handler {
@@ -571,7 +589,23 @@ func (s *Store) Handler() http.Handler {
 			return
 		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		events, cursor, err := s.Pull(r.Context(), device, after, limit)
+		var events []Event
+		var cursor int64
+		query := r.URL.Query()
+		if query.Has("native_until") {
+			if id := query.Get("device_id"); id != "" && id != device {
+				http.Error(w, "device identity mismatch", http.StatusForbidden)
+				return
+			}
+			until, parseErr := strconv.ParseInt(query.Get("native_until"), 10, 64)
+			if parseErr != nil || until <= after || limit < 1 || limit > 100 {
+				http.Error(w, "invalid history range", http.StatusBadRequest)
+				return
+			}
+			events, cursor, err = s.readEvents(r.Context(), after, until, limit)
+		} else {
+			events, cursor, err = s.Pull(r.Context(), device, after, limit)
+		}
 		if err != nil {
 			http.Error(w, "pull failed", 500)
 			return
@@ -589,7 +623,11 @@ func (s *Store) Handler() http.Handler {
 				EventID:       deliveryEventID(event),
 			})
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"objects": objects, "cursor": strconv.FormatInt(cursor, 10), "has_more": len(events) == limit && limit > 0})
+		response := map[string]any{"objects": objects, "cursor": strconv.FormatInt(cursor, 10), "has_more": len(events) == limit && limit > 0}
+		if query.Has("native_until") {
+			response["native_until"] = query.Get("native_until")
+		}
+		writeJSON(w, http.StatusOK, response)
 	}))
 	return mux
 }

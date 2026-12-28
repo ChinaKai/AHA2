@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -44,9 +45,10 @@ type PushResponse struct {
 	Conflicts []domain.SyncConflict `json:"conflicts,omitempty"`
 }
 type PullResponse struct {
-	Objects []domain.SyncObject `json:"objects"`
-	Cursor  string              `json:"cursor"`
-	HasMore bool                `json:"has_more"`
+	NativeUntil string              `json:"native_until,omitempty"`
+	Objects     []domain.SyncObject `json:"objects"`
+	Cursor      string              `json:"cursor"`
+	HasMore     bool                `json:"has_more"`
 }
 type RegisterResponse struct {
 	DeviceID   string `json:"device_id"`
@@ -70,7 +72,14 @@ func (c *Client) Push(ctx context.Context, request PushRequest) (PushResponse, e
 	return response, err
 }
 func (c *Client) Pull(ctx context.Context, scope, cursor, deviceID string, limit int) (PullResponse, error) {
+	return c.pull(ctx, scope, cursor, deviceID, limit, "")
+}
+
+func (c *Client) pull(ctx context.Context, scope, cursor, deviceID string, limit int, nativeUntil string) (PullResponse, error) {
 	query := url.Values{"scope": {scope}, "cursor": {cursor}, "device_id": {deviceID}, "limit": {fmt.Sprint(limit)}}
+	if nativeUntil != "" {
+		query.Set("native_until", nativeUntil)
+	}
 	var response PullResponse
 	err := c.do(ctx, http.MethodGet, "/v1/sync/pull?"+query.Encode(), nil, &response)
 	return response, err
@@ -79,7 +88,7 @@ func (c *Client) Pull(ctx context.Context, scope, cursor, deviceID string, limit
 func (c *Client) do(ctx context.Context, method, path string, input, output any) error {
 	base, err := url.Parse(c.BaseURL)
 	if err != nil {
-		return fmt.Errorf("parse sync endpoint: %w", err)
+		return errors.New("invalid sync endpoint")
 	}
 	relative, err := url.Parse(path)
 	if err != nil {
@@ -98,7 +107,7 @@ func (c *Client) do(ctx context.Context, method, path string, input, output any)
 	if c.Credential != nil {
 		credential, err = c.Credential(ctx)
 		if err != nil {
-			return fmt.Errorf("load sync credential: %w", err)
+			return errors.New("load sync credential failed")
 		}
 	}
 	httpClient := c.HTTP
@@ -113,7 +122,7 @@ func (c *Client) do(ctx context.Context, method, path string, input, output any)
 		}
 		req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
 		if err != nil {
-			return err
+			return errors.New("invalid sync request")
 		}
 		req.Header.Set("Accept", "application/json")
 		if c.DeviceID != "" {
@@ -128,7 +137,15 @@ func (c *Client) do(ctx context.Context, method, path string, input, output any)
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			return fmt.Errorf("sync request: %w", err)
+			// URL errors include the endpoint, device ID and cursor. Only
+			// propagate the error class to the outbox and status page.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return context.DeadlineExceeded
+			}
+			return errors.New("sync center unreachable")
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			if output == nil {
@@ -141,15 +158,21 @@ func (c *Client) do(ctx context.Context, method, path string, input, output any)
 				if err == io.EOF {
 					return fmt.Errorf("decode sync response: EOF (sync center returned an empty body; usually a conflict with an empty remote payload — update the sync center)")
 				}
-				return fmt.Errorf("decode sync response: %w", err)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if errors.Is(err, io.ErrUnexpectedEOF) {
+					return io.ErrUnexpectedEOF
+				}
+				return errors.New("invalid sync response")
 			}
 			return nil
 		}
 
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 		if !isRetryableStatus(resp.StatusCode) || attempt >= maxRetryAttempts {
-			return fmt.Errorf("sync server returned %s: %s", resp.Status, strings.TrimSpace(string(data)))
+			return fmt.Errorf("sync server returned %d", resp.StatusCode)
 		}
 		delay := c.jitterRetryDelay(c.retryDelay(resp.Header.Get("Retry-After"), attempt))
 		if err := c.waitForRetry(ctx, delay); err != nil {

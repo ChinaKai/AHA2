@@ -35,7 +35,7 @@ function syncDomainForType(value: string): string {
 }
 
 const phaseLabels: Record<string, string> = {
-  preparing: "分析差异", pulling: "拉取远端变化", replaying: "回放远端历史",
+  preview: "分析差异", recovering: "补查旧版账号", preparing: "分析差异", pulling: "拉取远端变化", replaying: "回放远端历史",
   pushing: "上传本机变化", finalizing: "确认最终状态", complete: "同步完成", failed: "同步失败",
 };
 
@@ -116,23 +116,23 @@ function conflictDetailHTML(conflict: SyncConflict): string {
 function syncErrorHint(message: string): string {
   if (!message) return "";
   if (message.includes("deadline") || message.includes("timeout")) {
-    return "同步超时；进度已保存，再次同步会从最后成功的位置继续。";
+    return "正常同步超时。请稍后重试，已提交的页面会保留，未完成的页面会重新拉取。";
   }
   if (message.includes("429") || message.includes("503")) {
-    return "中心暂时限流，稍后会自动重试，不需要手动处理。";
+    return "中心暂时限流，请稍后重试。";
   }
-  if (message.includes("token")) {
+  if (message.includes("token") || message.includes("401") || message.includes("403")) {
     return "设备凭据无效，请重新填写注册码完成设备注册。";
   }
   if (message.includes("dependency")) {
-    return "有对象依赖缺失，部分内容暂时无法应用；原始错误见高级详情。";
+    return "有对象依赖缺失，部分内容暂时无法应用。";
   }
-  return "可以稍后重试；若重复失败，展开高级详情查看原始错误。";
+  return "同步未完成，请检查中心连接后重试。";
 }
 
 function syncProgressHTML(run: SyncRunProgress): string {
-  const total = Math.max(0, Number(run.total || 0));
-  const completed = Math.max(0, Number(run.completed || 0));
+  const total = run.phase === "recovering" ? 0 : Math.max(0, Number(run.total || 0));
+  const completed = run.phase === "recovering" ? 0 : Math.max(0, Number(run.completed || 0));
   const detail = run.detail || phaseLabels[run.phase] || "准备同步";
   const count = total > 0 ? `${Math.min(total, completed)} / ${total}` : completed > 0 ? `已处理 ${completed}` : "";
   return `<div id="sync-run-progress" class="sync-run-progress ${run.running ? "running" : ""}" ${run.running ? "" : "hidden"}><div class="sync-run-head"><strong data-sync-phase>${escapeHTML(phaseLabels[run.phase] || run.phase || "准备同步")}</strong><span data-sync-detail>${escapeHTML(detail)}</span><span data-sync-count>${escapeHTML(count)}</span><span data-sync-elapsed>${escapeHTML(elapsedText(run.started_at))}</span></div><progress data-sync-progress ${total > 0 ? `max="${total}" value="${Math.min(total, completed)}"` : ""}></progress></div>`;
@@ -143,8 +143,8 @@ function updateSyncProgress(run: SyncRunProgress): void {
   if (!root) return;
   root.hidden = !run.running;
   root.classList.toggle("running", run.running);
-  const total = Math.max(0, Number(run.total || 0));
-  const completed = Math.max(0, Number(run.completed || 0));
+  const total = run.phase === "recovering" ? 0 : Math.max(0, Number(run.total || 0));
+  const completed = run.phase === "recovering" ? 0 : Math.max(0, Number(run.completed || 0));
   const phase = root.querySelector<HTMLElement>("[data-sync-phase]");
   const detail = root.querySelector<HTMLElement>("[data-sync-detail]");
   const count = root.querySelector<HTMLElement>("[data-sync-count]");
@@ -184,7 +184,7 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
       </div>${syncProgressHTML(run)}${state.last_error ? `<div class="sync-error-hint"><strong>上次失败</strong><span>${escapeHTML(errorHint)}</span></div>` : ""}
       ${completion ? `<div class="sync-error-hint" role="status"><strong>上次同步</strong><span>${escapeHTML(completion)}</span></div>` : ""}
       <details class="sync-advanced"><summary>高级详情</summary><dl class="sync-status-grid">
-        <div><dt>游标</dt><dd>${escapeHTML(state.cursor || "—")}</dd></div><div><dt>最近推送</dt><dd>${time(state.last_push_at)}</dd></div><div><dt>最近拉取</dt><dd>${time(state.last_pull_at)}</dd></div><div><dt>原始错误</dt><dd class="${state.last_error ? "bad" : ""}">${escapeHTML(state.last_error || "无")}</dd></div>
+        <div><dt>游标</dt><dd>${escapeHTML(state.cursor || "—")}</dd></div><div><dt>最近推送</dt><dd>${time(state.last_push_at)}</dd></div><div><dt>最近拉取</dt><dd>${time(state.last_pull_at)}</dd></div>
       </dl></details></section>`;
   return `<section class="page sync-page">
     <header class="page-head"><div><h1>同步</h1><p>本机与 AHA 中心的对象同步。认证口令只保存在本机 Secret Store。</p></div><div class="actions"><button id="preview-sync" ${run.running ? "disabled" : ""}>${icon("filter")}查看差异</button><button id="run-sync" class="primary" ${run.running ? "disabled" : ""}>${run.running ? `${icon("spinner", true)}同步中…` : `${icon("refresh")}立即同步`}</button></div></header>
@@ -224,7 +224,7 @@ export function syncPreviewMessage(preview: SyncPreview, completed = false): str
 }
 
 function syncRunResultMessage(run: SyncRunProgress): string {
-  if (run.error) return `同步失败：${run.error}`;
+  if (run.error) return syncErrorHint(run.error);
   const detail = syncCompletionDetail(run);
   if (detail) return detail;
   const summary = run.summary;

@@ -180,11 +180,8 @@ func (r Runner) RunOnce(ctx context.Context) error {
 	if passphraseConfigured && passphrase != "" {
 		RegisterSecretBundleHandler(engine, r.Store, r.Secrets, passphrase)
 		if r.SecretSelection == nil {
-			r.Native.renewals = &agyRenewals{engine: engine, warnings: make(map[string]bool)}
+			r.Native.renewals = &agyRenewals{engine: engine}
 			engine.Native = r.Native
-			if err := r.recoverSkippedAgy(ctx, engine, passphrase); err != nil {
-				return err
-			}
 		}
 		// Apply previously quarantined deletes before exporting local
 		// accounts. Expired grants stay pending until the pull completes.
@@ -195,6 +192,13 @@ func (r Runner) RunOnce(ctx context.Context) error {
 	state, err := r.Store.SyncState(ctx, r.scope())
 	if err != nil {
 		return err
+	}
+	// Only capture a local upper bound here. History I/O and any failures
+	// belong after the normal push, pull and pending account renewals.
+	var watermark int64
+	var watermarkErr error
+	if r.Native.renewals != nil && state.Cursor != "" {
+		watermark, watermarkErr = r.Store.SyncAppliedWatermark(ctx)
 	}
 	if state.ReplayRequired {
 		r.report("replaying", "回放远端历史", 0)
@@ -281,13 +285,21 @@ func (r Runner) RunOnce(ctx context.Context) error {
 			return err
 		}
 	}
+	var recovery string
+	if r.Native.renewals != nil {
+		if watermarkErr != nil {
+			recovery = "旧版账号补查未启动，下次同步重试。"
+		} else {
+			recovery = r.recoverSkippedAgy(ctx, client, settings, state.Cursor, watermark, passphrase)
+		}
+	}
 	r.report("finalizing", "确认最终状态", 0)
 	detail := "同步完成"
 	if local.LocalTruncated {
 		detail = "本轮同步完成，下轮继续扫描本地变更"
 	}
-	if warning := r.Native.renewals.detail(); warning != "" {
-		detail += "。" + warning
+	if notes := r.Native.renewals.detail() + recovery; notes != "" {
+		detail += "。" + notes
 	}
 	r.report("complete", detail, 0)
 	return nil

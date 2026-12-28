@@ -445,3 +445,52 @@ func TestCoverageScanMatchesLiveCenterMux(t *testing.T) {
 		t.Fatalf("checked=%d err=%v", checked, err)
 	}
 }
+
+func TestNativeHistoryIsBoundedAuthenticatedAndReadOnly(t *testing.T) {
+	s := testStore(t)
+	h := s.Handler()
+	const path = "/v1/sync/pull?native_until=1231723&limit=1"
+	if request(t, h, "GET", path, nil, false).Code != 401 || request(t, h, "GET", path+"&device_id=other", nil, true).Code != 403 {
+		t.Fatal("missing device check")
+	}
+	for _, q := range []string{"native_until=-1&limit=1", "native_until=7&cursor=7&limit=1", "native_until=7&limit=101", "native_until=x&limit=1"} {
+		if request(t, h, "GET", "/v1/sync/pull?"+q, nil, true).Code != 400 {
+			t.Fatal("accepted invalid history range")
+		}
+	}
+	for _, row := range []struct {
+		seq                    int
+		kind, id, data, cipher string
+	}{
+		{1, "skill", "native-account-unrelated", strings.Repeat("z", 1<<20), ""},
+		{1231700, "secret_bundle", "profile", "", "irrelevant"},
+		{1231712, "secret_bundle", "native-account-one", "", "opaque-a"},
+		{1231723, "secret_bundle", "native-account-two", "", "opaque-b"},
+		{1231724, "secret_bundle", "native-account-three", "", "beyond"},
+	} {
+		_, err := s.db.Exec(`INSERT INTO sync_events(sequence,device_id,event_id,object_id,object_type,operation,payload,encrypted_bundle,version,created_at) VALUES(?,'device-a',?,?,?,'upsert',?,?,1,'')`, row.seq, row.id, row.id, row.kind, row.data, row.cipher)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursor := "0"
+	for i, want := range []string{"1231712", "1231723"} {
+		w := request(t, h, "GET", path+"&cursor="+cursor, nil, true)
+		var p struct {
+			Objects []domain.SyncObject
+			Cursor  string
+			Until   string `json:"native_until"`
+		}
+		if w.Code != 200 || w.Body.Len() > 1024 || json.Unmarshal(w.Body.Bytes(), &p) != nil || len(p.Objects) != 1 || p.Cursor != want || p.Until != "1231723" || !strings.HasPrefix(p.Objects[0].EventID, "center:") || string(p.Objects[0].Payload) != []string{`"opaque-a"`, `"opaque-b"`}[i] {
+			t.Fatal("incorrect filtered page")
+		}
+		cursor = p.Cursor
+	}
+	var n int
+	if err := s.db.QueryRow("SELECT count(*) FROM device_cursors").Scan(&n); err != nil || n != 0 {
+		t.Fatal("history changed device cursors")
+	}
+	if err := s.RevokeDevice(t.Context(), "device-a"); err != nil || request(t, h, "GET", path, nil, true).Code != 401 {
+		t.Fatal("revoked device read history")
+	}
+}

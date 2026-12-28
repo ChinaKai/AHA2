@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,20 +21,16 @@ type agyRenewals struct {
 	engine         *Engine
 	local          []nativeEntry
 	ready, changed bool
-	warnings       map[string]bool
+	warning        bool
 	checkPhrase    bool
+	checkRecovery  func(context.Context, nativeEntry) error
 }
 
 func (q *agyRenewals) warn(v nativeEntry) {
 	if q == nil || v.Kind != "agy" || !v.DeletedAt.IsZero() {
 		return
 	}
-	// Never include a label, email, untrusted ID or provider diagnostic.
-	id := strings.TrimPrefix(v.ID, "agy-account_")
-	if len(id) != 20 || strings.Trim(id, "0123456789abcdef") != "" {
-		id = v.objectID()
-	}
-	q.warnings[id[len(id)-8:]] = true
+	q.warning = true
 }
 
 func (q *agyRenewals) detail() string {
@@ -46,13 +41,8 @@ func (q *agyRenewals) detail() string {
 	if q.checkPhrase {
 		messages = append(messages, "部分旧版账号包无法解密，请核对同步口令后重试。")
 	}
-	if len(q.warnings) > 0 {
-		var ids []string
-		for id := range q.warnings {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		messages = append(messages, "AGY 账号未同步（ID 尾号 "+strings.Join(ids, "、")+"）。请重试同步，仍失败请在来源设备重新授权。")
+	if q.warning {
+		messages = append(messages, "部分 AGY 账号未同步。请重试同步，仍失败请在来源设备重新授权。")
 	}
 	return strings.Join(messages, "")
 }
@@ -132,8 +122,11 @@ func (q *agyRenewals) refresh(ctx context.Context, manager *agyaccount.Manager, 
 			return nativeCredential{}, err
 		}
 	}
+	if q.checkRecovery != nil && q.checkRecovery(ctx, v) != nil {
+		return nativeCredential{}, errAgyRenewal
+	}
 	raw, err := manager.RefreshForSync(ctx, v.Email, in.refresh)
-	if err != nil {
+	if err != nil || q.checkRecovery != nil && q.checkRecovery(ctx, v) != nil {
 		return nativeCredential{}, errAgyRenewal
 	}
 	value, expiry, refresh, err := agyaccount.PortableCredential(raw, v.Email, v.Label)
@@ -174,69 +167,4 @@ func (r Runner) finishAgyRenewals(ctx context.Context, passphrase string) error 
 		return err
 	}
 	return r.drainPending(ctx, q.engine)
-}
-
-// 0.5.721 acknowledged expired snapshots under both the delivery ID and
-// content key. A one-time, read-only walk finds those encrypted events
-// without rewinding the normal cursor or replaying unrelated objects.
-func (r Runner) recoverSkippedAgy(ctx context.Context, engine *Engine, passphrase string) error {
-	marker := domain.SyncObject{Type: TypeSecretBundle, ID: "agy-recovery", IdempotencyKey: "local:agy-recovery:v1:" + engine.Scope}
-	done, err := r.Store.SyncWasApplied(ctx, marker.IdempotencyKey)
-	if err != nil || done {
-		return err
-	}
-	keys := map[string]bool{}
-	if err := r.Store.ForEachSyncAppliedKeyRange(ctx, TypeSecretBundle+":"+nativePrefix, func(key string) error { keys[key] = true; return nil }); err != nil {
-		return err
-	}
-	state, err := r.Store.SyncState(ctx, engine.Scope)
-	if err != nil {
-		return err
-	}
-	cursor := ""
-	seen := map[string]bool{cursor: true}
-	for len(keys) > 0 {
-		page, err := engine.Remote.Pull(ctx, engine.Scope, cursor, engine.DeviceID, engine.limit())
-		if err != nil {
-			return err
-		}
-		for _, obj := range page.Objects {
-			if obj.Type != TypeSecretBundle || !strings.HasPrefix(obj.ID, nativePrefix) || !keys[obj.IdempotencyKey] {
-				continue
-			}
-			delete(keys, obj.IdempotencyKey)
-			var v nativeEntry
-			plain, err := openBundle(obj.Payload, passphrase)
-			if err != nil {
-				// An unreadable historical bundle cannot hide the next account.
-				r.Native.renewals.checkPhrase = true
-				continue
-			}
-			if secretBundleKey(plain, obj.ID, passphrase) != obj.IdempotencyKey || json.Unmarshal(plain, &v) != nil || v.Kind != "agy" || !v.DeletedAt.IsZero() || v.objectID() != obj.ID {
-				continue
-			}
-			_, expiry, _, err := agyaccount.PortableCredential(v.Value, v.Email, v.Label)
-			if err != nil || expiry.After(time.Now()) {
-				continue
-			}
-			if err := engine.Apply(ctx, obj); err != nil {
-				if !errors.Is(err, errNativeAccount) && !errors.Is(err, errNativeStorage) {
-					return err
-				}
-				r.Native.renewals.warn(v)
-			}
-		}
-		if !page.HasMore || page.Cursor == state.Cursor {
-			break
-		}
-		if seen[page.Cursor] {
-			return errors.New("remote sync cursor did not advance")
-		}
-		cursor = page.Cursor
-		seen[cursor] = true
-	}
-	if r.Native.renewals.checkPhrase {
-		return nil
-	}
-	return r.Store.MarkSyncApplied(ctx, engine.Scope, marker, engine.now())
 }

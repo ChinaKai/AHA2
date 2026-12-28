@@ -169,6 +169,27 @@ func (s *Server) syncStoreOrWeb() *storepkg.Store {
 	return s.store
 }
 
+// Older clients stored raw HTTP diagnostics. A status read or a failed
+// scheduled run must never echo the request, a response body or an account.
+func publicSyncError(message string) string {
+	if message == "" {
+		return ""
+	}
+	if strings.Contains(message, "deadline") || strings.Contains(message, "timeout") {
+		return context.DeadlineExceeded.Error()
+	}
+	for _, code := range []string{"401", "403", "429", "503"} {
+		status := "sync server returned " + code
+		if strings.HasPrefix(message, status) {
+			return status
+		}
+	}
+	if message == "sync token is not configured" || message == "sync center unreachable" || message == "secret store is unavailable" {
+		return message
+	}
+	return "sync failed"
+}
+
 func (s *Server) executeSyncRun(appCtx context.Context, ownerID string) {
 	ctx, cancel := context.WithTimeout(appCtx, syncRunTimeout)
 	defer cancel()
@@ -187,6 +208,7 @@ func (s *Server) executeSyncRun(appCtx context.Context, ownerID string) {
 		s.logger.Info("sync run phase", "phase", next, "elapsed", now.Sub(started).Round(time.Millisecond))
 	}
 	fail := func(err error) {
+		err = errors.New(publicSyncError(err.Error()))
 		phaseDurations[phase] += time.Since(phaseStarted)
 		s.logger.Warn("sync run failed", "phase", phase, "duration", time.Since(started).Round(time.Millisecond), "error", err)
 		s.finishSyncRun(err)
@@ -437,6 +459,7 @@ func (s *Server) syncStatus(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusInternalServerError, "sync_status_failed")
 		return
 	}
+	state.LastError = publicSyncError(state.LastError)
 	writeJSON(writer, http.StatusOK, map[string]any{"ok": true, "state": state, "pending": pending, "run": s.syncRunSnapshot(), "next_run_at": s.syncNextRunSnapshot()})
 }
 

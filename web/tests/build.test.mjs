@@ -3246,6 +3246,19 @@ test("knowledge review keeps only approve and reject as primary actions", async 
   assert.match(styles, /\.knowledge-proposal-full \.markdown-body \{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere/);
 });
 
+test("sync distinguishes legacy recovery from a timeout and hides request details", async () => {
+  const {renderSyncSettings} = await import(pathToFileURL(resolve(import.meta.dirname, "../build/sync_settings.js")));
+  const history = renderSyncSettings({}, {}, 0, [], {running: true, phase: "recovering", detail: "正常同步已完成，补查旧版账号历史 400/1231723", completed: 5, total: 5});
+  assert.match(history, /data-sync-phase>补查旧版账号</);
+  assert.match(history, /400\/1231723/);
+  assert.doesNotMatch(history, /5 \/ 5/);
+  const done = renderSyncSettings({}, {}, 0, [], {running: false, phase: "complete", detail: "同步完成。旧版账号补查暂时中断，下次同步从已保存的位置 400/1231723 继续。"});
+  assert.match(done, /role="status".*补查暂时中断.*400\/1231723/);
+  const failed = renderSyncSettings({}, {last_error:"Get /v1/sync/pull?device_id=private: deadline exceeded"}, 0, [], {running: false, phase: "failed"});
+  assert.match(failed,/正常同步超时.*未完成的页面会重新拉取/);
+  assert.doesNotMatch(failed,/进度已保存|device_id=private|v1\/sync\/pull/);
+});
+
 test("sync settings put status first and omit the static domain explainer", async () => {
   const root = resolve(import.meta.dirname, "..");
   const {bindSyncSettings, isSyncSettingsFormEditing, renderSyncSettings, syncPreviewMessage, syncSettingsPayload} = await import(pathToFileURL(resolve(root, "build", "sync_settings.js")));
@@ -3270,8 +3283,8 @@ test("sync settings put status first and omit the static domain explainer", asyn
     {get: name => values.get(name) ?? null, getAll: () => []},
   );
   assert.deepEqual(payload, {enabled: true, endpoint: "https://sync.example.com", device_id: "dev_existing", device_name: "Laptop", interval_seconds: 60, registration_code: "one-time-code", passphrase: "long-passphrase", clear_passphrase: false});
-  const renewal = renderSyncSettings({}, {}, 0, [], {running: false, phase: "complete", detail: "同步完成。AGY 账号未同步（ID 尾号 12345678）。请重试同步或重新授权。<test>"});
-  assert.match(renewal, /role="status".*AGY 账号未同步.*12345678.*重新授权.*&lt;test&gt;/);
+  const renewal = renderSyncSettings({}, {}, 0, [], {running: false, phase: "complete", detail: "同步完成。部分 AGY 账号未同步。请重试同步或重新授权。<test>"});
+  assert.match(renewal, /role="status".*AGY 账号未同步.*重新授权.*&lt;test&gt;/);
   assert.doesNotMatch(renewal, /<test>/);
   const opaqueConflict = renderSyncSettings({}, {}, 0, [{object_type: "secret_bundle", object_id: "native-account-test", remote_payload: {name: "synthetic-sensitive"}}], {running: false}, true);
   assert.match(opaqueConflict, /加密凭据包/);

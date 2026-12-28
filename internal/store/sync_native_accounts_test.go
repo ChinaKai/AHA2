@@ -7,8 +7,13 @@ import (
 	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
-// Remove all v216 changes before constructing an older test database.
-const dropNativeAccountSyncSQL = `
+// Remove v217 and v216 changes before constructing an older test database.
+const dropAgyRecoverySQL = `
+	DROP TABLE sync_agy_candidates;
+	DROP TABLE sync_agy_recovery;
+	DELETE FROM schema_migrations WHERE version=217;`
+
+const dropNativeAccountSyncSQL = dropAgyRecoverySQL + `
 	DROP TABLE sync_native_aliases;
 	ALTER TABLE agy_accounts DROP COLUMN credential_at;
 	ALTER TABLE agy_accounts DROP COLUMN label_at;
@@ -73,5 +78,78 @@ func TestNativeAccountSyncUpgradeAndConcurrentEdit(t *testing.T) {
 		if got, err := db.NativeAlias(ctx, kind, "other"); err != nil || got != "other" {
 			t.Fatal("failed transaction left alias")
 		}
+	}
+}
+
+func TestAgyRecoveryUpgradeAndAtomicCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	db := openDataRetentionTestStore(t)
+	settings := domain.SyncSettings{Scope: "default", Endpoint: "https://center.invalid", DeviceID: "first", IntervalSeconds: 60}
+	if err := db.PutSyncSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, dropAgyRecoverySQL); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkSyncApplied(ctx, settings.Scope, domain.SyncObject{IdempotencyKey: "local:agy-recovery:v1:default"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := db.migrateAgyRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := db.AgyRecovery(ctx, settings)
+	if err != nil || original.Through != 0 {
+		t.Fatal("legacy marker not carried forward")
+	}
+	settings.DeviceID = "other"
+	if _, err = db.AgyRecovery(ctx, settings); err == nil {
+		t.Fatal("reused another device's marker")
+	}
+	obj := domain.SyncObject{Type: "secret_bundle", ID: "native-account-test", RemoteVersion: "1", IdempotencyKey: "secret_bundle:native-account-test:synthetic", Payload: []byte(`"opaque"`)}
+	if err = db.MarkSyncApplied(ctx, settings.Scope, obj, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	mark, err := db.SyncAppliedWatermark(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := db.StartAgyRecovery(ctx, settings, 123, mark, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := db.SaveAgyPage(ctx, p, 100, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.SaveAgyPage(ctx, p, 120, 100, []domain.SyncObject{obj}); err == nil {
+		t.Fatal("accepted stale worker")
+	}
+	if _, err = db.db.ExecContext(ctx, `CREATE TRIGGER stop_page BEFORE UPDATE ON sync_agy_recovery BEGIN SELECT RAISE(ABORT,'test'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.SaveAgyPage(ctx, first, 123, 100, []domain.SyncObject{obj}); err == nil {
+		t.Fatal("missing injected failure")
+	}
+	got, err := db.AgyRecovery(ctx, settings)
+	if err != nil || got.After != 100 || got.Through != 123 {
+		t.Fatal("rollback advanced recovery")
+	}
+	if _, missing, err := db.AgyRecoveryRemaining(ctx, p.ID); err != nil || !missing {
+		t.Fatal("uncommitted payload visible")
+	}
+	if _, err = db.db.ExecContext(ctx, "DROP TRIGGER stop_page"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.SaveAgyPage(ctx, first, 123, 100, []domain.SyncObject{obj}); err != nil {
+		t.Fatal(err)
+	}
+	settings.Endpoint = "https://other.invalid"
+	if _, err = db.AgyRecovery(ctx, settings); err == nil {
+		t.Fatal("reused another center's checkpoint")
+	}
+	if state, err := db.SyncState(ctx, "default"); err != nil || state.Cursor != "" {
+		t.Fatal("recovery wrote normal cursor")
 	}
 }

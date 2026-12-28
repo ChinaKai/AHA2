@@ -99,7 +99,7 @@ func TestAgySyncFailedRenewal(t *testing.T) {
 	a.run(t)
 	b.run(t)
 	b.check(t, "agy", good, "good")
-	if len(nativeHistory(t, center)) != 1 || b.Native.Agy.Select(ctx, bad) == nil || !strings.Contains(detail, "重新授权") || !strings.Contains(detail, bad[len(bad)-8:]) {
+	if len(nativeHistory(t, center)) != 1 || b.Native.Agy.Select(ctx, bad) == nil || !strings.Contains(detail, "重新授权") || strings.Contains(detail, bad[len(bad)-8:]) {
 		t.Fatal("revoked account accepted or omitted without actionable notice")
 	}
 	a.check(t, "agy", bad, "revoked")

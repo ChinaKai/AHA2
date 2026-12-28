@@ -4566,6 +4566,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateNativeAccountSync(ctx); err != nil {
 		return fmt.Errorf("apply schema v216 native account sync: %w", err)
 	}
+	if err := s.migrateAgyRecovery(ctx); err != nil {
+		return fmt.Errorf("apply schema v217 AGY recovery: %w", err)
+	}
 	return nil
 }
 
