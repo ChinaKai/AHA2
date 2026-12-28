@@ -175,3 +175,22 @@ test("manual and stale Codex refresh both ignore an expired host login for a con
   await changed.promise;
   assert.deepEqual(calls, Array(2).fill([`/api/v1/codex-accounts/${account.id}/refresh`, "POST", null]));
 });
+
+test("a dated Codex snapshot with no visible windows does not claim it was never checked", () => {
+  const card = account => renderCodexAccounts([account]).split("</article>")[0];
+  for (const [locale, never, unavailable, updated] of [
+    ["zh-CN", /尚未更新额度/, /暂不可用/, /上次更新/],
+    ["en-US", /Quota not checked yet/, /Unavailable/, /Last updated/],
+  ]) {
+    applyLocale(locale);
+    try {
+      const legacy = card({...quotaAccount, usage: {rate_limits: []}});
+      assert.doesNotMatch(legacy, never);
+      assert.match(legacy, unavailable);
+      assert.match(legacy, updated);
+      const fresh = card({...quotaAccount, usage: undefined, usage_updated_at: ""});
+      assert.match(fresh, never);
+      assert.doesNotMatch(fresh, updated);
+    } finally { applyLocale("zh-CN"); }
+  }
+});

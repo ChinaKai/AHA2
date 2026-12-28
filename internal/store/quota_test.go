@@ -39,13 +39,19 @@ func TestQuotaUpgradeAndIdentity(t *testing.T) {
 		return domain.AgyUsage{CheckedAt: now, Groups: []domain.AgyUsageGroup{{Name: "Gemini Models", Weekly: &domain.AgyUsageWindow{RemainingFraction: &f, ResetTime: &now}}}}
 	}
 	// Rebuild the v217 layout, including the single local result.
-	_, err := db.db.ExecContext(ctx, `ALTER TABLE agy_accounts DROP COLUMN usage_json;
- DROP TABLE agy_local_usage;
- CREATE TABLE agy_local_usage(id INTEGER PRIMARY KEY CHECK(id=1),email TEXT NOT NULL,usage_json TEXT NOT NULL);
- DELETE FROM schema_migrations WHERE version=218;`)
+	_, err := db.db.ExecContext(ctx, dropAgyUsageByAccountSQL)
 	must(err)
 	_, err = db.db.ExecContext(ctx, "INSERT INTO agy_local_usage VALUES(1,?,?)", a.Email, encodeJSON(quota(.1)))
 	must(err)
+	// Neither a second local slot nor the managed cache column existed at v217.
+	if _, err := db.db.ExecContext(ctx, "INSERT INTO agy_local_usage VALUES(2,?,?)", b.Email, encodeJSON(quota(.2))); err == nil {
+		t.Fatal("pre-v218 fixture accepted two local logins")
+	}
+	var version, columns int
+	must(db.db.QueryRowContext(ctx, `SELECT max(version), (SELECT count(*) FROM pragma_table_info('agy_accounts') WHERE name='usage_json') FROM schema_migrations`).Scan(&version, &columns))
+	if version != 217 || columns != 0 {
+		t.Fatal("pre-v218 fixture retained newer schema")
+	}
 	must(db.Close())
 	db = open()
 	if migrationVersionCount(t, db, 218) != 1 {
