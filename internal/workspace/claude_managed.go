@@ -3,8 +3,8 @@ package workspace
 import (
 	"context"
 	"errors"
-	"path/filepath"
-	"strconv"
+	"os"
+
 	"strings"
 	"time"
 
@@ -125,6 +125,7 @@ foreach ($candidate in ($candidates | Select-Object -Unique)) {
 exit 1`
 
 type ClaudeProfile struct {
+	owner  *claudeOwner
 	file   string
 	runner Runner
 }
@@ -159,48 +160,50 @@ func PrepareClaudeProfile(ctx context.Context, item domain.Workspace, runner Run
 		}
 		item.Platform = platform
 	}
-	if err := EnsurePrivateClaudeDir(ctx, runner, directory); err != nil {
-		return ClaudeProfile{}, err
-	}
-	file := JoinRemotePath(item, directory, ".credentials.json")
 	if item.Transport == "native" {
-		file = filepath.Join(directory, ".credentials.json")
+		return prepareLocalClaude(ctx, runner, directory, credential)
 	}
-	profile := ClaudeProfile{file: file, runner: runner}
-	if err := writeRemoteTextFileAtomic(ctx, runner, file, credential, true); err != nil {
-		return profile, ErrClaudeProfilePrepare
-	}
-	return profile, nil
+	return prepareRemoteClaude(ctx, item, runner, directory, credential)
 }
 
 func (p ClaudeProfile) ReadCredential(ctx context.Context, maxBytes int) (string, error) {
-	command := agyProfilePOSIXCommand(`[ -f "$1" ] && [ ! -L "$1" ] && head -c "$2" -- "$1"`, p.file, strconv.Itoa(maxBytes+1))
-	if IsWindowsRunner(p.runner) {
-		command = agyProfileWindowsCommand(windowsScript(`
-$ErrorActionPreference = 'Stop'
-$file = __AHA2_TARGET__
-if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
-$stream = [IO.File]::OpenRead($file)
-try {
- $reader = [IO.BinaryReader]::new($stream)
- [Console]::Write([Text.Encoding]::UTF8.GetString($reader.ReadBytes([int]$env:AHA2_CLAUDE_READ_LIMIT)))
-} finally { $stream.Dispose() }
-`, p.file))
-		command.Env = map[string]string{"AHA2_CLAUDE_READ_LIMIT": strconv.Itoa(maxBytes + 1)}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	command.OutputLimit = maxBytes + 2
-	result, err := p.runner.Run(ctx, command, nil)
-	if err != nil || result.ExitCode != 0 || len(result.Stdout) > maxBytes {
-		return "", ErrClaudeProfileRead
+	if p.owner == nil {
+		return "", ErrClaudeProfileOwnership
 	}
-	return strings.TrimSpace(result.Stdout), nil
+	p.owner.mu.Lock()
+	defer p.owner.mu.Unlock()
+	if p.owner.done {
+		return "", ErrClaudeProfileOwnership
+	}
+	if p.owner.local != nil {
+		return p.readLocal(maxBytes)
+	}
+	return p.readRemote(ctx, maxBytes)
 }
 
 func (p ClaudeProfile) RemoveCredential(ctx context.Context) error {
-	if p.file == "" {
+	if p.owner == nil {
 		return nil
 	}
-	if err := errors.Join(RemoveRemoteFile(ctx, p.runner, p.file), RemoveRemoteFile(ctx, p.runner, p.file+".tmp")); err != nil {
+	p.owner.mu.Lock()
+	defer p.owner.mu.Unlock()
+	if p.owner.done {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.owner.done = true
+	if p.owner.local == nil {
+		return p.removeRemote(ctx)
+	}
+	if !p.ownsLocal() {
+		return ErrClaudeProfileOwnership
+	}
+	if err := os.Remove(p.file); err != nil {
 		return ErrClaudeProfileRemove
 	}
 	return nil

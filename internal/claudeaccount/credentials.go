@@ -155,12 +155,22 @@ func (m *Manager) verifyProfile(ctx context.Context, binary, dir string, env map
 }
 
 func (m *Manager) verifyStatus(ctx context.Context, binary, dir string, env map[string]string) (authStatus, error) {
-	result, err := m.runner.Run(ctx, workspace.Command{
+	return verifyStatusOn(ctx, m.runner, binary, dir, env)
+}
+
+func verifyStatusOn(ctx context.Context, runner workspace.Runner, binary, dir string, env map[string]string) (authStatus, error) {
+	result, err := runner.Run(ctx, workspace.Command{
 		Executable: binary, Args: []string{"auth", "status", "--json"}, Dir: dir, Env: env,
 		Timeout: 20 * time.Second, OutputLimit: 32 << 10, KillTree: true, HiddenConsole: true,
 	}, nil)
 	var status authStatus
-	if err != nil || ctx.Err() != nil || json.Unmarshal([]byte(result.Stdout), &status) != nil || status.LoggedIn == nil {
+	if ctx.Err() != nil {
+		return authStatus{}, ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return authStatus{}, err
+	}
+	if err != nil || json.Unmarshal([]byte(result.Stdout), &status) != nil || status.LoggedIn == nil {
 		return authStatus{}, ErrInvalidCredential
 	}
 	// Claude can exit nonzero when it explicitly reports a logged-out account.
@@ -246,7 +256,7 @@ func (m *Manager) checkCredential(ctx context.Context, binary, dir, raw string, 
 	return m.verifyProfile(ctx, binary, dir, env)
 }
 
-func (m *Manager) recheckCredential(ctx context.Context, raw string) (verified string, err error) {
+func (m *Manager) recheckCredential(ctx context.Context, item domain.ClaudeAccount, raw string) (verified string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	binary, err := workspace.ResolveNativeClaude(ctx, m.runner, m.binary, "")
@@ -262,7 +272,10 @@ func (m *Manager) recheckCredential(ctx context.Context, raw string) (verified s
 			err = errors.Join(err, ErrCleanup)
 		}
 	}()
-	_, verified, err = m.checkCredential(ctx, binary, dir, raw, nil)
+	status, verified, err := m.checkCredential(ctx, binary, dir, raw, nil)
+	if err == nil && verified != raw && (item.OrgName == "" || status.OrgName == "" || matchHostAccount([]domain.ClaudeAccount{item}, status) != item.ID) {
+		return "", ErrProfileConflict
+	}
 	return verified, err
 }
 

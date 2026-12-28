@@ -122,5 +122,49 @@ func (r *claudeProfileTestRunner) DetectedPlatform() string { return r.platform 
 func (*claudeProfileTestRunner) StreamsInput() bool         { return true }
 func (r *claudeProfileTestRunner) Run(_ context.Context, command Command, _ LineHandler) (Result, error) {
 	r.commands = append(r.commands, command)
+	if command.Input != nil {
+		return Result{Stdout: "12345"}, nil
+	}
 	return Result{}, nil
+}
+
+func TestClaudeProfileRemoteOwnershipOnLoopback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("exercise POSIX transport script")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	dir := filepath.Join(root, "isolated task")
+	// Use the real remote command path on a local shell without opening SSH.
+	prepare := func() (ClaudeProfile, error) {
+		return PrepareClaudeProfile(t.Context(), domain.Workspace{Transport: "ssh", Platform: "linux"}, LocalRunner{}, dir, "synthetic-marker")
+	}
+	p, err := prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := p.ReadCredential(t.Context(), 1024); err != nil || raw != "synthetic-marker" {
+		t.Fatal("private read failed")
+	}
+	if _, err := prepare(); err == nil {
+		t.Fatal("claimed existing profile")
+	}
+	if err := p.RemoveCredential(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p, err = prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	if _, err = p.ReadCredential(t.Context(), 1024); err == nil {
+		t.Fatal("read host login")
+	}
+	if p.RemoveCredential(t.Context()) == nil {
+		t.Fatal("removed active host profile")
+	}
+	if _, err := os.Stat(p.file); err != nil {
+		t.Fatal("lost active login")
+	}
 }
