@@ -58,7 +58,7 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 		"aha2_mail":      {6, []string{"mail_send"}},
 		"aha2_channel":   {9, []string{"channel_reply", "channel_outreach", "channel_doc_write"}},
 		"aha2_collab":    {5, []string{"collab_batch_submit", "collab_agent_config", "collab_runtime_options", "collab_message"}},
-		"aha2_pet": {56, []string{
+		"aha2_pet": {57, []string{
 			"aha_capabilities", "aha_create_task", "aha_task_config",
 			"aha_hardware_resource", "aha_request_code_review",
 			"aha_pet_work_state", "aha_takeover_remote_task", "aha_knowledge_write", "channel_doc_write",
@@ -128,6 +128,8 @@ func TestBuiltinMCPToolSizeBudget(t *testing.T) {
 // Compared with 6c142c38, task-1260 adds six app tools in both scenarios.
 // Raise each limit by just that delta: 6 tools, 2,882 B schema and 4,592 B
 // including summaries. The 1,450 B per-tool cap stays unchanged.
+// task-1332 adds aha_channel_dead_letters to both scenarios: +1 tool,
+// +857 B schema and +1,142 B including the estimated summary.
 func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 	const estimatedSummaryBytes = 285
 	catalog := builtinMCPTools()
@@ -136,8 +138,8 @@ func TestPetAgyMCPScenarioBudgets(t *testing.T) {
 		maximal                    bool
 		tools, schema, withSummary int
 	}{
-		{"five_servers", false, 93, 54_182, 79_892},
-		{"full_resources", true, 116, 64_282, 97_392},
+		{"five_servers", false, 94, 55_039, 81_034},
+		{"full_resources", true, 117, 65_139, 98_534},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			count, schema := 0, 0
