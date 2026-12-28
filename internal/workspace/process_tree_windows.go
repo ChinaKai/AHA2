@@ -19,7 +19,7 @@ const (
 	createNoWindow        = 0x08000000
 )
 
-func configureProcessTree(command *exec.Cmd, stopped *atomic.Bool) (func() error, func(), error) {
+func configureProcessTree(command *exec.Cmd, stopped *atomic.Bool, hiddenConsole bool) (func() error, func(), error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create process Job Object: %w", err)
@@ -34,6 +34,12 @@ func configureProcessTree(command *exec.Cmd, stopped *atomic.Bool) (func() error
 	}
 	command.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_SUSPENDED | createNewProcessGroup | createNoWindow,
+	}
+	// CREATE_NO_WINDOW leaves no console for a CLI shim's children to
+	// inherit. Give background probes their own hidden console instead.
+	if hiddenConsole {
+		command.SysProcAttr.CreationFlags = windows.CREATE_SUSPENDED | windows.CREATE_NEW_CONSOLE
+		command.SysProcAttr.HideWindow = true
 	}
 	command.Cancel = func() error {
 		// Also kill the root if cancellation arrived between Start and job

@@ -238,7 +238,7 @@ func runProcess(parent context.Context, command Command, env []string, onLine Li
 	if command.KillTree {
 		var closeTree func()
 		var err error
-		startTree, closeTree, err = configureProcessTree(process, &treeStopped)
+		startTree, closeTree, err = configureProcessTree(process, &treeStopped, command.HiddenConsole)
 		if err != nil {
 			return Result{}, err
 		}

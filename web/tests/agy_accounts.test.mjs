@@ -565,3 +565,65 @@ test("switch local login failures use readable feedback and allow a retry", asyn
   assert.match(messages[0].message, /严重错误[\s\S]*重新登录原账号/);
   assert.doesNotMatch(messages[0].message, /fixture-private-detail/);
 });
+
+test("managed checks stay on the requested row through concurrent replies, failures and replacement", async t => {
+  applyLocale("zh-CN");
+  const other = {...account, id: "b/id", email: "other@example.test", label: "B"};
+  const missing = {...account, id: "missing", credential_configured: false};
+  const html = renderAgyAccounts([account, other, missing], null);
+  assert.equal(html.match(/data-managed-usage=/g)?.length, 2);
+  assert.match(html, /data-switch-local-agy-account="b\/id"/);
+  assert.doesNotMatch(html, /data-managed-usage="missing"|check-local-agy-usage/);
+  const row = item => {
+    const result = element();
+    return element({dataset: {managedUsage: item.id, email: item.email}, result,
+      closest: () => ({querySelector: () => result})});
+  };
+  const a = row(account), b = row(other);
+  const dom = installDocument({"[data-managed-usage]": [a, b]});
+  t.after(() => { dom.restore(); renderAgyAccounts([]); });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, options) => new Promise(resolve => {
+    calls.push({path, method: options.method, email: JSON.parse(options.body).email, resolve});
+  }));
+  const respond = (index, id, remaining, day = 2) => calls[index].resolve(Response.json({
+    account_id: id, usage: {checked_at: `2026-12-0${day}T00:00:00Z`, groups: [
+      {name: "Gemini Models", weekly: {remaining_fraction: remaining}},
+    ]},
+  }));
+  bindAgyAccounts({changed: () => assert.fail("unexpected reload"), setMessage: () => assert.fail("unexpected toast")});
+  assert.equal(calls.length, 0);
+  const first = a.click(), second = b.click();
+  await a.click();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].path, "/api/v1/agy-accounts/b%2Fid/usage");
+  assert.equal(calls[1].method, "POST");
+  assert.equal(calls[1].email, other.email);
+  respond(1, other.id, .72);
+  await second;
+  assert.match(b.result.innerHTML, /剩余 72%/);
+  assert.ok(a.disabled && !b.disabled);
+  respond(0, account.id, .13);
+  await first;
+  assert.match(a.result.innerHTML, /剩余 13%/);
+  const retry = b.click();
+  calls[2].resolve(Response.json({error: "agy_usage_cancelled", message: "private-marker"}, {status: 408}));
+  await retry;
+  assert.match(b.result.innerHTML, /缓存[\s\S]*已取消[\s\S]*剩余 72%/);
+  assert.doesNotMatch(b.result.innerHTML, /private-marker|13%/);
+  const wrong = b.click();
+  respond(3, account.id, .19);
+  await wrong;
+  assert.match(b.result.innerHTML, /无法确认[\s\S]*剩余 72%/);
+  const old = b.click();
+  respond(4, other.id, .01, 1);
+  await old;
+  assert.match(b.result.innerHTML, /剩余 72%/);
+  const late = a.click();
+  renderAgyAccounts([other], {email: account.email});
+  respond(5, account.id, .99);
+  await late;
+  const restored = renderAgyAccounts([account, other], {email: account.email, account_id: account.id});
+  assert.doesNotMatch(restored, /剩余 (99|13)%/);
+  assert.match(restored, /剩余 72%/);
+});

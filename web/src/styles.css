@@ -589,7 +589,7 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .agy-account-detail small { color: var(--muted); }
 .agy-account-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .agy-usage-result { grid-column: 1 / -1; font-size: 12px; }
-.agy-usage-result:empty { display: none; }
+.agy-usage-result:empty, [data-codex-cache]:empty { display: none; }
 .agy-usage-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px 18px; margin-bottom: 6px; }
 .agy-usage-result small { color: var(--muted); }
 .agy-account-help { margin: 10px 14px; }

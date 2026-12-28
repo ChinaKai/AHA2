@@ -25,6 +25,9 @@ type Command struct {
 	StdoutLineLimit int
 	// KillTree terminates the local process tree when the command context is cancelled.
 	KillTree bool
+	// HiddenConsole gives a background Windows process tree a hidden console
+	// that ordinary children can inherit. Only used with KillTree.
+	HiddenConsole bool
 	// ReverseForward, when set, asks the runner to expose an AHA-side address
 	// inside the workspace for the lifetime of this command. The runner fills in
 	// EnvName once the forward is up, so the command can be told where to connect

@@ -45,9 +45,40 @@ func (s *Server) checkLocalAgyUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usage, err := s.agyAccounts.CheckLocalUsage(r.Context(), payload.Email)
+	if err != nil {
+		writeAgyUsageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "usage": usage})
+}
+
+func (s *Server) checkManagedAgyUsage(w http.ResponseWriter, r *http.Request) {
+	if s.agyAccounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "agy_account_runtime_unavailable")
+		return
+	}
+	var payload struct {
+		Email string `json:"email"`
+	}
+	if err := decodeJSONLimit(r, &payload, 4096); err != nil || payload.Email == "" || len(payload.Email) > 254 {
+		writeError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	id := r.PathValue("id")
+	usage, err := s.agyAccounts.CheckManagedUsage(r.Context(), id, payload.Email)
+	if err != nil {
+		writeAgyUsageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account_id": id, "usage": usage})
+}
+
+func writeAgyUsageError(w http.ResponseWriter, err error) {
 	switch {
-	case err == nil:
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "usage": usage})
+	case errors.Is(err, agyaccount.ErrAccountUnavailable):
+		writeErrorDetail(w, http.StatusNotFound, "agy_account_unavailable", "The managed account is unavailable.")
+	case errors.Is(err, agyaccount.ErrProfileIdentityMismatch):
+		writeErrorDetail(w, http.StatusConflict, "agy_usage_identity", "The quota identity could not be verified.")
 	case errors.Is(err, agyaccount.ErrLocalUnavailable):
 		writeErrorDetail(w, http.StatusConflict, "local_login_unavailable", "The AHA server user has no local agy login.")
 	case errors.Is(err, agyaccount.ErrLocalRead), errors.Is(err, agyaccount.ErrInvalidToken):

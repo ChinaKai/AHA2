@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
-import {formatCodexImportSummary, renderCodexAccounts} from "../build/codex_accounts.js";
+import {bindCodexAccounts, formatCodexImportSummary, renderCodexAccounts} from "../build/codex_accounts.js";
 
 const moduleURL = new URL("../build/codex_accounts.js", import.meta.url);
 const source = await readFile(moduleURL, "utf8");
@@ -102,4 +102,53 @@ test("A missing Codex credential is shown even with a cached plan and cannot ref
   } finally {
     applyLocale("zh-CN");
   }
+});
+
+const quotaAccount = {
+  id: "quota", label: "Test", credential_configured: true,
+  usage_updated_at: "2026-12-01T10:00:00Z",
+  usage: {rate_limits: [{id: "codex", primary_window: {used_percent: 31, limit_window_seconds: 604800}}]},
+};
+
+test("Codex combines repeated failures, keeps cached quota and never renders remote text", () => {
+  applyLocale("zh-CN");
+  const raw = 'Get "https://private-marker": dial tcp [2001:db8::1]:443: connectex: i/o timeout';
+  const card = (usage_error, models_error) => renderCodexAccounts([{...quotaAccount, usage_error, models_error}]).split("</article>")[0];
+  const both = card(raw, raw + " stack trace");
+  assert.equal(both.match(/刷新超时，请稍后重试/g)?.length, 1);
+  assert.match(both, /周额度[\s\S]*69% 剩余[\s\S]*缓存/);
+  assert.doesNotMatch(both, /private-marker|2001:|connectex|stack|额度更新于|https:/);
+  assert.match(card("auth"), /额度刷新失败，登录已失效/);
+  assert.match(card("", "rate_limit"), /模型目录刷新受限/);
+  assert.doesNotMatch(card("", "timeout"), /缓存/);
+  assert.match(card("network", "HTTP 403: private-marker"), /额度刷新失败，网络连接异常.*模型目录刷新失败，访问被拒绝/);
+  assert.doesNotMatch(card("private-marker", "unknown stack"), /private-marker|stack/);
+  assert.match(card(), /额度更新于/);
+  assert.doesNotMatch(card(), /缓存|codex-account-error/);
+  try {
+    applyLocale("en-US");
+    assert.match(card("timeout", "timeout"), /Showing cached quota.*Refresh timed out/);
+    assert.match(card("", "auth"), /Model catalog refresh failed. Sign in again/);
+  } finally { applyLocale("zh-CN"); }
+});
+
+test("manual Codex refresh uses safe account reasons for warnings and rejected requests", async t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  let click, resolve, reply;
+  const button = {dataset: {refreshCodexAccount: quotaAccount.id}, addEventListener: (_, cb) => { click = cb; },
+    innerHTML: "", getAttribute() {}, setAttribute() {}, removeAttribute(name) { if (name === "disabled") resolve(); }};
+  globalThis.document = {querySelector: () => null,
+    querySelectorAll: selector => selector === "[data-refresh-codex-account]" ? [button] : []};
+  t.mock.method(globalThis, "fetch", async () => reply);
+  const messages = [];
+  bindCodexAccounts({accounts: [], onChanged: async () => {}, setMessage: (...args) => messages.push(args)});
+  for (reply of [
+    Response.json({account: {...quotaAccount, usage_error: "timeout", models_error: "timeout"}, warnings: ["private-marker"]}),
+    Response.json({error: "bad", message: "private-marker"}, {status: 502}),
+    Response.json({account: quotaAccount}),
+  ]) {
+    await new Promise(done => { resolve = done; click(); });
+  }
+  assert.deepEqual(messages, [["error", "刷新超时，请稍后重试"], ["error", "刷新失败，请稍后重试"], ["notice", "账号额度和模型目录已刷新"]]);
 });

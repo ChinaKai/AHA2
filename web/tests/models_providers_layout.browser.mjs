@@ -46,6 +46,7 @@ function fixture(language) {
       "/api/v1/claude-accounts": {accounts: claude},
       "/api/v1/agy-accounts": {accounts: [agy], local_login: local, local_usage: {email: agy.email, usage}},
       "/api/v1/agy-accounts/local-usage": {usage},
+      "/api/v1/agy-accounts/agy-0/usage": {account_id: agy.id, usage},
     };
     return Response.json(responses[path] || {});
   };
@@ -141,7 +142,7 @@ export async function verifyModelsProvidersLayout(browser) {
           assert.equal(Math.round((await claudeRefresh.boundingBox()).height), 28);
           const check = agy.locator("#check-local-agy-usage");
           const requests = () => page.evaluate(() => window.fixtureRequests);
-          assert.ok((await requests()).every(([, method]) => method === "GET"), "initial render keeps quota reads on demand");
+          assert.ok((await requests()).every(([path, method]) => method === "GET" || (path === "/api/v1/system/update/check" && method === "POST")), "initial render keeps quota reads on demand");
           await refresh.click();
           await page.waitForFunction(() => window.fixtureRequests.some(([path, method]) =>
             path === "/api/v1/codex-accounts/codex-0/refresh" && method === "POST"));
@@ -149,6 +150,11 @@ export async function verifyModelsProvidersLayout(browser) {
           await page.waitForFunction(() => window.fixtureRequests.some(([path, method]) =>
             path === "/api/v1/agy-accounts/local-usage" && method === "POST"));
           await agy.getByRole("progressbar", {name: /Gemini Models/}).first().waitFor();
+          await agy.locator("[data-managed-usage]").click();
+          await agy.locator("[data-managed-result] progress").first().waitFor();
+          assert.equal(await agy.locator("#local-agy-usage-result progress").count(), 4);
+          assert.equal((await requests()).filter(([path, method]) =>
+            path === "/api/v1/agy-accounts/agy-0/usage" && method === "POST").length, 1);
         } else {
           assert.ok(measurements.mainTop > measurements.bottom);
           assert.equal(Math.round((await claude.first().getByRole("button", {name: "改名"}).boundingBox()).height), 36);

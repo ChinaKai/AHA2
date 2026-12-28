@@ -131,7 +131,12 @@ func New(ctx context.Context, store AccountStore, secrets SecretStore, _ string,
 }
 
 func (m *Manager) List(ctx context.Context) ([]domain.CodexAccount, error) {
-	return m.store.ListCodexAccounts(ctx)
+	items, err := m.store.ListCodexAccounts(ctx)
+	for i := range items {
+		items[i].UsageError = storedRefreshReason(items[i].UsageError)
+		items[i].ModelsError = storedRefreshReason(items[i].ModelsError)
+	}
+	return items, err
 }
 
 func (m *Manager) ImportLocal(ctx context.Context) (domain.CodexAccount, error) {

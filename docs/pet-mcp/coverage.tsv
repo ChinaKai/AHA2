@@ -309,10 +309,11 @@ POST /api/v1/agent/turn/messages	httpapi	internal/httpapi/server.go	addAgentProg
 POST /api/v1/agent/workspace/mcp	httpapi	internal/httpapi/server.go	agentWorkspaceMCP	agent_turn	v2:e6d2bd93392a	none	Agent token; Turn capability and per-domain gate in the handler	MCP JSON-RPC transport only; every tool it serves is a row of task-mcp-tools.tsv or the pet tool catalog	internal/httpapi/agent_workspace_mcp_test.go:TestAgentWorkspaceMCPRequiresCapabilityAndDomainGate	transport_na
 POST /api/v1/agy-accounts/import-json	httpapi	internal/httpapi/server.go	importAgyAccount	owner_session	v2:e0602629c474	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/import-local	httpapi	internal/httpapi/server.go	importLocalAgyAccount	owner_session	v2:0f7db831a09f	pending	pending	pending	pending	pending
-POST /api/v1/agy-accounts/local-usage	httpapi	internal/httpapi/server.go	checkLocalAgyUsage	owner_session	v2:44f560fce901	pending	pending	pending	pending	pending
+POST /api/v1/agy-accounts/local-usage	httpapi	internal/httpapi/server.go	checkLocalAgyUsage	owner_session	v2:0ce62e7bea37	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/login	httpapi	internal/httpapi/server.go	startAgyAccountLogin	owner_session	v2:93821e817a05	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/login/{id}/callback	httpapi	internal/httpapi/server.go	submitAgyAccountCallback	owner_session	v2:06e7cdb2bfce	pending	pending	pending	pending	pending
 POST /api/v1/agy-accounts/{id}/switch-local	httpapi	internal/httpapi/server.go	switchLocalAgyAccount	owner_session	v2:fb41dc4b12aa	pending	pending	pending	pending	pending
+POST /api/v1/agy-accounts/{id}/usage	httpapi	internal/httpapi/server.go	checkManagedAgyUsage	owner_session	v2:d3e283a6993e	pending	pending	pending	pending	pending
 POST /api/v1/apps	httpapi	internal/httpapi/server.go	createHostedApp	owner_session	v2:6d5c2280d013	pending	pending	pending	pending	pending
 POST /api/v1/apps/environments	httpapi	internal/httpapi/server.go	hostedEnvironments	owner_session	v2:5a0e36981ebb	pending	pending	pending	pending	pending
 POST /api/v1/apps/{id}/{action}	httpapi	internal/httpapi/server.go	changeHostedApp	owner_session	v2:627f180ef6bb	pending	pending	pending	pending	pending
@@ -355,7 +356,7 @@ POST /api/v1/codex-accounts/import-json	httpapi	internal/httpapi/server.go	impor
 POST /api/v1/codex-accounts/import-local	httpapi	internal/httpapi/server.go	importLocalCodexAccount	owner_session	v2:d96510c72481	pending	pending	pending	pending	pending
 POST /api/v1/codex-accounts/login	httpapi	internal/httpapi/server.go	startCodexAccountLogin	owner_session	v2:a8bbac3d7c85	pending	pending	pending	pending	pending
 POST /api/v1/codex-accounts/login/{id}/callback	httpapi	internal/httpapi/server.go	submitCodexAccountCallback	owner_session	v2:5a2b1e82a33e	pending	pending	pending	pending	pending
-POST /api/v1/codex-accounts/{id}/refresh	httpapi	internal/httpapi/server.go	refreshCodexAccount	owner_session	v2:bdb36fe8b842	pending	pending	pending	pending	pending
+POST /api/v1/codex-accounts/{id}/refresh	httpapi	internal/httpapi/server.go	refreshCodexAccount	owner_session	v2:fd03c7da714d	pending	pending	pending	pending	pending
 POST /api/v1/env-groups	httpapi	internal/httpapi/server.go	createEnvGroup	owner_session	v2:365844453491	pending	pending	pending	pending	pending
 POST /api/v1/hardware-resources	httpapi	internal/httpapi/server.go	createHardwareResource	owner_session	v2:3ca3c09b17ef	pending	pending	pending	pending	pending
 POST /api/v1/hardware-resources/{id}/adb/pair	httpapi	internal/httpapi/server.go	pairHardwareADB	owner_session	v2:ee501d041652	pending	pending	pending	pending	pending

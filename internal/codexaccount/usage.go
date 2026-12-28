@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -36,10 +38,7 @@ type accountHTTPError struct {
 }
 
 func (e *accountHTTPError) Error() string {
-	if e.message == "" {
-		return fmt.Sprintf("HTTP %d", e.status)
-	}
-	return fmt.Sprintf("HTTP %d: %s", e.status, e.message)
+	return fmt.Sprintf("HTTP %d", e.status)
 }
 
 func (m *Manager) RefreshAccount(ctx context.Context, id string) (RefreshResult, error) {
@@ -67,7 +66,7 @@ func (m *Manager) RefreshAccount(ctx context.Context, id string) (RefreshResult,
 	if statusCode(usageErr) == http.StatusUnauthorized && credentials.RefreshToken != "" {
 		credentials, err = m.refreshCredentials(ctx, client, account, credentials)
 		if err != nil {
-			usageErr = fmt.Errorf("刷新 OAuth Token 失败: %w", err)
+			usageErr = err
 		} else {
 			metadata, parseErr := parseAuth(mustJSON(credentials.Raw))
 			if parseErr == nil {
@@ -85,25 +84,34 @@ func (m *Manager) RefreshAccount(ctx context.Context, id string) (RefreshResult,
 		}
 	}
 
-	models, modelsErr := m.fetchModels(ctx, client, credentials)
+	// A failed OAuth exchange leaves no usable credentials for the catalog.
+	var models []domain.CodexModelOption
+	modelsErr := usageErr
+	if credentials.AccessToken != "" {
+		models, modelsErr = m.fetchModels(ctx, client, credentials)
+	}
 	now := time.Now().UTC()
 	warnings := make([]string, 0, 2)
-	account.UsageUpdatedAt = now
 	if usageErr != nil {
-		account.UsageError = safeRemoteError(usageErr)
-		warnings = append(warnings, "额度查询失败: "+account.UsageError)
+		account.UsageError = refreshReason(usageErr)
+		warnings = append(warnings, "usage:"+account.UsageError)
 	} else {
+		account.UsageUpdatedAt = now
 		account.Usage = &usage
 		account.UsageError = ""
 		if planType != "" {
 			account.PlanType = planType
 		}
 	}
-	account.ModelsUpdatedAt = now
 	if modelsErr != nil {
-		account.ModelsError = safeRemoteError(modelsErr)
-		warnings = append(warnings, "模型目录查询失败: "+account.ModelsError)
+		account.ModelsError = refreshReason(modelsErr)
+		if account.ModelsError == account.UsageError {
+			warnings[0] = "refresh:" + account.ModelsError
+		} else {
+			warnings = append(warnings, "models:"+account.ModelsError)
+		}
 	} else {
+		account.ModelsUpdatedAt = now
 		account.AvailableModels = models
 		account.ModelsError = ""
 	}
@@ -267,7 +275,7 @@ func (m *Manager) accountGET(
 		return nil, fmt.Errorf("读取响应失败: %w", readErr)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, &accountHTTPError{status: response.StatusCode, message: remoteErrorMessage(body)}
+		return nil, &accountHTTPError{status: response.StatusCode}
 	}
 	return body, nil
 }
@@ -386,45 +394,53 @@ func statusCode(err error) int {
 	return 0
 }
 
-func safeRemoteError(err error) string {
-	if err == nil {
-		return ""
+// Persist only stable codes. Neither upstream text nor a transport error
+// (which may include the entire URL) belongs in the account or its warnings.
+func refreshReason(err error) string {
+	var network net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+		return "timeout"
+	case errors.As(err, &network), errors.Is(err, io.ErrUnexpectedEOF):
+		return "network"
+	case isInvalidRefreshTokenError(err):
+		return "auth"
 	}
-	message := strings.Join(strings.Fields(err.Error()), " ")
-	if len(message) > 300 {
-		message = message[:300]
+	switch statusCode(err) {
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "timeout"
+	case http.StatusUnauthorized:
+		return "auth"
+	case http.StatusForbidden:
+		return "forbidden"
+	case http.StatusTooManyRequests:
+		return "rate_limit"
 	}
-	return message
+	return "failed"
 }
 
-func remoteErrorMessage(body []byte) string {
-	var payload map[string]any
-	if json.Unmarshal(body, &payload) != nil {
-		return ""
+// Older rows contain raw errors. Never forward their contents to the Web.
+func storedRefreshReason(value string) string {
+	switch value {
+	case "", "timeout", "network", "cancelled", "auth", "forbidden", "rate_limit", "failed":
+		return value
 	}
-	parts := make([]string, 0, 3)
-	for _, source := range []map[string]any{payload, nestedMap(payload, "error"), nestedMap(payload, "detail")} {
-		for _, key := range []string{"code", "type", "message"} {
-			if value := stringClaim(source, key); value != "" && !containsString(parts, value) {
-				parts = append(parts, value)
-			}
-		}
+	lower := strings.ToLower(value)
+	switch {
+	case strings.Contains(lower, "timeout"), strings.Contains(lower, "timed out"), strings.Contains(lower, "deadline exceeded"), strings.Contains(lower, "did not properly respond after a period of time"):
+		return "timeout"
+	case strings.HasPrefix(lower, "http 401"):
+		return "auth"
+	case strings.HasPrefix(lower, "http 429"):
+		return "rate_limit"
+	case strings.HasPrefix(lower, "http 403"):
+		return "forbidden"
+	case strings.Contains(lower, "dial tcp"), strings.Contains(lower, "connectex"), strings.Contains(lower, "no such host"):
+		return "network"
 	}
-	return safeRemoteError(fmt.Errorf("%s", strings.Join(parts, ": ")))
-}
-
-func nestedMap(values map[string]any, key string) map[string]any {
-	result, _ := values[key].(map[string]any)
-	return result
-}
-
-func containsString(values []string, candidate string) bool {
-	for _, value := range values {
-		if value == candidate {
-			return true
-		}
-	}
-	return false
+	return "failed"
 }
 
 func mustJSON(value any) []byte {
