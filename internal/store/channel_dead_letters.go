@@ -80,6 +80,7 @@ func readDeadLetter(row interface{ Scan(...any) error }, instance string, revisi
 		"feishu_webhook_file_unsupported", "feishu_webhook_media_invalid", "feishu_webhook_image_unavailable", "feishu_webhook_image_too_large",
 		"feishu_webhook_body_unconfirmed", "feishu_webhook_upload_complete", "feishu_webhook_too_large", "feishu_webhook_rate_limited",
 		"feishu_webhook_receipt_invalid", "feishu_webhook_receipt_missing", "feishu_webhook_binding_changed", "feishu_webhook_topic_disabled",
+		"feishu_webhook_lease_expired", "feishu_webhook_reserve_timeout", "feishu_webhook_reserve_canceled", "feishu_webhook_reserve_failed",
 		"feishu_webhook_prior_unknown", "feishu_webhook_unknown", "feishu_webhook_redirect", "feishu_webhook_rejected", "feishu_webhook_secret_missing":
 	default:
 		d.ErrorCode = "other"

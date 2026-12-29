@@ -326,9 +326,20 @@ func (s *Service) postFeishuHook(ctx context.Context, p *store.FeishuHookDeliver
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for {
-		delay, err := s.store.ReserveFeishuHookPost(ctx, p, s.now().UTC())
-		if err != nil {
+		delay, err := s.store.ReserveFeishuHookPostWithClock(ctx, p, s.now)
+		// Nothing has been sent. Finish the fenced attempt as a confirmed
+		// failure even if the caller can no longer wait.
+		switch {
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return "feishu_webhook_reserve_timeout", false
+		case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
+			return "feishu_webhook_reserve_canceled", false
+		case errors.Is(err, store.ErrFeishuHookLeaseExpired):
+			return "feishu_webhook_lease_expired", false
+		case errors.Is(err, store.ErrChannelRevision):
 			return "feishu_webhook_binding_changed", false
+		case err != nil:
+			return "feishu_webhook_reserve_failed", false
 		}
 		if delay == 0 {
 			break

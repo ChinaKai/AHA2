@@ -210,6 +210,12 @@ func (s *Store) SaveFeishuWebhook(ctx context.Context, owner string, h *FeishuWe
 // Rate reservations survive restarts and include owner tests and deliveries.
 // One request per 610ms stays below both 5/s and 100/min even across instances.
 func (s *Store) ReserveFeishuHookPost(ctx context.Context, p *FeishuHookDelivery, at time.Time) (time.Duration, error) {
+	return s.ReserveFeishuHookPostWithClock(ctx, p, func() time.Time { return at })
+}
+
+// ReserveFeishuHookPostWithClock checks the lease and rate window after
+// waiting for the writer, just before the non-idempotent POST.
+func (s *Store) ReserveFeishuHookPostWithClock(ctx context.Context, p *FeishuHookDelivery, clock func() time.Time) (time.Duration, error) {
 	h, id, lease := p.Hook, p.ID, p.LeaseID
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -229,12 +235,16 @@ func (s *Store) ReserveFeishuHookPost(ctx context.Context, p *FeishuHookDelivery
 	if !valid {
 		return 0, ErrChannelRevision
 	}
+	at := clock().UTC()
 	if id != "" {
 		if err = validHookLease(ctx, tx, h, id, lease, "feishu_webhook", at); err != nil {
 			return 0, err
 		}
 		ids, err := p.contacts(ctx, tx)
-		if err != nil || !slices.Equal(ids, p.MentionIDs) {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if errors.Is(err, sql.ErrNoRows) || !slices.Equal(ids, p.MentionIDs) {
 			return 0, ErrChannelRevision
 		}
 	}

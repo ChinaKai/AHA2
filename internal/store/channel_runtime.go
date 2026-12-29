@@ -249,6 +249,12 @@ const staleRouteSubscriptions = `
 	  AND (sub.state='revoked' OR NOT (route.state='exited' AND route.exit_reason='` + channelTerminalRouteExitReason + `'))`
 
 func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, limit int, now time.Time, leaseDuration time.Duration) ([]domain.ChannelDelivery, error) {
+	return s.ClaimChannelDeliveriesWithClock(ctx, instanceID, limit, func() time.Time { return now }, leaseDuration)
+}
+
+// ClaimChannelDeliveriesWithClock samples the clock after BEGIN IMMEDIATE
+// acquires the writer. Time queued behind other writes must not age a lease.
+func (s *Store) ClaimChannelDeliveriesWithClock(ctx context.Context, instanceID string, limit int, clock func() time.Time, leaseDuration time.Duration) ([]domain.ChannelDelivery, error) {
 	if limit < 1 || limit > 100 {
 		limit = 20
 	}
@@ -257,6 +263,7 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 		return nil, err
 	}
 	defer tx.Rollback()
+	now := clock().UTC()
 	if err := expireHookLeases(ctx, tx, instanceID, now); err != nil {
 		return nil, err
 	}
@@ -306,6 +313,8 @@ func (s *Store) ClaimChannelDeliveries(ctx context.Context, instanceID string, l
 	rows.Close()
 	claimed := []domain.ChannelDelivery{}
 	for _, id := range ids {
+		// Cleanup and candidate selection can themselves take time.
+		now := clock().UTC()
 		leaseID := domain.NewID("channel_delivery_lease")
 		result, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='leased',attempts=attempts+1,first_attempt_at=CASE WHEN first_attempt_at='' THEN ? ELSE first_attempt_at END,lease_id=?,lease_until=?,updated_at=? WHERE id=? AND state='pending'`,
 			timeString(now), leaseID, timeString(now.Add(leaseDuration)), timeString(now), id)
@@ -710,6 +719,16 @@ func (s *Store) ChannelDeliveryTarget(ctx context.Context, conversationID string
 	return channelDeliveryTarget(ctx, s.db, conversationID, sourceEventSequence)
 }
 
+// As in channelGroupReplyStateSQL, +sequence keeps LIMIT 1 from choosing
+// a scan of the Task's chat history over a round lookup.
+const channelRoundTargetSQL = `
+	SELECT r.normalized_payload_json,COALESCE(json_extract(i.payload_json,'$.channel_context.actor.identity_link_id'),'')
+	FROM conversation_items i
+	JOIN channel_inbox_dedup r ON r.id=json_extract(i.payload_json,'$.channel_receipt_id')
+	WHERE i.task_id=? AND i.round_id=? AND i.category='chat' AND i.kind='user_message' AND r.conversation_id=?
+	  AND r.state='processed' AND r.outcome<>'listening_only'
+	ORDER BY +i.sequence DESC LIMIT 1`
+
 func channelDeliveryTarget(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, conversationID string, sourceEventSequence int64) (map[string]string, error) {
@@ -747,13 +766,7 @@ func channelDeliveryTarget(ctx context.Context, db interface {
 		setChannelReplyTarget(target, normalizedPayloadJSON, sourcePayload["kind"] == "agent_outreach")
 	} else if taskID != "" && roundID != "" {
 		var receiptPayload, actorID string
-		err := db.QueryRowContext(ctx, `
-			SELECT r.normalized_payload_json,COALESCE(json_extract(i.payload_json,'$.channel_context.actor.identity_link_id'),'')
-			FROM conversation_items i
-			JOIN channel_inbox_dedup r ON r.id=json_extract(i.payload_json,'$.channel_receipt_id')
-			WHERE i.task_id=? AND i.round_id=? AND i.kind='user_message' AND r.conversation_id=?
-			  AND r.state='processed' AND r.outcome<>'listening_only'
-			ORDER BY i.sequence DESC LIMIT 1`, taskID, roundID, conversationID).Scan(&receiptPayload, &actorID)
+		err := db.QueryRowContext(ctx, channelRoundTargetSQL, taskID, roundID, conversationID).Scan(&receiptPayload, &actorID)
 		if err == nil {
 			setChannelReplyTarget(target, receiptPayload, false)
 			if target["reply_message_id"] != "" {
@@ -1137,6 +1150,19 @@ func (s *Store) EnqueueAgentChannelReplyWithMentions(
 	return s.EnqueueAgentChannelReplyFrom(ctx, ChannelReplyFromHTTP, taskID, turnID, requestID, inboundReceiptID, message, extraMentionIDs, attachmentIDs, at)
 }
 
+const channelReplyInboxSQL = `
+	SELECT status,batch_id,delivered_turn_id,content,payload_json FROM agent_inbox
+	WHERE task_id=? AND target_agent_id='main' AND ` + channelInboxReceiptFilter + `
+	ORDER BY sequence DESC LIMIT 1`
+
+const channelReplyEndedSQL = `
+	SELECT EXISTS(
+		SELECT 1 FROM conversation_items
+		WHERE task_id=? AND ` + channelStatusReceiptFilter + `
+		  AND (json_extract(payload_json,'$.status_reason')='reply_decision_end'
+		       OR json_extract(payload_json,'$.receipt_reply_end') IS NOT NULL)
+	)`
+
 // EnqueueAgentChannelReplyFrom is EnqueueAgentChannelReplyWithMentions for a
 // reply that came in through origin. The caller says which endpoint it
 // serves; nothing in the request decides it. An MCP reply's request ID lives
@@ -1175,11 +1201,7 @@ func (s *Store) EnqueueAgentChannelReplyFrom(
 		return domain.ChannelDelivery{}, "", false, err
 	}
 	var inboxStatus, inboxBatchID, deliveredTurnID, inboxContent, inboxPayloadJSON string
-	if err := tx.QueryRowContext(ctx, `
-		SELECT status,batch_id,delivered_turn_id,content,payload_json FROM agent_inbox
-		WHERE task_id=? AND target_agent_id='main'
-		  AND json_extract(payload_json,'$.channel_receipt_id')=?
-		ORDER BY sequence DESC LIMIT 1`,
+	if err := tx.QueryRowContext(ctx, channelReplyInboxSQL,
 		taskID, inboundReceiptID,
 	).Scan(&inboxStatus, &inboxBatchID, &deliveredTurnID, &inboxContent, &inboxPayloadJSON); err != nil {
 		return domain.ChannelDelivery{}, "", false, err
@@ -1249,14 +1271,7 @@ func (s *Store) EnqueueAgentChannelReplyFrom(
 		return domain.ChannelDelivery{}, "", false, err
 	}
 	var replyEnded bool
-	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM conversation_items
-			WHERE task_id=?
-			  AND json_extract(payload_json,'$.inbound_receipt_id')=?
-			  AND (json_extract(payload_json,'$.status_reason')='reply_decision_end'
-			       OR json_extract(payload_json,'$.receipt_reply_end') IS NOT NULL)
-		)`,
+	if err := tx.QueryRowContext(ctx, channelReplyEndedSQL,
 		taskID, inboundReceiptID,
 	).Scan(&replyEnded); err != nil {
 		return domain.ChannelDelivery{}, "", false, err
@@ -1471,17 +1486,18 @@ type rowQueryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+const channelReceiptContextRouteSQL = `
+	SELECT json_extract(payload_json,'$.channel_context.route.route_id') FROM agent_inbox
+	WHERE task_id=? AND ` + channelInboxReceiptFilter + `
+	  AND json_type(payload_json,'$.channel_context.permission_request') IS NULL
+	ORDER BY sequence ASC LIMIT 1`
+
 // channelReceiptContextRouteTx returns the binding recorded on the Task inbox
 // row the receipt was first delivered as (not a later approval continuation
 // that reuses the receipt ID).
 func channelReceiptContextRouteTx(ctx context.Context, q rowQueryer, taskID, receiptID string) (string, error) {
 	var routeID sql.NullString
-	err := q.QueryRowContext(ctx, `
-		SELECT json_extract(payload_json,'$.channel_context.route.route_id') FROM agent_inbox
-		WHERE task_id=? AND json_valid(payload_json)
-		  AND json_extract(payload_json,'$.channel_receipt_id')=?
-		  AND json_type(payload_json,'$.channel_context.permission_request') IS NULL
-		ORDER BY sequence ASC LIMIT 1`, taskID, receiptID).Scan(&routeID)
+	err := q.QueryRowContext(ctx, channelReceiptContextRouteSQL, taskID, receiptID).Scan(&routeID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
