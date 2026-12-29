@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"strings"
@@ -290,8 +291,15 @@ func parseUsage(stdout, email string) ([]domain.AgyUsageGroup, error) {
 				continue
 			}
 			value := bucket.AgyUsageWindow
-			if fraction := value.RemainingFraction; *window != nil || (fraction != nil && (*fraction < 0 || *fraction > 1)) {
+			if *window != nil {
 				return nil, ErrUsageOutput
+			}
+			// agy 1.6.4 can report slightly more than 1 for a full bucket.
+			if fraction := value.RemainingFraction; fraction != nil {
+				if math.IsNaN(*fraction) || math.IsInf(*fraction, 0) || *fraction < -0.05 || *fraction > 1.05 {
+					return nil, ErrUsageOutput
+				}
+				*fraction = min(1, max(0, *fraction))
 			}
 			if value.ResetTime != nil && (value.ResetTime.IsZero() || value.ResetTime.Equal(time.Unix(0, 0))) {
 				value.ResetTime = nil
