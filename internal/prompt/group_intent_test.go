@@ -201,7 +201,12 @@ func TestChineseFeishuBackgroundHasNoReplyReceipt(t *testing.T) {
 		t.Fatal("Chinese channel template is missing the document approval guidance")
 	}
 	// Reconstruct the pre-owner-wake default before walking older revisions.
-	v9 := strings.Replace(string(raw), "飞书群里，@机器人或已启用的 @owner 都能唤醒 Task。", "飞书群主聊天里，只有 @ 机器人才唤醒 Task。", 1)
+	const host = "这个会话没有绑定具体 Task。除非你主动结案该回执，AHA 会把你的最终答复转发到这个会话。请直接按聊天回复来写。"
+	if !strings.Contains(string(raw), host) {
+		t.Fatal("missing host receipt exception")
+	}
+	v10 := strings.Replace(string(raw), host, "这个会话没有绑定具体 Task：你的最终答复会由 AHA 转发到这个会话，所以直接按聊天回复来写。", 1)
+	v9 := strings.Replace(v10, "飞书群里，@机器人或已启用的 @owner 都能唤醒 Task。", "飞书群主聊天里，只有 @ 机器人才唤醒 Task。", 1)
 	before, tail, found := strings.Cut(v9, "- 来源头标明因 @owner 唤醒")
 	guidance, rest, _ := strings.Cut(tail, "\n")
 	if !found || !strings.Contains(guidance, "channel_reply_decision") || !strings.Contains(guidance, "私人安排") {
@@ -222,7 +227,7 @@ func TestChineseFeishuBackgroundHasNoReplyReceipt(t *testing.T) {
 	}
 	previous := beforeWakeAction + afterWakeAction
 	beforeBackground := strings.Replace(previous, background, "标为「飞书群旁听背景」的内容只供参考，逐条回应会打扰群聊。", 1)
-	for _, old := range []string{v9, v8, previous, beforeBackground} {
+	for _, old := range []string{v10, v9, v8, previous, beforeBackground} {
 		for _, content := range []string{old, strings.ReplaceAll(old, "\n", "\r\n")} {
 			if !isSupersededBuiltinOverride("channel.external-channel", content) {
 				t.Fatal("an older Chinese default would override the new guidance")

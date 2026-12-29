@@ -64,21 +64,23 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 		if s.app != nil {
 			if call, err := s.app.AgentCallContext(request.Context(), claims, true); err == nil {
 				ctx := request.Context()
-				checkContacts := false
+				checkContacts, routed := false, false
 				switch s.app.AgentFeishuTopicRoute(ctx, call) {
 				case "group_qa":
 					tools = []mcpTool{channelTopicWakeMCPTool()}
 				case "task_route":
+					routed = true
 					tools = append(channelRoutingMCPTools(), channelTopicWakeMCPTool())
 				default:
 					// The Main Turn may receive a replyable receipt after discovery.
-					if routed, _ := s.store.HasActiveChannelTaskRoute(ctx, call.Task.ID); routed {
+					routed, _ = s.store.HasActiveChannelTaskRoute(ctx, call.Task.ID)
+					if routed {
 						tools = channelRoutingMCPTools()
 					} else {
 						checkContacts = true
 					}
 				}
-				if s.app.HostOwnerWakeDecision(ctx, call.Turn.AgentID, call.Turn.InboxBatchID) {
+				if !routed && s.app.HostOwnerWakeDecision(ctx, call.Turn.AgentID, call.Turn.InboxBatchID) {
 					tools = append(tools, channelReplyDecisionMCPTool())
 				}
 				if s.channels != nil {
@@ -193,7 +195,7 @@ func channelRoutingMCPTools() []mcpTool {
 func channelReplyDecisionMCPTool() mcpTool {
 	return mcpTool{
 		Name:        "channel_reply_decision",
-		Description: "Close one routed receipt or a group host @owner wake. For a host, supply inbound_receipt_id. Its status card records the reason.",
+		Description: "Close one routed receipt or a group host @owner wake. For a host with multiple receipts, supply inbound_receipt_id. Its status card records the reason.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -502,13 +504,17 @@ func (s *Server) callChannelMCPTool(writer http.ResponseWriter, request *http.Re
 			toolError("invalid channel_reply_decision arguments")
 			return
 		}
-		receiptID, err := s.channelMCPReceiptID(request, claims, input.InboundReceiptID)
+		receiptID := strings.TrimSpace(input.InboundReceiptID)
+		var err error
+		if receiptID == "" {
+			receiptID, err = s.app.AgentChannelDecisionReceiptID(request.Context(), claims)
+		}
 		if _, ambiguous := store.IsChannelRouteError(err); ambiguous {
 			toolError(err.Error())
 			return
 		}
 		if err != nil {
-			toolError("this Turn has no routed channel message to resolve")
+			toolError("No default receipt for this Turn. Pass inbound_receipt_id.")
 			return
 		}
 		if err := s.app.SetAgentChannelReplyDecision(request.Context(), claims, "end", receiptID, input.Reason); err != nil {

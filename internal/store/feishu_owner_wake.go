@@ -19,8 +19,16 @@ func (s *Store) migrateFeishuOwnerWake(ctx context.Context) error {
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=220)`).Scan(&applied); err != nil || applied {
 		return err
 	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('channel_feishu_groups') WHERE name='wake_on_owner_mention')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE channel_feishu_groups ADD COLUMN wake_on_owner_mention INTEGER NOT NULL DEFAULT 0 CHECK(wake_on_owner_mention IN (0,1))`); err != nil {
+			return err
+		}
+	}
 	if _, err = tx.ExecContext(ctx, `
- ALTER TABLE channel_feishu_groups ADD COLUMN wake_on_owner_mention INTEGER NOT NULL DEFAULT 0 CHECK(wake_on_owner_mention IN (0,1));
  INSERT INTO schema_migrations(version,applied_at) VALUES(220,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`); err != nil {
 		return err
 	}

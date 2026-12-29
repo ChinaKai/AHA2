@@ -727,7 +727,13 @@ const channelRoundTargetSQL = `
 	JOIN channel_inbox_dedup r ON r.id=json_extract(i.payload_json,'$.channel_receipt_id')
 	WHERE i.task_id=? AND i.round_id=? AND i.category='chat' AND i.kind='user_message' AND r.conversation_id=?
 	  AND r.state='processed' AND r.outcome<>'listening_only'
+	  AND (?4='' OR r.id=?4) AND ` + channelHostReceiptOpenSQL + `
 	ORDER BY +i.sequence DESC LIMIT 1`
+
+func channelHostReplyReceipt(payload map[string]any, conversationID string) string {
+	receipts, _ := payload["host_reply_receipts"].(map[string]any)
+	return stringValue(receipts[conversationID])
+}
 
 func channelDeliveryTarget(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -766,7 +772,11 @@ func channelDeliveryTarget(ctx context.Context, db interface {
 		setChannelReplyTarget(target, normalizedPayloadJSON, sourcePayload["kind"] == "agent_outreach")
 	} else if taskID != "" && roundID != "" {
 		var receiptPayload, actorID string
-		err := db.QueryRowContext(ctx, channelRoundTargetSQL, taskID, roundID, conversationID).Scan(&receiptPayload, &actorID)
+		pinned := channelHostReplyReceipt(sourcePayload, conversationID)
+		err := db.QueryRowContext(ctx, channelRoundTargetSQL, taskID, roundID, conversationID, pinned).Scan(&receiptPayload, &actorID)
+		if err != nil && (pinned != "" || !errors.Is(err, sql.ErrNoRows)) {
+			return nil, err
+		}
 		if err == nil {
 			setChannelReplyTarget(target, receiptPayload, false)
 			if target["reply_message_id"] != "" {
@@ -1155,12 +1165,14 @@ const channelReplyInboxSQL = `
 	WHERE task_id=? AND target_agent_id='main' AND ` + channelInboxReceiptFilter + `
 	ORDER BY sequence DESC LIMIT 1`
 
+const channelReplyEndedPredicate = `(json_extract(payload_json,'$.status_reason')='reply_decision_end'
+ OR json_extract(payload_json,'$.receipt_reply_end') IS NOT NULL)`
+
 const channelReplyEndedSQL = `
 	SELECT EXISTS(
 		SELECT 1 FROM conversation_items
 		WHERE task_id=? AND ` + channelStatusReceiptFilter + `
-		  AND (json_extract(payload_json,'$.status_reason')='reply_decision_end'
-		       OR json_extract(payload_json,'$.receipt_reply_end') IS NOT NULL)
+		  AND ` + channelReplyEndedPredicate + `
 	)`
 
 // EnqueueAgentChannelReplyFrom is EnqueueAgentChannelReplyWithMentions for a

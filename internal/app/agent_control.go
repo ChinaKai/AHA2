@@ -265,11 +265,15 @@ func (s *Service) AgentGlobalSkillAllowed(ctx context.Context, call AgentCallCon
 // with the list of its receipts, so the caller names the message instead of
 // the server guessing the first or the latest one.
 func (s *Service) TurnDefaultChannelContext(ctx context.Context, call AgentCallContext) (map[string]any, error) {
-	channelContext, batchErr := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
 	receipts, err := s.store.TurnChannelReceipts(ctx, call.Task.ID, call.Turn.ID)
 	if err != nil {
 		return nil, err
 	}
+	return s.defaultChannelContext(ctx, call, receipts)
+}
+
+func (s *Service) defaultChannelContext(ctx context.Context, call AgentCallContext, receipts []store.TurnChannelReceipt) (map[string]any, error) {
+	channelContext, batchErr := s.store.ChannelContextForInboxBatch(ctx, call.Turn.InboxBatchID)
 	if err := store.TurnChannelSourcesError(receipts); err != nil {
 		return nil, err
 	}
@@ -304,6 +308,41 @@ func (s *Service) AgentChannelReceiptID(ctx context.Context, claims agentapi.Cla
 		return "", ErrAgentCallForbidden
 	}
 	return channelMCPReceipt(channelContext)
+}
+
+// AgentChannelDecisionReceiptID also accepts a single host owner wake.
+// Unlike routed replies, silence applies to one host receipt even when
+// several questions arrived in the very same topic.
+func (s *Service) AgentChannelDecisionReceiptID(ctx context.Context, claims agentapi.Claims) (string, error) {
+	call, err := s.AgentCallContext(ctx, claims, true)
+	if err != nil {
+		return "", err
+	}
+	receipts, err := s.store.TurnChannelReceipts(ctx, call.Task.ID, call.Turn.ID)
+	if err != nil {
+		return "", err
+	}
+	if id, err := hostDecisionReceipt(receipts); id != "" || err != nil {
+		return id, err
+	}
+	c, err := s.defaultChannelContext(ctx, call, receipts)
+	if err != nil {
+		return "", err
+	}
+	return channelMCPReceipt(c)
+}
+
+func hostDecisionReceipt(receipts []store.TurnChannelReceipt) (string, error) {
+	for _, r := range receipts {
+		if r.RouteMode != "group_qa" {
+			continue
+		}
+		if len(receipts) == 1 && ownerWakeHost(r.Context) {
+			return r.ReceiptID, nil
+		}
+		return "", &store.ChannelRouteError{Code: store.ChannelRouteErrorReceiptRequired, Message: "请用 inbound_receipt_id 指定本轮要静默结案的 @owner 消息"}
+	}
+	return "", nil
 }
 
 // channelMCPReceipt accepts a group or private task_route context. Both modes

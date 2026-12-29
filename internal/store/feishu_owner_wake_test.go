@@ -42,3 +42,23 @@ func TestFeishuOwnerWakeMigrationFromV219(t *testing.T) {
 		}
 	}
 }
+
+func TestFeishuOwnerWakeMigrationExistingColumn(t *testing.T) {
+	f := newMultiGroupFixture(t)
+	i, chat := f.instanceA, f.groupA1.ExternalChatID
+	if _, _, err := f.database.SetFeishuGroupReception(f.ctx, i.ID, i.OwnerID, chat, true, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.db.ExecContext(f.ctx, `UPDATE channel_feishu_groups SET wake_on_owner_mention=1 WHERE instance_id=? AND chat_id=?`, i.ID, chat); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.database.db.ExecContext(f.ctx, `DELETE FROM schema_migrations WHERE version=220`); err != nil {
+		t.Fatal(err)
+	}
+	db := reopenAfterMigration(t, f.database, f.path)
+	defer db.Close()
+	var enabled bool
+	if err := db.db.QueryRowContext(f.ctx, `SELECT wake_on_owner_mention FROM channel_feishu_groups WHERE instance_id=? AND chat_id=?`, i.ID, chat).Scan(&enabled); err != nil || !enabled || migrationVersionCount(t, db, 220) != 1 {
+		t.Fatalf("existing column migration: enabled=%v err=%v", enabled, err)
+	}
+}

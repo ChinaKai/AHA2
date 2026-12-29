@@ -1,10 +1,13 @@
 package httpapi
 
 import (
-	"github.com/ChinaKai/AHA2/internal/domain"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/ChinaKai/AHA2/internal/domain"
 )
 
 func TestFeishuOwnerWakeTurn(t *testing.T) {
@@ -61,7 +64,11 @@ func TestFeishuOwnerWakeTurn(t *testing.T) {
 				t.Fatalf("tools: %v", names)
 			}
 			if tc.end {
-				result := coreMCPCallTool(t, url, token, "channel_reply_decision", map[string]any{"inbound_receipt_id": r.ID, "reason": "私人安排"})
+				args := map[string]any{"reason": "私人安排"}
+				if tc.bound {
+					args["inbound_receipt_id"] = r.ID
+				}
+				result := coreMCPCallTool(t, url, token, "channel_reply_decision", args)
 				if result.IsError {
 					t.Fatal(result.Text)
 				}
@@ -100,5 +107,139 @@ func TestFeishuOwnerWakeTurn(t *testing.T) {
 				t.Fatal("missing @ statistics")
 			}
 		})
+	}
+}
+
+// The host mirrors one final answer. Ending a live receipt must not silence
+// another question or change the quoted message, topic or mentioned sender.
+func TestFeishuHostMixedReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		firstBot, endFirst, endLast bool
+		firstThread, lastThread     string
+	}{
+		{"bot_then_silent_owner", true, false, true, "", ""},
+		{"owner_then_silent_owner", false, false, true, "omt_first", "omt_first"},
+		{"same_topic_latest_open", false, false, false, "omt_same", "omt_same"},
+		{"both_ended", false, true, true, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMultiSourceHarness(t)
+			chat := h.groupA.ExternalChatID
+			if _, err := h.channels.SetFeishuGroupReception(h.ctx, h.owner.ID, h.instance.ID, chat, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.channels.SetFeishuGroupOwnerWake(h.ctx, h.owner.ID, h.instance.ID, chat, true); err != nil {
+				t.Fatal(err)
+			}
+			send := func(label, thread string, bot bool) domain.ChannelInboxReceipt {
+				e := domain.ChannelInboundEnvelope{ExternalEventID: "event-" + label, ExternalMessageID: "om_" + label, ChatType: "group",
+					ExternalChatID: chat, ExternalSenderID: "ou_" + label, SenderType: "user", SenderDisplayName: label,
+					ThreadID: thread, Content: "question " + label, MentionedBot: bot}
+				if thread != "" {
+					e.RootID = "root_" + thread
+				}
+				if !bot {
+					e.Mentions = []domain.ChannelMention{{ExternalUserID: "owner-open"}}
+				}
+				return h.inbound(e)
+			}
+			first := send("first", tc.firstThread, tc.firstBot)
+			turn := h.nextTurn(h.groupA.HostTaskID)
+			token := h.token(turn)
+			last := send("last", tc.lastThread, false)
+			var live []domain.LiveInboxMessage
+			var cursor int64
+			h.takeLive(token, &cursor, &live, 1)
+			if live[0].Payload["channel_receipt_id"] != last.ID || live[0].RoundID != turn.RoundID {
+				t.Fatal("second receipt missing from the live round")
+			}
+			mcp := h.server.URL + "/api/v1/agent/channel/mcp"
+			implicit := coreMCPCallTool(t, mcp, token, "channel_reply_decision", map[string]any{"reason": "省略回执"})
+			if !implicit.IsError || !strings.Contains(implicit.Text, "inbound_receipt_id") {
+				t.Fatalf("ambiguous decision: %s", implicit.Text)
+			}
+			end := func(id string) {
+				t.Helper()
+				result := coreMCPCallTool(t, mcp, token, "channel_reply_decision", map[string]any{"inbound_receipt_id": id, "reason": "私人安排"})
+				if result.IsError {
+					t.Fatal(result.Text)
+				}
+			}
+			if tc.endFirst {
+				end(first.ID)
+			}
+			if tc.endLast {
+				end(last.ID)
+			}
+			h.executor.release <- struct{}{}
+			waitForTaskStatus(t, h.database, turn.TaskID, domain.TaskWaitingUser)
+			deliveries, err := h.database.ChannelDeliveries(h.ctx, h.instance.ID, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var group []domain.ChannelDelivery
+			for _, d := range deliveries {
+				if d.ConversationID == h.groupA.ID {
+					group = append(group, d)
+				}
+			}
+			if tc.endFirst && tc.endLast {
+				if len(group) != 0 {
+					t.Fatal("closed receipts produced a delivery")
+				}
+				return
+			}
+			if len(group) != 1 {
+				t.Fatalf("got %d host deliveries, want 1", len(group))
+			}
+			want, thread := "first", tc.firstThread
+			if !tc.endLast {
+				want, thread = "last", tc.lastThread
+			}
+			root := ""
+			if thread != "" {
+				root = "root_" + thread
+			}
+			target, err := h.database.ChannelDeliveryTarget(h.ctx, h.groupA.ID, group[0].SourceEventSequence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if target["reply_message_id"] != "om_"+want || target["thread_id"] != thread || target["root_id"] != root || target["mention_user_ids"] != `["ou_`+want+`"]` {
+				t.Fatalf("wrong host target for %s: %v", want, target)
+			}
+		})
+	}
+}
+
+func TestFeishuOwnerWakeDecisionToolOnce(t *testing.T) {
+	h := newMultiSourceHarness(t)
+	chat := h.groupA.ExternalChatID
+	if _, err := h.channels.SetFeishuGroupReception(h.ctx, h.owner.ID, h.instance.ID, chat, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.channels.SetFeishuGroupOwnerWake(h.ctx, h.owner.ID, h.instance.ID, chat, true); err != nil {
+		t.Fatal(err)
+	}
+	// The host also has an active route from another conversation.
+	if _, err := h.database.ActivateOwnerChannelTaskRoute(h.ctx, h.instance.ID, h.groupB.ID, h.groupA.HostTaskID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	h.group(h.groupA, "host-start", "", "question")
+	req := h.nextRequest(h.groupA.HostTaskID)
+	status, names, _ := coreMCPToolsList(t, h.server.URL+"/api/v1/agent/channel/mcp", h.token(req.Turn))
+	if status != http.StatusOK {
+		t.Fatalf("tools/list status %d", status)
+	}
+	for _, tools := range [][]string{req.AllowedTools, names} {
+		count := 0
+		for _, name := range tools {
+			if strings.TrimPrefix(name, "mcp__aha2_channel__") == "channel_reply_decision" {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("decision tool count=%d", count)
+		}
 	}
 }

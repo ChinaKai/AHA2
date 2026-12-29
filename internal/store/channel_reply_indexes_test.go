@@ -72,7 +72,7 @@ func TestChannelReplyQueryPlans(t *testing.T) {
 		{"reply ended", channelReplyEndedSQL, "idx_conversation_channel_receipt (task_id=? AND <expr>=?)", []any{"task", "receipt"}},
 		{"group state", channelGroupReplyStateSQL, roundIndex, []any{"task", "round", "endpoint", "chat", "chat", "receipt", "receipt"}},
 		{"group match", channelGroupReplyMatchesRoundSQL, roundIndex, []any{"task", "round", "endpoint", "chat", "chat"}},
-		{"delivery target", channelRoundTargetSQL, roundIndex, []any{"task", "round", "chat"}},
+		{"delivery target", channelRoundTargetSQL, roundIndex, []any{"task", "round", "chat", "receipt"}},
 		{"host receipt", feishuHostReceiptSQL, roundIndex, []any{"task", "round", "instance", "chat"}},
 		{"bot dialogue", channelBotDialogueSQL, "idx_conversation_channel_dialogue (task_id=? AND <expr>=?)", []any{"task", "chat"}},
 		{"reply inbox", channelReplyInboxSQL, inboxIndex, []any{"task", "receipt"}},
@@ -80,6 +80,9 @@ func TestChannelReplyQueryPlans(t *testing.T) {
 	} {
 		plan := strings.Join(explainQueryPlan(t, db, q.query, q.args...), "\n")
 		t.Logf("%s: %s", q.name, plan)
+		if strings.Contains(q.query, channelHostReceiptOpenSQL) && !strings.Contains(plan, "idx_conversation_channel_receipt (task_id=? AND <expr>=?)") {
+			t.Errorf("%s: missing indexed receipt lookup", q.name)
+		}
 		if !strings.Contains(plan, q.index) || strings.Contains(plan, "idx_conversation_task") {
 			t.Errorf("%s: expected a search using %s", q.name, q.index)
 		}

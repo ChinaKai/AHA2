@@ -68,7 +68,8 @@ const feishuHostReceiptSQL = `
 	FROM conversation_items m
 	JOIN channel_inbox_dedup r ON r.id=json_extract(m.payload_json,'$.channel_receipt_id')
 	WHERE m.task_id=? AND m.round_id=? AND m.category='chat' AND m.kind='user_message'
-	  AND r.instance_id=? AND r.conversation_id=? AND r.state='processed'`
+	  AND r.instance_id=? AND r.conversation_id=? AND r.state='processed'
+	  AND ` + channelHostReceiptOpenSQL
 
 func (s *Store) prepareFeishuHook(ctx context.Context, instance, id, lease string, monthly bool, requestID string, uploaded bool, now time.Time) (*FeishuHookDelivery, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -157,7 +158,10 @@ func (s *Store) prepareFeishuHook(ctx context.Context, instance, id, lease strin
 	}
 	receipt := stringValue(original["reply_to_receipt_id"])
 	if kind == "agent_reply" && receipt == "" && route == "" {
-		// A host answer without an explicit receipt is safe only for a single
+		receipt = channelHostReplyReceipt(original, conversation)
+	}
+	if kind == "agent_reply" && receipt == "" && route == "" {
+		// A legacy host answer without a pinned receipt is safe only for a single
 		// inbound question. Never guess based on the latest message in a group.
 		err = tx.QueryRowContext(ctx, feishuHostReceiptSQL, task, round, instance, conversation).Scan(&receipt)
 		if err != nil {

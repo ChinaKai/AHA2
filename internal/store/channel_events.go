@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -91,17 +92,6 @@ func channelTargetsTx(ctx context.Context, tx *sql.Tx, source domain.ChannelSour
 			if !state.matches {
 				continue
 			}
-			// A host normally mirrors the final answer. An explicit end applies
-			// only to the chosen receipt, even if another arrived in this Turn.
-			if item.Kind == "conversation_host" {
-				ended, err := channelReceiptEndReasonTx(ctx, tx, source.TaskID, state.receiptID)
-				if err != nil {
-					return nil, err
-				}
-				if ended != "" {
-					continue
-				}
-			}
 			item.ReceiptID, item.ThreadID = state.receiptID, state.threadID
 			item.IsBot, item.Decision, item.BotTurns = state.isBot, state.decision, state.turnCount
 		}
@@ -116,9 +106,26 @@ func projectChannelTx(ctx context.Context, tx *sql.Tx, source domain.ChannelSour
 			return err
 		}
 	}
+	// Pin each host's chosen receipt on the source only. A later message
+	// in the same round must not retarget a queued answer or its attachments.
+	var hostReceipts map[string]string
+	for _, target := range targets {
+		if target.Kind == "conversation_host" && target.ReceiptID != "" {
+			if hostReceipts == nil {
+				hostReceipts = make(map[string]string)
+			}
+			hostReceipts[target.ConversationID] = target.ReceiptID
+		}
+	}
+	sourcePayload := source.SemanticPayload
+	if len(hostReceipts) > 0 {
+		sourcePayload = make(map[string]any, len(source.SemanticPayload)+1)
+		maps.Copy(sourcePayload, source.SemanticPayload)
+		sourcePayload["host_reply_receipts"] = hostReceipts
+	}
 	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO channel_source_events(id,source_key,source_revision,task_id,round_id,turn_id,conversation_item_id,event_class,event_type,semantic_payload_json,occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		source.ID, source.SourceKey, source.SourceRevision, source.TaskID, source.RoundID, source.TurnID, source.ConversationItemID,
-		source.EventClass, source.EventType, encodeJSON(source.SemanticPayload), timeString(source.OccurredAt))
+		source.EventClass, source.EventType, encodeJSON(sourcePayload), timeString(source.OccurredAt))
 	if err != nil {
 		return err
 	}
@@ -323,20 +330,30 @@ type channelBotReplyState struct {
 	threadID    string
 }
 
+// Host selection and legacy delivery lookups take task_id as ?1 and
+// alias the candidate receipt as r. Unary + removes the TEXT affinity of
+// r.id so SQLite can seek both columns of the sparse expression index.
+const channelHostReceiptOpenSQL = `NOT EXISTS (
+	SELECT 1 FROM conversation_items
+	WHERE task_id=?1 AND (` + channelStatusReceiptSQL + `)=+r.id
+	  AND (` + channelStatusReceiptSQL + `) IS NOT NULL
+	  AND ` + channelReplyEndedPredicate + `
+)`
+
 // Unary + preserves the integer order but stops SQLite from scanning all
 // chat items in sequence order for LIMIT 1. Sort only this round's matches.
 const channelGroupReplyStateSQL = `
-	SELECT item.payload_json,receipt.id
+	SELECT item.payload_json,r.id
 	FROM conversation_items item
-	JOIN channel_inbox_dedup receipt ON receipt.id=json_extract(item.payload_json,'$.channel_receipt_id')
+	JOIN channel_inbox_dedup r ON r.id=json_extract(item.payload_json,'$.channel_receipt_id')
 	WHERE item.task_id=? AND item.round_id=? AND item.category='chat' AND item.kind='user_message'
 	  AND json_extract(item.payload_json,'$.channel_context.endpoint')=?
 	  AND json_extract(item.payload_json,'$.channel_context.conversation_id')=?
-	  AND receipt.conversation_id=? AND receipt.state='processed'
-	  AND (COALESCE(json_extract(receipt.normalized_payload_json,'$.mentioned_bot'),0)=1
-	       OR json_extract(receipt.normalized_payload_json,'$.mentioned_owner')=1
-	       OR COALESCE(json_extract(receipt.normalized_payload_json,'$.thread_id'),'')<>'')
-	  AND (?='' OR receipt.id=?)
+	  AND r.conversation_id=? AND r.state='processed' AND r.outcome<>'listening_only'
+	  AND (COALESCE(json_extract(r.normalized_payload_json,'$.mentioned_bot'),0)=1
+	       OR json_extract(r.normalized_payload_json,'$.mentioned_owner')=1
+	       OR COALESCE(json_extract(r.normalized_payload_json,'$.thread_id'),'')<>'')
+	  AND ((?='' AND ` + channelHostReceiptOpenSQL + `) OR r.id=?)
 	ORDER BY +item.sequence DESC LIMIT 1`
 
 func channelGroupReplyStateTx(ctx context.Context, tx *sql.Tx, taskID, roundID, turnID, conversationID, receiptID string) (channelBotReplyState, error) {
