@@ -172,11 +172,15 @@ func portableProjectSQL(column string) string {
 var portableOutboxSQL = portableSyncSQL + portableProjectSQL("payload_json")
 var portableConflictSQL = portableSyncSQL + portableProjectSQL("local_payload_json") + portableProjectSQL("remote_payload_json")
 
+// A batch can share one clock tick. sync_outbox is a rowid table, so the
+// implicit rowid preserves insertion order (parents before children) on ties.
+var pendingSyncSQL = `SELECT id,scope,object_type,object_id,operation,payload_json,base_version,source_version,idempotency_key,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM sync_outbox AS item WHERE scope=? AND status='pending' AND ` + portableOutboxSQL + ` AND (next_attempt_at='' OR next_attempt_at<=?) ORDER BY created_at,rowid LIMIT ?`
+
 func (s *Store) PendingSync(ctx context.Context, scope string, limit int, now time.Time) ([]domain.SyncOutboxItem, error) {
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,scope,object_type,object_id,operation,payload_json,base_version,source_version,idempotency_key,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM sync_outbox AS item WHERE scope=? AND status='pending' AND `+portableOutboxSQL+` AND (next_attempt_at='' OR next_attempt_at<=?) ORDER BY created_at,id LIMIT ?`, scope, timeString(now), limit)
+	rows, err := s.db.QueryContext(ctx, pendingSyncSQL, scope, timeString(now), limit)
 	if err != nil {
 		return nil, err
 	}

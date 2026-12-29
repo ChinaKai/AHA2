@@ -220,3 +220,34 @@ func TestSchemaV36RemovesOnlyCurrentDeviceMirrors(t *testing.T) {
 func syncedWorkspaceTestID(owner string) string {
 	return "remote-workspace-" + owner
 }
+
+func TestPendingSyncPreservesBatchOrderForEqualTimestamps(t *testing.T) {
+	ctx := t.Context()
+	db := openCurrentSchemaTestStore(t, ctx)
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	item := func(id, kind, objectID string) domain.SyncOutboxItem {
+		return domain.SyncOutboxItem{
+			ID: id, Scope: "default", CreatedAt: now,
+			Object: domain.SyncObject{Type: kind, ID: objectID, Operation: "upsert", IdempotencyKey: id},
+		}
+	}
+	batch := []domain.SyncOutboxItem{
+		item("sync_ff", "task", "device:task"),
+		item("sync_bb", "task_agent", "device:task:main"),
+		item("sync_aa", "task_memory", "device:task"),
+	}
+	if err := db.EnqueueSyncBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{1, len(batch)} {
+		got, err := db.PendingSync(ctx, "default", limit, now)
+		if err != nil || len(got) != limit {
+			t.Fatalf("limit %d returned %d items, err=%v", limit, len(got), err)
+		}
+		for i := range got {
+			if got[i].ID != batch[i].ID {
+				t.Errorf("limit %d item %d = %s, want %s", limit, i, got[i].Object.Type, batch[i].Object.Type)
+			}
+		}
+	}
+}

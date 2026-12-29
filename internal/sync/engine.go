@@ -301,12 +301,10 @@ func (e *Engine) applyPulledObjects(ctx context.Context, pending []domain.SyncOb
 				continue
 			}
 			if err != nil {
-				// SQLITE_BUSY is transient and belongs to the run, not to the
-				// object: quarantining would mark it delivered and fabricate a
-				// conflict, hiding the failure from the runner's RetryBusy
-				// wrapper and silently dropping the object. A canceled run must
-				// also stop instead of recording every remaining object as bad.
-				if store.IsSQLiteBusy(err) || ctx.Err() != nil {
+				// A failed dependency lookup says nothing about the object.
+				// Stop before marking it delivered, and let SQLITE_BUSY reach
+				// the runner's RetryBusy wrapper.
+				if errors.Is(err, store.ErrDatabaseUnavailable) || store.IsSQLiteBusy(err) || ctx.Err() != nil {
 					return nil, nil, err
 				}
 				if quarantineErr := e.quarantineObject(ctx, object); quarantineErr != nil {

@@ -390,7 +390,15 @@ func applyTaskGraphObject(ctx context.Context, database *store.Store, obj domain
 		return errors.New("remote task graph object has no owner_device_id")
 	}
 	if _, err := database.Project(ctx, envelope.ProjectID); err != nil {
-		return fmt.Errorf("project dependency %s: %w", envelope.ProjectID, err)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: project dependency %s: %w", store.ErrDatabaseUnavailable, envelope.ProjectID, err)
+		}
+		if _, tombstoneErr := database.SyncTombstone(ctx, TypeProject, envelope.ProjectID); tombstoneErr == nil {
+			return nil
+		} else if !errors.Is(tombstoneErr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: project tombstone %s: %w", store.ErrDatabaseUnavailable, envelope.ProjectID, tombstoneErr)
+		}
+		return waitForDependency(fmt.Errorf("project dependency %s: %w", envelope.ProjectID, err))
 	}
 	if obj.Type == TypeWorkspace {
 		var meta workspaceMetadata
@@ -417,17 +425,17 @@ func applyTaskGraphObject(ctx context.Context, database *store.Store, obj domain
 	if obj.Type != TypeTask {
 		exists, err := database.RemoteTaskObjectExists(ctx, envelope.OwnerDeviceID, TypeTask, envelope.TaskID)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: task dependency %s: %w", store.ErrDatabaseUnavailable, envelope.TaskID, err)
 		}
 		if !exists {
 			deleted, tombstoneErr := database.RemoteGraphTombstoned(ctx, TypeTask, ownedGraphWireID(envelope.OwnerDeviceID, envelope.TaskID))
 			if tombstoneErr != nil {
-				return tombstoneErr
+				return fmt.Errorf("%w: task tombstone %s: %w", store.ErrDatabaseUnavailable, envelope.TaskID, tombstoneErr)
 			}
 			if deleted {
 				return nil
 			}
-			return fmt.Errorf("task dependency %s is missing", envelope.TaskID)
+			return waitForDependency(fmt.Errorf("task dependency %s is missing", envelope.TaskID))
 		}
 	} else if obj.ID != ownedGraphWireID(envelope.OwnerDeviceID, envelope.TaskID) {
 		return errors.New("task wire ownership mismatch")

@@ -8,7 +8,7 @@ import (
 // TestLargeTableQueryPlanGuard asserts EXPLAIN QUERY PLAN for high-frequency
 // queries across AHA2's largest tables (conversation_items, agent_inbox,
 // events, messages, channel_delivery_outbox, channel_inbox_dedup,
-// sync_history_changes, audit_events) so schema or query edits cannot silently
+// sync_history_changes, sync_outbox, audit_events) so schema or query edits cannot silently
 // regress them into full-table scans or wide per-task scans.
 //
 // Every guard directly reuses the production SQL constant or query builder so
@@ -271,7 +271,7 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 			forbidAny: []string{"SCAN "},
 		},
 
-		// audit_events & sync_history_changes
+		// audit_events, sync_history_changes & sync_outbox
 		{
 			name:      "audit_events.taskMemoryFinalize",
 			query:     memoryFinalizeSQL,
@@ -285,6 +285,13 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 			args:      []any{100},
 			wantAll:   []string{"SCAN c", "SEARCH t USING INDEX sqlite_autoindex_tasks_1 (id=?) LEFT-JOIN", "SEARCH w USING INDEX sqlite_autoindex_workspaces_1 (id=?) LEFT-JOIN"},
 			forbidAny: []string{"USE TEMP B-TREE FOR ORDER BY"},
+		},
+		{
+			name:      "sync_outbox.PendingSync",
+			query:     pendingSyncSQL,
+			args:      []any{"default", "2026-01-01T00:00:00Z", 100},
+			wantAll:   []string{"SEARCH item USING INDEX idx_sync_outbox_pending (scope=? AND status=?)"},
+			forbidAny: []string{"SCAN "},
 		},
 	}
 
