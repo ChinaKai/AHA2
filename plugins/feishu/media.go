@@ -252,6 +252,9 @@ func normalizedInboundMentions(message *channeltypes.NormalizedMessage, selfBotO
 func (bot inboundBotIdentity) inboundMentions(message *channeltypes.NormalizedMessage, selfID string) []map[string]any {
 	result := []map[string]any{}
 	for i, mention := range message.Mentions {
+		if mention.Key == "@_all" || mention.Key == "@all" {
+			continue
+		}
 		externalID := strings.TrimSpace(mention.OpenID)
 		if externalID == "" {
 			externalID = strings.TrimSpace(mention.UserID)
@@ -266,6 +269,14 @@ func (bot inboundBotIdentity) inboundMentions(message *channeltypes.NormalizedMe
 			"external_user_id": externalID,
 			"display_name":     strings.TrimSpace(mention.Name),
 			"is_bot":           mention.IsBot,
+		}
+		// A user_id fallback remains useful for contacts, but must never
+		// impersonate the configured owner's Open ID. New cores supply the hint.
+		if message.ChatType == "group" && externalID == bot.wakeOwners[message.ChatID] {
+			if mention.OpenID != externalID {
+				continue
+			}
+			item["key"] = mention.Key
 		}
 		// Older cores reject unknown JSON fields.
 		if bot.reportMentionProof && bot.verifiedBotMention(message, i) {

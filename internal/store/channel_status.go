@@ -116,7 +116,8 @@ func (s *Store) ReconcileChannelMessageStatuses(
 	for _, inbound := range ordered {
 		channelContext, _ := inbound.payload["channel_context"].(map[string]any)
 		route, _ := channelContext["route"].(map[string]any)
-		if strings.TrimSpace(fmt.Sprint(route["mode"])) != "task_route" {
+		hostEnd := route["mode"] == "group_qa" && channelContext["mentioned_owner"] == true && terminalState == "decided_end" && receiptFilter == inbound.receiptID
+		if !hostEnd && strings.TrimSpace(fmt.Sprint(route["mode"])) != "task_route" {
 			continue
 		}
 		replyPayload, replyItemID, replyFound, err := channelReplyPayloadTx(ctx, tx, taskID, inbound.receiptID)

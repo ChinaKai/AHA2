@@ -32,7 +32,7 @@ func (s *Service) feishuGroupIngressRoute(ctx context.Context, instance domain.C
 	}
 	if conversation.ID == "" {
 		conversation, err = s.ensureFeishuGroupMetadata(ctx, instance, envelope)
-		if envelope.MentionedBot && errors.Is(err, store.ErrChannelGroupUnbound) {
+		if envelope.GroupMention() && errors.Is(err, store.ErrChannelGroupUnbound) {
 			return domain.ChannelTaskRoute{}, nil
 		}
 		if err != nil {

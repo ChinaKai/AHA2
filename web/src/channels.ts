@@ -688,8 +688,23 @@ function openGroupWebhook(instanceID: string, chatID: string, name: string): voi
 }
 
 
-function topicWakeHint(enabled: boolean, mode: string): string {
+function ownerWakeHint(receive: boolean, ownerBound: boolean, needsPermission: boolean): string {
+  if (!receive) return tr("请先开启「接收全量消息」。");
+  if (!ownerBound) return tr("请先绑定 owner。");
+  if (needsPermission) return tr("请先授权读取群消息。");
+  return tr("开启后，群内 @owner 也会唤醒。发送者权限不变，不适合代答时可静默跳过。");
+}
+
+export function saveGroupReception(instance: Pick<ChannelInstance, "id">, chatID: string, field: "wake_on_owner_mention" | "receive_all_messages", checked: boolean) {
+  return api.request<{group: NonNullable<ChannelConversationSummary["group"]>}>(
+    `/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/reception`,
+    {method: "PUT", body: JSON.stringify({[field]: checked})},
+  );
+}
+
+function topicWakeHint(enabled: boolean, mode: string, ownerWake = false): string {
   if (!enabled) return "请先开启「接收全量消息」。";
+  if (mode === "mention" && ownerWake) return tr("话题内需 @机器人或 @owner。");
   return mode === "mention" ? "话题内也要 @ 机器人。" : "机器人发过消息的话题可免 @ 唤醒。";
 }
 
@@ -730,7 +745,7 @@ export function groupAccessControls(access: ChannelGroupAccess | undefined, opti
   </div>`;
 }
 
-export function conversationCard(item: ChannelConversationSummary, workspaceOptions: ChannelGroupWorkspaceOption[] = []): string {
+export function conversationCard(item: ChannelConversationSummary, workspaceOptions: ChannelGroupWorkspaceOption[] = [], ownerBound = false, needsPermission = false): string {
   const kind = item.endpoint_kind === "group_digital_human" ? "群聊" : "私聊";
   const inbound = item.last_inbound_state
     ? `${item.last_inbound_state}${item.last_inbound_outcome ? ` · ${item.last_inbound_outcome}` : ""} · ${formatChannelTime(item.last_inbound_at)}`
@@ -749,11 +764,15 @@ export function conversationCard(item: ChannelConversationSummary, workspaceOpti
     <small data-group-reception-state>${group.receive_all_messages ? "已开启" : "仅 @"}</small>
   </label>
   <label class="channel-check">
-    <span><strong>话题唤醒方式</strong><br><small data-topic-wake-hint>${topicWakeHint(group.receive_all_messages, topicWakeMode)}</small></span>
+    <span><strong>话题唤醒方式</strong><br><small data-topic-wake-hint>${topicWakeHint(group.receive_all_messages, topicWakeMode, group.wake_on_owner_mention && ownerBound && !needsPermission)}</small></span>
     <select aria-label="话题唤醒方式" data-group-topic-wake="${topicWakeMode}" ${group.receive_all_messages ? "" : "disabled"}>
       <option value="full" ${topicWakeMode === "full" ? "selected" : ""}>全量唤醒</option>
       <option value="mention" ${topicWakeMode === "mention" ? "selected" : ""}>需 @</option>
     </select>
+  </label>
+  <label class="channel-check">
+    <span><strong>${tr("@owner 也唤醒")}</strong><br><small data-owner-wake-hint>${ownerWakeHint(group.receive_all_messages, ownerBound, needsPermission)}</small></span>
+    <span class="kv-skill-auto"><input type="checkbox" role="switch" aria-label="${tr("@owner 也唤醒")}" data-group-owner-wake ${group.wake_on_owner_mention ? "checked" : ""} ${group.receive_all_messages && ownerBound && !needsPermission ? "" : "disabled"}><span class="kv-skill-auto-track" aria-hidden="true"></span></span>
   </label>` : "";
   return `<article class="channel-conversation-card">
     <header><strong>${escapeHTML(item.display_name || `${kind}会话`)}</strong><span class="status ${item.status === "active" ? "good" : "warn"}">${kind}</span></header>
@@ -789,7 +808,7 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
   const render = (result: {conversations: ChannelConversationSummary[]; workspace_options?: ChannelGroupWorkspaceOption[]}) => {
     if (!dialog.isConnected) return;
     workspaceOptions = result.workspace_options || workspaceOptions;
-    const card = (item: ChannelConversationSummary) => conversationCard(item, workspaceOptions);
+    const card = (item: ChannelConversationSummary) => conversationCard(item, workspaceOptions, instance.owner_bound, needsPermission);
     const direct = result.conversations.filter(item => item.endpoint_kind === "assistant_dm");
     const groups = result.conversations.filter(item => item.endpoint_kind === "group_digital_human");
     const section = (title: string, items: ChannelConversationSummary[]) => `<section class="channel-conversation-section"><header><strong>${title}</strong><span>${items.length}</span></header><div class="channel-conversation-grid">${items.map(card).join("") || `<small>暂无${title}</small>`}</div></section>`;
@@ -798,7 +817,7 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
   const refreshGroups = async () => {
     if (!refreshButton) return;
     refreshButton.disabled = true;
-    const controls = body.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-group-reception], [data-group-topic-wake], [data-group-access-workspace], [data-group-access-knowledge]");
+    const controls = body.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-group-reception], [data-group-owner-wake], [data-group-topic-wake], [data-group-access-workspace], [data-group-access-knowledge]");
     const disabled = Array.from(controls, control => control.disabled);
     controls.forEach(control => { control.disabled = true; });
     status.textContent = "正在刷新群聊…";
@@ -863,11 +882,15 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
     const control = event.target;
     const isReception = control instanceof HTMLInputElement && control.hasAttribute("data-group-reception");
     const isMode = control instanceof HTMLSelectElement && control.hasAttribute("data-group-topic-wake");
-    if (!isReception && !isMode) return;
+    const isOwnerWake = control instanceof HTMLInputElement && control.hasAttribute("data-group-owner-wake");
+    if (!isReception && !isMode && !isOwnerWake) return;
     const card = control.closest(".channel-conversation-card");
     const reception = card?.querySelector<HTMLInputElement>("[data-group-reception]");
     const mode = card?.querySelector<HTMLSelectElement>("[data-group-topic-wake]");
-    if (!reception?.dataset.groupReception || !mode) return;
+    const ownerWake = card?.querySelector<HTMLInputElement>("[data-group-owner-wake]");
+    if (!reception?.dataset.groupReception || !mode || !ownerWake || control.disabled) return;
+    const previousOwnerWake = isOwnerWake ? !ownerWake.checked : ownerWake.checked;
+    ownerWake.disabled = true;
     const previousReception = isReception ? !reception.checked : reception.checked;
     const previousMode = mode.dataset.groupTopicWake || "full";
     const chatID = reception.dataset.groupReception;
@@ -875,28 +898,32 @@ function openChannelConversations(instance: ChannelInstance, uiOptions: {setMess
     mode.disabled = true;
     pendingSaves++;
     if (refreshButton) refreshButton.disabled = true;
-    const save = isReception ? api.request<{group: NonNullable<ChannelConversationSummary["group"]>}>(
-      `/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/reception`,
-      {method: "PUT", body: JSON.stringify({receive_all_messages: reception.checked})},
+    const save = !isMode ? saveGroupReception(instance, chatID,
+      isOwnerWake ? "wake_on_owner_mention" : "receive_all_messages", isOwnerWake ? ownerWake.checked : reception.checked,
     ) : api.request<{group: NonNullable<ChannelConversationSummary["group"]>}>(
       `/api/v1/channel-instances/${encodeURIComponent(instance.id)}/conversations/groups/${encodeURIComponent(chatID)}/topic-wake`,
       {method: "PUT", body: JSON.stringify({topic_wake_mode: mode.value})},
     );
     void save.then(({group}) => {
       reception.checked = group.receive_all_messages;
+      ownerWake.checked = group.wake_on_owner_mention;
       mode.value = mode.dataset.groupTopicWake = group.topic_wake_mode === "mention" ? "mention" : "full";
       const receptionState = card?.querySelector("[data-group-reception-state]");
       if (receptionState) receptionState.textContent = reception.checked ? "已开启" : "仅 @";
       const hint = card?.querySelector("[data-topic-wake-hint]");
-      if (hint) hint.textContent = topicWakeHint(reception.checked, mode.value);
+      if (hint) hint.textContent = topicWakeHint(reception.checked, mode.value, ownerWake.checked && instance.owner_bound && !needsPermission);
+      const ownerHint = card?.querySelector("[data-owner-wake-hint]");
+      if (ownerHint) ownerHint.textContent = ownerWakeHint(reception.checked, instance.owner_bound, needsPermission);
       status.textContent = "";
     }).catch(error => {
       reception.checked = previousReception;
+      ownerWake.checked = previousOwnerWake;
       mode.value = previousMode;
-      status.textContent = `保存${isReception ? "群开关" : "话题唤醒方式"}失败：${channelErrorMessage(error)}`;
+      status.textContent = `保存${!isMode ? "群开关" : "话题唤醒方式"}失败：${channelErrorMessage(error)}`;
     }).finally(() => {
       reception.disabled = false;
       mode.disabled = !reception.checked;
+      ownerWake.disabled = !reception.checked || !instance.owner_bound || needsPermission;
       pendingSaves--;
       if (refreshButton && pendingSaves === 0) refreshButton.disabled = false;
     });

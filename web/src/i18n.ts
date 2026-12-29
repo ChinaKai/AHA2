@@ -3041,6 +3041,12 @@ const enUS: Record<string, string> = {
 // same table is used by tr() and the DOM translation safety net below.
 const legacyEnglish: Record<string, string> = {
   "@ 备用机器人也唤醒": "Also wake the primary bot when the fallback bot is @mentioned",
+  "@owner 也唤醒": "Also wake on @owner",
+  "请先绑定 owner。": "Bind the owner first.",
+  "请先授权读取群消息。": "Grant access to group messages first.",
+  "请先开启「接收全量消息」。": "Turn on Receive all messages first.",
+  "开启后，群内 @owner 也会唤醒。发送者权限不变，不适合代答时可静默跳过。": "Mentioning the owner will also wake the assistant. Sender permissions stay the same. The assistant can stay silent when appropriate.",
+  "话题内需 @机器人或 @owner。": "Mention the bot or the owner in topics.",
   "需先确认目标群，授予原应用读取群消息的权限，并为本群开启「接收全量消息」。此开关不改变收件和发送方式。": "Verify the destination, grant the original app access to group messages and turn on Receive all messages for this group. This switch leaves reception and delivery settings unchanged.",
   "没有可确认的机器人 Open ID。旧记录可能缺少此信息，请在本群同一条消息里重新点选 @ 原机器人和备用机器人，附上正文，稍后刷新状态。": "No verified bot Open ID. Older records may lack this information. Select both bots with @ again in one group message, add text, then refresh the status.",
   "原绑定已失效，请核对权限和机器人后重新选择。": "The previous binding is inactive. Check permissions and select the bot again.",

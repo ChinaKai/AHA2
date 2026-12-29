@@ -126,11 +126,11 @@ func (s *Store) FeishuGroupMessageAllowlist(ctx context.Context, instance domain
 
 func scanFeishuGroup(scanner interface{ Scan(...any) error }) (domain.FeishuGroup, error) {
 	var group domain.FeishuGroup
-	err := scanner.Scan(&group.ChatID, &group.DisplayName, &group.ReceiveAllMessages, &group.TopicWakeMode, &group.UpdatedAt, &group.UpdatedBy)
+	err := scanner.Scan(&group.ChatID, &group.DisplayName, &group.ReceiveAllMessages, &group.TopicWakeMode, &group.WakeOnOwnerMention, &group.UpdatedAt, &group.UpdatedBy)
 	return group, err
 }
 
-const feishuGroupColumns = `chat_id,display_name,receive_all_messages,topic_wake_mode,updated_at,updated_by`
+const feishuGroupColumns = `chat_id,display_name,receive_all_messages,topic_wake_mode,wake_on_owner_mention,updated_at,updated_by`
 
 const FeishuGroupRefreshCommand = "sync_feishu_groups"
 

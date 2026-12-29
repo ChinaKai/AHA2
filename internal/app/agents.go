@@ -1387,6 +1387,7 @@ func inboxTemplateItems(items []domain.AgentInboxItem) []prompt.InboxTemplateIte
 				role = "unknown"
 			}
 			rendered.ChannelSenderRole = role
+			rendered.ChannelMentionedOwner = channelContext["mentioned_owner"] == true
 			if isOwner, ok := actor["is_owner"].(bool); ok {
 				rendered.ChannelSenderIsOwner = isOwner
 			} else {

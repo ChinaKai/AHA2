@@ -111,7 +111,7 @@ func feishuTopicWakes(ctx context.Context, tx *sql.Tx, instanceID, chatID, threa
 func isFeishuTopicMention(receipt domain.ChannelInboxReceipt) bool {
 	payload := receipt.NormalizedPayload
 	return receipt.EventType == "message" && payload["chat_type"] == "group" &&
-		payload["mentioned_bot"] == true && stringValue(payload["thread_id"]) != ""
+		(payload["mentioned_bot"] == true || payload["mentioned_owner"] == true) && stringValue(payload["thread_id"]) != ""
 }
 
 const restoreFeishuTopicOnMentionSQL = `

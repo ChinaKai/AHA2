@@ -279,6 +279,7 @@ type InboxTemplateItem struct {
 	ChannelSenderRole     string
 	ChannelSenderIsOwner  bool
 	ChannelSenderIsBot    bool
+	ChannelMentionedOwner bool
 	ChannelReceiptID      string
 	ChannelConversation   string
 	MentionedParticipants string
@@ -349,10 +350,10 @@ var builtinTemplates = []domain.PromptTemplate{
 	{ID: "role.sub", Name: "Sub Agent", Layer: "role", Description: "Sub 的聚焦执行和隔离职责", Editable: true, Required: true, Version: 3},
 	{ID: "identity.task-agent", Name: "Task Agent Identity", Layer: "identity", Description: "代码与项目任务场景身份", Editable: true, Required: false, Version: 2},
 	{ID: "identity.channel-assistant", Name: "Channel Assistant Identity", Layer: "identity", Description: "Owner 私聊渠道助手身份", Editable: true, Required: false, Version: 2},
-	{ID: "identity.channel-digital-human", Name: "Channel Digital Human Identity", Layer: "identity", Description: "受限群聊电子人身份", Editable: true, Required: false, Version: 3},
+	{ID: "identity.channel-digital-human", Name: "Channel Digital Human Identity", Layer: "identity", Description: "受限群聊电子人身份", Editable: true, Required: false, Version: 4},
 	{ID: "identity.pet-task", Name: "Pet Task Identity", Layer: "identity", Description: "宠物 Task 的电子分身定位、owner-delegate 权限和 core/worklog 路径", Editable: true, Required: false, Version: 15},
 	{ID: "channel.web", Name: "AHA Web Channel", Layer: "channel", Description: "Web 渠道消息行为", Editable: true, Required: false, Version: 2},
-	{ID: "channel.external-channel", Name: "External Channel", Layer: "channel", Description: "外部渠道消息行为", Editable: true, Required: false, Version: 9},
+	{ID: "channel.external-channel", Name: "External Channel", Layer: "channel", Description: "外部渠道消息行为", Editable: true, Required: false, Version: 10},
 	{ID: "policy.auto", Name: "Auto Collaboration", Layer: "policy", Description: "AHA 自动协作策略", Editable: true, Required: false, Version: 3},
 	{ID: "policy.single", Name: "Single Agent", Layer: "policy", Description: "单 Agent 策略", Editable: true, Required: false, Version: 2},
 	{ID: "protocol.knowledge", Name: "Knowledge Protocol", Layer: "protocol", Description: "按 index 渐进读取知识并形成反馈与修订闭环", Editable: true, Required: false, Version: 3},
@@ -369,7 +370,7 @@ var builtinTemplates = []domain.PromptTemplate{
 	{ID: "section.task-workspace", Name: "Task And Workspace Section", Layer: "section", Description: "Task 与 Workspace 摘要、任务状态卡", Editable: true, Required: true, Version: 5},
 	{ID: "section.available-context", Name: "Available Context Section", Layer: "section", Description: "可用上下文入口列表段落", Editable: true, Required: true, Version: 3},
 	{ID: "section.current-inbox", Name: "Current Inbox Section", Layer: "section", Description: "当前 Inbox Batch 段落", Editable: true, Required: true, Version: 1},
-	{ID: "section.inbox-batch-content", Name: "Inbox Batch Content", Layer: "section", Description: "Inbox 消息、渠道来源、引用上下文和附件引用的内容模板", Editable: true, Required: true, Version: 4},
+	{ID: "section.inbox-batch-content", Name: "Inbox Batch Content", Layer: "section", Description: "Inbox 消息、渠道来源、引用上下文和附件引用的内容模板", Editable: true, Required: true, Version: 5},
 	{ID: "resource.agent-api", Name: "Agent API Reference File", Layer: "resource", Description: "Agent API 的 HTTP 参考；内置 MCP 工具不覆盖时查阅", Editable: false, Required: true, Version: 21},
 	{ID: "resource.attachment-protocol", Name: "Attachment Protocol File", Layer: "resource", Description: "只读参考模板；附件上传、绑定与回执规程", Editable: false, Required: true, Version: 1},
 	{ID: "resource.group-permissions", Name: "Group Permission Rules File", Layer: "resource", Description: "只读参考模板；群聊 task_route 的 Owner 权限申请规则", Editable: false, Required: false, Version: 2},
@@ -454,6 +455,11 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"582e336503f8d647fd9024909a2b8496ec35f8ef16198d6638f31878d17c57ff": true,
 	},
 	"section.inbox-batch-content": {
+		// Defaults before Feishu owner wake (English and Chinese, LF and CRLF).
+		"0bc52cfd9aaa5aebfe598d220989888df9c5bad059a8d442449368f225cbc494": true,
+		"0dadc73aeb1a310e06863600ed3e738386ad3f3662e9e0e4ec31ca982b755acb": true,
+		"2e05de1d71ed9fd39483159bdf421b333f9883dea4806bac86488cccb6cff907": true,
+		"37a8b23c6722466a18a729573da0fadbbcf6569c606c0c48060b68d49f7504a2": true,
 		"5fa0f46660226c7ccc0d18c91ae55a813230b3651194dee277e3fe180df2356d": true,
 		// The builtins before the prompt rewrite that explains the system, gives
 		// each rule its reason, and moves the per-Turn sections last (en, zh-CN;
@@ -562,6 +568,11 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"642ea6fb568b5270ce68df58b46e0532e47e087f24a532871144eeac41d91250": true,
 	},
 	"channel.external-channel": {
+		// Defaults before Feishu owner wake (English and Chinese, LF and CRLF).
+		"781338f51c4e6072547eaa62c22b46dcd849ead134bf7b6c8fd21cc372dcd60a": true,
+		"59b0ba66e83ba7fae70340b87c905518e60a692b06269ba12f49492dd5eef857": true,
+		"8b7a4e6aa654c50947813cc727cca85558e0ae549c8f6c762812a85caf7e4862": true,
+		"d692bea513fe1f89ba4f4fa42acf83c6294f6fd8c1209f4c896201ea3e11d891": true,
 		// Defaults before the Feishu document write guidance (English and Chinese, LF and CRLF).
 		"bf117edb4dc302c7d92e3a465e97d4348866fb6354da2b2a941bab5c50b37e8a": true,
 		"6f8d4219b3dd7a972cd55cc02af419d3b54d0e065d9bd774ecfc09fe7394293f": true,
@@ -605,6 +616,11 @@ var supersededBuiltinOverrideHashes = map[string]map[string]bool{
 		"0d7c05a9f4788c79531cefeda920013fc5d0a8af8a071758f1c7723b58c4e772": true,
 	},
 	"identity.channel-digital-human": {
+		// Defaults before Feishu owner wake (English and Chinese, LF and CRLF).
+		"62691da9ee63ffafb1244df39e61f11c6669b4e1a19f86871c80cc69cb1e69e5": true,
+		"8af221deb2996c97d24043677e41d3e15e72348830fc5171486d85d29ccdf71f": true,
+		"fb7473f4603971dda7622c0e78b1fdff62dc04a91fa54d98628fe32b3f28d94e": true,
+		"13dcde80b6f05d7a4f88719e0e6dbcf25f94d72f494f43c361f16511d187ea4c": true,
 		// The builtins before the prompt rewrite that explains the system, gives
 		// each rule its reason, and moves the per-Turn sections last (en, zh-CN;
 		// LF and CRLF).

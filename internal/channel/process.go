@@ -53,6 +53,7 @@ type pluginBootstrap struct {
 	GroupMessageAllowlist []string `json:"group_message_allowlist,omitempty"`
 
 	FeishuBotMentionProof bool              `json:"feishu_bot_mention_proof,omitempty"`
+	GroupWakeOwners       map[string]string `json:"group_wake_owners,omitempty"`
 	GroupWakeBots         map[string]string `json:"group_wake_bots,omitempty"`
 }
 
@@ -238,6 +239,9 @@ func (s *Service) ensurePluginProcess(instanceID, rawCapability string) error {
 	bootstrap.GroupMessageAllowlist, err = s.store.FeishuGroupMessageAllowlist(runCtx, instance)
 	if err == nil && len(bootstrap.GroupMessageAllowlist) > 0 {
 		bootstrap.GroupWakeBots, err = s.store.FeishuWakeHints(runCtx, instance)
+		if err == nil {
+			bootstrap.GroupWakeOwners, err = s.store.FeishuOwnerWakeHints(runCtx, instance.ID)
+		}
 	}
 	if err != nil {
 		s.processMu.Unlock()

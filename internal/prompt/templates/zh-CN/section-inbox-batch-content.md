@@ -5,6 +5,7 @@
 ## Inbox {{.Sequence}} [{{.SourceKind}}，来自 {{.SourceAgentID}}]
 {{if .CreatedAt}}消息时间：{{.CreatedAt}}
 {{end}}{{if .ChannelSender}}渠道发送者：{{.ChannelSender}}{{if .ChannelSenderRole}}（角色={{.ChannelSenderRole}}{{if .ChannelSenderIsBot}}，Bot{{end}}{{if not .ChannelSenderIsOwner}}，非 owner{{end}}）{{end}}
+{{end}}{{if .ChannelMentionedOwner}}唤醒原因：对方 @owner 本人，未直接 @机器人。
 {{end}}{{if .ChannelReceiptID}}渠道回执：{{.ChannelReceiptID}}
 {{end}}{{if .ChannelConversation}}渠道会话：{{.ChannelConversation}}
 {{end}}{{if .MentionedParticipants}}被提及参与者：{{.MentionedParticipants}}

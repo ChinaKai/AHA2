@@ -19,6 +19,7 @@ import (
 // through health reports. A bootstrap hint must never renew itself.
 type inboundBotIdentity struct {
 	reportMentionProof bool
+	wakeOwners         map[string]string
 	wakeBots           map[string]string
 	appID, tenantID    string
 	fallback           string
@@ -46,7 +47,7 @@ func (runtime *runtimeClient) newInboundChannel(ctx context.Context, boot bootst
 		allowlist = nil
 	}
 	ch := larkchannel.NewChannel(client, ws, inboundChannelOptions(allowlist)...)
-	bot := inboundBotIdentity{reportMentionProof: boot.FeishuBotMentionProof, wakeBots: boot.GroupWakeBots, appID: boot.AppID, tenantID: boot.ProviderTenantID, fallback: boot.BotOpenID, sdk: ch.GetBotIdentity}
+	bot := inboundBotIdentity{reportMentionProof: boot.FeishuBotMentionProof, wakeBots: boot.GroupWakeBots, wakeOwners: boot.GroupWakeOwners, appID: boot.AppID, tenantID: boot.ProviderTenantID, fallback: boot.BotOpenID, sdk: ch.GetBotIdentity}
 	id, name := feishuBotIdentity(ctx, client)
 	// Warm the SDK's own cache before it starts applying its group policy.
 	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -129,6 +130,20 @@ func (bot inboundBotIdentity) resolve(ctx context.Context, msg *channeltypes.Nor
 		msg.Mentions[i].IsBot = true
 	}
 	return id, true
+}
+
+// Bootstrap hints control collection only. The core checks the current owner.
+func (bot inboundBotIdentity) ownerMention(msg *channeltypes.NormalizedMessage) bool {
+	id := bot.wakeOwners[msg.ChatID]
+	if msg.ChatType != "group" || id == "" || id == "@_all" || id == "@all" {
+		return false
+	}
+	for _, m := range msg.Mentions {
+		if !m.IsBot && m.OpenID == id && m.Key != "@_all" && m.Key != "@all" {
+			return true
+		}
+	}
+	return false
 }
 
 // Never set MentionedBot for the fallback. Only the server knows whether the

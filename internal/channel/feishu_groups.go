@@ -22,6 +22,17 @@ func (s *Service) SetFeishuGroupReception(ctx context.Context, ownerID, instance
 	return group, err
 }
 
+func (s *Service) SetFeishuGroupOwnerWake(ctx context.Context, ownerID, instanceID, chatID string, enabled bool) (domain.FeishuGroup, error) {
+	if !validFeishuGroupID(chatID) {
+		return domain.FeishuGroup{}, fmt.Errorf("invalid Feishu group chat ID")
+	}
+	group, changed, err := s.store.SetFeishuGroupOwnerWake(ctx, instanceID, ownerID, chatID, enabled, s.now().UTC())
+	if err == nil && changed {
+		s.stopPluginProcess(instanceID)
+	}
+	return group, err
+}
+
 func (s *Service) SetFeishuGroupTopicWakeMode(ctx context.Context, ownerID, instanceID, chatID, mode string) (domain.FeishuGroup, error) {
 	if !validFeishuGroupID(chatID) {
 		return domain.FeishuGroup{}, fmt.Errorf("invalid Feishu group chat ID")

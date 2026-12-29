@@ -362,6 +362,7 @@ func TestFeishuWebhookWakeRefreshProcess(t *testing.T) {
 	f.check(f.db.UpsertChannelPlugin(f.ctx, plugin))
 	f.service.runCtx, f.service.runtimeBaseURL = f.ctx, "http://127.0.0.1:1"
 	defer f.service.stopPluginProcess(f.instance.ID)
+	wantOwner := ""
 	probe := func(want string) *managedPluginProcess {
 		t.Helper()
 		f.check(f.service.ensurePluginProcess(f.instance.ID, ""))
@@ -376,7 +377,7 @@ func TestFeishuWebhookWakeRefreshProcess(t *testing.T) {
 			data, err := os.ReadFile(file)
 			var got pluginBootstrap
 			if err == nil && json.Unmarshal(data, &got) == nil {
-				if !got.FeishuBotMentionProof || len(got.GroupMessageAllowlist) != 1 || got.GroupMessageAllowlist[0] != f.group.ExternalChatID || got.GroupWakeBots[f.group.ExternalChatID] != want {
+				if got.GroupWakeOwners[f.group.ExternalChatID] != wantOwner || !got.FeishuBotMentionProof || len(got.GroupMessageAllowlist) != 1 || got.GroupMessageAllowlist[0] != f.group.ExternalChatID || got.GroupWakeBots[f.group.ExternalChatID] != want {
 					t.Fatalf("wrong plugin mapping, want %q", want)
 				}
 				return proc
@@ -386,7 +387,23 @@ func TestFeishuWebhookWakeRefreshProcess(t *testing.T) {
 		t.Fatal("managed probe did not see bootstrap")
 		return nil
 	}
+	initial := probe("ou_bot")
+	f.setOwnerWake(true)
+	wantOwner = "ou_owner_fault"
+	active := probe("ou_bot")
+	if initial == active {
+		t.Fatal("missing owner hint reload")
+	}
+	f.setOwnerWake(true)
+	if active != probe("ou_bot") {
+		t.Fatal("unchanged owner preference restarted plugin")
+	}
+	f.setOwnerWake(false)
+	wantOwner = ""
 	first := probe("ou_bot")
+	if first == active {
+		t.Fatal("stale owner hint")
+	}
 	syncTestFeishuGroups(t, f.service, f.claims, f.group.ExternalChatID)
 	if probe("ou_bot") != first {
 		t.Fatal("restarted without binding changes")
@@ -413,6 +430,7 @@ func TestFeishuWebhookWakeProbeChild(t *testing.T) {
 		Proof  bool              `json:"feishu_bot_mention_proof"`
 		Groups []string          `json:"group_message_allowlist"`
 		Wake   map[string]string `json:"group_wake_bots"`
+		Owners map[string]string `json:"group_wake_owners"`
 	}
 	if json.NewDecoder(os.Stdin).Decode(&hints) != nil {
 		t.Fatal("bootstrap decode")

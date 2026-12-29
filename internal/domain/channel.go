@@ -246,6 +246,7 @@ type ChannelInboxReceipt struct {
 }
 
 type ChannelMention struct {
+	Key            string `json:"key,omitempty"`
 	FeishuBotAppID string `json:"feishu_bot_app_id,omitempty"` // Verified raw bot Open ID, scoped to this app.
 	ExternalUserID string `json:"external_user_id"`
 	DisplayName    string `json:"display_name"`
@@ -282,6 +283,8 @@ type FeishuWake struct {
 	BotID     string `json:"bot_id"`
 }
 
+func (e ChannelInboundEnvelope) GroupMention() bool { return e.MentionedBot || e.MentionedOwner }
+
 type ChannelInboundEnvelope struct {
 	FeishuWake        *FeishuWake          `json:"feishu_wake,omitempty"`
 	SchemaVersion     int                  `json:"schema_version"`
@@ -302,6 +305,7 @@ type ChannelInboundEnvelope struct {
 	SenderType        string               `json:"sender_type,omitempty"`
 	SenderIsBot       bool                 `json:"sender_is_bot,omitempty"`
 	Mentions          []ChannelMention     `json:"mentions,omitempty"`
+	MentionedOwner    bool                 `json:"mentioned_owner,omitempty"`
 	MentionedBot      bool                 `json:"mentioned_bot"`
 	ReplyContext      *ChannelReplyContext `json:"reply_context,omitempty"`
 	Resources         []map[string]any     `json:"resources,omitempty"`
@@ -417,6 +421,7 @@ type FeishuGroup struct {
 	ChatID             string `json:"chat_id"`
 	DisplayName        string `json:"display_name,omitempty"`
 	ReceiveAllMessages bool   `json:"receive_all_messages"`
+	WakeOnOwnerMention bool   `json:"wake_on_owner_mention"`
 	TopicWakeMode      string `json:"topic_wake_mode"`
 	UpdatedAt          string `json:"updated_at,omitempty"`
 	UpdatedBy          string `json:"updated_by,omitempty"`

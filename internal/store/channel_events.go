@@ -91,6 +91,17 @@ func channelTargetsTx(ctx context.Context, tx *sql.Tx, source domain.ChannelSour
 			if !state.matches {
 				continue
 			}
+			// A host normally mirrors the final answer. An explicit end applies
+			// only to the chosen receipt, even if another arrived in this Turn.
+			if item.Kind == "conversation_host" {
+				ended, err := channelReceiptEndReasonTx(ctx, tx, source.TaskID, state.receiptID)
+				if err != nil {
+					return nil, err
+				}
+				if ended != "" {
+					continue
+				}
+			}
 			item.ReceiptID, item.ThreadID = state.receiptID, state.threadID
 			item.IsBot, item.Decision, item.BotTurns = state.isBot, state.decision, state.turnCount
 		}
@@ -323,6 +334,7 @@ const channelGroupReplyStateSQL = `
 	  AND json_extract(item.payload_json,'$.channel_context.conversation_id')=?
 	  AND receipt.conversation_id=? AND receipt.state='processed'
 	  AND (COALESCE(json_extract(receipt.normalized_payload_json,'$.mentioned_bot'),0)=1
+	       OR json_extract(receipt.normalized_payload_json,'$.mentioned_owner')=1
 	       OR COALESCE(json_extract(receipt.normalized_payload_json,'$.thread_id'),'')<>'')
 	  AND (?='' OR receipt.id=?)
 	ORDER BY +item.sequence DESC LIMIT 1`
@@ -410,6 +422,7 @@ const channelGroupReplyMatchesRoundSQL = `
 		  AND json_extract(item.payload_json,'$.channel_context.inbound_receipt_id')=receipt.id
 		  AND receipt.conversation_id=? AND receipt.state='processed'
 		  AND (COALESCE(json_extract(receipt.normalized_payload_json,'$.mentioned_bot'),0)=1
+	       OR json_extract(receipt.normalized_payload_json,'$.mentioned_owner')=1
 		       OR COALESCE(json_extract(receipt.normalized_payload_json,'$.thread_id'),'')<>'')
 	)`
 

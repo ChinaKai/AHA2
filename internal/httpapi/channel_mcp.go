@@ -78,6 +78,9 @@ func (s *Server) agentChannelMCP(writer http.ResponseWriter, request *http.Reque
 						checkContacts = true
 					}
 				}
+				if s.app.HostOwnerWakeDecision(ctx, call.Turn.AgentID, call.Turn.InboxBatchID) {
+					tools = append(tools, channelReplyDecisionMCPTool())
+				}
 				if s.channels != nil {
 					contacts, outreach := s.channels.AgentChannelToolsAllowed(ctx, call, checkContacts)
 					if contacts {
@@ -182,24 +185,28 @@ func channelRoutingMCPTools() []mcpTool {
 				"additionalProperties": false,
 			},
 		},
-		{
-			Name:        "channel_reply_decision",
-			Description: "Close one routed channel receipt. Its status card records the reason.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"reason": map[string]any{
-						"type": "string", "description": "1-300 characters.",
-					},
-					"inbound_receipt_id": map[string]any{
-						"type": "string", "description": "Set to close a specific receipt, including live input.",
-					},
-				},
-				"required":             []string{"reason"},
-				"additionalProperties": false,
-			},
-		},
+		channelReplyDecisionMCPTool(),
 		channelContactsMCPTool(),
+	}
+}
+
+func channelReplyDecisionMCPTool() mcpTool {
+	return mcpTool{
+		Name:        "channel_reply_decision",
+		Description: "Close one routed receipt or a group host @owner wake. For a host, supply inbound_receipt_id. Its status card records the reason.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"reason": map[string]any{
+					"type": "string", "description": "1-300 characters.",
+				},
+				"inbound_receipt_id": map[string]any{
+					"type": "string", "description": "Set to close a specific receipt, including live input.",
+				},
+			},
+			"required":             []string{"reason"},
+			"additionalProperties": false,
+		},
 	}
 }
 

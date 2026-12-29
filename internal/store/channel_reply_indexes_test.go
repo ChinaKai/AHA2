@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-const dropChannelReplyIndexesSQL = `
+const dropChannelReplyIndexesSQL = dropFeishuOwnerWakeSQL + `
 	DROP INDEX idx_agent_inbox_channel_receipt;
 	DROP INDEX idx_conversation_channel_dialogue;
 	DELETE FROM schema_migrations WHERE version=219;`

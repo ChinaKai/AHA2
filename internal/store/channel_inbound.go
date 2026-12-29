@@ -27,7 +27,7 @@ func scanChannelInbox(scanner interface{ Scan(...any) error }) (domain.ChannelIn
 }
 
 func (s *Store) ReceiveChannelInbox(ctx context.Context, item domain.ChannelInboxReceipt) (domain.ChannelInboxReceipt, bool, error) {
-	if !isFeishuTopicMention(item) && item.NormalizedPayload["feishu_wake"] == nil {
+	if !isFeishuTopicMention(item) && item.NormalizedPayload["mentioned_owner"] != true && item.NormalizedPayload["feishu_wake"] == nil {
 		return receiveChannelInbox(ctx, s.db, item)
 	}
 	return s.ReceiveFeishuHostMention(ctx, item, "", "")
@@ -67,6 +67,11 @@ func receiveChannelInbox(ctx context.Context, db interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, item domain.ChannelInboxReceipt) (domain.ChannelInboxReceipt, bool, error) {
 	// Both routed and host receipts must still be eligible under the write lock.
+	if item.NormalizedPayload["mentioned_owner"] == true {
+		if err := checkFeishuOwnerWake(ctx, db, item.InstanceID, stringValue(item.NormalizedPayload["external_chat_id"]), stringValue(item.NormalizedPayload["owner_wake_id"])); err != nil {
+			return domain.ChannelInboxReceipt{}, false, err
+		}
+	}
 	if wake, ok := item.NormalizedPayload["feishu_wake"].(map[string]any); ok {
 		chat, _ := item.NormalizedPayload["external_chat_id"].(string)
 		app, _ := wake["app_id"].(string)
@@ -676,7 +681,7 @@ func (s *Store) ChannelContextForInboxBatch(ctx context.Context, batchID string)
 		return nil, sql.ErrNoRows
 	}
 	if latest != nil {
-		for _, key := range []string{"actor", "mentions", "inbound_receipt_id", "chat_display_name", "reply_context", "thread_id", "root_id", "group_batch_id"} {
+		for _, key := range []string{"actor", "mentions", "inbound_receipt_id", "chat_display_name", "reply_context", "thread_id", "root_id", "group_batch_id", "mentioned_owner", "mentioned_bot"} {
 			if child, exists := latest[key]; exists {
 				result[key] = child
 			}

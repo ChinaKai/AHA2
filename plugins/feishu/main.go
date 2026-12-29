@@ -45,6 +45,7 @@ type bootstrap struct {
 	GroupMessageAllowlist []string `json:"group_message_allowlist,omitempty"`
 
 	FeishuBotMentionProof bool              `json:"feishu_bot_mention_proof,omitempty"`
+	GroupWakeOwners       map[string]string `json:"group_wake_owners,omitempty"`
 	GroupWakeBots         map[string]string `json:"group_wake_bots,omitempty"`
 }
 
@@ -617,7 +618,7 @@ func (runtime *runtimeClient) inboundMessageHandler(client *lark.Client, allowli
 		threadID, rootID := inboundTopic(message)
 		restoreInboundMentionTypes(message)
 		wakeID := bot.wakeMention(message, selfBotOpenID)
-		listenOnly := message.ChatType == "group" && !message.MentionedBot && wakeID == "" && threadID == ""
+		listenOnly := message.ChatType == "group" && !message.MentionedBot && wakeID == "" && threadID == "" && !bot.ownerMention(message)
 		senderIsBot := inboundSenderIsBot(message)
 		acknowledge := message.ChatType == "p2p" || (message.ChatType == "group" && message.MentionedBot)
 		if acknowledge && !senderIsBot && reactions.claim(message.MessageID, time.Now()) {

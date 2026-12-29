@@ -566,13 +566,18 @@ func (s *Server) channelGroupReception(writer http.ResponseWriter, request *http
 	}
 	var payload struct {
 		ReceiveAllMessages *bool `json:"receive_all_messages"`
+		WakeOnOwnerMention *bool `json:"wake_on_owner_mention"`
 	}
-	if err := decodeJSON(request, &payload); err != nil || payload.ReceiveAllMessages == nil {
+	if err := decodeJSON(request, &payload); err != nil || (payload.ReceiveAllMessages == nil) == (payload.WakeOnOwnerMention == nil) {
 		writeError(writer, http.StatusBadRequest, "invalid_json")
 		return
 	}
 	session, _ := sessionFromContext(request.Context())
-	group, err := s.channels.SetFeishuGroupReception(request.Context(), session.OwnerID, request.PathValue("id"), request.PathValue("chatID"), *payload.ReceiveAllMessages)
+	save, enabled := s.channels.SetFeishuGroupReception, payload.ReceiveAllMessages
+	if payload.WakeOnOwnerMention != nil {
+		save, enabled = s.channels.SetFeishuGroupOwnerWake, payload.WakeOnOwnerMention
+	}
+	group, err := save(request.Context(), session.OwnerID, request.PathValue("id"), request.PathValue("chatID"), *enabled)
 	if err != nil {
 		writeChannelError(writer, err, "update_channel_group_reception_failed")
 		return

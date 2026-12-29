@@ -556,7 +556,11 @@ func (s *Service) mcpRuntimeForTurn(ctx context.Context, task domain.Task, agent
 		Turn: domain.Turn{TaskID: task.ID, AgentID: agentID, InboxBatchID: inboxBatchID},
 	})
 	channelRouted := slices.ContainsFunc(servers, func(server backend.MCPServer) bool { return server.Name == channelMCPName })
-	if (topicWake || docRead) && !channelRouted {
+	ownerDecision := s.HostOwnerWakeDecision(ctx, agentID, inboxBatchID)
+	if ownerDecision && !channelRouted {
+		allowed = append(allowed, "mcp__"+channelMCPName+"__channel_reply_decision")
+	}
+	if (topicWake || docRead || ownerDecision) && !channelRouted {
 		servers = append(servers, channelMCPServer(agentAPIURL))
 	}
 	if topicWake {

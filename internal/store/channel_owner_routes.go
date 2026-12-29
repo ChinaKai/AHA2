@@ -301,7 +301,7 @@ func (s *Store) ContinueChannelGroupTaskRoute(ctx context.Context, previous doma
 		WHERE route_id=? AND target_task_id=? AND receipt_id IN (
 		    SELECT id FROM channel_inbox_dedup WHERE conversation_id=?
 		      AND state IN ('received','processing')
-		      AND json_extract(normalized_payload_json,'$.mentioned_bot')=1
+		      AND (json_extract(normalized_payload_json,'$.mentioned_bot')=1 OR json_extract(normalized_payload_json,'$.mentioned_owner')=1)
 		)`, routeID, taskID, current.ID, current.TargetTaskID, current.ConversationID); err != nil {
 		return err
 	}
@@ -314,7 +314,7 @@ func (s *Store) ContinueChannelGroupTaskRoute(ctx context.Context, previous doma
 		WHERE conversation_id=? AND route_id IS NULL AND receipt_id IN (
 		    SELECT id FROM channel_inbox_dedup WHERE conversation_id=?
 		      AND state IN ('received','processing')
-		      AND json_extract(normalized_payload_json,'$.mentioned_bot')=1
+		      AND (json_extract(normalized_payload_json,'$.mentioned_bot')=1 OR json_extract(normalized_payload_json,'$.mentioned_owner')=1)
 		)`, routeID, taskID, current.ConversationID, current.ConversationID); err != nil {
 		return err
 	}
@@ -649,7 +649,7 @@ func (s *Store) feishuConversationInbound(ctx context.Context, summary *domain.C
 			SELECT received_at,state,outcome FROM channel_inbox_dedup
 			WHERE conversation_id=? AND event_type='message'
 			  AND outcome<>'listening_only'
-			  AND COALESCE(json_extract(normalized_payload_json,'$.mentioned_bot'),0)=?
+			  AND (COALESCE(json_extract(normalized_payload_json,'$.mentioned_bot'),0) OR COALESCE(json_extract(normalized_payload_json,'$.mentioned_owner'),0))=?
 			ORDER BY received_at DESC,id DESC LIMIT 1`, summary.ID, mentioned).Scan(&latest.At, &latest.State, &latest.Outcome)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err

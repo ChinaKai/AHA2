@@ -107,3 +107,51 @@ func TestInboundMessageKeepsOriginalText(t *testing.T) {
 		t.Fatal("listening file did not reach the runtime")
 	}
 }
+
+func TestOwnerWakeCollectsOnlyDirectMentions(t *testing.T) {
+	client := lark.NewClient("test", "mock", lark.WithHttpClient(mockHTTPClient{do: func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/auth/") {
+			return mediaTestResponse(200, `{"code":0,"tenant_access_token":"mock","expire":3600}`), nil
+		}
+		return mediaTestResponse(200, `{"code":0,"data":{}}`), nil
+	}}))
+	events := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Error(err)
+		}
+		events <- p
+		w.WriteHeader(202)
+	}))
+	defer server.Close()
+	rt := &runtimeClient{baseURL: server.URL, instanceID: "test", http: server.Client(), groupTopics: true}
+	bot := inboundBotIdentity{wakeOwners: map[string]string{"oc_test": "ou_owner"}}
+	fallback := &channeltypes.NormalizedMessage{ChatID: "oc_test", ChatType: "group", Mentions: []channeltypes.Mention{{Key: "@_user_1", UserID: "ou_owner"}}}
+	if bot.ownerMention(fallback) || len(bot.inboundMentions(fallback, "")) != 0 {
+		t.Fatal("user_id fallback treated as owner Open ID")
+	}
+	handler := rt.inboundMessageHandler(client, []string{"oc_test", "oc_other"}, bot, &channelHealthReporter{state: &channelHealthState{}})
+	for _, tc := range []struct {
+		key, chat string
+		bot, full bool
+	}{
+		{"@_user_1", "oc_test", false, true}, {"@_all", "oc_test", false, false}, {"@all", "oc_test", false, false}, {"@_user_1", "oc_other", false, false}, {"@_user_1", "oc_test", true, false},
+	} {
+		m := inboundReplyMessage("om_parent", "")
+		m.ChatType, m.ChatID, m.RawContentType = "group", tc.chat, "file"
+		m.Mentions = []channeltypes.Mention{{Key: tc.key, OpenID: "ou_owner", IsBot: tc.bot}}
+		m.Resources = []channeltypes.Resource{{Type: "file", FileName: "test.txt", FileKey: "test-file"}}
+		if err := handler(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+		p := <-events
+		file := p["resources"].([]any)[0].(map[string]any)
+		if (p["reply_context"] != nil) != tc.full || (file["file_key"] == "test-file") != tc.full {
+			t.Fatalf("wrong collection for %+v", tc)
+		}
+		if (tc.key == "@_all" || tc.key == "@all") && len(p["mentions"].([]any)) != 0 {
+			t.Fatal("broadcast forwarded as direct mention")
+		}
+	}
+}

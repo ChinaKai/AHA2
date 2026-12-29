@@ -5,6 +5,7 @@ Message times are server-local timestamps. Use them to order the batch and resol
 ## Inbox {{.Sequence}} [{{.SourceKind}} from {{.SourceAgentID}}]
 {{if .CreatedAt}}Message time: {{.CreatedAt}}
 {{end}}{{if .ChannelSender}}Channel sender: {{.ChannelSender}}{{if .ChannelSenderRole}} (role={{.ChannelSenderRole}}{{if .ChannelSenderIsBot}}, bot{{end}}{{if not .ChannelSenderIsOwner}}, NOT Owner{{end}}){{end}}
+{{end}}{{if .ChannelMentionedOwner}}Wake reason: the sender mentioned @owner, not the bot.
 {{end}}{{if .ChannelReceiptID}}Channel receipt: {{.ChannelReceiptID}}
 {{end}}{{if .ChannelConversation}}Channel conversation: {{.ChannelConversation}}
 {{end}}{{if .MentionedParticipants}}Mentioned participants: {{.MentionedParticipants}}

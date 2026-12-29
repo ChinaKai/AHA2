@@ -77,3 +77,29 @@ test("global channel settings no longer carry the group knowledge scope", async 
   assert.match(source, /body: JSON\.stringify\(\{workspace_id: workspace\.value, knowledge_enabled: knowledge\.checked\}\)/);
   assert.match(source, /已保存，群里下一句起生效。/);
 });
+
+test("owner mention wake preserves the saved preference and explains disabled states", () => {
+  const render = (receive, bound, enabled, needsPermission = false) => channels.conversationCard({
+    endpoint_kind: "group_digital_human",
+    group: {chat_id: "oc_test", receive_all_messages: receive, wake_on_owner_mention: enabled, topic_wake_mode: "mention"},
+  }, [], bound, needsPermission);
+  assert.match(render(false, true, true), /data-owner-wake-hint>请先开启「接收全量消息」。[\s\S]*data-group-owner-wake checked disabled/);
+  assert.match(render(true, false), /请先绑定 owner。[\s\S]*data-group-owner-wake +disabled/);
+  assert.match(render(true, true, false, true), /请先授权读取群消息。[\s\S]*data-group-owner-wake +disabled/);
+  assert.match(render(true, true), /话题唤醒方式[\s\S]*role="switch" aria-label="@owner 也唤醒" data-group-owner-wake +>/);
+  assert.match(render(true, true, true), /话题内需 @机器人或 @owner。[\s\S]*发送者权限不变，不适合代答时可静默跳过。[\s\S]*data-group-owner-wake checked >/);
+});
+
+test("the group switch sends just the selected flag to the group reception endpoint", async t => {
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ok: true}));
+  for (const field of ["wake_on_owner_mention", "receive_all_messages"]) {
+    for (const checked of [true, false]) {
+      await channels.saveGroupReception({id: "feishu/a"}, "oc_demo", field, checked);
+      const [path, options] = request.mock.calls.at(-1).arguments;
+      assert.equal(path, "/api/v1/channel-instances/feishu%2Fa/conversations/groups/oc_demo/reception");
+      assert.equal(options.method, "PUT");
+      assert.deepEqual(JSON.parse(options.body), {[field]: checked});
+    }
+  }
+  assert.equal(request.mock.callCount(), 4);
+});

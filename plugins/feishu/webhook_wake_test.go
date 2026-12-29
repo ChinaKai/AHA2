@@ -19,7 +19,7 @@ import (
 func TestFeishuWebhookWakeDispatcher(t *testing.T) {
 	ctx := context.Background()
 	boot := bootstrap{AppID: "cli_mock", AppSecret: "mock", ProviderTenantID: "tenant", GroupMessageAllowlist: []string{"oc_a"}, GroupWakeBots: map[string]string{"oc_a": "ou_backup"}}
-	if err := json.Unmarshal([]byte(`{"feishu_bot_mention_proof":true}`), &boot); err != nil {
+	if err := json.Unmarshal([]byte(`{"feishu_bot_mention_proof":true,"group_wake_owners":{"oc_a":"ou_owner"}}`), &boot); err != nil {
 		t.Fatal(err)
 	}
 	reactions := make(chan string, 16)
@@ -103,8 +103,21 @@ func TestFeishuWebhookWakeDispatcher(t *testing.T) {
 			t.Fatal("dropped quoted context")
 		}
 	}
+	const owner = `{"key":"@_user_3","id":{"open_id":"ou_owner"},"name":"Owner","mentioned_type":"user"}`
+	send("owner", "@_user_3", owner, `,"parent_id":"om_parent"`)
+	send("owner_main", "@_user_3 @_user_1", owner+","+main, "")
+	send("owner_backup", "@_user_3 @_user_2", owner+","+backup, "")
+	for _, id := range []string{"owner", "owner_main", "owner_backup"} {
+		p := next()
+		if p["external_message_id"] != "om_"+id || p["mentioned_bot"] != (id == "owner_main") || (p["feishu_wake"] != nil) != (id == "owner_backup") || p["mentioned_owner"] != nil {
+			t.Fatalf("wrong priority for %s", id)
+		}
+		if id == "owner" && p["reply_context"] == nil {
+			t.Fatal("owner mention lost reply")
+		}
+	}
 	seen := map[string]bool{}
-	for range 4 {
+	for range 5 {
 		select {
 		case path := <-reactions:
 			seen[path] = true
@@ -112,9 +125,14 @@ func TestFeishuWebhookWakeDispatcher(t *testing.T) {
 			t.Fatal("missing reaction")
 		}
 	}
-	for _, id := range []string{"dual", "primary", "backup", "fallback_id"} {
+	for _, id := range []string{"dual", "primary", "backup", "fallback_id", "owner_main"} {
 		if !seen["/open-apis/im/v1/messages/om_"+id+"/reactions"] {
 			t.Fatalf("unexpected reactions: %v", seen)
 		}
+	}
+	select {
+	case <-reactions:
+		t.Fatal("unexpected extra reaction")
+	case <-time.After(50 * time.Millisecond):
 	}
 }

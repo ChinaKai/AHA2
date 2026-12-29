@@ -43,6 +43,7 @@ func (s *Server) agentCapabilityMap(ctx context.Context, claims agentapi.Claims,
 	}
 	if s.store != nil {
 		channelReplyDecision, _ = s.store.HasActiveChannelTaskRoute(ctx, call.Task.ID)
+		channelReplyDecision = channelReplyDecision || s.app.HostOwnerWakeDecision(ctx, call.Turn.AgentID, call.Turn.InboxBatchID)
 	}
 	return map[string]bool{
 		"core_mcp": true, "core_mcp_write": s.app.AgentWriteAllowed(ctx, call),

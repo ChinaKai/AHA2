@@ -325,6 +325,28 @@ func channelMCPReceipt(channelContext map[string]any) (string, error) {
 	return receiptID, nil
 }
 
+func ownerWakeHost(c map[string]any) bool {
+	return channelRouteMode(c) == "group_qa" && c["provider"] == "feishu" && c["endpoint"] == domain.ChannelEndpointGroupDigitalHuman && c["mentioned_owner"] == true
+}
+
+// Offer the host a receipt-scoped end decision without enabling routed sends.
+// Check the group setting too, since another mention can arrive live.
+func (s *Service) HostOwnerWakeDecision(ctx context.Context, agentID, batchID string) bool {
+	if agentID != "main" || batchID == "" {
+		return false
+	}
+	c, err := s.store.ChannelContextForInboxBatch(ctx, batchID)
+	if err != nil || channelRouteMode(c) != "group_qa" || c["provider"] != "feishu" {
+		return false
+	}
+	if ownerWakeHost(c) {
+		return true
+	}
+	instance, _ := c["instance_id"].(string)
+	chat, _ := c["chat_id"].(string)
+	return s.store.FeishuOwnerWakeEnabled(ctx, instance, chat)
+}
+
 func (s *Service) SetAgentChannelReplyDecision(ctx context.Context, claims agentapi.Claims, decision, inboundReceiptID, reason string) error {
 	if decision != "continue" && decision != "end" {
 		return fmt.Errorf("channel reply decision must be continue or end")
@@ -358,8 +380,8 @@ func (s *Service) SetAgentChannelReplyDecision(ctx context.Context, claims agent
 		return ErrAgentCallForbidden
 	}
 	endpointKind := strings.TrimSpace(fmt.Sprint(channelContext["endpoint"]))
-	if channelRouteMode(channelContext) != "task_route" ||
-		(endpointKind != domain.ChannelEndpointGroupDigitalHuman && endpointKind != domain.ChannelEndpointAssistantDM) {
+	if !(decision == "end" && ownerWakeHost(channelContext)) && (channelRouteMode(channelContext) != "task_route" ||
+		(endpointKind != domain.ChannelEndpointGroupDigitalHuman && endpointKind != domain.ChannelEndpointAssistantDM)) {
 		return ErrAgentCallForbidden
 	}
 	if inboundReceiptID != "" {

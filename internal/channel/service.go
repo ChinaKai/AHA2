@@ -2063,6 +2063,8 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 	if envelope.FeishuWake != nil && (envelope.ChatType != "group" || envelope.EventType != "message") {
 		return domain.ChannelInboxReceipt{}, false, fmt.Errorf("invalid_envelope")
 	}
+	envelope.MentionedOwner = false // Derived only from current group and owner records.
+	var ownerWakeID string
 	feishuGroup := false
 	var route domain.ChannelTaskRoute
 	if envelope.ChatType == "group" && envelope.EventType == "message" {
@@ -2098,6 +2100,13 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 					envelope.FeishuWake = nil
 				}
 			}
+			if domain.FeishuFullGroupMessagesEnabled(instance.Config) {
+				ownerWakeID, err = s.store.FeishuOwnerMention(ctx, envelope)
+				if err != nil {
+					return domain.ChannelInboxReceipt{}, false, err
+				}
+				envelope.MentionedOwner = ownerWakeID != ""
+			}
 			route, err = s.feishuGroupIngressRoute(ctx, instance, envelope)
 			if err != nil {
 				s.logFeishuGroupRejection(ctx, envelope, err)
@@ -2118,6 +2127,9 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 		return domain.ChannelInboxReceipt{}, false, err
 	}
 	now := s.now().UTC()
+	if envelope.MentionedOwner {
+		normalized["owner_wake_id"] = ownerWakeID
+	}
 	if envelope.OccurredAt.IsZero() {
 		envelope.OccurredAt = now
 		normalized["occurred_at"] = envelope.OccurredAt
@@ -2130,7 +2142,7 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 	var duplicate bool
 	if route.ConversationID != "" {
 		stored, existing, groupErr := s.store.ReceiveChannelGroupMessage(ctx, receipt, route, envelope)
-		if envelope.MentionedBot && errors.Is(groupErr, store.ErrChannelGroupUnbound) {
+		if envelope.GroupMention() && errors.Is(groupErr, store.ErrChannelGroupUnbound) {
 			// The route may have been released since the ingress lookup.
 			// An explicit mention can still enter the original inbox.
 			receipt, duplicate, err = s.store.ReceiveFeishuHostMention(ctx, receipt, envelope.ExternalChatID, envelope.ExternalMessageID)
@@ -2138,7 +2150,7 @@ func (s *Service) ReceiveInbound(ctx context.Context, claims RuntimeClaims, enve
 			receipt, duplicate, err = stored, existing, groupErr
 			s.logFeishuGroupRejection(ctx, envelope, err)
 		}
-	} else if feishuGroup && envelope.MentionedBot {
+	} else if feishuGroup && envelope.GroupMention() {
 		receipt, duplicate, err = s.store.ReceiveFeishuHostMention(ctx, receipt, envelope.ExternalChatID, envelope.ExternalMessageID)
 	} else {
 		receipt, duplicate, err = s.store.ReceiveChannelInbox(ctx, receipt)
@@ -2217,6 +2229,15 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 	var groupRoute domain.ChannelTaskRoute
 	var groupReceipt store.ChannelGroupReceipt
 	if feishuGroup {
+		if envelope.MentionedOwner {
+			id, err := s.store.FeishuOwnerMention(ctx, envelope)
+			if err != nil {
+				return err
+			}
+			if id == "" || id != receipt.NormalizedPayload["owner_wake_id"] {
+				return store.ErrChannelGroupNotAllowed
+			}
+		}
 		if envelope.FeishuWake != nil {
 			matched, err := s.feishuWakeMatches(ctx, instance, envelope, false)
 			if err != nil {
@@ -2233,10 +2254,10 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		if !allowed {
 			return store.ErrChannelGroupNotAllowed
 		}
-		if !envelope.MentionedBot && envelope.ThreadID == "" {
+		if !envelope.GroupMention() && envelope.ThreadID == "" {
 			return fmt.Errorf("group mention is required")
 		}
-		groupConversation, groupRoute, err = s.feishuGroupRoute(ctx, instance.ID, envelope.ExternalChatID, envelope.MentionedBot)
+		groupConversation, groupRoute, err = s.feishuGroupRoute(ctx, instance.ID, envelope.ExternalChatID, envelope.GroupMention())
 		if err != nil && !errors.Is(err, store.ErrChannelGroupUnbound) {
 			return err
 		}
@@ -2244,7 +2265,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if !envelope.MentionedBot && groupReceipt.BatchID != "" {
+		if !envelope.GroupMention() && groupReceipt.BatchID != "" {
 			listened, err := s.store.ListenPendingFeishuTopic(ctx, receipt, groupReceipt, envelope, s.now().UTC())
 			if err != nil || listened {
 				return err
@@ -2252,14 +2273,14 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		}
 		if groupReceipt.BatchID != "" && (groupReceipt.ConversationID != groupConversation.ID ||
 			groupReceipt.RouteID != groupRoute.ID || (groupRoute.ID != "" && groupReceipt.TargetTaskID != groupRoute.TargetTaskID)) {
-			if !envelope.MentionedBot || groupReceipt.RouteID != "" {
+			if !envelope.GroupMention() || groupReceipt.RouteID != "" {
 				return store.ErrChannelGroupUnbound
 			}
 			// A host mention still reaches the current target if a Task was
 			// bound while the receipt was waiting.
 			groupReceipt = store.ChannelGroupReceipt{}
 		}
-		if !envelope.MentionedBot && groupReceipt.BatchID == "" {
+		if !envelope.GroupMention() && groupReceipt.BatchID == "" {
 			return store.ErrChannelGroupUnbound
 		}
 	}
@@ -2383,7 +2404,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 	}
 	if groupReceipt.BatchID != "" && ((groupReceipt.RouteID == "" && routeMode != "group_qa") ||
 		(groupReceipt.TargetTaskID != "" && groupReceipt.TargetTaskID != targetTaskID)) {
-		if !envelope.MentionedBot || groupReceipt.RouteID != "" {
+		if !envelope.GroupMention() || groupReceipt.RouteID != "" {
 			return store.ErrChannelGroupUnbound
 		}
 		groupReceipt = store.ChannelGroupReceipt{}
@@ -2396,7 +2417,7 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		return finishedErr
 	}
 	if finished.ID != "" {
-		if feishuGroup && !envelope.MentionedBot {
+		if feishuGroup && !envelope.GroupMention() {
 			return store.ErrChannelGroupUnbound
 		}
 		if groupReceipt.RouteID == "" {
@@ -2471,6 +2492,8 @@ func (s *Service) processInbound(ctx context.Context, receipt domain.ChannelInbo
 		provenance["thread_id"] = envelope.ThreadID
 		provenance["root_id"] = envelope.RootID
 		provenance["group_batch_id"] = groupReceipt.BatchID
+		provenance["mentioned_owner"] = envelope.MentionedOwner
+		provenance["mentioned_bot"] = envelope.MentionedBot
 		provenance["actor"].(map[string]any)["sender_type"] = envelope.SenderType
 	}
 	if envelope.ReplyContext != nil {

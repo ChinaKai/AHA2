@@ -193,19 +193,23 @@ func checkHostWakeItem(ctx context.Context, tx *sql.Tx, item domain.AgentInboxIt
 }
 
 func checkHostWakeReceipt(ctx context.Context, tx *sql.Tx, id, message string) error {
-	var instance, chat, app, bot, binding string
+	var instance, chat, app, bot, binding, ownerID string
 	err := tx.QueryRowContext(ctx, `SELECT instance_id,
  COALESCE(json_extract(normalized_payload_json,'$.external_chat_id'),''),
  COALESCE(json_extract(normalized_payload_json,'$.feishu_wake.app_id'),''),
  COALESCE(json_extract(normalized_payload_json,'$.feishu_wake.bot_id'),''),
- COALESCE(json_extract(normalized_payload_json,'$.feishu_wake.binding_id'),'')
+ COALESCE(json_extract(normalized_payload_json,'$.feishu_wake.binding_id'),''),
+ COALESCE(json_extract(normalized_payload_json,'$.owner_wake_id'),'')
  FROM channel_inbox_dedup WHERE id=? AND aha_message_id=?
- AND json_type(normalized_payload_json,'$.feishu_wake')='object'`, id, message).Scan(&instance, &chat, &app, &bot, &binding)
+ AND (json_type(normalized_payload_json,'$.feishu_wake')='object' OR json_extract(normalized_payload_json,'$.mentioned_owner')=1)`, id, message).Scan(&instance, &chat, &app, &bot, &binding, &ownerID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if ownerID != "" {
+		return checkFeishuOwnerWake(ctx, tx, instance, chat, ownerID)
 	}
 	return checkFeishuWake(ctx, tx, instance, chat, app, bot, binding)
 }

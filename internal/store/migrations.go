@@ -4575,6 +4575,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateChannelReplyIndexes(ctx); err != nil {
 		return fmt.Errorf("apply schema v219 channel reply indexes: %w", err)
 	}
+	if err := s.migrateFeishuOwnerWake(ctx); err != nil {
+		return fmt.Errorf("apply schema v220 Feishu owner mention: %w", err)
+	}
 	return nil
 }
 
