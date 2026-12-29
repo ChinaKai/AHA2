@@ -265,14 +265,21 @@ func channelSubscriptionAllows(endpointKind, subscriptionKind, eventClass, event
 	return true
 }
 
+const channelBotDialogueSQL = `
+	SELECT payload_json
+	FROM conversation_items
+	WHERE task_id=? AND ` + channelBotDialoguePredicate + `
+	  AND (` + channelBotConversationSQL + `)=?
+	ORDER BY sequence DESC`
+
 func (s *Store) ChannelBotDialogueTurnCount(ctx context.Context, taskID, conversationID string) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT payload_json
-		FROM conversation_items
-		WHERE task_id=? AND kind='user_message'
-		  AND json_extract(payload_json,'$.channel_context.conversation_id')=?
-		ORDER BY sequence DESC`,
-		taskID, conversationID)
+	return channelBotDialogueTurnCount(ctx, s.db, taskID, conversationID)
+}
+
+func channelBotDialogueTurnCount(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, taskID, conversationID string) (int, error) {
+	rows, err := db.QueryContext(ctx, channelBotDialogueSQL, taskID, conversationID)
 	if err != nil {
 		return 0, err
 	}
@@ -305,21 +312,25 @@ type channelBotReplyState struct {
 	threadID    string
 }
 
+// Unary + preserves the integer order but stops SQLite from scanning all
+// chat items in sequence order for LIMIT 1. Sort only this round's matches.
+const channelGroupReplyStateSQL = `
+	SELECT item.payload_json,receipt.id
+	FROM conversation_items item
+	JOIN channel_inbox_dedup receipt ON receipt.id=json_extract(item.payload_json,'$.channel_receipt_id')
+	WHERE item.task_id=? AND item.round_id=? AND item.category='chat' AND item.kind='user_message'
+	  AND json_extract(item.payload_json,'$.channel_context.endpoint')=?
+	  AND json_extract(item.payload_json,'$.channel_context.conversation_id')=?
+	  AND receipt.conversation_id=? AND receipt.state='processed'
+	  AND (COALESCE(json_extract(receipt.normalized_payload_json,'$.mentioned_bot'),0)=1
+	       OR COALESCE(json_extract(receipt.normalized_payload_json,'$.thread_id'),'')<>'')
+	  AND (?='' OR receipt.id=?)
+	ORDER BY +item.sequence DESC LIMIT 1`
+
 func channelGroupReplyStateTx(ctx context.Context, tx *sql.Tx, taskID, roundID, turnID, conversationID, receiptID string) (channelBotReplyState, error) {
 	state := channelBotReplyState{}
 	var payloadJSON string
-	if err := tx.QueryRowContext(ctx, `
-		SELECT item.payload_json,receipt.id
-		FROM conversation_items item
-		JOIN channel_inbox_dedup receipt ON receipt.id=json_extract(item.payload_json,'$.channel_receipt_id')
-		WHERE item.task_id=? AND item.round_id=? AND item.kind='user_message'
-		  AND json_extract(item.payload_json,'$.channel_context.endpoint')=?
-		  AND json_extract(item.payload_json,'$.channel_context.conversation_id')=?
-		  AND receipt.conversation_id=? AND receipt.state='processed'
-		  AND (COALESCE(json_extract(receipt.normalized_payload_json,'$.mentioned_bot'),0)=1
-		       OR COALESCE(json_extract(receipt.normalized_payload_json,'$.thread_id'),'')<>'')
-		  AND (?='' OR receipt.id=?)
-		ORDER BY item.sequence DESC LIMIT 1`,
+	if err := tx.QueryRowContext(ctx, channelGroupReplyStateSQL,
 		taskID, roundID, domain.ChannelEndpointGroupDigitalHuman, conversationID, conversationID, receiptID, receiptID,
 	).Scan(&payloadJSON, &state.receiptID); err != nil {
 		if err == sql.ErrNoRows {
@@ -345,34 +356,9 @@ func channelGroupReplyStateTx(ctx context.Context, tx *sql.Tx, taskID, roundID, 
 		_ = tx.QueryRowContext(ctx, `SELECT channel_reply_decision FROM turns WHERE id=? AND task_id=?`, turnID, taskID).Scan(&state.decision)
 	}
 	if state.isBot {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT item.payload_json
-			FROM conversation_items item
-			WHERE item.task_id=? AND item.kind='user_message'
-			  AND json_extract(item.payload_json,'$.channel_context.conversation_id')=?
-			ORDER BY item.sequence DESC`,
-			taskID, conversationID)
-		if err != nil {
-			return state, err
-		}
-		for rows.Next() {
-			var itemPayload string
-			if err := rows.Scan(&itemPayload); err != nil {
-				rows.Close()
-				return state, err
-			}
-			item := decodeJSON(itemPayload, map[string]any{})
-			itemContext, _ := item["channel_context"].(map[string]any)
-			itemActor, _ := itemContext["actor"].(map[string]any)
-			itemIsBot, _ := itemActor["is_bot"].(bool)
-			if !itemIsBot {
-				break
-			}
-			state.turnCount++
-		}
-		if err := rows.Close(); err != nil {
-			return state, err
-		}
+		var err error
+		state.turnCount, err = channelBotDialogueTurnCount(ctx, tx, taskID, conversationID)
+		return state, err
 	}
 	return state, nil
 }
@@ -412,25 +398,27 @@ func insertChannelRouteCardTx(ctx context.Context, tx *sql.Tx, source domain.Cha
 	return err
 }
 
+const channelGroupReplyMatchesRoundSQL = `
+	SELECT EXISTS(
+		SELECT 1
+		FROM conversation_items item
+		JOIN channel_inbox_dedup receipt
+		  ON receipt.id=json_extract(item.payload_json,'$.channel_receipt_id')
+		WHERE item.task_id=? AND item.round_id=? AND item.category='chat' AND item.kind='user_message'
+		  AND json_extract(item.payload_json,'$.channel_context.endpoint')=?
+		  AND json_extract(item.payload_json,'$.channel_context.conversation_id')=?
+		  AND json_extract(item.payload_json,'$.channel_context.inbound_receipt_id')=receipt.id
+		  AND receipt.conversation_id=? AND receipt.state='processed'
+		  AND (COALESCE(json_extract(receipt.normalized_payload_json,'$.mentioned_bot'),0)=1
+		       OR COALESCE(json_extract(receipt.normalized_payload_json,'$.thread_id'),'')<>'')
+	)`
+
 func channelGroupReplyMatchesRoundTx(ctx context.Context, tx *sql.Tx, taskID, roundID, conversationID string) (bool, error) {
 	if taskID == "" || roundID == "" || conversationID == "" {
 		return false, nil
 	}
 	var matches bool
-	err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1
-			FROM conversation_items item
-			JOIN channel_inbox_dedup receipt
-			  ON receipt.id=json_extract(item.payload_json,'$.channel_receipt_id')
-			WHERE item.task_id=? AND item.round_id=? AND item.kind='user_message'
-			  AND json_extract(item.payload_json,'$.channel_context.endpoint')=?
-			  AND json_extract(item.payload_json,'$.channel_context.conversation_id')=?
-			  AND json_extract(item.payload_json,'$.channel_context.inbound_receipt_id')=receipt.id
-			  AND receipt.conversation_id=? AND receipt.state='processed'
-			  AND (COALESCE(json_extract(receipt.normalized_payload_json,'$.mentioned_bot'),0)=1
-		       OR COALESCE(json_extract(receipt.normalized_payload_json,'$.thread_id'),'')<>'')
-		)`,
+	err := tx.QueryRowContext(ctx, channelGroupReplyMatchesRoundSQL,
 		taskID, roundID, domain.ChannelEndpointGroupDigitalHuman, conversationID, conversationID,
 	).Scan(&matches)
 	return matches, err

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,6 +91,61 @@ func enqueueTestDelivery(t *testing.T, database *Store, instance domain.ChannelI
 		t.Fatal(err)
 	}
 	return item
+}
+
+func TestChannelDeliveryClaimWaitsForWriterBeforeStartingLease(t *testing.T) {
+	db, err := Open(t.Context(), filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	instance, conversation := createDeliveryTestInstance(t, db)
+	start := time.Now().UTC()
+	item := enqueueTestDelivery(t, db, instance, conversation, 1, start.Add(time.Second))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tx, err := db.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var elapsed atomic.Int64
+	clock := func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+	waits := db.db.writer.Stats().WaitCount
+	done := make(chan error, 1)
+	var claimed []domain.ChannelDelivery
+	go func() {
+		var claimErr error
+		claimed, claimErr = db.ClaimChannelDeliveriesWithClock(ctx, instance.ID, 1, clock, 30*time.Second)
+		done <- claimErr
+	}()
+	for db.db.writer.Stats().WaitCount == waits {
+		select {
+		case err := <-done:
+			t.Fatalf("claim bypassed writer queue: %v", err)
+		case <-ctx.Done():
+			t.Fatal("claim never queued behind the writer")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	elapsed.Store(int64(time.Minute))
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].ID != item.ID {
+		t.Fatal("claim missed delivery that became available while queued")
+	}
+	d := claimed[0]
+	if !d.FirstAttemptAt.Equal(clock()) || !d.UpdatedAt.Equal(clock()) || !d.LeaseUntil.Equal(clock().Add(30*time.Second)) {
+		t.Fatalf("first=%v updated=%v until=%v after wait at %v", d.FirstAttemptAt, d.UpdatedAt, d.LeaseUntil, clock())
+	}
+	attempts, err := db.ChannelDeliveryAttempts(ctx, d.ID)
+	if err != nil || len(attempts) != 1 || !attempts[0].StartedAt.Equal(clock()) {
+		t.Fatalf("attempt start did not match lease: %v, %v", attempts, err)
+	}
 }
 
 func TestChannelDeliveryClaimUnblocksAfterDeadLetter(t *testing.T) {

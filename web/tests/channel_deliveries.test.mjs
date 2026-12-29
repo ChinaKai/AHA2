@@ -76,7 +76,11 @@ test("group webhook requires explicit confirmation and keeps secrets write-only"
   assert.match(fields, /data-hook-action="resume"/);
   assert.match(fields, /全群可见/);
   assert.match(fields, /图片需由原应用上传/);
-  for (const [reason, label] of [["mention_unavailable", /@ 对象不可用/], ["file_unsupported", /不支持普通文件/], ["image_unavailable", /图片上传失败/]]) {
+  for (const [reason, label] of [
+    ["mention_unavailable", /@ 对象不可用/], ["file_unsupported", /不支持普通文件/], ["image_unavailable", /图片上传失败/],
+    ["lease_expired", /投递租约已失效/], ["reserve_timeout", /发送前检查超时/],
+    ["reserve_canceled", /发送前检查已取消/], ["reserve_failed", /发送前检查失败/],
+  ]) {
     assert.match(channels.renderChannelDeliveryIssues("id", [delivery("bad", "dead_letter", {last_error_code: "feishu_webhook_" + reason})]), label);
   }
   assert.match(fields, /上次失败/);

@@ -63,8 +63,10 @@ func (s *Store) ResumeFeishuHook(ctx context.Context, instance, id, lease string
 	return s.prepareFeishuHook(ctx, instance, id, lease, false, "", true, now)
 }
 
-const feishuHookHostReplyReceiptSQL = `SELECT CASE WHEN COUNT(DISTINCT r.id)=1 THEN MIN(r.id) ELSE '' END
-	FROM conversation_items m JOIN channel_inbox_dedup r ON r.id=json_extract(m.payload_json,'$.channel_receipt_id')
+const feishuHostReceiptSQL = `
+	SELECT CASE WHEN COUNT(DISTINCT r.id)=1 THEN MIN(r.id) ELSE '' END
+	FROM conversation_items m
+	JOIN channel_inbox_dedup r ON r.id=json_extract(m.payload_json,'$.channel_receipt_id')
 	WHERE m.task_id=? AND m.round_id=? AND m.category='chat' AND m.kind='user_message'
 	  AND r.instance_id=? AND r.conversation_id=? AND r.state='processed'`
 
@@ -157,7 +159,7 @@ func (s *Store) prepareFeishuHook(ctx context.Context, instance, id, lease strin
 	if kind == "agent_reply" && receipt == "" && route == "" {
 		// A host answer without an explicit receipt is safe only for a single
 		// inbound question. Never guess based on the latest message in a group.
-		err = tx.QueryRowContext(ctx, feishuHookHostReplyReceiptSQL, task, round, instance, conversation).Scan(&receipt)
+		err = tx.QueryRowContext(ctx, feishuHostReceiptSQL, task, round, instance, conversation).Scan(&receipt)
 		if err != nil {
 			return nil, err
 		}
@@ -363,21 +365,30 @@ func (p *FeishuHookDelivery) media(ctx context.Context, tx *sql.Tx, source, msg 
 	return !p.Attachment || len(p.UploadIDs)+len(p.ImageKeys) == 1
 }
 
+var ErrFeishuHookLeaseExpired = errors.New("feishu webhook lease expired or no longer held")
+
 func validHookLease(ctx context.Context, tx *sql.Tx, h FeishuWebhook, id, lease, transport string, now time.Time) error {
+	var until string
 	var ok bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM channel_delivery_outbox d
- JOIN channel_conversations c ON c.id=d.conversation_id AND c.status='active' AND c.instance_id=d.instance_id
+	err := tx.QueryRowContext(ctx, `SELECT d.lease_until, EXISTS(SELECT 1 FROM channel_conversations c
  JOIN channel_endpoints e ON e.id=c.endpoint_id AND e.kind='group_digital_human' AND e.enabled=1
  JOIN channel_source_events src ON src.sequence=d.source_event_sequence
  JOIN channel_subscriptions s ON s.id=d.subscription_id AND s.instance_id=d.instance_id AND s.conversation_id=c.id AND s.source_task_id=src.task_id
  JOIN channel_delivery_attempts a ON a.delivery_id=d.id AND a.lease_id=d.lease_id AND a.transport=?
- WHERE d.instance_id=? AND c.external_chat_id=? AND d.id=? AND d.lease_id=? AND d.state='leased' AND d.lease_until>? AND a.hook_revision=?
+ WHERE c.id=d.conversation_id AND c.status='active' AND c.instance_id=d.instance_id AND c.external_chat_id=? AND a.hook_revision=?
  AND s.state<>'revoked' AND s.id NOT IN (`+staleRouteSubscriptions+`)
  AND ((s.kind='task_route' AND EXISTS(SELECT 1 FROM channel_task_routes r WHERE r.id=s.route_id AND r.conversation_id=c.id AND r.instance_id=d.instance_id AND r.target_task_id=src.task_id))
- OR (s.kind='conversation_host' AND s.state='active' AND c.host_task_id=src.task_id AND NOT EXISTS(SELECT 1 FROM channel_task_routes WHERE conversation_id=c.id AND state='active'))))`,
-		transport, h.InstanceID, h.ChatID, id, lease, timeString(now), h.Revision).Scan(&ok)
+ OR (s.kind='conversation_host' AND s.state='active' AND c.host_task_id=src.task_id AND NOT EXISTS(SELECT 1 FROM channel_task_routes WHERE conversation_id=c.id AND state='active'))))
+ FROM channel_delivery_outbox d WHERE d.instance_id=? AND d.id=? AND d.lease_id=? AND d.state='leased'`,
+		transport, h.ChatID, h.Revision, h.InstanceID, id, lease).Scan(&until, &ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrFeishuHookLeaseExpired
+	}
 	if err != nil {
 		return err
+	}
+	if !parseTime(until).After(now) {
+		return ErrFeishuHookLeaseExpired
 	}
 	if !ok {
 		return ErrChannelRevision

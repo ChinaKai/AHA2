@@ -89,7 +89,7 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 		},
 		{
 			name:      "conversation.feishuHookHostReplyReceipt",
-			query:     feishuHookHostReplyReceiptSQL,
+			query:     feishuHostReceiptSQL,
 			args:      []any{"task_1", "round_1", "inst_1", "conv_1"},
 			wantAll:   []string{"SEARCH m USING INDEX idx_conversation_user_claims (task_id=? AND round_id=?)", "SEARCH r USING INDEX sqlite_autoindex_channel_inbox_dedup_1 (id=?)"},
 			forbidAny: []string{"SCAN ", "idx_conversation_task"},

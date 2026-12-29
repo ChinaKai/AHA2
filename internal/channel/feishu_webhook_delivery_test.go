@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"path/filepath"
@@ -451,6 +452,57 @@ func TestFeishuWebhookUploadLeaseCannotAcknowledgeOrResend(t *testing.T) {
 	f.result(d.ID, "feishu_webhook_image_unavailable", "confirmed_failure")
 	if f.http.postCount() != 0 {
 		t.Fatal("photo lost silently")
+	}
+}
+
+func TestFeishuWebhookPrePostFailuresAreTerminal(t *testing.T) {
+	for _, tc := range []struct{ name, code string }{
+		{"expired", "feishu_webhook_lease_expired"},
+		{"timeout", "feishu_webhook_reserve_timeout"},
+		{"canceled", "feishu_webhook_reserve_canceled"},
+		{"storage", "feishu_webhook_reserve_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWebhookGroup(t, true)
+			d := f.outreach("do not send", []string{"zcore"}, nil)
+			ds, err := f.db.ClaimChannelDeliveries(f.ctx, f.instance.ID, 1, f.now, 30*time.Second)
+			f.check(err)
+			if len(ds) != 1 || ds[0].ID != d.ID {
+				t.Fatal("missing claim")
+			}
+			p, err := f.db.PrepareFeishuHook(f.ctx, f.instance.ID, d.ID, ds[0].LeaseID, false, "", f.now)
+			f.check(err)
+			if p == nil || p.Failure != "" {
+				t.Fatal("missing plan")
+			}
+			ctx := f.ctx
+			switch tc.name {
+			case "expired":
+				f.now = ds[0].LeaseUntil
+			case "timeout":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			case "canceled":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			case "storage":
+				execTestSQL(t, f.dataDir, "ALTER TABLE channel_task_contacts RENAME TO unavailable_contacts")
+			}
+			f.check(f.service.deliverFeishuHook(ctx, p))
+			f.result(d.ID, tc.code, "confirmed_failure")
+			page, err := f.db.ChannelDeadLetters(f.ctx, f.owner.ID, f.instance.ID, f.group.ID, "", 10)
+			f.check(err)
+			if len(page.Items) != 1 || page.Items[0].ErrorCode != tc.code || page.Items[0].Unknown {
+				t.Fatalf("unexpected dead letters: %+v", page.Items)
+			}
+			f.now = f.now.Add(time.Minute)
+			f.claim(0)
+			if f.http.postCount() != 0 {
+				t.Fatal("failed reservation reached HTTP")
+			}
+		})
 	}
 }
 

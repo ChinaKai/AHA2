@@ -1893,7 +1893,7 @@ func (s *Service) ClaimDeliveries(ctx context.Context, claims RuntimeClaims, lim
 	if err != nil {
 		return nil, err
 	}
-	items, err := s.store.ClaimChannelDeliveries(ctx, claims.InstanceID, limit, s.now().UTC(), 30*time.Second)
+	items, err := s.store.ClaimChannelDeliveriesWithClock(ctx, claims.InstanceID, limit, s.now, 30*time.Second)
 	if err != nil {
 		return nil, err
 	}

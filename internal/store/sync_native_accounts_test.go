@@ -9,7 +9,7 @@ import (
 
 // Recreate the v176 singleton before rolling back v217 and earlier.
 // Keep the most recently checked local login just as the old schema did.
-const dropAgyUsageByAccountSQL = `
+const dropAgyUsageByAccountSQL = dropChannelReplyIndexesSQL + `
 	ALTER TABLE agy_accounts DROP COLUMN usage_json;
 	ALTER TABLE agy_local_usage RENAME TO agy_local_usage_v218;
 	CREATE TABLE agy_local_usage (

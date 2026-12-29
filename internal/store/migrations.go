@@ -4572,6 +4572,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateAgyUsageByAccount(ctx); err != nil {
 		return fmt.Errorf("apply schema v218 AGY quota history: %w", err)
 	}
+	if err := s.migrateChannelReplyIndexes(ctx); err != nil {
+		return fmt.Errorf("apply schema v219 channel reply indexes: %w", err)
+	}
 	return nil
 }
 
