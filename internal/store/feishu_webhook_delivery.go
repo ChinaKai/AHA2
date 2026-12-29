@@ -63,6 +63,11 @@ func (s *Store) ResumeFeishuHook(ctx context.Context, instance, id, lease string
 	return s.prepareFeishuHook(ctx, instance, id, lease, false, "", true, now)
 }
 
+const feishuHookHostReplyReceiptSQL = `SELECT CASE WHEN COUNT(DISTINCT r.id)=1 THEN MIN(r.id) ELSE '' END
+	FROM conversation_items m JOIN channel_inbox_dedup r ON r.id=json_extract(m.payload_json,'$.channel_receipt_id')
+	WHERE m.task_id=? AND m.round_id=? AND m.category='chat' AND m.kind='user_message'
+	  AND r.instance_id=? AND r.conversation_id=? AND r.state='processed'`
+
 func (s *Store) prepareFeishuHook(ctx context.Context, instance, id, lease string, monthly bool, requestID string, uploaded bool, now time.Time) (*FeishuHookDelivery, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -152,9 +157,7 @@ func (s *Store) prepareFeishuHook(ctx context.Context, instance, id, lease strin
 	if kind == "agent_reply" && receipt == "" && route == "" {
 		// A host answer without an explicit receipt is safe only for a single
 		// inbound question. Never guess based on the latest message in a group.
-		err = tx.QueryRowContext(ctx, `SELECT CASE WHEN COUNT(DISTINCT r.id)=1 THEN MIN(r.id) ELSE '' END
-   FROM conversation_items m JOIN channel_inbox_dedup r ON r.id=json_extract(m.payload_json,'$.channel_receipt_id')
-   WHERE m.task_id=? AND m.round_id=? AND m.kind='user_message' AND r.instance_id=? AND r.conversation_id=? AND r.state='processed'`, task, round, instance, conversation).Scan(&receipt)
+		err = tx.QueryRowContext(ctx, feishuHookHostReplyReceiptSQL, task, round, instance, conversation).Scan(&receipt)
 		if err != nil {
 			return nil, err
 		}

@@ -221,6 +221,22 @@ func (s *Store) AddConversationItem(ctx context.Context, item domain.Conversatio
 // Explicit progress and routed messages use different route kinds and are not affected.
 // Each call replaces the previous placeholder with a new row, so the newer text gets a
 // newer sequence and a live client that only fetches rows after its newest sequence sees it.
+const (
+	deleteBackendStreamItemsSQL = `
+		DELETE FROM conversation_items
+		WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
+		  AND route_kind IN ('','backend_stream')`
+	findFinalTurnResultItemSQL = `
+		SELECT id,sequence FROM conversation_items
+		WHERE task_id=? AND turn_id=?
+		  AND (route_kind='turn_result' OR (route_kind='' AND kind IN ('agent_message','agent_result')))
+		ORDER BY sequence LIMIT 1`
+	deleteDuplicateTurnResultItemsSQL = `
+		DELETE FROM conversation_items
+		WHERE task_id=? AND turn_id=? AND id<>?
+		  AND (route_kind='turn_result' OR (route_kind='' AND kind IN ('agent_message','agent_result')))`
+)
+
 func (s *Store) UpsertBackendStreamItem(ctx context.Context, item domain.ConversationItem) (domain.ConversationItem, error) {
 	item = normalizeConversationItem(item)
 	item.RouteKind = "backend_stream"
@@ -229,10 +245,7 @@ func (s *Store) UpsertBackendStreamItem(ctx context.Context, item domain.Convers
 		return domain.ConversationItem{}, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM conversation_items
-		WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
-		  AND route_kind IN ('','backend_stream')`, item.TaskID, item.TurnID); err != nil {
+	if _, err := tx.ExecContext(ctx, deleteBackendStreamItemsSQL, item.TaskID, item.TurnID); err != nil {
 		return domain.ConversationItem{}, err
 	}
 	item, err = insertConversationItem(ctx, tx, item)
@@ -257,10 +270,7 @@ func (s *Store) ReplaceBackendStreamItem(ctx context.Context, item domain.Conver
 	}
 	defer tx.Rollback()
 	if item.TaskID != "" && item.TurnID != "" {
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM conversation_items
-			WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
-			  AND route_kind IN ('','backend_stream')`, item.TaskID, item.TurnID); err != nil {
+		if _, err := tx.ExecContext(ctx, deleteBackendStreamItemsSQL, item.TaskID, item.TurnID); err != nil {
 			return domain.ConversationItem{}, err
 		}
 	}
@@ -325,10 +335,7 @@ func finalizeTurnReplyTx(ctx context.Context, tx *sql.Tx, message domain.Message
 	if message.TaskID == "" || message.TurnID == "" || message.Role != "assistant" || item.TaskID != message.TaskID || item.TurnID != message.TurnID {
 		return domain.ConversationItem{}, fmt.Errorf("final Turn reply scope is invalid")
 	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM conversation_items
-		WHERE task_id=? AND turn_id=? AND kind='agent_message_update'
-		  AND route_kind IN ('','backend_stream')`, item.TaskID, item.TurnID); err != nil {
+	if _, err := tx.ExecContext(ctx, deleteBackendStreamItemsSQL, item.TaskID, item.TurnID); err != nil {
 		return domain.ConversationItem{}, err
 	}
 	var messageID string
@@ -350,11 +357,7 @@ func finalizeTurnReplyTx(ctx context.Context, tx *sql.Tx, message domain.Message
 	}
 	var existingID string
 	var sequence int64
-	err = tx.QueryRowContext(ctx, `
-		SELECT id,sequence FROM conversation_items
-		WHERE task_id=? AND turn_id=?
-		  AND (route_kind='turn_result' OR (route_kind='' AND kind IN ('agent_message','agent_result')))
-		ORDER BY sequence LIMIT 1`, item.TaskID, item.TurnID).Scan(&existingID, &sequence)
+	err = tx.QueryRowContext(ctx, findFinalTurnResultItemSQL, item.TaskID, item.TurnID).Scan(&existingID, &sequence)
 	if errors.Is(err, sql.ErrNoRows) {
 		item, err = insertConversationItem(ctx, tx, item)
 		if err != nil {
@@ -375,10 +378,7 @@ func finalizeTurnReplyTx(ctx context.Context, tx *sql.Tx, message domain.Message
 		}
 		item.ID, item.Sequence = existingID, sequence
 	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM conversation_items
-		WHERE task_id=? AND turn_id=? AND id<>?
-		  AND (route_kind='turn_result' OR (route_kind='' AND kind IN ('agent_message','agent_result')))`, item.TaskID, item.TurnID, item.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, deleteDuplicateTurnResultItemsSQL, item.TaskID, item.TurnID, item.ID); err != nil {
 		return domain.ConversationItem{}, err
 	}
 	return item, nil

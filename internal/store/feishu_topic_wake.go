@@ -114,22 +114,25 @@ func isFeishuTopicMention(receipt domain.ChannelInboxReceipt) bool {
 		payload["mentioned_bot"] == true && stringValue(payload["thread_id"]) != ""
 }
 
+const restoreFeishuTopicOnMentionSQL = `
+	UPDATE channel_feishu_topic_revocations SET restored_at=?,restored_by=?
+	WHERE instance_id=? AND chat_id=? AND thread_id=? AND restored_at=''
+	  AND (?='' OR NOT EXISTS (
+	      SELECT 1 FROM channel_inbox_dedup
+	      WHERE instance_id=? AND event_type='message' AND id<>?
+	        AND json_extract(normalized_payload_json,'$.chat_type')='group'
+	        AND json_extract(normalized_payload_json,'$.external_chat_id')=?
+	        AND json_extract(normalized_payload_json,'$.external_message_id')=?
+	  ))`
+
 func restoreFeishuTopicOnMention(ctx context.Context, tx *sql.Tx, receipt domain.ChannelInboxReceipt) error {
 	if !isFeishuTopicMention(receipt) {
 		return nil
 	}
 	payload := receipt.NormalizedPayload
 	chatID, messageID := stringValue(payload["external_chat_id"]), stringValue(payload["external_message_id"])
-	_, err := tx.ExecContext(ctx, `
-		UPDATE channel_feishu_topic_revocations SET restored_at=?,restored_by=?
-		WHERE instance_id=? AND chat_id=? AND thread_id=? AND restored_at=''
-		  AND (?='' OR NOT EXISTS (
-		      SELECT 1 FROM channel_inbox_dedup
-		      WHERE instance_id=? AND event_type='message' AND id<>?
-		        AND json_extract(normalized_payload_json,'$.external_chat_id')=?
-		        AND json_extract(normalized_payload_json,'$.external_message_id')=?
-		  ))
-	`, timeString(receipt.ReceivedAt), stringValue(payload["external_sender_id"]), receipt.InstanceID,
+	_, err := tx.ExecContext(ctx, restoreFeishuTopicOnMentionSQL,
+		timeString(receipt.ReceivedAt), stringValue(payload["external_sender_id"]), receipt.InstanceID,
 		chatID, stringValue(payload["thread_id"]), messageID, receipt.InstanceID, receipt.ID, chatID, messageID)
 	return err
 }

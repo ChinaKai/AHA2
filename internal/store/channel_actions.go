@@ -121,9 +121,16 @@ func createChannelPendingActionTx(ctx context.Context, tx *sql.Tx, item domain.C
 	return enqueueChannelActionDeliveryTx(ctx, tx, item.InstanceID, item.ConversationID, item.ID+":preview", "action_preview", payload, item.CreatedAt)
 }
 
+// "+conversation_id" keeps SQLite on idx_channel_delivery_claim(instance_id,state,...)
+// so skipping old menu cards only inspects pending/dead_letter rows instead of
+// scanning the conversation's entire delivery history.
+const skipConversationMenuCardsSQL = `UPDATE channel_delivery_outbox SET state='skipped',updated_at=?
+	WHERE instance_id=? AND +conversation_id=? AND state IN ('pending','dead_letter')
+	  AND json_extract(semantic_payload_json,'$.kind')='menu_card'`
+
 func enqueueChannelActionDeliveryTx(ctx context.Context, tx *sql.Tx, instanceID, conversationID, sourceKey, eventType string, payload map[string]any, at time.Time) error {
 	if payload["kind"] == "menu_card" {
-		if _, err := tx.ExecContext(ctx, `UPDATE channel_delivery_outbox SET state='skipped',updated_at=? WHERE conversation_id=? AND state IN ('pending','dead_letter') AND json_extract(semantic_payload_json,'$.kind')='menu_card'`, timeString(at), conversationID); err != nil {
+		if _, err := tx.ExecContext(ctx, skipConversationMenuCardsSQL, timeString(at), instanceID, conversationID); err != nil {
 			return err
 		}
 	}

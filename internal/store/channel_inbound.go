@@ -93,6 +93,18 @@ func receiveChannelInbox(ctx context.Context, db interface {
 	return existing, inserted == 0, nil
 }
 
+const (
+	// Bound ClaimChannelInbox by channel_instances (enforced by FK) so both
+	// polling statements seek idx_channel_inbox_claim(instance_id,state,...)
+	// instead of full-scanning channel_inbox_dedup inside the writer lock.
+	claimChannelInboxReclaimSQL = `UPDATE channel_inbox_dedup SET state='received',lease_id='',lease_until=''
+		WHERE instance_id IN (SELECT id FROM channel_instances)
+		  AND state='processing' AND lease_until>'' AND lease_until<=?`
+	claimChannelInboxSelectSQL = `SELECT id FROM channel_inbox_dedup
+		WHERE instance_id IN (SELECT id FROM channel_instances)
+		  AND state='received' ORDER BY received_at,rowid LIMIT ?`
+)
+
 func (s *Store) ClaimChannelInbox(ctx context.Context, limit int, now time.Time, leaseDuration time.Duration) ([]domain.ChannelInboxReceipt, error) {
 	if limit < 1 || limit > 100 {
 		limit = 20
@@ -102,11 +114,10 @@ func (s *Store) ClaimChannelInbox(ctx context.Context, limit int, now time.Time,
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE channel_inbox_dedup SET state='received',lease_id='',lease_until='' WHERE state='processing' AND lease_until<>'' AND lease_until<=?`, timeString(now)); err != nil {
+	if _, err := tx.ExecContext(ctx, claimChannelInboxReclaimSQL, timeString(now)); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM channel_inbox_dedup
-		WHERE state='received' ORDER BY received_at,rowid LIMIT ?`, limit)
+	rows, err := tx.QueryContext(ctx, claimChannelInboxSelectSQL, limit)
 	if err != nil {
 		return nil, err
 	}

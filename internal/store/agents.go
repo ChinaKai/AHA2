@@ -991,7 +991,7 @@ func (s *Store) RequeueClaimedInboxForTurn(ctx context.Context, turnID string) (
 	if turnID == "" {
 		return 0, nil
 	}
-	return countLiveRequeues(s.db.writer.QueryContext(ctx, `
+	return countLiveRequeues(s.db.QueryWriteContext(ctx, `
 		UPDATE agent_inbox `+requeueLiveInboxFields+`
 		WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND (
 			status='claimed_in_turn' OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`))
@@ -1112,13 +1112,22 @@ func (s *Store) AckLiveInboxForTurn(
 	return len(ids), nil
 }
 
-func (s *Store) PendingInboxAgents(ctx context.Context, taskID string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT DISTINCT target_agent_id FROM agent_inbox
+const (
+	// Pin the sparse partial index idx_agent_inbox_pending_task (WHERE status='pending')
+	// so scheduler polls do not scan historical processed/cancelled inbox rows in
+	// idx_agent_inbox_pending.
+	pendingInboxAgentsSQL = `
+		SELECT DISTINCT target_agent_id FROM agent_inbox INDEXED BY idx_agent_inbox_pending_task
 		WHERE task_id=? AND status='pending'
-		ORDER BY target_agent_id`,
-		taskID,
-	)
+		ORDER BY target_agent_id`
+	allPendingAgentsSQL = `
+		SELECT DISTINCT task_id,target_agent_id FROM agent_inbox INDEXED BY idx_agent_inbox_pending_task
+		WHERE status='pending'
+		ORDER BY task_id,target_agent_id`
+)
+
+func (s *Store) PendingInboxAgents(ctx context.Context, taskID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, pendingInboxAgentsSQL, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -1140,11 +1149,7 @@ type PendingAgent struct {
 }
 
 func (s *Store) AllPendingAgents(ctx context.Context) ([]PendingAgent, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT DISTINCT task_id,target_agent_id FROM agent_inbox
-		WHERE status='pending'
-		ORDER BY task_id,target_agent_id`,
-	)
+	rows, err := s.db.QueryContext(ctx, allPendingAgentsSQL)
 	if err != nil {
 		return nil, err
 	}

@@ -130,15 +130,17 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
-	writer, err := openSQLiteDB(path)
+	monitor := newSQLiteWriteMonitor()
+	writer, err := openSQLiteWriterPool(path, monitor)
 	if err != nil {
 		return nil, err
 	}
-	result := &Store{db: &sqlitePools{reader: writer, writer: writer}, dataDir: filepath.Dir(path), path: path, petWorkSeq: &petWorkSeqAllocator{}}
+	result := &Store{db: &sqlitePools{reader: writer, writer: writer, writeMonitor: monitor}, dataDir: filepath.Dir(path), path: path, petWorkSeq: &petWorkSeqAllocator{}}
 	if err := result.migrate(ctx); err != nil {
 		writer.Close()
 		return nil, err
 	}
+	monitor.enableDefault()
 	if !isMemoryDatabase(path) {
 		writer.SetMaxOpenConns(1)
 		writer.SetMaxIdleConns(1)
@@ -176,6 +178,29 @@ func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{db: &sqlitePools{reader: db, writer: db}, dataDir: filepath.Dir(absolute), path: absolute, petWorkSeq: &petWorkSeqAllocator{}}, nil
+}
+
+func openSQLiteWriterPool(path string, monitor *sqliteWriteMonitor) (*sql.DB, error) {
+	dsn := sqliteDSN(path)
+	connector, err := sqlite.NewConnector(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite connector: %w", err)
+	}
+	var wrapped driver.Connector = connector
+	if observer := sqlQueryObserver.Load(); observer != nil {
+		wrapped = observedConnector{Connector: wrapped, observe: *observer}
+	}
+	if monitor != nil {
+		wrapped = monitoredWriterConnector{Connector: wrapped, monitor: monitor}
+	}
+	db := sql.OpenDB(wrapped)
+	maxConnections := webPoolConnections
+	if isMemoryDatabase(path) || maxConnections < 1 {
+		maxConnections = 1
+	}
+	db.SetMaxOpenConns(maxConnections)
+	db.SetMaxIdleConns(maxConnections)
+	return db, nil
 }
 
 func openSQLiteDB(path string) (*sql.DB, error) {
@@ -235,7 +260,7 @@ func (s *Store) OpenSecondary(ctx context.Context) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	secondary := &Store{db: &sqlitePools{reader: db, writer: s.db.writer}, dataDir: s.dataDir, path: s.path, hardwareIO: s.hardwareIO, petWorkSeq: s.petWorkSeq}
+	secondary := &Store{db: &sqlitePools{reader: db, writer: s.db.writer, writeMonitor: s.db.writeMonitor}, dataDir: s.dataDir, path: s.path, hardwareIO: s.hardwareIO, petWorkSeq: s.petWorkSeq}
 	var journal string
 	var foreignKeys, busyTimeout int
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journal); err != nil {

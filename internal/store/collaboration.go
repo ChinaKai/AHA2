@@ -492,16 +492,20 @@ func reconcileTerminalCollaborationMemberTx(
 	return inserted, inserted || updated != 0, err
 }
 
+const retireSupersededCollaborationInboxSQL = `
+	UPDATE agent_inbox AS inbox SET status='processed',processed_at=?
+	WHERE inbox.task_id=(SELECT task_id FROM collaboration_batches WHERE id=?)
+	  AND inbox.target_agent_id='main' AND inbox.status='pending_collaboration'
+	  AND EXISTS (
+		SELECT 1 FROM collaboration_batches batch WHERE batch.id=? AND ` + collaborationResultInboxForBatch + `
+	)`
+
 func finishRecoveredFallbackTx(ctx context.Context, tx *sql.Tx, batch collaborationRecoveryBatch, now time.Time) error {
 	at := timeString(now)
 	if batch.superseded {
 		// Retire the old result's delivery even if recovery found an Inbox row
 		// without an event. Keep both existing rows and backfilled history.
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE agent_inbox AS inbox SET status='processed',processed_at=?
-			WHERE inbox.status='pending_collaboration' AND EXISTS (
-				SELECT 1 FROM collaboration_batches batch WHERE batch.id=? AND `+collaborationResultInboxForBatch+`
-			)`, at, batch.id); err != nil {
+		if _, err := tx.ExecContext(ctx, retireSupersededCollaborationInboxSQL, at, batch.id, batch.id); err != nil {
 			return err
 		}
 	}
