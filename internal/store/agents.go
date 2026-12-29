@@ -985,19 +985,19 @@ func (s *Store) MarkLiveInboxProcessedForTurn(ctx context.Context, turnID string
 	return err
 }
 
+const requeueClaimedInboxForTurnSQL = `
+	UPDATE agent_inbox ` + requeueLiveInboxFields + `
+	WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND (
+		status='claimed_in_turn' OR (status='delivered_in_turn' AND source_kind IN (` + liveInboxResultSources + `))
+	) RETURNING status`
+
 // RequeueClaimedInboxForTurn returns unconfirmed live-injection claims and
 // inbox/wait results to their original delivery queues when a Turn ends.
 func (s *Store) RequeueClaimedInboxForTurn(ctx context.Context, turnID string) (int, error) {
 	if turnID == "" {
 		return 0, nil
 	}
-	return countLiveRequeues(s.db.QueryWriteContext(ctx, `
-		UPDATE agent_inbox `+requeueLiveInboxFields+`
-		WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND (
-			status='claimed_in_turn' OR (status='delivered_in_turn' AND source_kind IN (`+liveInboxResultSources+`))
-		) RETURNING status`,
-		turnID,
-	))
+	return countLiveRequeues(s.db.QueryWriteContext(ctx, requeueClaimedInboxForTurnSQL, turnID))
 }
 
 // ClaimOwnerInboxForLiveInjection reserves messages until the backend acks the steer.

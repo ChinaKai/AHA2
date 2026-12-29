@@ -296,9 +296,7 @@ const (
 // Repeating the call updates the same records, while identical text from different Turns remains distinct.
 func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, item domain.ConversationItem) (domain.ConversationItem, error) {
 	started := time.Now()
-	conn, err := s.db.writer.Conn(ctx)
-	acquired := time.Now()
-	var locked time.Time
+	conn, tx, acquired, locked, err := s.db.BeginWriteTxTimed(ctx)
 	defer func() {
 		finished := time.Now()
 		if elapsed := finished.Sub(started); elapsed >= time.Second {
@@ -313,11 +311,6 @@ func (s *Store) FinalizeTurnReply(ctx context.Context, message domain.Message, i
 		return domain.ConversationItem{}, err
 	}
 	defer conn.Close()
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return domain.ConversationItem{}, err
-	}
-	locked = time.Now()
 	defer tx.Rollback()
 	item, err = finalizeTurnReplyTx(ctx, tx, message, item)
 	if err != nil {
@@ -706,9 +699,9 @@ func (s *Store) OwnerConversationPageForAgent(ctx context.Context, taskID, agent
 	return page, err
 }
 
-func (s *Store) conversationPageForAgent(
-	ctx context.Context, taskID, agentID string, before, after int64, limit int, categories []string, includeInspection bool,
-) (domain.ConversationPage, error) {
+func conversationPageQuery(
+	taskID, agentID string, before, after int64, limit int, categories []string, includeInspection bool,
+) (string, []any) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -735,6 +728,23 @@ func (s *Store) conversationPageForAgent(
 		order = "ASC"
 	}
 	args = append(args, limit+1)
+	query := `
+		SELECT item.sequence,item.id,item.task_id,item.round_id,item.turn_id,item.agent_id,item.stream_agent_id,
+		       item.from_agent_id,item.to_agent_id,item.route_kind,item.category,item.kind,item.summary,
+		       item.payload_json,item.created_at
+		FROM conversation_items item
+		WHERE ` + strings.Join(where, " AND ") + `
+		ORDER BY item.sequence ` + order + ` LIMIT ?`
+	return query, args
+}
+
+func (s *Store) conversationPageForAgent(
+	ctx context.Context, taskID, agentID string, before, after int64, limit int, categories []string, includeInspection bool,
+) (domain.ConversationPage, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	query, args := conversationPageQuery(taskID, agentID, before, after, limit, categories, includeInspection)
 	// Channel route cards carry their delivery id in the payload. The live
 	// outbox state is resolved only for the rows that actually carry one: the
 	// card is a small minority of a conversation, and joining every page row
@@ -745,13 +755,7 @@ func (s *Store) conversationPageForAgent(
 		return domain.ConversationPage{}, err
 	}
 	defer release()
-	rows, err := conn.QueryContext(ctx, `
-		SELECT item.sequence,item.id,item.task_id,item.round_id,item.turn_id,item.agent_id,item.stream_agent_id,
-		       item.from_agent_id,item.to_agent_id,item.route_kind,item.category,item.kind,item.summary,
-		       item.payload_json,item.created_at
-		FROM conversation_items item
-		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY item.sequence `+order+` LIMIT ?`, args...)
+	rows, err := conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return domain.ConversationPage{}, err
 	}
@@ -941,11 +945,11 @@ func (s *Store) channelDeliveryDisplayState(ctx context.Context, deliveryID stri
 	return "replayed", nil
 }
 
+const maxEventSequenceSQL = `
+	SELECT COALESCE(MAX(sequence),0) FROM events WHERE aggregate_type='task' AND aggregate_id=?`
+
 func (s *Store) MaxEventSequence(ctx context.Context, taskID string) int64 {
 	var value int64
-	_ = s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(MAX(sequence),0) FROM events WHERE aggregate_type='task' AND aggregate_id=?`,
-		taskID,
-	).Scan(&value)
+	_ = s.db.QueryRowContext(ctx, maxEventSequenceSQL, taskID).Scan(&value)
 	return value
 }

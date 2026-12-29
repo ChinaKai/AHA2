@@ -10,9 +10,15 @@ import (
 // events, messages, channel_delivery_outbox, channel_inbox_dedup,
 // sync_history_changes, audit_events) so schema or query edits cannot silently
 // regress them into full-table scans or wide per-task scans.
+//
+// Every guard directly reuses the production SQL constant or query builder so
+// production query edits are guaranteed to be exercised by this gate.
 func TestLargeTableQueryPlanGuard(t *testing.T) {
 	t.Parallel()
 	database := openCurrentSchemaTestStore(t, t.Context())
+
+	convStreamSQL, convStreamArgs := conversationPageQuery("task_pet", "main", 1000, 0, 50, nil, false)
+	convCategorySQL, convCategoryArgs := conversationPageQuery("task_pet", "main", 0, 0, 50, []string{"chat"}, true)
 
 	type planGuard struct {
 		name      string
@@ -47,15 +53,15 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 		},
 		{
 			name:      "conversation.ConversationPageForAgent_stream",
-			query:     `SELECT sequence,id FROM conversation_items item WHERE item.task_id=? AND item.stream_agent_id=? AND item.sequence<? ORDER BY item.sequence DESC LIMIT ?`,
-			args:      []any{"task_pet", "main", 1000, 51},
+			query:     convStreamSQL,
+			args:      convStreamArgs,
 			wantAll:   []string{"SEARCH item USING INDEX idx_conversation_stream (task_id=? AND stream_agent_id=? AND sequence<?)"},
 			forbidAny: []string{"SCAN ", "USE TEMP B-TREE FOR ORDER BY"},
 		},
 		{
 			name:      "conversation.ConversationPageForAgent_category",
-			query:     `SELECT sequence,id FROM conversation_items item WHERE item.task_id=? AND item.stream_agent_id IN (?,?) AND item.category IN (?) ORDER BY item.sequence DESC LIMIT ?`,
-			args:      []any{"task_pet", "main", petInspectionStream, "chat", 51},
+			query:     convCategorySQL,
+			args:      convCategoryArgs,
 			wantAll:   []string{"SEARCH item USING INDEX idx_conversation_category (task_id=? AND category=?)"},
 			forbidAny: []string{"SCAN ", "USE TEMP B-TREE FOR ORDER BY"},
 		},
@@ -124,11 +130,8 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 			forbidAny: []string{"SCAN "},
 		},
 		{
-			name: "agent_inbox.requeueClaimedInboxForTurn",
-			query: `UPDATE agent_inbox ` + requeueLiveInboxFields + `
-				WHERE delivered_turn_id=? AND delivered_turn_id<>'' AND (
-					status='claimed_in_turn' OR (status='delivered_in_turn' AND source_kind IN (` + liveInboxResultSources + `))
-				) RETURNING status`,
+			name:      "agent_inbox.requeueClaimedInboxForTurn",
+			query:     requeueClaimedInboxForTurnSQL,
 			args:      []any{"turn_1"},
 			wantAll:   []string{"SEARCH agent_inbox USING INDEX idx_agent_inbox_injected (delivered_turn_id=?)"},
 			forbidAny: []string{"SCAN "},
@@ -201,33 +204,22 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 			forbidAny: []string{"SCAN ", "sqlite_autoindex_channel_delivery_outbox_3"},
 		},
 		{
-			name: "channel_delivery_outbox.expireHookLeases",
-			query: `SELECT d.id,d.lease_id,c.external_chat_id,a.hook_revision,a.transport
-				FROM channel_delivery_outbox d
-				JOIN channel_conversations c ON c.id=d.conversation_id
-				JOIN channel_delivery_attempts a ON a.delivery_id=d.id AND a.lease_id=d.lease_id
-				WHERE d.instance_id=? AND d.state='leased' AND d.lease_until<=?
-				AND a.transport IN ('feishu_webhook','feishu_webhook_upload')`,
+			name:      "channel_delivery_outbox.expireHookLeases",
+			query:     expireHookLeasesSQL,
 			args:      []any{"inst_1", "2026-01-01T00:00:00Z"},
 			wantAll:   []string{"SEARCH d USING INDEX idx_channel_delivery_claim (instance_id=? AND state=?)"},
 			forbidAny: []string{"SCAN "},
 		},
 		{
 			name:      "channel_delivery_outbox.deadLetters",
-			query:     `SELECT ` + deadLetterColumns + ` FROM channel_delivery_outbox WHERE instance_id=? AND state='dead_letter' AND (?='' OR conversation_id=?) ORDER BY rtrim(updated_at,'Z'),id LIMIT 51`,
-			args:      []any{"inst_1", "", ""},
+			query:     channelDeadLettersPageSQL,
+			args:      []any{"inst_1", "", "", int64(1000), "2026-12-31T23:59:59", "", "", 51},
 			wantAll:   []string{"SEARCH channel_delivery_outbox USING INDEX idx_channel_delivery_claim (instance_id=? AND state=?)"},
 			forbidAny: []string{"SCAN "},
 		},
 		{
-			name: "channel_delivery_outbox.recentTaskChannelDeliveries",
-			query: `SELECT delivery.created_at, delivery.delivered_at
-				FROM channel_source_events source
-				JOIN channel_delivery_outbox delivery ON delivery.source_event_sequence=source.sequence
-				JOIN channel_instances instance ON instance.id=delivery.instance_id
-				JOIN channel_conversations conversation ON conversation.id=delivery.conversation_id
-				WHERE source.task_id=? AND source.event_type IN ('agent_reply','agent_outreach')
-				ORDER BY delivery.created_at DESC, source.sequence DESC, delivery.stream_sequence DESC LIMIT 10`,
+			name:      "channel_delivery_outbox.recentTaskChannelDeliveries",
+			query:     recentTaskChannelDeliveriesSQL,
 			args:      []any{"task_1"},
 			wantAll:   []string{"SEARCH source USING INDEX idx_channel_source_events_task (task_id=?)", "SEARCH delivery USING INDEX idx_channel_delivery_source_event (source_event_sequence=?)"},
 			forbidAny: []string{"SCAN "},
@@ -236,14 +228,14 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 		// events
 		{
 			name:      "events.eventsAfter",
-			query:     `SELECT sequence,id,aggregate_type,aggregate_id,type,data_json,occurred_at FROM events WHERE aggregate_type=? AND aggregate_id=? AND sequence>? ORDER BY sequence LIMIT ?`,
+			query:     eventsAfterSQL,
 			args:      []any{"task", "task_1", 0, 200},
 			wantAll:   []string{"SEARCH events USING INDEX idx_events_aggregate (aggregate_type=? AND aggregate_id=? AND sequence>?)"},
 			forbidAny: []string{"SCAN ", "USE TEMP B-TREE FOR ORDER BY"},
 		},
 		{
 			name:      "events.maxEventSequence",
-			query:     `SELECT COALESCE(MAX(sequence),0) FROM events WHERE aggregate_type='task' AND aggregate_id=?`,
+			query:     maxEventSequenceSQL,
 			args:      []any{"task_1"},
 			wantAll:   []string{"SEARCH events USING COVERING INDEX idx_events_aggregate (aggregate_type=? AND aggregate_id=?)"},
 			forbidAny: []string{"SCAN "},
@@ -273,7 +265,7 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 		},
 		{
 			name:      "messages.listMessages",
-			query:     `SELECT id,task_id,turn_id,role,sender,content,source,client_request_id,created_at FROM messages WHERE task_id=? ORDER BY created_at,id`,
+			query:     listMessagesSQL,
 			args:      []any{"task_1"},
 			wantAll:   []string{"SEARCH messages USING INDEX idx_messages_task (task_id=?)"},
 			forbidAny: []string{"SCAN "},
@@ -282,7 +274,7 @@ func TestLargeTableQueryPlanGuard(t *testing.T) {
 		// audit_events & sync_history_changes
 		{
 			name:      "audit_events.taskMemoryFinalize",
-			query:     `SELECT data_json,occurred_at FROM audit_events WHERE resource_type='task' AND action='pet.worktree.finalize' AND resource_id=? ORDER BY sequence DESC LIMIT 1`,
+			query:     memoryFinalizeSQL,
 			args:      []any{"task_1"},
 			wantAll:   []string{"SEARCH audit_events USING INDEX idx_memory_finalize (resource_id=?)"},
 			forbidAny: []string{"SCAN ", "USE TEMP B-TREE FOR ORDER BY"},

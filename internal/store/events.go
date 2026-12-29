@@ -44,17 +44,17 @@ func appendEvent(ctx context.Context, db conversationExecer, item domain.Event) 
 	return result.LastInsertId()
 }
 
+const eventsAfterSQL = `
+	SELECT sequence,id,aggregate_type,aggregate_id,type,data_json,occurred_at
+	FROM events
+	WHERE aggregate_type=? AND aggregate_id=? AND sequence>?
+	ORDER BY sequence LIMIT ?`
+
 func (s *Store) EventsAfter(ctx context.Context, aggregateType, aggregateID string, after int64, limit int) ([]domain.Event, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT sequence,id,aggregate_type,aggregate_id,type,data_json,occurred_at
-		FROM events
-		WHERE aggregate_type=? AND aggregate_id=? AND sequence>?
-		ORDER BY sequence LIMIT ?`,
-		aggregateType, aggregateID, after, limit,
-	)
+	rows, err := s.db.QueryContext(ctx, eventsAfterSQL, aggregateType, aggregateID, after, limit)
 	if err != nil {
 		return nil, err
 	}

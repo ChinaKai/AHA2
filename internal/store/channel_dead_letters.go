@@ -88,6 +88,11 @@ func readDeadLetter(row interface{ Scan(...any) error }, instance string, revisi
 	return d, state, nil
 }
 
+const (
+	channelDeadLettersScopeSQL = ` FROM channel_delivery_outbox WHERE instance_id=? AND state='dead_letter' AND (?='' OR conversation_id=?)`
+	channelDeadLettersPageSQL  = `SELECT ` + deadLetterColumns + channelDeadLettersScopeSQL + ` AND rowid<=? AND rtrim(updated_at,'Z')<=? AND (rtrim(updated_at,'Z'),id)>(?,?) ORDER BY rtrim(updated_at,'Z'),id LIMIT ?`
+)
+
 // Oldest dead letters first. The rowid ceiling also excludes backdated inserts.
 // RFC3339Nano omits trailing zeros, so remove Z before comparing fractional seconds.
 func (s *Store) ChannelDeadLetters(ctx context.Context, owner, instance, conversation, cursor string, limit int) (DeadLetterPage, error) {
@@ -107,7 +112,6 @@ func (s *Store) ChannelDeadLetters(ctx context.Context, owner, instance, convers
 	if err != nil {
 		return page, err
 	}
-	const scope = ` FROM channel_delivery_outbox WHERE instance_id=? AND state='dead_letter' AND (?='' OR conversation_id=?)`
 	c := deadLetterCursor{Instance: instance, Conversation: conversation}
 	if cursor != "" {
 		data, err := base64.RawURLEncoding.DecodeString(cursor)
@@ -116,16 +120,16 @@ func (s *Store) ChannelDeadLetters(ctx context.Context, owner, instance, convers
 		}
 	} else {
 		// A pending delivery can become a dead letter without a new rowid.
-		err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid),0), COALESCE(MAX(rtrim(updated_at,'Z')),'')`+scope, instance, conversation, conversation).Scan(&c.Ceiling, &c.Through)
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid),0), COALESCE(MAX(rtrim(updated_at,'Z')),'')`+channelDeadLettersScopeSQL, instance, conversation, conversation).Scan(&c.Ceiling, &c.Through)
 		if err != nil {
 			return page, err
 		}
 	}
 	// Counts are live for this read snapshot; the cursor bounds just the walk.
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(*) FILTER(WHERE outcome_certainty<>'confirmed_failure')`+scope, instance, conversation, conversation).Scan(&page.Total, &page.Unknown); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(*) FILTER(WHERE outcome_certainty<>'confirmed_failure')`+channelDeadLettersScopeSQL, instance, conversation, conversation).Scan(&page.Total, &page.Unknown); err != nil {
 		return page, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+deadLetterColumns+scope+` AND rowid<=? AND rtrim(updated_at,'Z')<=? AND (rtrim(updated_at,'Z'),id)>(?,?) ORDER BY rtrim(updated_at,'Z'),id LIMIT ?`, instance, conversation, conversation, c.Ceiling, c.Through, c.Updated, c.ID, limit+1)
+	rows, err := tx.QueryContext(ctx, channelDeadLettersPageSQL, instance, conversation, conversation, c.Ceiling, c.Through, c.Updated, c.ID, limit+1)
 	if err != nil {
 		return page, err
 	}

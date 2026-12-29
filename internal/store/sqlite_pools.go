@@ -109,6 +109,45 @@ func (p *sqlitePools) Conn(ctx context.Context) (*sql.Conn, error) {
 	return p.writer.Conn(ctx)
 }
 
+// BeginWriteTxTimed acquires a physical writer connection and starts a write
+// transaction while reporting the full wait (pool queue + BEGIN IMMEDIATE),
+// hold, and failure telemetry through writeMonitor.
+func (p *sqlitePools) BeginWriteTxTimed(ctx context.Context) (conn *sql.Conn, tx *sql.Tx, acquired, locked time.Time, err error) {
+	started := time.Now()
+	var op *sqliteWriteOp
+	if p.writeMonitor != nil {
+		op = &sqliteWriteOp{kind: sqliteWriteOpTx, started: started}
+	}
+	conn, err = p.writer.Conn(ctx)
+	acquired = time.Now()
+	if err != nil {
+		if op != nil {
+			total := acquired.Sub(started)
+			if p.writeMonitor.isSlow(total) {
+				p.writeMonitor.logSlow(sqliteWriteOpTx, "error", total, 0, total, "")
+			}
+		}
+		return nil, nil, acquired, time.Time{}, err
+	}
+	beginCtx := ctx
+	if op != nil {
+		beginCtx = withSQLiteWriteOp(ctx, op)
+	}
+	tx, err = conn.BeginTx(beginCtx, nil)
+	locked = time.Now()
+	if err != nil {
+		_ = conn.Close()
+		if op != nil && !op.reported {
+			total := locked.Sub(started)
+			if p.writeMonitor.isSlow(total) {
+				p.writeMonitor.logSlow(sqliteWriteOpTx, "error", total, 0, total, "")
+			}
+		}
+		return nil, nil, acquired, locked, err
+	}
+	return conn, tx, acquired, locked, nil
+}
+
 func (p *sqlitePools) Close() error {
 	err := p.reader.Close()
 	if p.ownsWriter {

@@ -1116,8 +1116,10 @@ func (s *Store) LinkMessageTurn(ctx context.Context, messageID, turnID string) e
 	return err
 }
 
+const listMessagesSQL = `SELECT id,task_id,turn_id,role,sender,content,source,client_request_id,created_at FROM messages WHERE task_id=? ORDER BY created_at,id`
+
 func (s *Store) ListMessages(ctx context.Context, taskID string) ([]domain.Message, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,turn_id,role,sender,content,source,client_request_id,created_at FROM messages WHERE task_id=? ORDER BY created_at,id`, taskID)
+	rows, err := s.db.QueryContext(ctx, listMessagesSQL, taskID)
 	if err != nil {
 		return nil, err
 	}

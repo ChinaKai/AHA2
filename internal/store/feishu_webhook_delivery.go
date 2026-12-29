@@ -439,16 +439,18 @@ func finishFeishuHookTx(ctx context.Context, tx *sql.Tx, p *FeishuHookDelivery, 
 	return nil
 }
 
-// Only the core can issue the POST. An expired upload job therefore
-// failed before sending. After reserving HTTP we must assume it may
-// have been accepted. Neither lease is safe to reassign as a native send.
-func expireHookLeases(ctx context.Context, tx *sql.Tx, instance string, at time.Time) error {
-	rows, err := tx.QueryContext(ctx, `SELECT d.id,d.lease_id,c.external_chat_id,a.hook_revision,a.transport
+const expireHookLeasesSQL = `SELECT d.id,d.lease_id,c.external_chat_id,a.hook_revision,a.transport
  FROM channel_delivery_outbox d
  JOIN channel_conversations c ON c.id=d.conversation_id
  JOIN channel_delivery_attempts a ON a.delivery_id=d.id AND a.lease_id=d.lease_id
  WHERE d.instance_id=? AND d.state='leased' AND d.lease_until<=?
- AND a.transport IN ('feishu_webhook','feishu_webhook_upload')`, instance, timeString(at))
+ AND a.transport IN ('feishu_webhook','feishu_webhook_upload')`
+
+// Only the core can issue the POST. An expired upload job therefore
+// failed before sending. After reserving HTTP we must assume it may
+// have been accepted. Neither lease is safe to reassign as a native send.
+func expireHookLeases(ctx context.Context, tx *sql.Tx, instance string, at time.Time) error {
+	rows, err := tx.QueryContext(ctx, expireHookLeasesSQL, instance, timeString(at))
 	if err != nil {
 		return err
 	}

@@ -5,8 +5,10 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -21,6 +23,39 @@ const (
 	sqliteWriteOpQueryRowWrite = "query_row_write"
 	sqliteWriteOpQueryWrite    = "query_write"
 )
+
+// knownSQLiteSchemaTables is the allowlist of schema table names permitted in
+// slow-write query_tag logs. It is populated from databaseCatalog (whose
+// completeness is enforced by TestDatabaseCatalogCoversSchemaOnce) plus SQLite
+// system catalog tables, so arbitrary literals or aliases can never leak into
+// structured logs.
+var knownSQLiteSchemaTables = buildKnownSQLiteSchemaTables()
+
+func buildKnownSQLiteSchemaTables() map[string]string {
+	allowed := make(map[string]string, 128)
+	for _, cat := range databaseCatalog {
+		for _, table := range cat.tables {
+			name := strings.ToLower(strings.TrimSpace(table))
+			if name != "" {
+				allowed[name] = name
+			}
+		}
+	}
+	for _, sys := range []string{
+		"sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema",
+		"sqlite_stat1", "sqlite_stat4",
+	} {
+		allowed[sys] = sys
+	}
+	return allowed
+}
+
+func allowedSQLiteTableName(ident string) string {
+	if ident == "" {
+		return ""
+	}
+	return knownSQLiteSchemaTables[strings.ToLower(ident)]
+}
 
 type sqliteWriteOpKey struct{}
 
@@ -372,6 +407,15 @@ type monitoredDriverRows struct {
 	monitor *sqliteWriteMonitor
 	op      *sqliteWriteOp
 	closed  atomic.Bool
+	iterErr atomic.Bool
+}
+
+func (r *monitoredDriverRows) Next(dest []driver.Value) error {
+	err := r.Rows.Next(dest)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.iterErr.Store(true)
+	}
+	return err
 }
 
 func (r *monitoredDriverRows) Close() error {
@@ -387,11 +431,64 @@ func (r *monitoredDriverRows) Close() error {
 		return err
 	}
 	outcome := "commit"
-	if err != nil {
+	if err != nil || r.iterErr.Load() {
 		outcome = "error"
 	}
 	r.monitor.logSlow(r.op.kind, outcome, wait, hold, total, r.op.query)
 	return err
+}
+
+func (r *monitoredDriverRows) HasNextResultSet() bool {
+	if next, ok := r.Rows.(driver.RowsNextResultSet); ok {
+		return next.HasNextResultSet()
+	}
+	return false
+}
+
+func (r *monitoredDriverRows) NextResultSet() error {
+	if next, ok := r.Rows.(driver.RowsNextResultSet); ok {
+		err := next.NextResultSet()
+		if err != nil && !errors.Is(err, io.EOF) {
+			r.iterErr.Store(true)
+		}
+		return err
+	}
+	return io.EOF
+}
+
+func (r *monitoredDriverRows) ColumnTypeScanType(index int) reflect.Type {
+	if typed, ok := r.Rows.(driver.RowsColumnTypeScanType); ok {
+		return typed.ColumnTypeScanType(index)
+	}
+	return reflect.TypeFor[any]()
+}
+
+func (r *monitoredDriverRows) ColumnTypeDatabaseTypeName(index int) string {
+	if typed, ok := r.Rows.(driver.RowsColumnTypeDatabaseTypeName); ok {
+		return typed.ColumnTypeDatabaseTypeName(index)
+	}
+	return ""
+}
+
+func (r *monitoredDriverRows) ColumnTypeLength(index int) (int64, bool) {
+	if typed, ok := r.Rows.(driver.RowsColumnTypeLength); ok {
+		return typed.ColumnTypeLength(index)
+	}
+	return 0, false
+}
+
+func (r *monitoredDriverRows) ColumnTypeNullable(index int) (bool, bool) {
+	if typed, ok := r.Rows.(driver.RowsColumnTypeNullable); ok {
+		return typed.ColumnTypeNullable(index)
+	}
+	return false, false
+}
+
+func (r *monitoredDriverRows) ColumnTypePrecisionScale(index int) (int64, int64, bool) {
+	if typed, ok := r.Rows.(driver.RowsColumnTypePrecisionScale); ok {
+		return typed.ColumnTypePrecisionScale(index)
+	}
+	return 0, 0, false
 }
 
 // slowSQLiteWriteCaller resolves the direct business caller outside
@@ -424,48 +521,53 @@ func slowSQLiteWriteCaller() string {
 	return "unknown"
 }
 
-// sanitizeSQLiteQueryTag returns only an allowlisted SQL verb and, where
-// unambiguous, the target identifier (table/index name). Literals, comments,
-// predicates and bound arguments are never copied into logs.
+// sanitizeSQLiteQueryTag returns only an allowlisted SQL verb and, when
+// unambiguously parsed and present in knownSQLiteSchemaTables, the canonical
+// schema table name. Literals, comments, bracketed/quoted aliases, malformed
+// syntax, and non-schema identifiers are never copied into logs.
 func sanitizeSQLiteQueryTag(query string) string {
 	scanner := sqlTagScanner{src: query}
-	verb := strings.ToUpper(scanner.nextIdent())
-	if verb == "" {
+	verb := strings.ToUpper(scanner.nextBareIdent())
+	if verb == "" || scanner.malformed {
 		return ""
 	}
 	switch verb {
 	case "INSERT", "REPLACE":
-		tok := strings.ToUpper(scanner.nextIdent())
+		tok := strings.ToUpper(scanner.nextBareIdent())
 		if tok == "OR" {
-			_ = scanner.nextIdent() // ABORT/FAIL/IGNORE/REPLACE/ROLLBACK
-			tok = strings.ToUpper(scanner.nextIdent())
+			_ = scanner.nextBareIdent() // ABORT/FAIL/IGNORE/REPLACE/ROLLBACK
+			tok = strings.ToUpper(scanner.nextBareIdent())
 		}
-		if tok == "INTO" {
-			if target := scanner.nextIdent(); target != "" {
+		if !scanner.malformed && tok == "INTO" {
+			if target := scanner.nextAllowedTable(); target != "" {
 				return verb + " " + target
 			}
 		}
 		return verb
 	case "UPDATE":
-		tok := scanner.nextIdent()
-		if strings.EqualFold(tok, "OR") {
-			_ = scanner.nextIdent()
-			tok = scanner.nextIdent()
+		posBefore := scanner.pos
+		tok := scanner.nextBareIdent()
+		if !scanner.malformed && strings.EqualFold(tok, "OR") {
+			_ = scanner.nextBareIdent()
+		} else {
+			scanner.pos = posBefore
 		}
-		if tok != "" {
-			return "UPDATE " + tok
+		if !scanner.malformed {
+			if target := scanner.nextAllowedTable(); target != "" {
+				return "UPDATE " + target
+			}
 		}
 		return "UPDATE"
 	case "DELETE":
-		tok := strings.ToUpper(scanner.nextIdent())
-		if tok == "FROM" {
-			if target := scanner.nextIdent(); target != "" {
+		tok := strings.ToUpper(scanner.nextBareIdent())
+		if !scanner.malformed && tok == "FROM" {
+			if target := scanner.nextAllowedTable(); target != "" {
 				return "DELETE " + target
 			}
 		}
 		return "DELETE"
 	case "SELECT":
-		if target := scanner.findTableAfterKeyword("FROM"); target != "" {
+		if target := scanner.findAllowedTableAfterKeyword("FROM"); target != "" {
 			return "SELECT " + target
 		}
 		return "SELECT"
@@ -481,8 +583,9 @@ func sanitizeSQLiteQueryTag(query string) string {
 }
 
 type sqlTagScanner struct {
-	src string
-	pos int
+	src       string
+	pos       int
+	malformed bool
 }
 
 func (s *sqlTagScanner) skipSpaceAndComments() {
@@ -501,11 +604,19 @@ func (s *sqlTagScanner) skipSpaceAndComments() {
 		}
 		if ch == '/' && s.pos+1 < len(s.src) && s.src[s.pos+1] == '*' {
 			s.pos += 2
-			for s.pos+1 < len(s.src) && (s.src[s.pos] != '*' || s.src[s.pos+1] != '/') {
+			closed := false
+			for s.pos+1 < len(s.src) {
+				if s.src[s.pos] == '*' && s.src[s.pos+1] == '/' {
+					s.pos += 2
+					closed = true
+					break
+				}
 				s.pos++
 			}
-			if s.pos+1 < len(s.src) {
-				s.pos += 2
+			if !closed {
+				s.pos = len(s.src)
+				s.malformed = true
+				return
 			}
 			continue
 		}
@@ -513,9 +624,36 @@ func (s *sqlTagScanner) skipSpaceAndComments() {
 	}
 }
 
-func (s *sqlTagScanner) nextIdent() string {
+func (s *sqlTagScanner) skipQuoted(quote byte) {
+	s.pos++ // skip opening delimiter
+	if quote == '[' {
+		for s.pos < len(s.src) {
+			if s.src[s.pos] == ']' {
+				s.pos++
+				return
+			}
+			s.pos++
+		}
+		s.malformed = true
+		return
+	}
+	for s.pos < len(s.src) {
+		if s.src[s.pos] == quote {
+			s.pos++
+			if s.pos < len(s.src) && s.src[s.pos] == quote {
+				s.pos++
+				continue
+			}
+			return
+		}
+		s.pos++
+	}
+	s.malformed = true
+}
+
+func (s *sqlTagScanner) nextBareIdent() string {
 	s.skipSpaceAndComments()
-	if s.pos >= len(s.src) {
+	if s.malformed || s.pos >= len(s.src) {
 		return ""
 	}
 	start := s.pos
@@ -533,30 +671,93 @@ func (s *sqlTagScanner) nextIdent() string {
 	return ident
 }
 
-// findTableAfterKeyword scans forward while safely skipping string literals and
-// comments until it encounters keyword (e.g. FROM) at top-level depth.
-func (s *sqlTagScanner) findTableAfterKeyword(keyword string) string {
+// nextIdentifier reads either a bare identifier or a single quoted/bracketed
+// SQLite identifier ("tbl", `tbl`, [tbl]). Unclosed delimiters mark malformed.
+func (s *sqlTagScanner) nextIdentifier() string {
+	s.skipSpaceAndComments()
+	if s.malformed || s.pos >= len(s.src) {
+		return ""
+	}
+	ch := s.src[s.pos]
+	switch ch {
+	case '"', '`':
+		s.pos++
+		var b strings.Builder
+		for s.pos < len(s.src) {
+			if s.src[s.pos] == ch {
+				s.pos++
+				if s.pos < len(s.src) && s.src[s.pos] == ch {
+					b.WriteByte(ch)
+					s.pos++
+					continue
+				}
+				return b.String()
+			}
+			if b.Len() < 64 {
+				b.WriteByte(s.src[s.pos])
+			}
+			s.pos++
+		}
+		s.malformed = true
+		return ""
+	case '[':
+		s.pos++
+		start := s.pos
+		for s.pos < len(s.src) {
+			if s.src[s.pos] == ']' {
+				ident := s.src[start:s.pos]
+				s.pos++
+				return ident
+			}
+			s.pos++
+		}
+		s.malformed = true
+		return ""
+	default:
+		return s.nextBareIdent()
+	}
+}
+
+// nextAllowedTable reads a table name (handling optional schema prefix like
+// main.tasks) and returns its canonical name only if it is in the schema
+// allowlist and no malformed syntax was encountered.
+func (s *sqlTagScanner) nextAllowedTable() string {
+	first := s.nextIdentifier()
+	if s.malformed || first == "" {
+		return ""
+	}
+	s.skipSpaceAndComments()
+	if s.malformed {
+		return ""
+	}
+	if s.pos < len(s.src) && s.src[s.pos] == '.' {
+		s.pos++
+		second := s.nextIdentifier()
+		if s.malformed || second == "" {
+			return ""
+		}
+		return allowedSQLiteTableName(second)
+	}
+	return allowedSQLiteTableName(first)
+}
+
+// findAllowedTableAfterKeyword scans forward while skipping SQLite string
+// literals, quoted/bracketed identifiers, and comments until it encounters
+// keyword (e.g. FROM) at top-level depth. Any unclosed delimiter aborts and
+// returns "".
+func (s *sqlTagScanner) findAllowedTableAfterKeyword(keyword string) string {
 	depth := 0
 	for s.pos < len(s.src) {
 		s.skipSpaceAndComments()
-		if s.pos >= len(s.src) {
+		if s.malformed || s.pos >= len(s.src) {
 			return ""
 		}
 		ch := s.src[s.pos]
 		switch ch {
-		case '\'', '"', '`':
-			quote := ch
-			s.pos++
-			for s.pos < len(s.src) {
-				if s.src[s.pos] == quote {
-					s.pos++
-					if s.pos < len(s.src) && s.src[s.pos] == quote {
-						s.pos++
-						continue
-					}
-					break
-				}
-				s.pos++
+		case '\'', '"', '`', '[':
+			s.skipQuoted(ch)
+			if s.malformed {
+				return ""
 			}
 		case '(':
 			depth++
@@ -568,9 +769,9 @@ func (s *sqlTagScanner) findTableAfterKeyword(keyword string) string {
 			s.pos++
 		default:
 			if isSQLIdentStart(ch) {
-				ident := s.nextIdent()
+				ident := s.nextBareIdent()
 				if depth == 0 && strings.EqualFold(ident, keyword) {
-					return s.nextIdent()
+					return s.nextAllowedTable()
 				}
 			} else {
 				s.pos++
