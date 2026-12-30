@@ -18,12 +18,6 @@ type hardwareWSMessage struct {
 	Rows int    `json:"rows,omitempty"`
 }
 
-type hardwareWSRead struct {
-	messageType websocket.MessageType
-	data        []byte
-	err         error
-}
-
 func (s *Server) hardwareTerminalWebSocket(writer http.ResponseWriter, request *http.Request) {
 	task, group, transport, readOnly, ok := s.hardwareTarget(writer, request)
 	if !ok {

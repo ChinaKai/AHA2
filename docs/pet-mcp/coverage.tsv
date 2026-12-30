@@ -209,7 +209,7 @@ GET /api/v1/tasks/{id}/context	httpapi	internal/httpapi/server.go	taskContext	ow
 GET /api/v1/tasks/{id}/conversation	httpapi	internal/httpapi/server.go	taskConversation	owner_session	v2:2b3310c5e593	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop	httpapi	internal/httpapi/desktop_handlers.go	desktopStatus	owner_session	v2:52b4d609669a	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop/observation	httpapi	internal/httpapi/desktop_handlers.go	desktopObserve	owner_session	v2:04b27016da7c	pending	pending	pending	pending	pending
-GET /api/v1/tasks/{id}/desktop/stream	httpapi	internal/httpapi/desktop_handlers.go	desktopStream	owner_session	v2:044250e8261b	pending	pending	pending	pending	pending
+GET /api/v1/tasks/{id}/desktop/stream	httpapi	internal/httpapi/desktop_handlers.go	desktopStream	owner_session	v2:8841fba8fb68	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop/targets	httpapi	internal/httpapi/desktop_handlers.go	desktopTargets	owner_session	v2:4bcbc6f681c3	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/desktop/windows	httpapi	internal/httpapi/desktop_handlers.go	desktopWindows	owner_session	v2:f4e7cf8ce0b9	pending	pending	pending	pending	pending
 GET /api/v1/tasks/{id}/events	httpapi	internal/httpapi/server.go	taskEvents	owner_session	v2:2d3f3923fa55	pending	pending	pending	pending	pending

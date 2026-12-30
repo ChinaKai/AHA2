@@ -150,6 +150,7 @@ type Manager struct {
 
 	mu          sync.Mutex
 	sessions    map[string]*terminalSession
+	closing     map[string]chan struct{} // targets awaiting last detach
 	attachments map[string]*terminalSession
 }
 
@@ -168,6 +169,7 @@ func NewManager(recorder Recorder) *Manager {
 		openADBUSB:  openADBUSBTerminal,
 		openADBTCP:  openADBTCPTerminal,
 		sessions:    map[string]*terminalSession{},
+		closing:     make(map[string]chan struct{}),
 		attachments: map[string]*terminalSession{},
 	}
 }
@@ -194,16 +196,31 @@ func (manager *Manager) Connect(ctx context.Context, request ConnectRequest) (do
 	attachmentKey := attachmentKey(request.TaskID, request.HardwareID, request.Transport)
 	sshAuth := normalizeSSHAuth(request.Group.Network.SSHAuth)
 
-	manager.mu.Lock()
-	if current := manager.attachments[attachmentKey]; current != nil {
+	for {
+		manager.mu.Lock()
+		// Only a reconnect to the same target must wait for the old handle.
+		if done := manager.closing[targetKey]; done != nil {
+			manager.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return domain.HardwareTerminalStatus{}, ctx.Err()
+			case <-done:
+				continue
+			}
+		}
+		current := manager.attachments[attachmentKey]
+		if current == nil {
+			break
+		}
 		if current.targetKey == targetKey && current.isConnected() {
 			status := current.statusFor(request.TaskID, request.HardwareID, request.ReadOnly)
 			manager.mu.Unlock()
 			return status, nil
 		}
-		// Drain the old attachment after releasing the manager lock.
-		flush := manager.detachLocked(attachmentKey, current)
-		defer flush()
+		finish := manager.detachLocked(attachmentKey, current)
+		manager.mu.Unlock()
+		finish()
+		// Another Connect may have won the attachment during cleanup.
 	}
 	if current := manager.sessions[targetKey]; current != nil && current.isConnected() {
 		if current.username != request.Group.Username || current.password != request.Password ||
@@ -475,9 +492,9 @@ func (manager *Manager) Disconnect(taskID, hardwareID, transport string) {
 		manager.mu.Unlock()
 		return
 	}
-	flush := manager.detachLocked(key, session)
+	finish := manager.detachLocked(key, session)
 	manager.mu.Unlock()
-	flush()
+	finish()
 }
 
 func (manager *Manager) DisconnectTask(taskID string) {
@@ -492,7 +509,7 @@ func (manager *Manager) DisconnectTaskExcept(taskID string, keepIDs []string) {
 	for _, id := range keepIDs {
 		keep[id] = true
 	}
-	var flushes []func()
+	var cleanups []func()
 	manager.mu.Lock()
 	for key, session := range manager.attachments {
 		if strings.HasPrefix(key, taskID+"\x00") {
@@ -500,12 +517,12 @@ func (manager *Manager) DisconnectTaskExcept(taskID string, keepIDs []string) {
 			if len(parts) == 3 && keep[parts[1]] {
 				continue
 			}
-			flushes = append(flushes, manager.detachLocked(key, session))
+			cleanups = append(cleanups, manager.detachLocked(key, session))
 		}
 	}
 	manager.mu.Unlock()
-	for _, flush := range flushes {
-		flush()
+	for _, finish := range cleanups {
+		finish()
 	}
 }
 
@@ -515,16 +532,24 @@ func (manager *Manager) Close() error {
 	for _, session := range manager.sessions {
 		sessions = append(sessions, session)
 	}
+	var pending []chan struct{}
+	for _, done := range manager.closing {
+		pending = append(pending, done)
+	}
 	manager.sessions = map[string]*terminalSession{}
 	manager.attachments = map[string]*terminalSession{}
 	manager.mu.Unlock()
 	for _, session := range sessions {
 		session.close("service shutdown")
 	}
+	for _, done := range pending {
+		<-done
+	}
 	return nil
 }
 
-// The returned function waits for the last admitted write, outside manager.mu.
+// Run the returned cleanup outside manager.mu. Close can wait for a pending
+// port operation or for a concurrent EOF shutdown holding session.closeMu.
 func (manager *Manager) detachLocked(key string, session *terminalSession) func() {
 	session.recordMu.Lock()
 	delete(manager.attachments, key)
@@ -543,11 +568,26 @@ func (manager *Manager) detachLocked(key string, session *terminalSession) func(
 	remaining := len(session.attachments)
 	session.mu.Unlock()
 	session.recordMu.Unlock()
-	if remaining == 0 {
-		delete(manager.sessions, session.targetKey)
-		session.close("hardware terminal disconnected")
+	if remaining > 0 {
+		return func() { session.flush(target) }
 	}
-	return func() { session.flush(target) }
+	targetKey := session.targetKey
+	var done chan struct{}
+	if manager.sessions[targetKey] == session {
+		delete(manager.sessions, targetKey)
+		done = make(chan struct{})
+		manager.closing[targetKey] = done
+	}
+	return func() {
+		session.close("hardware terminal disconnected")
+		session.flush(target)
+		if done != nil {
+			manager.mu.Lock()
+			delete(manager.closing, targetKey)
+			close(done)
+			manager.mu.Unlock()
+		}
+	}
 }
 
 func (session *terminalSession) flush(target attachment) {

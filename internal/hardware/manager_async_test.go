@@ -1,9 +1,12 @@
 package hardware
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -97,5 +100,86 @@ func TestTerminalEOFPublishesDisconnectedStatus(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("missing disconnect status")
+	}
+}
+
+type blockingClosePort struct {
+	net.Conn
+	started, release chan struct{}
+}
+
+func (p *blockingClosePort) Close() error {
+	close(p.started)
+	<-p.release
+	return p.Conn.Close()
+}
+
+func TestDisconnectClosesOutsideManagerLock(t *testing.T) {
+	for _, eof := range []bool{false, true} {
+		name := "disconnect"
+		if eof {
+			name = "concurrent EOF"
+		}
+		t.Run(name, func(t *testing.T) {
+			manager := NewManager(nil)
+			port, peer := net.Pipe()
+			slow := &blockingClosePort{port, make(chan struct{}), make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(slow.release) })
+			defer manager.Close()
+			defer peer.Close()
+			defer unblock()
+			manager.openSerial = func(string, int) (io.ReadWriteCloser, error) { return slow, nil }
+			request := ConnectRequest{TaskID: "task", HardwareID: "board", Transport: "serial",
+				Group: domain.HardwareGroup{ID: "board", Mode: domain.HardwareModeSerial, Serial: domain.HardwareSerialConfig{Device: "COM3"}}}
+			if _, err := manager.Connect(t.Context(), request); err != nil {
+				t.Fatal(err)
+			}
+			events, cancel, err := manager.Subscribe("task", "board", "serial")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+			if eof {
+				_ = peer.Close()
+				select {
+				case <-slow.started:
+				case <-time.After(2 * time.Second):
+					t.Fatal("EOF did not start closing the port")
+				}
+			}
+			done := make(chan struct{})
+			go func() { manager.Disconnect("task", "board", "serial"); close(done) }()
+			select {
+			case <-slow.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("disconnect did not close the port")
+			}
+			select {
+			case _, ok := <-events:
+				if ok {
+					t.Fatal("still subscribed")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("did not detach")
+			}
+			checked := make(chan struct{})
+			go func() { manager.Status("other", "board", "serial", false); close(checked) }()
+			select {
+			case <-checked:
+			case <-time.After(time.Second):
+				t.Fatal("port shutdown blocked unrelated status")
+			}
+			ctx, stop := context.WithCancel(t.Context())
+			stop()
+			if _, err := manager.Connect(ctx, request); !errors.Is(err, context.Canceled) {
+				t.Fatalf("reopened a closing port: %v", err)
+			}
+			unblock()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("disconnect hung after port closed")
+			}
+		})
 	}
 }

@@ -169,9 +169,10 @@ type Store struct {
 	initDone bool
 	initErr  error
 
-	mu      sync.Mutex
-	streams map[StreamKey]*stream
-	closed  bool
+	mu       sync.Mutex
+	streams  map[StreamKey]*stream
+	removing map[string]chan struct{} // task directories being removed
+	closed   bool
 
 	// corruptLines counts lines readers skipped because they could not be
 	// decoded (external damage); a damaged line must not fail the read path.
@@ -268,7 +269,10 @@ func Open(options Options) *Store {
 	if options.Logger == nil {
 		options.Logger = slog.Default()
 	}
-	return &Store{options: options, streams: make(map[StreamKey]*stream), capSignal: make(chan struct{}, 1)}
+	return &Store{
+		options: options, streams: make(map[StreamKey]*stream),
+		removing: make(map[string]chan struct{}), capSignal: make(chan struct{}, 1),
+	}
 }
 
 // Root returns the configured root directory.
@@ -543,10 +547,23 @@ func writeFileAtomic(path string, data []byte) error {
 	return os.Rename(temp, path)
 }
 
+// lockTask returns with s.mu held. Do not reload an old active file or
+// create a replacement until RemoveTask finishes deleting the directory.
+// Other tasks may proceed while the retiring queues drain.
+func (s *Store) lockTask(taskID string) {
+	s.mu.Lock()
+	for s.removing[taskID] != nil {
+		done := s.removing[taskID]
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
+}
+
 // stream returns the in-memory stream, loading it from disk on first access.
 // With create=false a stream that has no directory returns nil.
 func (s *Store) stream(key StreamKey, create bool) (*stream, error) {
-	s.mu.Lock()
+	s.lockTask(key.TaskID)
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, ErrClosed
@@ -863,11 +880,18 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	var retiring []chan struct{}
+	for _, done := range s.removing {
+		retiring = append(retiring, done)
+	}
 	streams := make([]*stream, 0, len(s.streams))
 	for _, item := range s.streams {
 		streams = append(streams, item)
 	}
 	s.mu.Unlock()
+	for _, done := range retiring {
+		<-done
+	}
 	var first error
 	for _, item := range streams {
 		item.queue.drain(true)

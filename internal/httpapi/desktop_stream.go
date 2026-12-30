@@ -188,14 +188,20 @@ func (s *Server) desktopStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	incoming := make(chan hardwareWSRead, 1)
+	type desktopWSRead struct {
+		messageType websocket.MessageType
+		data        []byte
+		err         error
+	}
+
+	incoming := make(chan desktopWSRead, 1)
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
 		for {
 			kind, data, readErr := connection.Read(ctx)
 			select {
-			case incoming <- hardwareWSRead{messageType: kind, data: data, err: readErr}:
+			case incoming <- desktopWSRead{messageType: kind, data: data, err: readErr}:
 			case <-ctx.Done():
 				return
 			}

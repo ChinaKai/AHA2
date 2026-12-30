@@ -168,3 +168,26 @@ test("a poll finishing after ready cannot overwrite status or replay output", as
   assert.equal(ui.terminal.writes.length, count);
   assert.equal(ui.waiting(600), false);
 });
+
+test("disabling a terminal cancels backoff and a new connection starts immediately", async t => {
+  const ui = mount(t);
+  await settle();
+  ui.sockets[0].close();
+  ui.run(1000);
+  ui.sockets[1].close();
+  assert.ok(ui.waiting(2000));
+  let connected = false;
+  globalThis.fetch = async () => Response.json({
+    status: {...status, connected},
+    stream: {items: [], latest_sequence: 0},
+  });
+  ui.run(600);
+  await settle();
+  assert.equal(ui.waiting(2000), false);
+  connected = true;
+  ui.run(600);
+  await settle();
+  assert.equal(ui.sockets.length, 3);
+  ui.sockets[2].close();
+  assert.ok(ui.waiting(1000));
+});

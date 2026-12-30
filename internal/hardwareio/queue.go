@@ -46,22 +46,24 @@ func (s *Store) submit(record Record, async bool, complete func(error)) (int64, 
 	if err := s.ensureInit(); err != nil {
 		return 0, err
 	}
-	item, err := s.stream(record.Key(), true)
-	if err != nil {
-		return 0, err
+	var item *stream
+	for {
+		// stream checks Store.closed on each lookup. A stopped queue alone
+		// means the stream was retired, not necessarily that the store closed.
+		current, err := s.stream(record.Key(), true)
+		if err != nil {
+			return 0, err
+		}
+		if s.faults.beforeAdmission != nil {
+			s.faults.beforeAdmission()
+		}
+		if current.queue.lockAdmission(len(record.Data)) {
+			item = current
+			break
+		}
 	}
 	q := &item.queue
-	q.mu.Lock()
 	defer q.mu.Unlock()
-	for !q.stopped && len(q.pending) > 0 && (len(q.pending) >= 2048 || q.bytes+len(record.Data) > 8<<20) {
-		head := q.pending[0].done
-		q.mu.Unlock()
-		<-head
-		q.mu.Lock()
-	}
-	if q.stopped {
-		return 0, ErrClosed
-	}
 	seq, err := s.allocate()
 	if err != nil {
 		return 0, err
@@ -74,6 +76,23 @@ func (s *Store) submit(record Record, async bool, complete func(error)) (int64, 
 		go s.writePending(item)
 	}
 	return seq, nil
+}
+
+// On success the caller holds q.mu until the write is queued. Never
+// acquire the store lock while holding q.mu, including on a retry.
+func (q *appendQueue) lockAdmission(size int) bool {
+	q.mu.Lock()
+	for !q.stopped && len(q.pending) > 0 && (len(q.pending) >= 2048 || q.bytes+size > 8<<20) {
+		head := q.pending[0].done
+		q.mu.Unlock()
+		<-head
+		q.mu.Lock()
+	}
+	if q.stopped {
+		q.mu.Unlock()
+		return false
+	}
+	return true
 }
 
 func (s *Store) writePending(item *stream) {
@@ -125,7 +144,7 @@ func (q *appendQueue) drain(stop bool) {
 }
 
 func (s *Store) Flush(key StreamKey) {
-	s.mu.Lock()
+	s.lockTask(key.TaskID)
 	item := s.streams[key]
 	s.mu.Unlock()
 	if item != nil {

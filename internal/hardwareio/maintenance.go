@@ -269,14 +269,25 @@ func (s *Store) RemoveTask(taskID string) (int64, error) {
 	if err := s.ensureInit(); err != nil {
 		return 0, err
 	}
-	s.mu.Lock()
+	s.lockTask(taskID)
 	if s.closed {
 		s.mu.Unlock()
 		return 0, ErrClosed
 	}
+	done := make(chan struct{})
+	s.removing[taskID] = done
+	defer func() {
+		s.mu.Lock()
+		delete(s.removing, taskID)
+		close(done)
+		s.mu.Unlock()
+	}()
 	var removed []*stream
 	for key, item := range s.streams {
 		if key.TaskID == taskID {
+			item.queue.mu.Lock()
+			item.queue.stopped = true
+			item.queue.mu.Unlock()
 			removed = append(removed, item)
 			delete(s.streams, key)
 		}
@@ -315,15 +326,27 @@ func (s *Store) removeEmptyDirs() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, item := range s.streams {
-		item.mu.Lock()
-		if !item.removed && item.active == nil && len(item.closed) == 0 {
-			if os.Remove(item.dir) == nil {
-				item.removed = true
-				delete(s.streams, key)
-				_ = os.Remove(filepath.Dir(item.dir))
-				_ = os.Remove(filepath.Dir(filepath.Dir(item.dir)))
-			}
+		// Serialize retirement with both admission and segment creation.
+		// Lock order: store -> queue -> stream. A pending job remains in
+		// the queue until the write and its completion callback finish.
+		q := &item.queue
+		// Cleanup is opportunistic. Don't hold the index lock waiting
+		// for sequence reservation, a busy writer or a history reader.
+		if !q.mu.TryLock() {
+			continue
+		}
+		if len(q.pending) != 0 || !item.mu.TryLock() {
+			q.mu.Unlock()
+			continue
+		}
+		if !item.removed && item.active == nil && len(item.closed) == 0 && os.Remove(item.dir) == nil {
+			q.stopped = true
+			item.removed = true
+			delete(s.streams, key)
+			_ = os.Remove(filepath.Dir(item.dir))
+			_ = os.Remove(filepath.Dir(filepath.Dir(item.dir)))
 		}
 		item.mu.Unlock()
+		q.mu.Unlock()
 	}
 }

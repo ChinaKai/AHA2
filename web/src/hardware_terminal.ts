@@ -473,6 +473,9 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
       terminal.options.disableStdin = status.read_only || !status.connected;
       if (mobileInput) mobileInput.readOnly = terminal.options.disableStdin;
       if (!connectionEnabled) {
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = 0;
+        retry = 0;
         socket?.close();
         setReady(false);
       } else if (!wasEnabled && !socket && !reconnectTimer) connect();

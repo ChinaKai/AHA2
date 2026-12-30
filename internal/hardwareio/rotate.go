@@ -23,13 +23,14 @@ const (
 // faultHooks lets tests inject failures at each step of a rotation. A nil
 // hook means "no fault".
 type faultHooks struct {
-	reserve      func() error
-	append       func() error
-	sync         func() error
-	compress     func() error
-	rename       func() error
-	closeActive  func() error
-	removeActive func() error
+	beforeAdmission func()
+	reserve         func() error
+	append          func() error
+	sync            func() error
+	compress        func() error
+	rename          func() error
+	closeActive     func() error
+	removeActive    func() error
 }
 
 func runFault(hook func() error) error {
