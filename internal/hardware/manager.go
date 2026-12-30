@@ -29,6 +29,13 @@ type Recorder interface {
 	AppendHardwareIO(context.Context, domain.HardwareIOEvent) (int64, error)
 }
 
+// The file store assigns the sequence on admission and reports the actual
+// write result later. Other recorders retain the synchronous contract.
+type asyncRecorder interface {
+	EnqueueHardwareIO(domain.HardwareIOEvent, func(error)) (int64, error)
+	FlushHardwareIO(taskID, hardwareID, transport string)
+}
+
 type ConnectRequest struct {
 	TaskID     string
 	HardwareID string
@@ -87,6 +94,8 @@ type terminalSession struct {
 
 	mu              sync.RWMutex
 	writeMu         sync.Mutex
+	recordMu        sync.Mutex // order admission and broadcast with detach
+	closeMu         sync.Mutex // wait for a concurrent EOF shutdown to finish draining
 	attachments     map[string]attachment
 	subscribers     map[string]liveSubscriber
 	status          string
@@ -192,7 +201,9 @@ func (manager *Manager) Connect(ctx context.Context, request ConnectRequest) (do
 			manager.mu.Unlock()
 			return status, nil
 		}
-		manager.detachLocked(attachmentKey, current)
+		// Drain the old attachment after releasing the manager lock.
+		flush := manager.detachLocked(attachmentKey, current)
+		defer flush()
 	}
 	if current := manager.sessions[targetKey]; current != nil && current.isConnected() {
 		if current.username != request.Group.Username || current.password != request.Password ||
@@ -460,10 +471,13 @@ func (manager *Manager) Disconnect(taskID, hardwareID, transport string) {
 	key := attachmentKey(taskID, hardwareID, transport)
 	manager.mu.Lock()
 	session := manager.attachments[key]
-	if session != nil {
-		manager.detachLocked(key, session)
+	if session == nil {
+		manager.mu.Unlock()
+		return
 	}
+	flush := manager.detachLocked(key, session)
 	manager.mu.Unlock()
+	flush()
 }
 
 func (manager *Manager) DisconnectTask(taskID string) {
@@ -478,6 +492,7 @@ func (manager *Manager) DisconnectTaskExcept(taskID string, keepIDs []string) {
 	for _, id := range keepIDs {
 		keep[id] = true
 	}
+	var flushes []func()
 	manager.mu.Lock()
 	for key, session := range manager.attachments {
 		if strings.HasPrefix(key, taskID+"\x00") {
@@ -485,10 +500,13 @@ func (manager *Manager) DisconnectTaskExcept(taskID string, keepIDs []string) {
 			if len(parts) == 3 && keep[parts[1]] {
 				continue
 			}
-			manager.detachLocked(key, session)
+			flushes = append(flushes, manager.detachLocked(key, session))
 		}
 	}
 	manager.mu.Unlock()
+	for _, flush := range flushes {
+		flush()
+	}
 }
 
 func (manager *Manager) Close() error {
@@ -506,18 +524,35 @@ func (manager *Manager) Close() error {
 	return nil
 }
 
-func (manager *Manager) detachLocked(key string, session *terminalSession) {
+// The returned function waits for the last admitted write, outside manager.mu.
+func (manager *Manager) detachLocked(key string, session *terminalSession) func() {
+	session.recordMu.Lock()
 	delete(manager.attachments, key)
 	session.mu.Lock()
 	if session.loginOwner == key && session.loginArmed {
 		session.stopLoginLocked("cancelled", "")
 	}
+	target := session.attachments[key]
 	delete(session.attachments, key)
+	for id, sub := range session.subscribers {
+		if sub.attachment == target {
+			close(sub.events)
+			delete(session.subscribers, id)
+		}
+	}
 	remaining := len(session.attachments)
 	session.mu.Unlock()
+	session.recordMu.Unlock()
 	if remaining == 0 {
 		delete(manager.sessions, session.targetKey)
 		session.close("hardware terminal disconnected")
+	}
+	return func() { session.flush(target) }
+}
+
+func (session *terminalSession) flush(target attachment) {
+	if recorder, ok := session.manager.recorder.(asyncRecorder); ok {
+		recorder.FlushHardwareIO(target.taskID, target.hardwareID, session.transport)
 	}
 }
 
@@ -552,7 +587,6 @@ func (session *terminalSession) promptReleaseAllowed() bool {
 }
 
 func (session *terminalSession) readLoop() {
-	defer func() { session.recordOutput(session.outputRedactor.Finish(), "runtime") }()
 	buffer := make([]byte, 4096)
 	for {
 		count, err := session.conn.Read(buffer)
@@ -574,11 +608,16 @@ func (session *terminalSession) readLoop() {
 			session.recordOutput(output, source)
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) || session.isClosing() {
-				break
+			session.recordOutput(session.outputRedactor.Finish(), "runtime")
+			if session.isClosing() {
+				return
 			}
-			session.fail(err)
-			break
+			if errors.Is(err, io.EOF) {
+				session.close("hardware terminal disconnected")
+			} else {
+				session.fail(err)
+			}
+			return
 		}
 	}
 }
@@ -683,7 +722,9 @@ func (session *terminalSession) sendPayload(payload []byte, display, source stri
 	if session.codec != nil {
 		wire = session.codec.Encode(payload)
 	}
-	if err := session.writeRaw(wire); err != nil {
+	session.writeMu.Lock()
+	defer session.writeMu.Unlock()
+	if err := session.writeRawLocked(wire); err != nil {
 		return err
 	}
 	session.record("tx", display, source, nil, nil)
@@ -728,7 +769,13 @@ func (session *terminalSession) record(direction, data, source string, raw []byt
 	} else if strings.TrimSpace(data) == "" {
 		return
 	}
+	session.recordMu.Lock()
+	defer session.recordMu.Unlock()
 	session.mu.RLock()
+	if session.closing && direction != "system" {
+		session.mu.RUnlock()
+		return
+	}
 	targets := make([]attachment, 0, len(session.attachments))
 	if only != nil {
 		targets = append(targets, *only)
@@ -747,13 +794,26 @@ func (session *terminalSession) record(direction, data, source string, raw []byt
 			}
 			continue
 		}
-		var recordErr error
-		sequence, recordErr = session.manager.recorder.AppendHardwareIO(context.Background(), domain.HardwareIOEvent{
+		event := domain.HardwareIOEvent{
 			ID: domain.NewID("hardware_io"), TaskID: target.taskID, HardwareID: target.hardwareID,
 			Transport: session.transport, Direction: direction, Data: data, Encoding: "text",
 			Source: source, CreatedAt: now,
-		})
-		session.noteRecordResult(target, direction, recordErr)
+		}
+		var recordErr error
+		if recorder, ok := session.manager.recorder.(asyncRecorder); ok {
+			complete := func(err error) {
+				if session.noteRecordResult(target, direction, err) {
+					session.broadcastStatus()
+				}
+			}
+			sequence, recordErr = recorder.EnqueueHardwareIO(event, complete)
+			if recordErr != nil {
+				complete(recordErr)
+			}
+		} else {
+			sequence, recordErr = session.manager.recorder.AppendHardwareIO(context.Background(), event)
+			session.noteRecordResult(target, direction, recordErr)
+		}
 		if direction == "rx" && len(raw) > 0 {
 			session.broadcastOutput(target, sequence, raw)
 		}
@@ -780,6 +840,8 @@ func (session *terminalSession) fail(err error) {
 }
 
 func (session *terminalSession) close(reason string) {
+	session.closeMu.Lock()
+	defer session.closeMu.Unlock()
 	session.mu.Lock()
 	if session.closing {
 		session.mu.Unlock()
@@ -790,46 +852,48 @@ func (session *terminalSession) close(reason string) {
 	session.status = "disconnected"
 	session.updatedAt = session.manager.now().UTC()
 	session.mu.Unlock()
+	_ = session.conn.Close()
 	session.record("system", reason, "runtime", nil, nil)
 	session.broadcastStatus()
-	_ = session.conn.Close()
+	session.mu.RLock()
+	targets := make([]attachment, 0, len(session.attachments))
+	for _, target := range session.attachments {
+		targets = append(targets, target)
+	}
+	session.mu.RUnlock()
+	for _, target := range targets {
+		session.flush(target)
+	}
 }
 
 func (session *terminalSession) broadcastOutput(target attachment, sequence int64, data []byte) {
-	session.mu.RLock()
-	subscribers := make([]chan LiveEvent, 0, len(session.subscribers))
-	for _, subscriber := range session.subscribers {
-		if subscriber.attachment.taskID == target.taskID && subscriber.attachment.hardwareID == target.hardwareID {
-			subscribers = append(subscribers, subscriber.events)
-		}
-	}
-	session.mu.RUnlock()
+	session.mu.Lock()
+	defer session.mu.Unlock()
 	event := LiveEvent{Sequence: sequence, Type: "output", Data: append([]byte(nil), data...)}
-	for _, events := range subscribers {
-		select {
-		case events <- event:
-		default:
+	for id, sub := range session.subscribers {
+		if sub.attachment.taskID == target.taskID && sub.attachment.hardwareID == target.hardwareID {
+			session.publishLocked(id, sub, event)
 		}
 	}
 }
 
 func (session *terminalSession) broadcastStatus() {
-	session.mu.RLock()
-	subscribers := make([]liveSubscriber, 0, len(session.subscribers))
-	for _, subscriber := range session.subscribers {
-		subscribers = append(subscribers, subscriber)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	for id, sub := range session.subscribers {
+		a := sub.attachment
+		session.publishLocked(id, sub, LiveEvent{Type: "status", Status: session.statusForLocked(a.taskID, a.hardwareID, a.readOnly)})
 	}
-	session.mu.RUnlock()
-	for _, subscriber := range subscribers {
-		status := session.statusFor(
-			subscriber.attachment.taskID,
-			subscriber.attachment.hardwareID,
-			subscriber.attachment.readOnly,
-		)
-		select {
-		case subscriber.events <- LiveEvent{Type: "status", Status: status}:
-		default:
-		}
+}
+
+// A slow reader must resume from its last delivered cursor. Silently dropping
+// a frame would let later cursors advance past the gap.
+func (session *terminalSession) publishLocked(id string, sub liveSubscriber, event LiveEvent) {
+	select {
+	case sub.events <- event:
+	default:
+		close(sub.events)
+		delete(session.subscribers, id)
 	}
 }
 
@@ -965,17 +1029,20 @@ func (manager *Manager) RecordFailures() int64 {
 
 // noteRecordResult makes a storage failure visible: it counts it, logs it at
 // most once a minute and keeps the latest message on the session status
-// until a later event is stored again. The live output is still delivered.
-func (session *terminalSession) noteRecordResult(target attachment, direction string, err error) {
+// until a later event is stored again. Return whether subscribers need a
+// status update.
+func (session *terminalSession) noteRecordResult(target attachment, direction string, err error) bool {
 	manager := session.manager
 	session.mu.Lock()
+	previous := session.recordError
 	if err == nil {
 		session.recordError = ""
 		session.mu.Unlock()
-		return
+		return previous != ""
 	}
 	err = redactHardwareError(err, session.password)
 	session.recordError = "terminal output could not be saved: " + err.Error()
+	changed := previous != session.recordError
 	session.mu.Unlock()
 	manager.recordFailures.Add(1)
 	now := manager.now()
@@ -994,4 +1061,5 @@ func (session *terminalSession) noteRecordResult(target attachment, direction st
 			"task_id", target.taskID, "hardware_id", target.hardwareID, "transport", session.transport,
 			"direction", direction, "error", err, "suppressed_since_last_log", suppressed)
 	}
+	return changed
 }

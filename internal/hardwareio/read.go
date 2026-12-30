@@ -22,6 +22,7 @@ func (s *Store) After(key StreamKey, after int64, limit int) ([]Record, int64, e
 	if err != nil || item == nil {
 		return []Record{}, 0, err
 	}
+	item.queue.drain(false)
 	item.mu.RLock()
 	defer item.mu.RUnlock()
 	if item.removed {
@@ -79,6 +80,7 @@ func (s *Store) Latest(key StreamKey, limit int) ([]Record, int64, error) {
 	if err != nil || item == nil {
 		return []Record{}, 0, err
 	}
+	item.queue.drain(false)
 	item.mu.RLock()
 	defer item.mu.RUnlock()
 	if item.removed {
@@ -141,6 +143,7 @@ func (s *Store) ReadStream(key StreamKey, visit func(Record) bool) error {
 	if err != nil || item == nil {
 		return err
 	}
+	item.queue.drain(false)
 	item.mu.RLock()
 	defer item.mu.RUnlock()
 	for _, seg := range item.closed {

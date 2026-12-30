@@ -4,9 +4,9 @@ package hardware
 
 import (
 	"io"
+	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -17,27 +17,38 @@ import (
 
 type windowsSerialPort struct {
 	handle windows.Handle
-	once   sync.Once
+	ops    serialOperations
 }
 
 func (port *windowsSerialPort) Read(buffer []byte) (int, error) {
-	var count uint32
-	err := windows.ReadFile(port.handle, buffer, &count, nil)
-	return int(count), err
+	return port.transfer(buffer, windows.ReadFile)
 }
 
 func (port *windowsSerialPort) Write(data []byte) (int, error) {
+	return port.transfer(data, windows.WriteFile)
+}
+
+func (port *windowsSerialPort) transfer(data []byte, start func(windows.Handle, []byte, *uint32, *windows.Overlapped) error) (int, error) {
+	event, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(event)
+	op := &windows.Overlapped{HEvent: event}
 	var count uint32
-	err := windows.WriteFile(port.handle, data, &count, nil)
+	if !port.ops.submit(func() { err = start(port.handle, data, &count, op) }) {
+		return 0, io.ErrClosedPipe
+	}
+	defer port.ops.pending.Done()
+	if err == windows.ERROR_IO_PENDING {
+		err = windows.GetOverlappedResult(port.handle, op, &count, true)
+	}
+	runtime.KeepAlive(data)
 	return int(count), err
 }
 
 func (port *windowsSerialPort) Close() error {
-	var result error
-	port.once.Do(func() {
-		result = windows.CloseHandle(port.handle)
-	})
-	return result
+	return port.ops.close(func() { _ = windows.CancelIoEx(port.handle, nil) }, func() error { return windows.CloseHandle(port.handle) })
 }
 
 func openSerial(device string, baudrate int) (io.ReadWriteCloser, error) {
@@ -58,7 +69,7 @@ func openSerial(device string, baudrate int) (io.ReadWriteCloser, error) {
 		0,
 		nil,
 		windows.OPEN_EXISTING,
-		0,
+		windows.FILE_FLAG_OVERLAPPED,
 		0,
 	)
 	if err != nil {
@@ -83,10 +94,7 @@ func openSerial(device string, baudrate int) (io.ReadWriteCloser, error) {
 	if err := windows.SetCommState(handle, &dcb); err != nil {
 		return nil, err
 	}
-	timeouts := windows.CommTimeouts{
-		ReadIntervalTimeout: ^uint32(0), ReadTotalTimeoutConstant: 100,
-		WriteTotalTimeoutConstant: 1000,
-	}
+	timeouts := windows.CommTimeouts(serialTimeouts())
 	if err := windows.SetCommTimeouts(handle, &timeouts); err != nil {
 		return nil, err
 	}

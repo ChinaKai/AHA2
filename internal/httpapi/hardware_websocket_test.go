@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 
 	"github.com/ChinaKai/AHA2/internal/app"
 	"github.com/ChinaKai/AHA2/internal/auth"
+	"github.com/ChinaKai/AHA2/internal/domain"
 	"github.com/ChinaKai/AHA2/internal/hardware"
 	"github.com/ChinaKai/AHA2/internal/store"
 )
@@ -142,5 +145,120 @@ func TestHardwareTerminalWebSocketStreamsRawBytes(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("raw input timed out")
+	}
+}
+
+func TestHardwareWebSocketReadyAndInputDuringPendingReplay(t *testing.T) {
+	f := newHardwareAuthorizationFixture(t, false)
+	if result := f.mcp(t, "hardware_connect", map[string]any{"hardware_id": "board"}); result.Status != 200 || result.IsError {
+		t.Fatal("connect failed")
+	}
+	remote := f.connection(t)
+	db := f.h.database
+	item := domain.HardwareIOEvent{TaskID: f.task.ID, HardwareID: "board", Transport: "network", Direction: "rx", Data: "Z"}
+	after, err := db.AppendHardwareIO(f.h.ctx, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]int64, 1001)
+	for i := range want {
+		want[i], err = db.AppendHardwareIO(f.h.ctx, item)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Hold the same stream's writer before the next record. Page reads must
+	// wait for the tail, while the handshake and input must not.
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	item.Direction = "system"
+	if _, err := db.EnqueueHardwareIO(item, func(error) { <-release }); err != nil {
+		t.Fatal(err)
+	}
+	item.Direction = "rx"
+	last, err := db.EnqueueHardwareIO(item, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, last)
+	jar, _ := cookiejar.New(nil)
+	registerOwner(t, &http.Client{Jar: jar}, f.server.URL)
+	base, _ := url.Parse(f.server.URL)
+	header := http.Header{}
+	for _, cookie := range jar.Cookies(base) {
+		header.Add("Cookie", cookie.String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	endpoint := fmt.Sprintf("ws%s/api/v1/tasks/%s/hardware/board/terminal/ws?transport=network&cursor=1&after=%d", strings.TrimPrefix(f.server.URL, "http"), f.task.ID, after)
+	ws, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: header})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	_, payload, err := ws.Read(ctx)
+	var ready struct {
+		Type   string
+		Cursor bool
+	}
+	if err != nil || json.Unmarshal(payload, &ready) != nil || ready.Type != "ready" || !ready.Cursor {
+		t.Fatalf("ready: %+v %v", ready, err)
+	}
+	if err := ws.Write(ctx, websocket.MessageBinary, []byte("X")); err != nil {
+		t.Fatal(err)
+	}
+	_ = remote.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var input [1]byte
+	if _, err := remote.Read(input[:]); err != nil || input[0] != 'X' {
+		t.Fatalf("input stalled: %v", err)
+	}
+	live, stop, err := f.manager.Subscribe(f.task.ID, "board", "network")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if _, err := remote.Write([]byte("Z")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-live:
+		if string(e.Data) != "Z" || e.Sequence <= last {
+			t.Fatalf("bad live event: %+v", e)
+		}
+		want = append(want, e.Sequence)
+	case <-time.After(2 * time.Second):
+		t.Fatal("live output stalled")
+	}
+	unblock()
+	page, err := db.HardwareIOPage(ctx, f.task.ID, "board", "network", after, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	for _, row := range page.Items {
+		if row.Direction != "rx" {
+			continue
+		}
+		if n >= len(want) || row.Sequence != want[n] {
+			t.Fatalf("unexpected stored sequence %d at %d", row.Sequence, n)
+		}
+		n++
+	}
+	if n != len(want) {
+		t.Fatalf("stored %d of %d", n, len(want))
+	}
+	if _, err := remote.Write([]byte("Y")); err != nil {
+		t.Fatal(err)
+	}
+	for i, seq := range want {
+		kind, frame, err := ws.Read(ctx)
+		if err != nil || kind != websocket.MessageBinary || len(frame) != 9 || int64(binary.BigEndian.Uint64(frame)) != seq || frame[8] != 'Z' {
+			t.Fatalf("replay mismatch at %d, want sequence %d: %v", i, seq, err)
+		}
+	}
+	_, frame, err := ws.Read(ctx)
+	if err != nil || len(frame) != 9 || frame[8] != 'Y' {
+		t.Fatalf("duplicate or missing live output after replay: %v", err)
 	}
 }

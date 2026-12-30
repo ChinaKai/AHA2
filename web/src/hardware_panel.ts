@@ -19,7 +19,7 @@ type HardwareChange = (groups: HardwareGroup[]) => void;
 type HardwareDraft = HardwareGroup & {_password?: string; _clearPassword?: boolean};
 
 interface StreamState {
-  items: HardwareIOEvent[];
+  items: Pick<HardwareIOEvent, "direction" | "data">[];
   latest: number;
   status: HardwareTerminalStatus | null;
   lastError: string;
@@ -56,6 +56,8 @@ let pollGeneration = 0;
 // way out; that event must not be mistaken for a user edit.
 let swappingPanelDOM = false;
 let pollTimer = 0;
+let pollEpoch = 0;
+let realtime = false;
 let activeTerminal: HardwareTerminalBinding | null = null;
 let cleanupGroupMenuPortal: (() => void) | null = null;
 
@@ -281,6 +283,11 @@ function statusText(status: HardwareTerminalStatus | null): string {
   return "未连接";
 }
 
+function terminalStatusText(status: HardwareTerminalStatus | null): string {
+  if (!status?.connected) return tr(statusText(status));
+  return realtime ? t("hw.realtime") : t("hw.polling");
+}
+
 function terminalReplayData(stream: StreamState): string {
   return stream.items
     .filter(item => item.direction === "rx")
@@ -361,7 +368,7 @@ export function renderHardwarePanel(detail: TaskDetail): string {
         <button type="button" id="hardware-config-toggle" class="icon-button hardware-config-toggle${state.configCollapsed ? "" : " active"}" title="连接配置" aria-label="连接配置" aria-expanded="${state.configCollapsed ? "false" : "true"}" aria-controls="hardware-config">${icon("hardware")}</button>
         ${renderHardwareGroupSwitcher(detail)}
         <span class="hardware-transport-label">${escapeHTML(protocol(group, state.transport))}</span>
-        <span id="hardware-status" class="hardware-status ${statusClass(stream.status)}">${statusText(stream.status)}</span>
+        <span id="hardware-status" class="hardware-status ${statusClass(stream.status)}">${terminalStatusText(stream.status)}</span>
         <span id="hardware-endpoint">${escapeHTML(stream.status?.endpoint || (serialSelected ? group?.serial.device : group ? networkEndpointText(group.network) : "") || "-")}</span>
         <div class="hardware-console-actions">
           <button type="button" id="hardware-connect" ${canConnect && !connected ? "" : "disabled"}>连接</button>
@@ -391,7 +398,7 @@ export function renderHardwarePanel(detail: TaskDetail): string {
         <button type="button" id="hardware-newline" class="terminal-toggle${state.sendNewline ? " active" : ""}" aria-pressed="${state.sendNewline ? "true" : "false"}" title="仅文本模式发送后追加回车换行" ${sendEncoding === "hex" ? "disabled" : ""}>CRLF</button>
         <button type="submit" class="primary" title="${t("hw.send")}" aria-label="${t("hw.send")}" ${readOnly || !connected ? "disabled" : ""}><span>${t("hw.send")}</span></button>
       </form>
-      <div id="hardware-inline-error" class="hardware-inline-error">${escapeHTML(stream.lastError || stream.status?.error || "")}</div>
+      <div id="hardware-inline-error" class="hardware-inline-error">${escapeHTML(stream.lastError || stream.status?.error || stream.status?.record_error || "")}</div>
     </section>
   </div>`;
 }
@@ -784,6 +791,7 @@ function hardwarePanelPosition(explicitFocus?: string): () => void {
 
 export function stopHardwarePanel(): void {
   pollGeneration++;
+  realtime = false;
   disposeGroupMenuPortal();
   if (pollTimer) window.clearTimeout(pollTimer);
   pollTimer = 0;
@@ -815,7 +823,8 @@ export function refreshHardwarePanel(detail: TaskDetail, notify: Notice, onChang
 }
 
 async function pollHardware(detail: TaskDetail, state: PanelState, generation: number): Promise<void> {
-  if (generation !== pollGeneration || !document.querySelector("#hardware-tool")) return;
+  if (generation !== pollGeneration || realtime || !document.querySelector("#hardware-tool")) return;
+  const epoch = pollEpoch;
   const group = selectedGroup(state);
   if (!group || !supports(group, state.transport)) {
     pollTimer = window.setTimeout(() => void pollHardware(detail, state, generation), 1000);
@@ -824,9 +833,9 @@ async function pollHardware(detail: TaskDetail, state: PanelState, generation: n
   const stream = currentStream(state);
   try {
     const terminalKey = `${detail.task.id}:${group.id}:${state.transport}`;
-    const existingTerminal = activeTerminal?.key === terminalKey;
     const response = await api.hardwareTerminal(detail.task.id, group.id, state.transport, stream.latest);
-    if (generation !== pollGeneration || currentStream(state) !== stream) return;
+    if (generation !== pollGeneration || epoch !== pollEpoch || currentStream(state) !== stream) return;
+    const existingTerminal = activeTerminal?.key === terminalKey;
     stream.status = response.status;
     if (response.status.connected) stream.lastError = "";
     if (response.stream.items?.length) {
@@ -845,12 +854,12 @@ async function pollHardware(detail: TaskDetail, state: PanelState, generation: n
       }
     }
   } catch (error) {
-    if (generation !== pollGeneration) return;
+    if (generation !== pollGeneration || epoch !== pollEpoch) return;
     const message = error instanceof Error ? error.message : String(error);
     const inline = document.querySelector<HTMLElement>("#hardware-inline-error");
     if (inline) inline.textContent = message;
   }
-  if (generation === pollGeneration) {
+  if (generation === pollGeneration && epoch === pollEpoch) {
     pollTimer = window.setTimeout(() => void pollHardware(detail, state, generation), 600);
   }
 }
@@ -877,13 +886,28 @@ function ensureHardwareTerminal(detail: TaskDetail, state: PanelState): void {
   }
   activeTerminal?.dispose();
   const transport = state.transport;
+  const decoder = new TextDecoder();
   activeTerminal = mountHardwareTerminal({
     taskID: detail.task.id,
     hardwareID: group.id,
     transport,
     status: stream.status,
     initialData: terminalReplayData(stream),
-    afterSequence: stream.latest,
+    get afterSequence() { return stream.latest; },
+    onOutput(sequence, bytes) {
+      stream.latest = Math.max(stream.latest, sequence);
+      stream.items.push({direction: "rx", data: decoder.decode(bytes, {stream: true})});
+      if (stream.items.length > 2000) stream.items.shift();
+    },
+    onRealtime(ready) {
+      if (generation !== pollGeneration) return;
+      realtime = ready;
+      pollEpoch++; // Ignore HTTP responses from before this transition.
+      if (pollTimer) window.clearTimeout(pollTimer);
+      pollTimer = 0;
+      updateTerminalDOM(stream);
+      if (!ready) void pollHardware(detail, state, generation);
+    },
     container,
     onSelectionCopy(text) {
       if (!hardwareAutoCopyEnabled()) return;
@@ -904,6 +928,7 @@ function ensureHardwareTerminal(detail: TaskDetail, state: PanelState): void {
     onStatus(status) {
       if (generation !== pollGeneration) return;
       stream.status = status;
+      if (status.connected) stream.lastError = "";
       updateTerminalDOM(stream);
     },
     onError(message) {
@@ -919,7 +944,7 @@ function updateTerminalDOM(stream: StreamState): void {
   const status = document.querySelector<HTMLElement>("#hardware-status");
   if (status) {
     status.className = `hardware-status ${statusClass(stream.status)}`;
-    status.textContent = tr(statusText(stream.status));
+    status.textContent = terminalStatusText(stream.status);
   }
   const endpoint = document.querySelector<HTMLElement>("#hardware-endpoint");
   if (endpoint && stream.status?.endpoint) endpoint.textContent = stream.status.endpoint;
@@ -937,5 +962,5 @@ function updateTerminalDOM(stream: StreamState): void {
     element.disabled = !stream.status?.connected || readOnly;
   });
   const inline = document.querySelector<HTMLElement>("#hardware-inline-error");
-  if (inline) inline.textContent = stream.lastError || stream.status?.error || "";
+  if (inline) inline.textContent = stream.lastError || stream.status?.error || stream.status?.record_error || "";
 }

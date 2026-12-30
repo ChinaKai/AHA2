@@ -182,9 +182,10 @@ type Store struct {
 	totalBytes atomic.Int64
 	capSignal  chan struct{}
 
-	seqMu    sync.Mutex
-	next     int64 // last sequence handed out
-	reserved int64 // largest sequence covered by sequence.json
+	reserveMu sync.Mutex
+	seqMu     sync.Mutex
+	next      int64 // last sequence handed out
+	reserved  int64 // largest sequence covered by sequence.json
 
 	// failures records write-path problems (see reportFailure) so they are
 	// visible in Stats and the log instead of being swallowed.
@@ -200,9 +201,9 @@ type segment struct {
 	bytes       int64
 	path        string
 	// plain marks a closed segment that is still an uncompressed JSONL file
-	// because compressing it failed; readers scan it directly and
-	// maintenance retries the compression.
-	plain bool
+	// while compression is pending or failed. Readers scan it directly.
+	plain  bool
+	queued bool // owned by the background compressor
 }
 
 type activeSegment struct {
@@ -235,13 +236,16 @@ func (active *activeSegment) addMark(sequence int64) {
 }
 
 type stream struct {
-	mu      sync.RWMutex
-	key     StreamKey
-	dir     string
-	closed  []segment // sorted by first
-	active  *activeSegment
-	lastSeq int64
-	removed bool
+	queue       appendQueue
+	compression sync.WaitGroup
+	compressing bool
+	mu          sync.RWMutex
+	key         StreamKey
+	dir         string
+	closed      []segment // sorted by first
+	active      *activeSegment
+	lastSeq     int64
+	removed     bool
 	// rotateFailures and retryAt back off a failing rotation: the active
 	// segment keeps taking appends and the rotation is retried later
 	// instead of on every append.
@@ -364,22 +368,6 @@ func (s *Store) writeReservation(value int64) error {
 	return writeFileAtomic(filepath.Join(s.options.Root, sequenceFileName), raw)
 }
 
-// allocate hands out the next sequence. It reserves blocks ahead in
-// sequence.json so a restart never reuses a sequence.
-func (s *Store) allocate() (int64, error) {
-	s.seqMu.Lock()
-	defer s.seqMu.Unlock()
-	if s.next+1 > s.reserved {
-		target := s.next + sequenceReserveBlock
-		if err := s.writeReservation(target); err != nil {
-			return 0, fmt.Errorf("reserve hardware io sequence: %w", err)
-		}
-		s.reserved = target
-	}
-	s.next++
-	return s.next, nil
-}
-
 // LastSequence reports the last sequence handed out (0 before first use).
 func (s *Store) LastSequence() (int64, error) {
 	if err := s.ensureInit(); err != nil {
@@ -390,30 +378,7 @@ func (s *Store) LastSequence() (int64, error) {
 	return s.next, nil
 }
 
-// Append stores one record. The sequence is allocated here and returned; the
-// caller's Sequence field is ignored.
-func (s *Store) Append(record Record) (int64, error) {
-	if err := s.ensureInit(); err != nil {
-		return 0, err
-	}
-	for attempt := 0; attempt < 3; attempt++ {
-		item, err := s.stream(record.Key(), true)
-		if err != nil {
-			return 0, err
-		}
-		item.mu.Lock()
-		if item.removed {
-			item.mu.Unlock()
-			continue
-		}
-		sequence, err := s.appendLocked(item, record)
-		item.mu.Unlock()
-		return sequence, err
-	}
-	return 0, errors.New("hardware io stream was removed while appending")
-}
-
-func (s *Store) appendLocked(item *stream, record Record) (int64, error) {
+func (s *Store) appendLocked(item *stream, record Record, async bool) error {
 	now := s.options.Now().UTC()
 	createdAt := record.CreatedAt
 	if createdAt == "" {
@@ -422,37 +387,36 @@ func (s *Store) appendLocked(item *stream, record Record) (int64, error) {
 	created := parseRecordTime(createdAt, now)
 	day := created.Format("2006-01-02")
 	if item.active != nil && (item.active.size >= s.options.MaxSegmentBytes || item.active.firstDay != day) && !now.Before(item.retryAt) {
-		// A failed rotation leaves the active segment intact; this record
-		// is still appended to it and the rotation is retried after a
-		// back-off (rotateLocked reports the failure).
-		_ = s.rotateLocked(item)
+		// Terminal events seal a readable plain file. Synchronous Append
+		// retains its existing compression and failure/backoff contract.
+		if async {
+			s.rotateAsyncLocked(item)
+		} else {
+			_ = s.rotateLocked(item)
+		}
 	}
 	if item.active != nil && item.active.file == nil {
 		if err := s.reopenActive(item.active); err != nil {
 			s.reportFailure("reopen", err)
-			return 0, err
+			return err
 		}
 	}
-	sequence, err := s.allocate()
-	if err != nil {
-		return 0, err
-	}
-	record.Sequence = sequence
+	sequence := record.Sequence
 	record.CreatedAt = createdAt
 	line, err := encodeRecord(record)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if item.active == nil {
 		if err := os.MkdirAll(item.dir, 0o700); err != nil {
-			return 0, fmt.Errorf("create hardware io stream: %w", err)
+			return fmt.Errorf("create hardware io stream: %w", err)
 		}
 		path := filepath.Join(item.dir, fmt.Sprintf("%s%020d%s", segmentPrefix, sequence, activeSuffix))
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			err = fmt.Errorf("open hardware io segment: %w", err)
 			s.reportFailure("append", err)
-			return 0, err
+			return err
 		}
 		item.active = &activeSegment{file: file, path: path, first: sequence, firstDay: day}
 	}
@@ -471,7 +435,7 @@ func (s *Store) appendLocked(item *stream, record Record) (int64, error) {
 		}
 		err = fmt.Errorf("write hardware io segment: %w", err)
 		s.reportFailure("append", err)
-		return 0, err
+		return err
 	}
 	active.addMark(sequence)
 	active.size += int64(len(line))
@@ -485,7 +449,7 @@ func (s *Store) appendLocked(item *stream, record Record) (int64, error) {
 	active.last = sequence
 	active.lastUnix = created.Unix()
 	item.lastSeq = sequence
-	return sequence, nil
+	return nil
 }
 
 func parseRecordTime(value string, fallback time.Time) time.Time {
@@ -906,6 +870,8 @@ func (s *Store) Close() error {
 	s.mu.Unlock()
 	var first error
 	for _, item := range streams {
+		item.queue.drain(true)
+		item.compression.Wait()
 		item.mu.Lock()
 		if item.active != nil && item.active.file != nil {
 			if err := item.active.file.Sync(); err != nil && first == nil {

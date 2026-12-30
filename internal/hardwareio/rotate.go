@@ -23,6 +23,8 @@ const (
 // faultHooks lets tests inject failures at each step of a rotation. A nil
 // hook means "no fault".
 type faultHooks struct {
+	reserve      func() error
+	append       func() error
 	sync         func() error
 	compress     func() error
 	rename       func() error
@@ -148,16 +150,7 @@ func (s *Store) rotateLocked(item *stream) error {
 	item.rotateFailures = 0
 	item.retryAt = time.Time{}
 	s.totalBytes.Add(seg.bytes - active.size)
-	if active.file != nil {
-		closeErr := runFault(s.faults.closeActive)
-		if realErr := active.file.Close(); closeErr == nil {
-			closeErr = realErr
-		}
-		active.file = nil
-		if closeErr != nil {
-			s.reportFailure("close", closeErr)
-		}
-	}
+	s.closeActive(active)
 	if err := s.removeFile(active.path); err != nil {
 		s.reportFailure("remove", err)
 		item.stale = append(item.stale, active.path)
@@ -262,7 +255,7 @@ func plainSegment(active *activeSegment) segment {
 // files left by earlier failures. The caller holds the stream lock.
 func (s *Store) retryPendingLocked(item *stream) (compressed int) {
 	for index, seg := range item.closed {
-		if !seg.plain {
+		if !seg.plain || seg.queued {
 			continue
 		}
 		installed, err := s.compressFile(item.dir, seg.path, seg.bytes, seg.first, seg.last, seg.lastUnix, seg.rows)
@@ -286,4 +279,84 @@ func (s *Store) retryPendingLocked(item *stream) (compressed int) {
 	}
 	item.stale = kept
 	return compressed
+}
+
+func (s *Store) closeActive(active *activeSegment) {
+	if active.file != nil {
+		closeErr := runFault(s.faults.closeActive)
+		if realErr := active.file.Close(); closeErr == nil {
+			closeErr = realErr
+		}
+		active.file = nil
+		if closeErr != nil {
+			s.reportFailure("close", closeErr)
+		}
+	}
+}
+
+// Seal a readable plain segment before opening the next one. An interrupted
+// compression leaves the same active-file layout loadStream already repairs.
+func (s *Store) rotateAsyncLocked(item *stream) {
+	active := item.active
+	if active.rows == 0 {
+		_ = s.rotateLocked(item)
+		return
+	}
+	if err := s.syncActive(active); err != nil {
+		_ = s.rotationFailed(item, "sync", err)
+		return
+	}
+	s.closeActive(active)
+	seg := plainSegment(active)
+	seg.queued = true
+	item.closed = append(item.closed, seg)
+	item.active = nil
+	item.rotateFailures = 0
+	item.retryAt = time.Time{}
+	if !item.compressing {
+		item.compressing = true
+		item.compression.Add(1)
+		go s.compressPending(item)
+	}
+}
+
+// Only the metadata swap needs the stream lock. Maintenance skips queued
+// segments, and removal and shutdown join this worker after draining writes.
+func (s *Store) compressPending(item *stream) {
+	defer item.compression.Done()
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	for {
+		var plain segment
+		for _, seg := range item.closed {
+			if seg.queued {
+				plain = seg
+				break
+			}
+		}
+		if !plain.queued {
+			item.compressing = false
+			return
+		}
+		item.mu.Unlock()
+		installed, err := s.compressFile(item.dir, plain.path, plain.bytes, plain.first, plain.last, plain.lastUnix, plain.rows)
+		item.mu.Lock()
+		for i, seg := range item.closed {
+			if seg.first != plain.first {
+				continue
+			}
+			if err != nil {
+				item.closed[i].queued = false
+				s.reportFailure("compress", err)
+				break
+			}
+			item.closed[i] = installed
+			s.totalBytes.Add(installed.bytes - plain.bytes)
+			if err := s.removeFile(plain.path); err != nil {
+				s.reportFailure("remove", err)
+				item.stale = append(item.stale, plain.path)
+			}
+			break
+		}
+	}
 }

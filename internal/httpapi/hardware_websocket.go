@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -51,11 +52,6 @@ func (s *Server) hardwareTerminalWebSocket(writer http.ResponseWriter, request *
 	if afterSequence < 0 {
 		afterSequence = 0
 	}
-	page, err := s.hardwareHistoryPage(request.Context(), group, transport, afterSequence, 1000)
-	if err != nil {
-		writeError(writer, http.StatusInternalServerError, "hardware_io_failed")
-		return
-	}
 	connection, err := websocket.Accept(writer, request, &websocket.AcceptOptions{
 		InsecureSkipVerify: !s.originValidationEnabled(),
 		CompressionMode:    websocket.CompressionDisabled,
@@ -68,91 +64,107 @@ func (s *Server) hardwareTerminalWebSocket(writer http.ResponseWriter, request *
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Negotiate the cursor prefix so existing raw-byte clients stay compatible.
+	// A sequence and its bytes travel in one frame, including during replay.
+	sequenced := request.URL.Query().Get("cursor") == "1"
 	if err := writeHardwareWSJSON(ctx, connection, map[string]any{
-		"type": "ready", "status": status, "latest_sequence": page.LatestSequence,
+		"type": "ready", "status": status, "latest_sequence": afterSequence, "cursor": sequenced,
 	}); err != nil {
 		return
 	}
-	for _, item := range page.Items {
-		if item.Direction != "rx" || item.Data == "" {
-			continue
+
+	// A large replay (or a slow history flush) must not delay input or resize.
+	go func() {
+		defer cancel()
+		s.readHardwareInput(ctx, connection, task.ID, group.ID, transport)
+	}()
+	output := func(sequence int64, data []byte) error {
+		if sequenced {
+			frame := make([]byte, 8+len(data))
+			binary.BigEndian.PutUint64(frame, uint64(sequence))
+			copy(frame[8:], data)
+			data = frame
 		}
-		if err := writeHardwareWS(ctx, connection, websocket.MessageBinary, []byte(item.Data)); err != nil {
+		return writeHardwareWS(ctx, connection, websocket.MessageBinary, data)
+	}
+
+	latestSequence := afterSequence
+	for ctx.Err() == nil {
+		page, err := s.hardwareHistoryPage(ctx, group, transport, latestSequence, 1000)
+		if err != nil {
+			_ = writeHardwareWSJSON(ctx, connection, map[string]any{"type": "error", "message": "hardware_io_failed"})
 			return
 		}
-	}
-	latestSequence := max(afterSequence, page.LatestSequence)
-	incoming := make(chan hardwareWSRead, 1)
-	go func() {
-		for {
-			messageType, data, readErr := connection.Read(ctx)
-			select {
-			case incoming <- hardwareWSRead{messageType: messageType, data: data, err: readErr}:
-			case <-ctx.Done():
-				return
-			}
-			if readErr != nil {
-				return
+		for _, item := range page.Items {
+			if item.Direction == "rx" && item.Data != "" {
+				if err := output(item.Sequence, []byte(item.Data)); err != nil {
+					return
+				}
 			}
 		}
-	}()
+		if page.LatestSequence <= latestSequence {
+			break
+		}
+		latestSequence = page.LatestSequence
+		if !page.HasMore {
+			break
+		}
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case event := <-live:
+		case event, open := <-live:
+			if !open {
+				return
+			}
 			switch event.Type {
 			case "output":
 				if event.Sequence > 0 && event.Sequence <= latestSequence {
 					continue
 				}
-				if event.Sequence > latestSequence {
-					latestSequence = event.Sequence
-				}
-				if err := writeHardwareWS(ctx, connection, websocket.MessageBinary, event.Data); err != nil {
+				latestSequence = max(event.Sequence, latestSequence)
+				if err := output(event.Sequence, event.Data); err != nil {
 					return
 				}
 			case "status":
-				if err := writeHardwareWSJSON(ctx, connection, map[string]any{"type": "status", "status": event.Status}); err != nil {
-					return
-				}
-				if !event.Status.Connected {
+				if err := writeHardwareWSJSON(ctx, connection, map[string]any{"type": "status", "status": event.Status}); err != nil || !event.Status.Connected {
 					return
 				}
 			}
-		case message := <-incoming:
-			if message.err != nil {
-				code := websocket.CloseStatus(message.err)
-				if code == websocket.StatusNormalClosure || code == websocket.StatusGoingAway {
-					return
-				}
-				return
-			}
-			if message.messageType == websocket.MessageBinary {
-				if err := s.hardware.SendRaw(task.ID, group.ID, transport, message.data, "websocket"); err != nil {
-					_ = writeHardwareWSJSON(ctx, connection, map[string]any{"type": "error", "message": err.Error()})
-				}
-				continue
-			}
+		}
+	}
+}
+
+func (s *Server) readHardwareInput(ctx context.Context, connection *websocket.Conn, taskID, hardwareID, transport string) {
+	for {
+		kind, data, err := connection.Read(ctx)
+		if err != nil || ctx.Err() != nil {
+			return
+		}
+		if kind == websocket.MessageBinary {
+			err = s.hardware.SendRaw(taskID, hardwareID, transport, data, "websocket")
+		} else {
 			var control hardwareWSMessage
-			if err := json.Unmarshal(message.data, &control); err != nil {
-				_ = writeHardwareWSJSON(ctx, connection, map[string]any{"type": "error", "message": "invalid control message"})
-				continue
+			if json.Unmarshal(data, &control) != nil {
+				err = errors.New("invalid control message")
+			} else {
+				switch control.Type {
+				case "input":
+					err = s.hardware.SendRaw(taskID, hardwareID, transport, []byte(control.Data), "websocket")
+				case "resize":
+					err = s.hardware.Resize(taskID, hardwareID, transport, control.Cols, control.Rows)
+				case "close":
+					return
+				default:
+					err = errors.New("unknown control message")
+				}
 			}
-			switch control.Type {
-			case "input":
-				if err := s.hardware.SendRaw(task.ID, group.ID, transport, []byte(control.Data), "websocket"); err != nil {
-					_ = writeHardwareWSJSON(ctx, connection, map[string]any{"type": "error", "message": err.Error()})
-				}
-			case "resize":
-				if err := s.hardware.Resize(task.ID, group.ID, transport, control.Cols, control.Rows); err != nil {
-					_ = writeHardwareWSJSON(ctx, connection, map[string]any{"type": "error", "message": err.Error()})
-				}
-			case "close":
+		}
+		if err != nil {
+			if writeHardwareWSJSON(ctx, connection, map[string]any{"type": "error", "message": err.Error()}) != nil {
 				return
-			default:
-				_ = writeHardwareWSJSON(ctx, connection, map[string]any{"type": "error", "message": "unknown control message"})
 			}
 		}
 	}

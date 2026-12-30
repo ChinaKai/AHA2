@@ -1352,6 +1352,7 @@ export interface TaskBrowserState {
 }
 
 export interface HardwareTerminalStatus {
+  record_error?: string;
   task_id: string;
   hardware_id: string;
   transport: "serial" | "network";

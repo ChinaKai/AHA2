@@ -82,15 +82,32 @@ func (s *Store) AppendHardwareIO(_ context.Context, item domain.HardwareIOEvent)
 	if s.hardwareIO == nil {
 		return 0, errors.New("hardware io store is not open")
 	}
+	return s.hardwareIO.Append(hardwareRecord(item))
+}
+
+func (s *Store) EnqueueHardwareIO(item domain.HardwareIOEvent, complete func(error)) (int64, error) {
+	if s.hardwareIO == nil {
+		return 0, errors.New("hardware io store is not open")
+	}
+	return s.hardwareIO.Enqueue(hardwareRecord(item), complete)
+}
+
+func (s *Store) FlushHardwareIO(taskID, hardwareID, transport string) {
+	if s.hardwareIO != nil {
+		s.hardwareIO.Flush(hardwareio.StreamKey{TaskID: taskID, HardwareID: hardwareID, Transport: transport})
+	}
+}
+
+func hardwareRecord(item domain.HardwareIOEvent) hardwareio.Record {
 	createdAt := item.CreatedAt
 	if createdAt.IsZero() {
 		createdAt = time.Now()
 	}
-	return s.hardwareIO.Append(hardwareio.Record{
+	return hardwareio.Record{
 		ID: item.ID, TaskID: item.TaskID, HardwareID: item.HardwareID, Transport: item.Transport,
 		Direction: item.Direction, Data: item.Data, Encoding: item.Encoding, Source: item.Source,
 		CreatedAt: timeString(createdAt),
-	})
+	}
 }
 
 // HardwareIOPage keeps the SQLite-era contract: with after>0 it returns the

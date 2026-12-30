@@ -190,7 +190,7 @@ func (s *Store) Prune(policy Policy) (PruneResult, error) {
 			item.mu.Lock()
 			kept := item.closed[:0]
 			for _, seg := range item.closed {
-				if seg.lastUnix < cutoff {
+				if !seg.queued && seg.lastUnix < cutoff {
 					if err := os.Remove(seg.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 						errs = append(errs, err)
 						kept = append(kept, seg)
@@ -239,7 +239,7 @@ func (s *Store) Prune(policy Policy) (PruneResult, error) {
 			}
 			entry.item.mu.Lock()
 			for index, seg := range entry.item.closed {
-				if seg.first != entry.seg.first {
+				if seg.queued || seg.first != entry.seg.first {
 					continue
 				}
 				if err := os.Remove(seg.path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -284,6 +284,8 @@ func (s *Store) RemoveTask(taskID string) (int64, error) {
 	s.mu.Unlock()
 	var freed int64
 	for _, item := range removed {
+		item.queue.drain(true)
+		item.compression.Wait()
 		item.mu.Lock()
 		for _, seg := range item.closed {
 			freed += seg.bytes

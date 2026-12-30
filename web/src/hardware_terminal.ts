@@ -58,7 +58,9 @@ interface MountOptions {
   transport: Transport;
   status: HardwareTerminalStatus;
   initialData: string;
-  afterSequence: number;
+  readonly afterSequence: number;
+  onOutput(sequence: number, data: Uint8Array): void;
+  onRealtime(ready: boolean): void;
   container: HTMLElement;
   onFallbackSend(data: Uint8Array): Promise<void>;
   // Fired when the operator finishes selecting text, so the panel can put it on
@@ -73,6 +75,7 @@ function socketURL(options: MountOptions): string {
   const query = new URLSearchParams({
     transport: options.transport,
     after: String(Math.max(0, options.afterSequence)),
+    cursor: "1",
   });
   return `${protocol}//${location.host}/api/v1/tasks/${encodeURIComponent(options.taskID)}/hardware/${encodeURIComponent(options.hardwareID)}/terminal/ws?${query}`;
 }
@@ -161,13 +164,19 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
   let readyTimer = 0;
   let resizeTimer = 0;
   let inputTimer = 0;
-  let outputQueue = Promise.resolve();
-  let fallbackInputQueue = Promise.resolve();
+  let retry = 0;
+  let mobileFrame: number | null = null;
+  let fallbackInputQueue: Promise<void> | null = null;
   let pendingInput: Uint8Array[] = [];
   let pendingInputBytes = 0;
   const disposables: XTermDisposable[] = [];
   const renderMobileView = () => {
-    if (!mobileView) return;
+    if (!mobileView || disposed || mobileFrame !== null) return;
+    mobileFrame = requestAnimationFrame(drawMobileView);
+  };
+  const drawMobileView = () => {
+    mobileFrame = null;
+    if (!mobileView || disposed) return;
     const sourceRows = options.container.querySelector<HTMLElement>(".xterm-rows");
     const rows = sourceRows ? Array.from(sourceRows.children) : [];
     if (rows.some(row => row.textContent?.trim())) {
@@ -214,9 +223,18 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(fit, 60);
   };
+  const sendInput = (data: Uint8Array) => {
+    if (disposed || !currentStatus.connected || currentStatus.read_only) return;
+    if (ready && socket?.readyState === WebSocket.OPEN) {
+      socket.send(data);
+      return;
+    }
+    return options.onFallbackSend(data);
+  };
   const flushInput = () => {
+    if (inputTimer) clearTimeout(inputTimer);
     inputTimer = 0;
-    if (pendingInputBytes === 0) return;
+    if (!pendingInputBytes) return;
     const merged = new Uint8Array(pendingInputBytes);
     let offset = 0;
     for (const chunk of pendingInput) {
@@ -225,23 +243,33 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
     }
     pendingInput = [];
     pendingInputBytes = 0;
-    if (ready && socket?.readyState === WebSocket.OPEN) {
-      socket.send(merged);
-      return;
-    }
-    if (!currentStatus.connected || currentStatus.read_only) return;
-    fallbackInputQueue = fallbackInputQueue
-      .then(() => options.onFallbackSend(merged))
-      .catch(error => {
-        if (!disposed) options.onError(error instanceof Error ? error.message : String(error));
-      });
+    // Never overtake a fallback POST still in flight when WS recovers.
+    const pending = fallbackInputQueue ? fallbackInputQueue.then(() => sendInput(merged)) : sendInput(merged);
+    if (!pending) return;
+    const tail = pending.catch(error => {
+      if (!disposed) options.onError(error instanceof Error ? error.message : String(error));
+    }).finally(() => {
+      if (fallbackInputQueue === tail) fallbackInputQueue = null;
+    });
+    fallbackInputQueue = tail;
   };
   const queueInput = (data: Uint8Array) => {
-    if (!currentStatus.connected || currentStatus.read_only || data.length === 0) return;
-    if (pendingInputBytes+data.length > 64*1024) flushInput();
-    pendingInput.push(data);
-    pendingInputBytes += data.length;
-    if (!inputTimer) inputTimer = window.setTimeout(flushInput, 16);
+    if (disposed || !currentStatus.connected || currentStatus.read_only || !data.length) return;
+    if (ready && socket?.readyState === WebSocket.OPEN && data.length <= 1024) {
+      if (pendingInputBytes) flushInput();
+      if (!fallbackInputQueue) {
+        socket.send(data);
+        return;
+      }
+    }
+    for (let offset = 0; offset < data.length;) {
+      const chunk = data.subarray(offset, offset + 65536 - pendingInputBytes);
+      pendingInput.push(chunk);
+      pendingInputBytes += chunk.length;
+      offset += chunk.length;
+      if (pendingInputBytes === 65536) flushInput();
+    }
+    if (pendingInputBytes && !inputTimer) inputTimer = window.setTimeout(flushInput, 16);
   };
   const flushMobileInput = () => {
     if (!mobileInput || mobileInput.value === "") return;
@@ -268,23 +296,51 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
   mobileInput?.addEventListener("input", handleMobileInput);
   mobileInput?.addEventListener("compositionend", handleMobileCompositionEnd);
   mobileInput?.addEventListener("keydown", handleMobileKeydown);
+  const setReady = (value: boolean) => {
+    if (ready === value) return;
+    ready = value;
+    options.onRealtime(value);
+  };
   const connect = () => {
+    reconnectTimer = 0;
     if (disposed || !connectionEnabled || socket) return;
-    ready = false;
     terminal.options.disableStdin = currentStatus.read_only || !currentStatus.connected;
     if (mobileInput) mobileInput.readOnly = Boolean(terminal.options.disableStdin);
     const next = new WebSocket(socketURL(options));
     next.binaryType = "arraybuffer";
     socket = next;
+    let sequenced = false;
+    let outputQueue: Promise<void> | null = null;
+    const writeFrame = (bytes: Uint8Array | null) => {
+      if (disposed || socket !== next || !bytes?.length) return;
+      if (sequenced) {
+        if (bytes.length < 8) { next.close(); return; }
+        const sequence = Number(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0));
+        // HTTP may have completed between opening this socket and ready.
+        if (sequence > 0 && sequence <= options.afterSequence) return;
+        bytes = bytes.subarray(8);
+        options.onOutput(sequence, bytes);
+      }
+      terminal.write(bytes);
+    };
     next.addEventListener("message", event => {
       if (disposed || socket !== next) return;
       if (typeof event.data !== "string") {
-        outputQueue = outputQueue.then(async () => {
-          const bytes = await terminalFrameBytes(event.data);
-          if (!disposed && socket === next && bytes?.length) terminal.write(bytes);
+        if (!outputQueue && event.data instanceof ArrayBuffer) {
+          writeFrame(new Uint8Array(event.data));
+          return;
+        }
+        const tail = (outputQueue || Promise.resolve()).then(async () => {
+          writeFrame(await terminalFrameBytes(event.data));
         }).catch(error => {
-          if (!disposed && socket === next) options.onError(error instanceof Error ? error.message : String(error));
+          if (!disposed && socket === next) {
+            options.onError(error instanceof Error ? error.message : String(error));
+            next.close();
+          }
+        }).finally(() => {
+          if (outputQueue === tail) outputQueue = null;
         });
+        outputQueue = tail;
         return;
       }
       let message: Record<string, unknown>;
@@ -297,9 +353,9 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
         const status = message.status as HardwareTerminalStatus;
         if (readyTimer) clearTimeout(readyTimer);
         readyTimer = 0;
-        terminal.reset();
-        terminal.write(options.initialData, renderMobileView);
-        ready = true;
+        sequenced = message.cursor === true;
+        retry = 0;
+        setReady(true);
         currentStatus = status;
         connectionEnabled = status.connected;
         terminal.options.disableStdin = status.read_only || !status.connected;
@@ -318,27 +374,24 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
       }
     });
     next.addEventListener("error", () => {
-      if (!disposed && socket === next) ready = false;
+      if (!disposed && socket === next) {
+        setReady(false);
+        next.close();
+      }
     });
     next.addEventListener("close", () => {
       if (disposed || socket !== next) return;
       if (readyTimer) clearTimeout(readyTimer);
       readyTimer = 0;
       socket = null;
-      ready = false;
-      pendingInput = [];
-      pendingInputBytes = 0;
-      if (inputTimer) clearTimeout(inputTimer);
-      if (selectionTimer) clearTimeout(selectionTimer);
-      options.container.removeEventListener("pointerup", handlePointerUp);
-      inputTimer = 0;
+      setReady(false);
       terminal.options.disableStdin = currentStatus.read_only || !currentStatus.connected;
       if (mobileInput) mobileInput.readOnly = Boolean(terminal.options.disableStdin);
-      if (connectionEnabled) reconnectTimer = window.setTimeout(connect, 5000);
+      if (connectionEnabled) reconnectTimer = window.setTimeout(connect, [1000, 2000, 5000][Math.min(retry++, 2)]);
     });
     readyTimer = window.setTimeout(() => {
       if (!disposed && socket === next && !ready) next.close();
-    }, 2500);
+    }, 8000);
   };
   // Auto-copy selected output. A drag fires many selection changes, so debounce
   // until the operator stops moving, and copy once per distinct selection to
@@ -419,7 +472,10 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
       connectionEnabled = status.connected;
       terminal.options.disableStdin = status.read_only || !status.connected;
       if (mobileInput) mobileInput.readOnly = terminal.options.disableStdin;
-      if (connectionEnabled && !wasEnabled && !socket) connect();
+      if (!connectionEnabled) {
+        socket?.close();
+        setReady(false);
+      } else if (!wasEnabled && !socket && !reconnectTimer) connect();
     },
     dispose() {
       if (disposed) return;
@@ -428,6 +484,9 @@ export function mountHardwareTerminal(options: MountOptions): HardwareTerminalBi
       if (readyTimer) clearTimeout(readyTimer);
       if (resizeTimer) clearTimeout(resizeTimer);
       if (inputTimer) clearTimeout(inputTimer);
+      if (selectionTimer) clearTimeout(selectionTimer);
+      if (mobileFrame !== null) cancelAnimationFrame(mobileFrame);
+      options.container.removeEventListener("pointerup", handlePointerUp);
       observer?.disconnect();
       options.container.classList.remove("mobile-terminal-compat");
       options.container.removeEventListener("touchstart", focusTerminal);
