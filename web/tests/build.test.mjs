@@ -3453,7 +3453,7 @@ test("sidebar pages are not duplicated as advanced settings entries", async () =
   const root = resolve(import.meta.dirname, "..");
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
   const {settingsSections} = await import("../build/settings_nav.js");
-  assert.deepEqual(settingsSections.map(([id]) => id).sort(), ["advanced", "data", "mcp", "other", "prompts", "proxy", "runtime", "sync", "vault"]);
+  assert.deepEqual(settingsSections.map(([id]) => id).sort(), ["advanced", "data", "mcp", "other", "prompts", "proxy", "runtime", "sync"]);
   assert.match(main, /resources: \(\) => shell\(renderResourcesPage\(\{/);
   assert.match(main, /"pet-workbench": \(\) => shell\(petWorkbenchView\(\)\)/);
   assert.doesNotMatch(main, /(?:hardware|"pet-workbench"): \(\) => advancedSubview/);
@@ -4293,6 +4293,9 @@ test("the lazy knowledge vault settings panel shares the versioned i18n singleto
     readFile(resolve(root, "build", "knowledge_vault_settings.js"), "utf8"),
   ]);
   const appImport = appSource.match(/from "\.\/(i18n\.js\?v=[a-f0-9]{12})"/)?.[1];
+  const vaultSource = await readFile(resolve(root, "build", "knowledge_vault.js"), "utf8");
+  assert.doesNotMatch(appSource, /knowledge_vault_settings\.js/);
+  assert.match(vaultSource, /knowledge_vault_settings\.js\?v=[a-f0-9]{12}/);
   const panelImport = panelSource.match(/from "\.\/(i18n\.js\?v=[a-f0-9]{12})"/)?.[1];
   assert.ok(appImport, "app.js must import the versioned i18n singleton");
   assert.ok(panelImport, "knowledge_vault_settings.js must import the versioned i18n singleton");

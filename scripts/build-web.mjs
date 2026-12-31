@@ -96,7 +96,7 @@ async function buildModules() {
   // that hold shared state. Missing a rewrite here duplicates a singleton at
   // runtime, so the list stays explicit per file.
   const importers = {
-    "app.js": ["api", "i18n", "icons", "lazy_page", "pet_approvals", "pet_workbench", "pet_desk", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "task_delete_job", "hardware_panel", "terminal_assets", "desktop_panel", "hardware_terminal", "task_tools", "markdown", "conversation_ui", "assistant", "backends", "ui_helpers", "model_health", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "settings_nav", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "hardware_resources", "browser_resources", "knowledge_workspace", "knowledge_vault", "knowledge_vault_settings", "task_vault_skills", "channels", "resources", "mail_task", "task_channel_panel", "task_channel_handoff", "mail_cards", "mail_resources", "command_palette", "onboarding", "mcp_page", "project_list", "workspace_entry", "workspace_viewer", "workspace_terminal"],
+    "app.js": ["api", "i18n", "icons", "lazy_page", "pet_approvals", "pet_workbench", "pet_desk", "runtime_picker", "task_agents", "task_composer", "task_attachment_drop", "task_drafts", "task_filters", "task_delete_job", "hardware_panel", "terminal_assets", "desktop_panel", "hardware_terminal", "task_tools", "markdown", "conversation_ui", "assistant", "backends", "ui_helpers", "model_health", "model_add_dialog", "model_selection", "prompt_admin", "proxy_settings", "data_retention", "system_update", "settings_nav", "update_badge", "sync_settings", "codex_accounts", "agy_accounts", "claude_accounts", "hardware_resources", "browser_resources", "knowledge_workspace", "knowledge_vault", "task_vault_skills", "channels", "resources", "mail_task", "task_channel_panel", "task_channel_handoff", "mail_cards", "mail_resources", "command_palette", "onboarding", "mcp_page", "project_list", "workspace_entry", "workspace_viewer", "workspace_terminal"],
     "task_delete_job.js": ["api", "i18n"],
     "project_list.js": ["api", "i18n", "icons"],
     "workspace_entry.js": ["api", "i18n"],
@@ -143,7 +143,7 @@ async function buildModules() {
     "agy_accounts.js": ["api", "i18n", "icons", "account_actions"],
     "claude_accounts.js": ["api", "date_time", "icons", "i18n", "account_actions"],
     "knowledge_workspace.js": ["api", "icons", "i18n", "markdown", "skill_groups"],
-    "knowledge_vault.js": ["api", "icons", "i18n", "markdown", "skill_groups"],
+    "knowledge_vault.js": ["api", "icons", "i18n", "markdown", "skill_groups", "knowledge_vault_settings"],
     "knowledge_vault_settings.js": ["api", "i18n"],
     "task_vault_skills.js": ["api"],
     "model_source_picker.js": ["i18n"],

@@ -329,34 +329,19 @@ function renderKnowledgeVaultPage(...args: Parameters<KnowledgeVaultPageModule["
   return module.renderKnowledgeVaultPage(...args);
 }
 
+// Consume the legacy #vault intent only after the lazy knowledge page
+// has mounted the dialog, including on the blocked landing.
+let openVaultSettingsOnBind = false;
 function bindKnowledgeVaultPage(...args: Parameters<KnowledgeVaultPageModule["bindKnowledgeVaultPage"]>): void {
   const module = knowledgeVaultPage.loaded();
-  if (module) module.bindKnowledgeVaultPage(...args);
-  else void knowledgeVaultPage.load();
-}
-
-type KnowledgeVaultSettingsModule = typeof import("./knowledge_vault_settings.js");
-const knowledgeVaultSettingsPage = createLazyPage<KnowledgeVaultSettingsModule>("knowledge-vault-settings", () => import("./knowledge_vault_settings.js"), {onChange: () => render()});
-
-function knowledgeVaultSettingsContext(): Parameters<KnowledgeVaultSettingsModule["renderKnowledgeVaultSettingsPanel"]>[0] {
-  return {render, setMessage, onSettingsApplied: resetVaultData};
-}
-
-function renderKnowledgeVaultSettingsPanel(): string {
-  const module = knowledgeVaultSettingsPage.loaded();
-  if (!module) { void knowledgeVaultSettingsPage.load(); return lazyPageState(knowledgeVaultSettingsPage); }
-  return module.renderKnowledgeVaultSettingsPanel(knowledgeVaultSettingsContext());
-}
-
-function bindKnowledgeVaultSettingsPanel(): void {
-  const module = knowledgeVaultSettingsPage.loaded();
-  if (module) module.bindKnowledgeVaultSettingsPanel(knowledgeVaultSettingsContext());
-  else void knowledgeVaultSettingsPage.load();
-}
-
-function refreshKnowledgeVaultSettings(): Promise<void> {
-  const module = knowledgeVaultSettingsPage.loaded();
-  return module ? module.refreshKnowledgeVaultSettingsPanel(knowledgeVaultSettingsContext()) : Promise.resolve();
+  if (!module) { void knowledgeVaultPage.load(); return; }
+  module.bindKnowledgeVaultPage(...args);
+  if (openVaultSettingsOnBind && document.getElementById("kv-settings-dialog")) {
+    openVaultSettingsOnBind = false;
+    queueMicrotask(() => {
+      if (state.view === "knowledge") module.openSettingsDialog();
+    });
+  }
 }
 
 type CodexPageModule = typeof import("./codex_accounts.js");
@@ -1535,7 +1520,6 @@ function resourcesForView(view: View): ResourceKey[] {
     case "advanced": return ["advanced"];
     case "data": return [];
     case "mcp": return [];
-    case "vault": return [];
     case "runtime":
     case "other": return ["advanced"];
     case "pet-settings": return ["advanced"];
@@ -2355,6 +2339,7 @@ async function runWithFeedback(
 function viewFromName(value: unknown): View | null {
   if (value === "pet-diary" || value === "approvals" || value === "ideas") return "pet-workbench"; // Legacy bookmarks and saved navigation.
   if (value === "hardware") return "resources";
+  if (value === "vault") return "knowledge";
   if (isSettingsView(value)) return value;
   const views: View[] = ["projects", "channels", "models", "resources", "tasks", "knowledge", "pet-settings", "pet-workbench"];
   return views.includes(value as View) ? value as View : null;
@@ -2369,6 +2354,8 @@ function applyLocationHash(): boolean {
   const view = viewFromName(name);
   if (!view) return false;
   state.view = view;
+  openVaultSettingsOnBind = name === "vault";
+  if (openVaultSettingsOnBind) window.history.replaceState(null, "", "#knowledge");
   if (view === "pet-workbench") {
     const params = new URLSearchParams(query);
     const requested = params.get("tab") || (name === "approvals" || name === "ideas" ? name : "overview");
@@ -2417,6 +2404,7 @@ function switchView(nextView: View): void {
   // Leaving a task detail stops its live tool panels like closeTaskDetail.
   if (state.selectedTask) stopTaskToolPanels();
   state.view = nextView;
+  if (nextView !== "knowledge") openVaultSettingsOnBind = false;
   if (nextView === "models") {
     state.modelSearch = "";
     state.modelProviderFilter = "";
@@ -2432,6 +2420,7 @@ function switchView(nextView: View): void {
   state.dialogProjectID = "";
   closeEvents();
   render();
+  if (isSettingsView(nextView)) window.scrollTo(0, 0);
   void refreshOnboarding();
   void ensureViewData(state.view, nextView === "proxy").then(() => {
     // Entering the workbench already rendered its page and started exactly one
@@ -2698,6 +2687,7 @@ async function bootstrap(): Promise<void> {
   const hashRouted = applyLocationHash();
   initialHashRoute = hashRouted;
   if (!hashRouted) {
+    openVaultSettingsOnBind = savedNavigation.view === "vault";
     const savedView = viewFromName(savedNavigation.view);
     if (savedView) state.view = savedView;
   }
@@ -2858,10 +2848,14 @@ function invalidateTaskSkills(): void {
   clearTaskSkills();
 }
 
-function resetVaultData(): void {
+function invalidateVaultConsumers(): void {
   knowledgeVaultProbe = null;
   projectKnowledgeCount = undefined;
   invalidateTaskSkills();
+}
+
+function resetVaultData(): void {
+  invalidateVaultConsumers();
   knowledgeVaultPage.loaded()?.resetKnowledgeVaultPage();
 }
 
@@ -3034,7 +3028,6 @@ async function ensureViewData(view: View, force = false, prefetch = false): Prom
     if (backend.backend) state.backendSettings = backend.backend;
     if (network.network) state.networkSettings = network.network;
   }));
-  if (view === "vault") jobs.push(refreshKnowledgeVaultSettings());
   // The overview only needs a status snapshot. Leave conflicts and proxy
   // profiles to their own pages.
   if (view === "advanced" && !prefetch && !resourceStates.sync.loading) {
@@ -5985,7 +5978,6 @@ function networkSettingsView(): string {
 
 function advancedSubview(content: string): string {
   return shell(settingsLayout(state.view, content, {
-    originOff: state.securitySettings.validate_origin === false,
     syncError: Boolean(state.syncState?.last_error || state.syncRun.error),
     conflicts: state.syncConflicts.length,
     proxyEnabled: Boolean(state.proxySettings.mode && state.proxySettings.mode !== "off"),
@@ -8424,10 +8416,6 @@ function render(): void {
       data: dataManagementView,
       other: networkSettingsView,
       runtime: runtimeSettingsView,
-      vault: () => advancedSubview(`<section class="page advanced-settings-page">
-        <header class="page-head"><h1>${t("settings.vault")}</h1></header>
-        ${renderKnowledgeVaultSettingsPanel()}
-      </section>`),
       mcp: mcpView,
       "pet-settings": () => advancedSubview(`<section class="page pet-settings-page"><div id="pet-settings-host"><div class="field-help">正在打开宠物设置…</div></div></section>`),
       "pet-workbench": () => shell(petWorkbenchView()),
@@ -10091,7 +10079,7 @@ function bindTaskToolsAndPanels(): void {
   }
   if (state.taskTool === "channel" && state.selectedTask) bindTaskChannelPanel();
   if (state.view === "knowledge" && !state.selectedProject && !state.selectedTask) {
-    bindKnowledgeVaultPage({render, setMessage, announce: announceStatus, openDraft: openKnowledgeTriageDraft, onSkillsChanged: invalidateTaskSkills});
+    bindKnowledgeVaultPage({render, setMessage, announce: announceStatus, openDraft: openKnowledgeTriageDraft, onSkillsChanged: invalidateTaskSkills, onVaultChanged: invalidateVaultConsumers});
   }
   if (state.view === "mcp") bindMCPView();
   if (state.view === "advanced") {
@@ -10100,7 +10088,6 @@ function bindTaskToolsAndPanels(): void {
   }
   systemUpdatePage.loaded()?.bindSystemUpdate();
   if (state.view === "data") bindDataManagementPage();
-  if (state.view === "vault") bindKnowledgeVaultSettingsPanel();
   if (state.view === "pet-workbench") void bindPetWorkbenchPage().catch(showPetWorkbenchBindFailure);
   if (state.view === "prompts") bindPromptAdmin(render, setMessage);
   if (state.view === "resources") bindResourcesPage({
@@ -10951,25 +10938,8 @@ window.visualViewport?.addEventListener("scroll", () => {
 });
 window.setInterval(updateSystemUptime, 30_000);
 window.addEventListener("aha:open-vault-settings", () => {
-  // The blocked vault page sends the Owner here. The settings panel is lazy, so
-  // wait for its first render before scrolling it into view.
-  switchView("vault");
-  void knowledgeVaultSettingsPage.load().then(() => {
-    const deadline = Date.now() + 5000;
-    const reveal = () => {
-      if (state.view !== "vault") return;
-      const panel = document.querySelector<HTMLElement>(".knowledge-vault-settings-panel");
-      if (panel) {
-        panel.scrollIntoView({block: "start", behavior: "smooth"});
-        // Move keyboard/reader focus to the panel heading, not just the scroll
-        // position, so the destination is announced after the CTA jump.
-        panel.querySelector<HTMLElement>("#knowledge-vault-settings-title")?.focus({preventScroll: true});
-        return;
-      }
-      if (Date.now() < deadline) requestAnimationFrame(reveal);
-    };
-    requestAnimationFrame(reveal);
-  });
+  openVaultSettingsOnBind = true;
+  switchView("knowledge");
 });
 window.addEventListener("aha:open-pet-settings", () => {
   cancelTaskOpen();

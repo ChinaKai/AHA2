@@ -12,7 +12,6 @@ export const settingsSections = [
   ["proxy", "advanced.proxy.title", "proxy"],
   ["mcp", "advanced.mcp.title", "link"],
   ["data", "advanced.data.title", "server"],
-  ["vault", "settings.vault", "knowledge"],
 ] as const;
 
 export type SettingsView = typeof settingsSections[number][0];
@@ -22,7 +21,6 @@ export function isSettingsView(value: unknown): value is SettingsView {
 }
 
 interface SettingsStatus {
-  originOff: boolean;
   syncError: boolean;
   conflicts: number;
   proxyEnabled: boolean;
@@ -30,8 +28,7 @@ interface SettingsStatus {
 
 export function settingsLayout(view: string, content: string, status: SettingsStatus): string {
   const badges: Partial<Record<SettingsView, string>> = {
-    advanced: `<small id="settings-update" ${updateBadgeVisible() ? "" : "hidden"}>${t("owner.updateAvailable")}</small>`,
-    other: status.originOff ? `<small class="warning">${t("settings.originOff")}</small>` : "",
+    advanced: `<small id="settings-update" title="${t("owner.updateAvailable")}" ${updateBadgeVisible() ? "" : "hidden"}>${t("owner.updateAvailable")}</small>`,
     sync: status.syncError ? `<small class="warning">${t("settings.syncError")}</small>`
       : status.conflicts ? `<small class="warning">${t("settings.conflicts", {count: status.conflicts})}</small>` : "",
     proxy: status.proxyEnabled ? `<small>${t("settings.enabled")}</small>` : "",
@@ -39,8 +36,7 @@ export function settingsLayout(view: string, content: string, status: SettingsSt
   const tabs = settingsSections.map(([id, label, glyph]) =>
     `<button type="button" data-view="${id}"${id === view ? ' aria-current="page"' : ""}>${icon(glyph)}<span>${t(label)}</span>${badges[id] || ""}</button>`
   ).join("");
-  const wide = ["prompts", "mcp", "data"].includes(view);
-  return `<div class="settings-layout${wide ? " settings-wide" : ""}">
+  return `<div class="settings-layout">
     <nav class="settings-nav" aria-label="${t("advanced.title")}">${tabs}</nav>
     <div class="settings-content">${content}</div>
   </div>`;

@@ -10,7 +10,7 @@ import {renderMCPPage, renderMCPRow} from "../build/mcp_page.js";
 const source = name => readFile(new URL(`../build/${name}`, import.meta.url), "utf8");
 const version = (await source("settings_nav.js")).match(/i18n\.js(\?v=\w+)/)[1];
 const {applyLocale} = await import(`../build/i18n.js${version}`);
-const status = {originOff: true, syncError: false, conflicts: 3, proxyEnabled: true};
+const status = {syncError: false, conflicts: 3, proxyEnabled: true};
 
 test("each settings view links to every sibling, with one current page and status badges", () => {
   for (const [id] of settingsSections) {
@@ -20,7 +20,8 @@ test("each settings view links to every sibling, with one current page and statu
     assert.match(html, new RegExp(`data-view="${id}" aria-current="page"`));
     assert.deepEqual([...html.matchAll(/data-view="([^"]+)"/g)].map(m => m[1]), settingsSections.map(([view]) => view));
     assert.match(html, /3 项冲突/);
-    assert.match(html, /Origin 已关闭/);
+    assert.doesNotMatch(html, /Origin|data-view="vault"|settings-wide/);
+    assert.equal(settingsSections.length, 8);
     assert.match(html, /已启用/);
   }
   assert.equal(isSettingsView("tasks"), false);
@@ -34,7 +35,10 @@ test("legacy hashes, gear, search, onboarding and vault CTA use the same view ro
   assert.match(app, /id="advanced-settings"[^>]+data-view="advanced"/);
   assert.match(app, /page\("advanced", t\("nav.advancedSettings"\)/);
   assert.match(app, /data-onboarding-return/);
-  assert.match(app, /aha:open-vault-settings[\s\S]*?switchView\("vault"\)/);
+  assert.match(app, /if \(value === "vault"\) return "knowledge"/);
+  assert.match(app, /savedNavigation.view === "vault"/);
+  assert.match(app, /module\.openSettingsDialog\(\)/);
+  assert.match(app, /isSettingsView\(nextView\)\) window.scrollTo\(0, 0\)/);
   assert.match(app, /if \(view === "data"\) jobs.push\(loadDataInventory\(force\), loadDatabaseStats\(force\)\)/);
 });
 

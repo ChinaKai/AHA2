@@ -48,6 +48,12 @@ const server = createServer(async (request, response) => {
         checks: [{id: "manifest_binding", status: "warn"}, {id: "index_schema", status: "ok"}]},
       legacy: {entries: 4, skills: 1},
     }});
+    if (path === "/api/v1/settings/sync") return body(response, {sync: {enabled: true, endpoint: "https://sync.example.test", token_configured: true}});
+    if (path === "/api/v1/settings/sync/conflicts") return body(response, {conflicts: []});
+    if (path === "/api/v1/prompts/templates") return body(response, {templates: [{id: "context.mail", name: "Mail", source: "builtin", content: "Demo", layer: "context", version: 1}]});
+    if (path === "/api/v1/mcp-servers") return body(response, {servers: []});
+    if (path === "/api/v1/system/data") return body(response, {inventory: {data_dir: "/srv/custom", total_bytes: 1, categories: []}});
+    if (path === "/api/v1/system/update" || path === "/api/v1/system/update/check") return body(response, {current_version: "1", latest_version: "2", has_update: true, status: {state: "idle"}});
     if (path === "/api/v1/settings/proxy") return body(response, {proxy: {mode: "off", no_proxy: "localhost"}, managed: {profiles: []}});
     if (path === "/api/v1/settings/sync/status") return body(response, {state: {last_error: "timeout"}, run: {running: false}});
     if (path === "/api/v1/settings/security") return body(response, {security: {validate_origin: false, access_scope: "lan"}});
@@ -89,7 +95,7 @@ const server = createServer(async (request, response) => {
 
 await new Promise(done => server.listen(0, "127.0.0.1", done));
 const base = "http://127.0.0.1:" + server.address().port;
-const browser = await chromium.launch({executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});
+const browser = await chromium.launch({ignoreDefaultArgs: ["--hide-scrollbars"], executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});
 try {
   for (const viewport of [{width: 1280, height: 900}, {width: 390, height: 640}]) {
     searchTaskDeleted = false;
@@ -198,7 +204,47 @@ try {
     const nav = page.locator(".settings-nav");
     assert.equal(await nav.evaluate(element => getComputedStyle(element).display), viewport.width > 760 ? "grid" : "flex");
     await nav.locator('[data-view="sync"] .warning').waitFor();
-    await nav.locator('[data-view="other"] .warning').waitFor();
+    assert.equal(await nav.locator('[data-view="other"] small').count(), 0);
+    assert.equal(await nav.locator("button").count(), 8);
+    if (viewport.width > 760) {
+      const controls = {advanced: "#language-setting", other: "#origin-validation-form", runtime: "#agent-api-override-form",
+        prompts: ".prompt-editor", sync: "#sync-settings-form", proxy: "#proxy-mode", mcp: "#mcp-add", data: ".data-summary"};
+      const sequence = ["advanced", "other", "runtime", "prompts", "sync", "proxy", "sync", "prompts", "sync", "mcp", "data", "advanced"];
+      for (const width of [1280, 1920]) {
+        await page.setViewportSize({width, height: 740});
+        const measurements = [];
+        for (const id of sequence) {
+          await nav.locator(`[data-view="${id}"]`).click();
+          await page.locator(controls[id]).waitFor();
+          await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+          const result = await page.evaluate(() => {
+            const box = selector => document.querySelector(selector).getBoundingClientRect();
+            const workspace = box(".workspace"), nav = box(".settings-nav"), content = box(".settings-content");
+            return {x: nav.left, y: nav.top, left: content.left, scrollY,
+              inset: nav.left - workspace.left, end: workspace.right - content.right,
+              gutter: getComputedStyle(document.documentElement).scrollbarGutter,
+              buttons: [...document.querySelectorAll(".settings-nav button")].map(node => node.getBoundingClientRect().top)};
+          });
+          assert.equal(result.gutter, "stable");
+          assert.equal(result.inset, 30);
+          assert.equal(result.end, 30);
+          assert.equal(result.scrollY, 0, id);
+          if (measurements.length) assert.deepEqual(result, measurements[0], id);
+          measurements.push(result);
+          if (id === "sync") {
+            await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+            assert.ok(await page.evaluate(() => window.scrollY > 0), "long sync page was scrolled before switching");
+          }
+        }
+        for (const key of ["x", "left"]) {
+          const values = measurements.map(m => m[key]);
+          const delta = Math.max(...values) - Math.min(...values);
+          assert.equal(delta, 0);
+          console.log(`${width}px ${key === "x" ? ".settings-nav" : ".settings-content"} left=${values[0]}px delta=${delta}px, ${sequence.join(" → ")}`);
+        }
+      }
+      await page.setViewportSize(viewport);
+    }
     assert.ok(await page.locator(".perf-preference .field-help").evaluate(help =>
       help.getBoundingClientRect().left - help.closest(".panel").getBoundingClientRect().left >= 16));
     await nav.locator('[data-view="proxy"]').click();
@@ -218,23 +264,23 @@ try {
     await page.locator("#agent-api-override-form").waitFor();
     assert.match(await page.locator(".agent-api-override-panel").innerText(), /Troubleshooting only/);
     await page.evaluate(() => window.dispatchEvent(new Event("aha:open-vault-settings")));
-    const warning = page.locator(".knowledge-vault-health .is-warn").last();
+    const warning = page.locator("#kv-settings-dialog[open] .kv-storage-issues");
     await warning.waitFor();
     assert.match(await warning.innerText(), /1 project is unbound/);
     if (viewport.width > 760) {
-      const deltas = await page.locator(".knowledge-vault-health .knowledge-vault-facts > div").evaluateAll(rows =>
+      const deltas = await page.locator("#kv-settings-dialog .kv-settings-body > dl > div").evaluateAll(rows =>
         rows.map(row => {
           const [label, value] = Array.from(row.children, cell => {
             const probe = document.createElement("span");
             probe.style.display = "inline-block";
-            cell.prepend(probe);
+            (cell.querySelector(":scope > span") || cell).prepend(probe);
             const baseline = probe.getBoundingClientRect().top;
             probe.remove();
             return baseline;
           });
           return Math.abs(label - value);
         }));
-      assert.equal(deltas.length, 4);
+      assert.equal(deltas.length, 7);
       assert.ok(deltas.every(delta => delta <= 1), deltas.join(", "));
     }
     await goto("other");

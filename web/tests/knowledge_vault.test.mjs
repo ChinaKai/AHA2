@@ -1605,7 +1605,9 @@ test("a disabled vault renders the blocked landing with a settings CTA, not the 
   assert.match(html, /class="kv-badge kv-badge-warn">待迁移</);
   assert.match(html, /升级后还没有迁移或导入知识/);
   assert.match(html, /data-kv-open-vault-settings/);
-  assert.match(html, /去高级设置迁移或导入/);
+  assert.match(html, /id="kv-settings-dialog"/);
+  assert.doesNotMatch(html, /去高级设置/);
+  assert.match(html, /打开知识库设置/);
   assert.match(html, /旧知识库只作为迁移来源/);
   assert.match(html, /data-kv-doc="knowledge-base-guide"/);
   // No vault workbench and no legacy workspace UI on the blocked route.
@@ -1619,6 +1621,8 @@ test("a plain disabled vault says it is off and still offers the migration entry
   assert.match(html, /class="kv-badge">已关闭</);
   assert.match(html, /文件知识库当前已关闭/);
   assert.match(html, /data-kv-open-vault-settings/);
+  assert.match(html, /id="kv-settings-dialog"/);
+  assert.doesNotMatch(html, /去高级设置/);
 });
 
 test("the blocked landing follows the active locale", async () => {
@@ -1631,9 +1635,9 @@ test("the blocked landing follows the active locale", async () => {
     reset({blocked: true, blockedStatus: "needs_migration"});
     const html = vault.renderKnowledgeVaultPage(context());
     assert.match(html, /Knowledge vault unavailable/);
-    assert.match(html, /Open advanced settings to migrate or import/);
+    assert.match(html, /Open vault settings/);
     assert.match(html, /The legacy knowledge base is only a migration source/);
-    assert.doesNotMatch(html, /去高级设置迁移或导入|旧知识库只作为迁移来源/);
+    assert.doesNotMatch(html, /打开知识库设置|旧知识库只作为迁移来源/);
   } finally {
     i18nVersioned.applyLocale(previous);
   }
@@ -1645,7 +1649,7 @@ test("an uninitialized vault shows the initialization entry instead of an empty 
   assert.match(html, /data-kv-blocked="needs_rebuild"/);
   assert.match(html, /class="kv-badge kv-badge-warn">待初始化</);
   assert.match(html, /文件知识库还没有初始化/);
-  assert.match(html, /去高级设置初始化、迁移或导入/);
+  assert.match(html, /打开知识库设置/);
 });
 
 test("the real file directory lists folders, markdown and binary downloads", () => {

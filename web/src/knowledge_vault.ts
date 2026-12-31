@@ -1,5 +1,6 @@
 import {formatDateTime} from "./date_time.js";
 import {layoutPixels, layoutViewportWidth} from "./ui_helpers.js";
+import {bindVaultSetup, newVaultSetup, performVaultSetup, vaultIssues, vaultSetupHTML, type VaultAction} from "./knowledge_vault_settings.js";
 import {api} from "./api.js";
 import {t, currentLocale, formatLocaleDateTime} from "./i18n.js";
 import {icon} from "./icons.js";
@@ -84,8 +85,6 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.blocked.migration": ["升级后还没有迁移或导入知识。请先完成迁移或导入，旧知识库的内容才会出现在这里。", "This upgrade has not migrated or imported knowledge yet. Complete the migration or import first; legacy knowledge will then appear here."],
   "kv.blocked.uninitialized": ["文件知识库还没有初始化，或索引尚未就绪。可以创建示例知识库、迁移或导入已有知识库。", "The file knowledge vault is not initialized or its index is not ready. Create the sample vault, migrate, or import an existing vault."],
   "kv.blocked.disabled": ["文件知识库当前已关闭。可以重新启用，或迁移/导入已有知识库。", "The file knowledge vault is off. Re-enable it, or migrate/import an existing vault."],
-  "kv.blocked.action": ["去高级设置迁移或导入", "Open advanced settings to migrate or import"],
-  "kv.blocked.actionInit": ["去高级设置初始化、迁移或导入", "Open advanced settings to initialize, migrate, or import"],
   "kv.blocked.note": ["旧知识库只作为迁移来源，不再在知识库页展示。", "The legacy knowledge base is only a migration source and is no longer shown on this page."],
   "kv.settingsIndexAction": ["索引操作", "Index action"],
   "kv.settingsIndexStale": ["索引待自动修复", "Index will be repaired automatically"],
@@ -567,6 +566,7 @@ function installTreeStyles(): void {
 
 export interface KnowledgeVaultContext {
   onSkillsChanged?: () => void;
+  onVaultChanged?: () => void;
   render: () => void;
   setMessage: (kind: "notice" | "error", message: string) => void;
   /** Speaks a transient notice without re-rendering the page. */
@@ -666,6 +666,7 @@ interface VaultState {
   searchResults: KnowledgeVaultSearchResult[];
   feedback: "" | "helped" | "stale";
   contextOpen: boolean;
+  setup: ReturnType<typeof newVaultSetup>;
   settingsOpen: boolean;
   settingsState: LoadState;
   settings: KnowledgeVaultSettings | null;
@@ -781,6 +782,7 @@ function initialState(): VaultState {
     searchType: "", searchStatus: "", searchTag: "",
     searchState: "idle", searchError: "", searchResults: [],
     feedback: "", contextOpen: false,
+    setup: newVaultSetup(),
     settingsOpen: false, settingsState: "idle", settings: null, settingsError: "",
     gitState: "idle", git: null, gitError: "", gitBusy: "", gitNotice: null,
     gitRemoteDraft: "", gitBranchDraft: "", gitCommitDraft: "",
@@ -819,7 +821,7 @@ export function __resetKnowledgeVaultStateForTest(): void {
   binding = false;
 }
 
-// The Phase 3 settings panel calls this after a switch, init, or rebuild so the
+// Reset after logout or a storage change so the
 // page cannot render libraries/tree/doc data fetched under the previous switch
 // generation. Global keyboard/hash listeners stay bound; only the reload guard
 // is cleared so the next visit fetches fresh data.
@@ -1283,7 +1285,6 @@ function blockedPageHTML(): string {
       ? `<span class="kv-badge kv-badge-warn">${kt("kv.blocked.statusInit")}</span>`
       : `<span class="kv-badge">${kt("kv.blocked.statusDisabled")}</span>`;
   const kind = migration ? "needs_migration" : uninitialized ? "needs_rebuild" : "disabled";
-  const action = migration ? kt("kv.blocked.action") : kt("kv.blocked.actionInit");
   return `<div class="page knowledge-vault knowledge-vault-blocked" data-kv-blocked="${kind}">
     <header class="page-head kv-topbar"><div class="kv-topbar-main"><div class="kv-heading"><h1>${t("kv.title")}</h1><p>${kt("kv.subtitle")}</p></div></div></header>
     <div class="kv-state kv-state-blocked" role="status">
@@ -1291,11 +1292,12 @@ function blockedPageHTML(): string {
       <strong>${kt("kv.blocked.title")}</strong>
       <p>${escapeVaultHTML(body)}</p>
       <div class="kv-blocked-actions">
-        <button type="button" class="primary" data-kv-open-vault-settings>${action}</button>
+        <button type="button" class="primary" data-kv-open-vault-settings>${t("kv.openStorage")}</button>
         <a class="secondary" href="${docHash({id: VAULT_GUIDE_ID})}" data-kv-doc="${VAULT_GUIDE_ID}">${kt("kv.guideTitle")}</a>
       </div>
       <p class="kv-blocked-note">${kt("kv.blocked.note")}</p>
     </div>
+    ${settingsDialogHTML()}
   </div>`;
 }
 
@@ -1307,13 +1309,13 @@ export function renderKnowledgeVaultPage(_context: KnowledgeVaultContext): strin
   // falls back to the legacy workspace UI.
   if (state.blocked) {
     if (!isGuideSelected()) return blockedPageHTML();
-    return `<div class="page knowledge-vault" ${vaultRootAttributes()}>${knowledgeBodyHTML()}</div>`;
+    return `<div class="page knowledge-vault" ${vaultRootAttributes()}>${knowledgeBodyHTML()}${settingsDialogHTML()}</div>`;
   }
   if (!state.initialized || state.loading === "loading") {
     return `<div class="page knowledge-vault" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>${vaultEmptyState("loading")}</div>`;
   }
   if (state.loading === "error") {
-    return `<div class="page knowledge-vault" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>${vaultEmptyState("error", state.error, true)}</div>`;
+    return `<div class="page knowledge-vault" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>${vaultEmptyState("error", state.error, true)}${settingsDialogHTML()}</div>`;
   }
   return `<div class="page knowledge-vault${state.contextOpen ? " context-open" : ""}" data-kv-tab="${state.tab}" ${vaultRootAttributes()}>
     ${topbarHTML()}
@@ -2269,6 +2271,7 @@ function settingsDialogHTML(): string {
     : indexReady
       ? (settings.index_stale ? kt("kv.settingsIndexStale") : t("kv.settingsReady"))
       : t("kv.settingsNotReady");
+  const issues = settings ? vaultIssues(settings) : [];
   const settingsError = state.settingsError
     ? `<p class="kv-settings-notice error" role="alert">${escapeVaultHTML(state.settingsError)}</p><button type="button" class="secondary" data-kv-settings-retry>${t("kv.retry")}</button>`
     : "";
@@ -2277,14 +2280,18 @@ function settingsDialogHTML(): string {
     <div class="kv-settings-body">
     <dl>
       <div><dt>${t("kv.settingsVault")}</dt><dd class="kv-settings-value kv-settings-copy"><span>${escapeVaultHTML(vaultPath || t("kv.none"))}</span>${settingsCopyHTML(vaultPath, "kv.copyVaultPath")}</dd></div>
+      ${settings?.index_path ? `<div><dt>${t("kv.indexPath")}</dt><dd class="kv-settings-value">${escapeVaultHTML(settings.index_path)}</dd></div>` : ""}
+      ${settings?.entry_count != null ? `<div><dt>${t("kv.entryCount")}</dt><dd class="kv-settings-value">${settings.entry_count}</dd></div>` : ""}
       <div><dt>${t("kv.settingsIndex")}</dt><dd class="kv-settings-value">${escapeVaultHTML(indexReady ? t("kv.settingsReady") : t("kv.settingsNotReady"))}</dd></div>
       <div><dt>${t("kv.settingsRebuilt")}</dt><dd class="kv-settings-value">${escapeVaultHTML(rebuiltAt ? safeDateTime(rebuiltAt) : t("kv.none"))}</dd></div>
       <div><dt>${kt("kv.settingsIndexAction")}</dt><dd class="kv-settings-value">${escapeVaultHTML(health)}</dd></div>
       <div><dt>${t("kv.settingsObsidian")}</dt><dd class="kv-settings-value">${escapeVaultHTML(state.obsidianVault || t("kv.none"))} · ${escapeVaultHTML(ready(state.obsidianReady))}</dd></div>
     </dl>
+    ${issues.length ? `<ul class="kv-storage-issues">${issues.map(issue => `<li>${escapeVaultHTML(issue)}</li>`).join("")}</ul>` : ""}
     ${settingsError}
-    ${gitSectionHTML()}
-    ${autoSyncSectionHTML()}
+    ${settings && state.settingsState === "ready" ? vaultSetupHTML(settings, state.setup, Boolean(state.gitBusy || state.autoSyncBusy)) : ""}
+    ${state.blocked ? "" : gitSectionHTML()}
+    ${state.blocked ? "" : autoSyncSectionHTML()}
     <p class="kv-hint">${t("kv.settingsHint")}</p>
     </div>
     <footer><button type="button" data-kv-settings-close>${t("kv.close")}</button></footer>
@@ -2316,14 +2323,17 @@ function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: stri
 }
 
 async function loadVaultSettings(): Promise<void> {
-  if (state.settingsState === "loading") return;
+  if (state.settingsState === "loading" || state.setup.busy) return;
+  const page = state;
   state.settingsState = "loading";
   state.settingsError = "";
   rerender();
   try {
     const result = await withTimeout(api.knowledgeVaultSettings(), 12000, kt("kv.loadTimeout"));
+    if (page !== state) return;
     applyVaultSettings(result.settings);
   } catch (error) {
+    if (page !== state) return;
     state.settingsState = "error";
     state.settingsError = error instanceof Error ? error.message : String(error);
   }
@@ -2337,7 +2347,24 @@ function reopenSettingsDialog(): void {
   dialog.showModal();
 }
 
-function openSettingsDialog(): void {
+async function runVaultSetup(action: VaultAction): Promise<void> {
+  const page = state;
+  if (!page.settings || page.settingsState !== "ready" || page.gitBusy || page.autoSyncBusy || page.setup.busy) return;
+  const notice = await performVaultSetup(page.settings, page.setup, action, rerender);
+  if (page !== state) return;
+  if (!notice) {
+    if (page.setup.error) rerender();
+    return;
+  }
+  // Re-read the libraries, tree, and task skills from the new vault.
+  closeSettingsDialog();
+  resetKnowledgeVaultPage();
+  activeContext.onVaultChanged?.();
+  activeContext.setMessage("notice", notice);
+  rerender();
+}
+
+export function openSettingsDialog(): void {
   state.settingsOpen = true;
   // A toggle notice belongs to one dialog session; never replay it on reopen.
   state.autoSyncNotice = null;
@@ -2346,7 +2373,7 @@ function openSettingsDialog(): void {
   // entry, so pause reason, last error and blocked files must not be a
   // page-load memory.
   void loadVaultSettings();
-  void loadVaultGitStatus();
+  if (!state.blocked) void loadVaultGitStatus();
   requestAnimationFrame(reopenSettingsDialog);
 }
 
@@ -2397,7 +2424,7 @@ function gitSectionHTML(): string {
   } else if (!git.available) {
     body = `<p class="kv-settings-notice error" role="alert">${kt("kv.gitUnavailable")}</p>`;
   } else {
-    const busy = Boolean(state.gitBusy);
+    const busy = Boolean(state.gitBusy || state.setup.busy);
     const disabled = busy ? " disabled" : "";
     const repo = git.initialized ? kt("kv.gitInitialized") : kt("kv.gitUninitialized");
     // Prefer the full SSH remote the API now returns; older payloads only had
@@ -2489,7 +2516,7 @@ function autoSyncSectionHTML(): string {
         : auto.paused
           ? {label: kt("kv.autoSyncPaused"), tone: "is-warn"}
           : {label: kt("kv.autoSyncOn"), tone: "is-ok"};
-    const disabled = state.autoSyncBusy ? " disabled" : "";
+    const disabled = state.autoSyncBusy || state.setup.busy ? " disabled" : "";
     const notice = state.autoSyncNotice
       ? `<p class="kv-settings-notice ${state.autoSyncNotice.kind === "error" ? "error" : "success"}" role="${state.autoSyncNotice.kind === "error" ? "alert" : "status"}">${escapeVaultHTML(state.autoSyncNotice.message)}</p>`
       : "";
@@ -2555,13 +2582,16 @@ function knowledgeVaultGitRequest(action: "status" | "init" | "remote" | "commit
 
 async function loadVaultGitStatus(): Promise<void> {
   if (state.gitState === "loading") return;
+  const page = state;
   state.gitState = "loading";
   state.gitError = "";
   rerender();
   try {
     const result = await withTimeout(knowledgeVaultGitRequest("status"), 12000, kt("kv.loadTimeout"));
+    if (page !== state) return;
     applyGitStatus(result.git);
   } catch (error) {
+    if (page !== state) return;
     state.gitState = "error";
     state.gitError = error instanceof Error ? error.message : String(error);
   }
@@ -2569,7 +2599,7 @@ async function loadVaultGitStatus(): Promise<void> {
 }
 
 async function setVaultAutoSync(enabled: boolean): Promise<void> {
-  if (state.autoSyncBusy) return;
+  if (state.autoSyncBusy || state.setup.busy) return;
   state.autoSyncBusy = true;
   state.autoSyncNotice = null;
   rerender();
@@ -2594,7 +2624,7 @@ async function setVaultAutoSync(enabled: boolean): Promise<void> {
 }
 
 async function runGitOperation(kind: Exclude<GitBusy, "">, action: () => Promise<{git: KnowledgeVaultGitStatus; message?: string}>): Promise<void> {
-  if (state.gitBusy) return;
+  if (state.gitBusy || state.setup.busy) return;
   state.gitBusy = kind;
   state.gitNotice = null;
   rerender();
@@ -2784,7 +2814,7 @@ function applyLibraries(payload: KnowledgeVaultLibraries): void {
 async function loadBlockedReadiness(): Promise<void> {
   const page = state;
   try {
-    const result = await api.knowledgeVaultSettings();
+    const result = await withTimeout(api.knowledgeVaultSettings(), 12000, kt("kv.loadTimeout"));
     page.blockedStatus = result.settings?.readiness?.status || "";
   } catch {
     page.blockedStatus = "";
@@ -3592,6 +3622,7 @@ function focusSelector(element: Element | null): string {
 }
 
 function renderPreservingFocus(renderPage: () => void): void {
+  const scrollTop = document.querySelector<HTMLElement>(".kv-settings-body")?.scrollTop || 0;
   const dialogWasOpen = state.settingsOpen && Boolean(document.querySelector<HTMLDialogElement>("#kv-settings-dialog")?.open);
   const active = document.activeElement;
   const selector = focusSelector(active);
@@ -3601,7 +3632,11 @@ function renderPreservingFocus(renderPage: () => void): void {
   // The whole page markup, including the <dialog>, is replaced on every render.
   // Reopen it before restoring focus so in-place status updates do not close
   // the panel under the Owner.
-  if (dialogWasOpen) reopenSettingsDialog();
+  if (dialogWasOpen) {
+    reopenSettingsDialog();
+    const body = document.querySelector<HTMLElement>(".kv-settings-body");
+    if (body) body.scrollTop = scrollTop;
+  }
   if (!selector) return;
   const next = document.querySelector<HTMLElement>(selector);
   if (!next) return;
@@ -3651,11 +3686,7 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
   const root = document.querySelector<HTMLElement>(".knowledge-vault");
   if (!root) return;
 
-  // The blocked landing stays on this route and sends the Owner to the one
-  // place that can migrate, import or re-enable the vault.
-  root.querySelector<HTMLButtonElement>("[data-kv-open-vault-settings]")?.addEventListener("click", () => {
-    window.dispatchEvent(new CustomEvent("aha:open-vault-settings"));
-  });
+  root.querySelector<HTMLButtonElement>("[data-kv-open-vault-settings]")?.addEventListener("click", openSettingsDialog);
 
   bindSidebarViewport();
   bindSidebarResizer(root);
@@ -3682,6 +3713,7 @@ export function bindKnowledgeVaultPage(context: KnowledgeVaultContext): void {
     button.addEventListener("click", closeSettingsDialog);
   });
   const settingsDialog = root.querySelector<HTMLDialogElement>("#kv-settings-dialog");
+  if (settingsDialog) bindVaultSetup(settingsDialog, state.setup, action => { void runVaultSetup(action); });
   settingsDialog?.addEventListener("cancel", handleSettingsDialogDismissed);
   settingsDialog?.addEventListener("close", handleSettingsDialogDismissed);
   root.querySelector<HTMLButtonElement>("[data-kv-settings-retry]")?.addEventListener("click", () => { void loadVaultSettings(); });
