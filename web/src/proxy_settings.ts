@@ -118,10 +118,10 @@ export function renderProxySettings(settings: ProxySettings, managed: ManagedPro
           <label>HTTP_PROXY<input id="proxy-http" value="${escapeHTML(settings.http_proxy)}" placeholder="http://127.0.0.1:7897"></label>
           <label>HTTPS_PROXY<input id="proxy-https" value="${escapeHTML(settings.https_proxy)}" placeholder="http://127.0.0.1:7897"></label>
         </div>
-        <label>直连地址（NO_PROXY）<input id="proxy-bypass" value="${escapeHTML(settings.no_proxy)}" placeholder="localhost,127.0.0.1,::1"></label>
+        <label data-proxy-enabled${mode === "off" ? " hidden" : ""}>直连地址（NO_PROXY）<input id="proxy-bypass" value="${escapeHTML(settings.no_proxy)}" placeholder="localhost,127.0.0.1,::1"></label>
         <div id="proxy-test-status" class="detect-status${managed.last_error ? " bad" : ""}">${escapeHTML(managed.last_error || "")}</div>
       </div>
-      <div class="dialog-actions proxy-actions"><button type="button" id="test-proxy">${icon("refresh")}保存并测试当前线路</button><button class="primary" type="submit">${icon("save")}保存全局设置</button></div>
+      <div class="dialog-actions proxy-actions"><button type="button" id="test-proxy" data-proxy-enabled${mode === "off" ? " hidden" : ""}>${icon("refresh")}保存并测试当前线路</button><button class="primary" type="submit">${icon("save")}保存全局设置</button></div>
     </form>
     <section class="panel managed-profiles-panel">
       <div class="panel-head"><strong>代理配置</strong><span>已保存 ${profiles.length} / 20</span><button type="button" class="primary" id="open-proxy-add">添加配置</button></div>
@@ -162,9 +162,18 @@ export function bindProxySettings(options: {
   for (const id of ["close-proxy-add", "cancel-proxy-add"]) {
     document.querySelector<HTMLButtonElement>(`#${id}`)?.addEventListener("click", () => addDialog?.close());
   }
-  document.querySelector<HTMLSelectElement>("#proxy-mode")?.addEventListener("change", event => {
-    document.querySelector("#proxy-external-fields")?.classList.toggle("hidden", event.currentTarget.value !== "external");
-  });
+  const modeSelect = document.querySelector<HTMLSelectElement>("#proxy-mode");
+  if (modeSelect) {
+    const syncModeFields = () => {
+      if (!modeSelect.isConnected) return;
+      const mode = modeSelect.value;
+      document.querySelector("#proxy-external-fields")?.classList.toggle("hidden", mode !== "external");
+      document.querySelectorAll<HTMLElement>("[data-proxy-enabled]").forEach(field => { field.hidden = mode === "off"; });
+    };
+    modeSelect.addEventListener("change", syncModeFields);
+    // The shell restores unsaved selections after binding without firing change.
+    queueMicrotask(syncModeFields);
+  }
   document.querySelector<HTMLFormElement>("#proxy-settings-form")?.addEventListener("submit", event => {
     event.preventDefault();
     const button = event.currentTarget.querySelector<HTMLButtonElement>('button[type="submit"]');

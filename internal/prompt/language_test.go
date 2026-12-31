@@ -230,3 +230,31 @@ func TestCoreDefaultTemplatesCarryTimeManagement(t *testing.T) {
 		t.Fatalf("core.default frozen at v%d but builtin is v%d", spec.FrozenVersion, builtin.Version)
 	}
 }
+
+func TestMailTemplateMetadata(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "aha2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	engine := NewEngine(database)
+	for language, name := range map[string]string{domain.LanguageSimplified: "邮件上下文文件", domain.LanguageEnglish: "Mail Context File"} {
+		templates, err := engine.TemplatesForLanguage(ctx, language)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, item := range templates {
+			if item.ID == "context.mail" {
+				found = true
+				if item.Name != name || !strings.Contains(item.Description, "mail.md") || (language == domain.LanguageEnglish && regexp.MustCompile(`\p{Han}`).MatchString(item.Description)) {
+					t.Fatalf("%s mail metadata = %q, %q", language, item.Name, item.Description)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s missing context.mail", language)
+		}
+	}
+}

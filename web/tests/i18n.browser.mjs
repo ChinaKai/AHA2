@@ -87,8 +87,8 @@ try {
   await page.waitForSelector("#language-setting", {timeout: 15000});
   await page.selectOption("#language-setting", "en-US");
   await page.waitForFunction(() => document.querySelector("[data-view=projects] span")?.textContent === "Projects", null, {timeout: 15000});
-  assert.equal(await page.locator("[data-view=advanced] span").first().textContent(), "Advanced");
-  assert.match(await page.locator("h1").first().textContent(), /Advanced settings/);
+  assert.equal(await page.locator(".bottom-nav [data-view=advanced] span").first().textContent(), "Advanced");
+  assert.match(await page.locator("h1").first().textContent(), /General & appearance/);
   assert.deepEqual(await page.evaluate(() => window.__languagePuts), [{language: "en-US"}]);
   assert.equal(await page.evaluate(() => document.documentElement.lang), "en-US");
   await page.evaluate(async () => {

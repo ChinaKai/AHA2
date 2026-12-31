@@ -327,7 +327,8 @@ web/src/hardware_terminal.ts	GET/see-source	${protocol}//${location.host}/api/v1
 web/src/knowledge_vault.ts	POST	/api/v1/knowledge-vault/doc/${id}/archive	1
 web/src/knowledge_vault.ts	POST	/api/v1/knowledge-vault/doc/${id}/verify	1
 web/src/knowledge_vault.ts	GET/see-source	/api/v1/knowledge-vault/git/${action}	1
-web/src/knowledge_vault_settings.ts	POST	/api/v1/settings/knowledge-vault/${action}	1
+web/src/knowledge_vault_settings.ts	POST	/api/v1/settings/knowledge-vault/import	1
+web/src/knowledge_vault_settings.ts	POST	/api/v1/settings/knowledge-vault/migrate	1
 web/src/main.ts	GET/see-source	/api/v1/events	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(item.task_id)}/attachments/${encodeURIComponent(item.id)}	1
 web/src/main.ts	GET/see-source	/api/v1/tasks/${encodeURIComponent(taskID)}/apps?summary=1	1

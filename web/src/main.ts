@@ -16,6 +16,7 @@ import type {LazyPage} from "./lazy_page.js";
 import {icon} from "./icons.js";
 import {createPetApprovalCounter, petApprovalFilterCount, petPendingApprovalBadge, petApprovalOptions, petApprovalRecommendation, renderPetApprovalDetail, renderPetApprovalFilters, selectedPetApprovalOption} from "./pet_approvals.js";
 import {applyLocale, normalizeLanguagePreference, startUITranslationObserver, t, tr, translateUI} from "./i18n.js";
+import {isSettingsView, recoveryFile, settingsLayout, settingsSections, type SettingsView} from "./settings_nav.js";
 import {settingsButtonTitle, startUpdateBadge, stopUpdateBadge, updateBadgeButtonClass, updateBadgeMarkup} from "./update_badge.js";
 import {bindHardwarePanel, refreshHardwarePanel, stopHardwarePanel} from "./hardware_panel.js";
 import {loadStylesheet} from "./terminal_assets.js";
@@ -127,7 +128,7 @@ import type {
   TaskPermissionRequest,
   Workspace,
 } from "./types.js";
-type View = "projects" | "channels" | "models" | "resources" | "tasks" | "knowledge" | "prompts" | "proxy" | "sync" | "advanced" | "data" | "other" | "mcp" | "pet-settings" | "pet-workbench";
+type View = "projects" | "channels" | "models" | "resources" | "tasks" | "knowledge" | SettingsView | "pet-settings" | "pet-workbench";
 // The key list is the single source of truth: resourceStates is built from it
 // and ResourceKey is derived from it, so a new key can never exist in one place
 // and be missing from the state map (which used to crash the Resources render).
@@ -158,6 +159,7 @@ interface State extends ModelHealthState {
   generalSettings: GeneralSettings;
   dataInventory: DataInventory | null;
   dataInventoryLoading: boolean;
+  dataLogsBusy: boolean;
   dataInventoryError: string;
   dataBackupPreview: DataBackupPreview | null;
   dataBackupDialogOpen: boolean;
@@ -327,34 +329,19 @@ function renderKnowledgeVaultPage(...args: Parameters<KnowledgeVaultPageModule["
   return module.renderKnowledgeVaultPage(...args);
 }
 
+// Consume the legacy #vault intent only after the lazy knowledge page
+// has mounted the dialog, including on the blocked landing.
+let openVaultSettingsOnBind = false;
 function bindKnowledgeVaultPage(...args: Parameters<KnowledgeVaultPageModule["bindKnowledgeVaultPage"]>): void {
   const module = knowledgeVaultPage.loaded();
-  if (module) module.bindKnowledgeVaultPage(...args);
-  else void knowledgeVaultPage.load();
-}
-
-type KnowledgeVaultSettingsModule = typeof import("./knowledge_vault_settings.js");
-const knowledgeVaultSettingsPage = createLazyPage<KnowledgeVaultSettingsModule>("knowledge-vault-settings", () => import("./knowledge_vault_settings.js"), {onChange: () => render()});
-
-function knowledgeVaultSettingsContext(): Parameters<KnowledgeVaultSettingsModule["renderKnowledgeVaultSettingsPanel"]>[0] {
-  return {render, setMessage, onSettingsApplied: resetVaultData};
-}
-
-function renderKnowledgeVaultSettingsPanel(): string {
-  const module = knowledgeVaultSettingsPage.loaded();
-  if (!module) { void knowledgeVaultSettingsPage.load(); return lazyPageState(knowledgeVaultSettingsPage); }
-  return module.renderKnowledgeVaultSettingsPanel(knowledgeVaultSettingsContext());
-}
-
-function bindKnowledgeVaultSettingsPanel(): void {
-  const module = knowledgeVaultSettingsPage.loaded();
-  if (module) module.bindKnowledgeVaultSettingsPanel(knowledgeVaultSettingsContext());
-  else void knowledgeVaultSettingsPage.load();
-}
-
-function refreshKnowledgeVaultSettings(): Promise<void> {
-  const module = knowledgeVaultSettingsPage.loaded();
-  return module ? module.refreshKnowledgeVaultSettingsPanel(knowledgeVaultSettingsContext()) : Promise.resolve();
+  if (!module) { void knowledgeVaultPage.load(); return; }
+  module.bindKnowledgeVaultPage(...args);
+  if (openVaultSettingsOnBind && document.getElementById("kv-settings-dialog")) {
+    openVaultSettingsOnBind = false;
+    queueMicrotask(() => {
+      if (state.view === "knowledge") module.openSettingsDialog();
+    });
+  }
 }
 
 type CodexPageModule = typeof import("./codex_accounts.js");
@@ -477,9 +464,9 @@ function bindPromptAdmin(...args: Parameters<PromptPageModule["bindPromptAdmin"]
   else void promptPage.load();
 }
 
-async function loadPromptCatalog(): Promise<void> {
+async function loadPromptCatalog(isCurrent: () => boolean): Promise<void> {
   const module = promptPage.loaded() ?? await promptPage.load();
-  await module?.loadPromptCatalog();
+  if (isCurrent()) await module?.loadPromptCatalog(isCurrent);
 }
 
 type ProxyPageModule = typeof import("./proxy_settings.js");
@@ -726,6 +713,7 @@ const state: State = {
   generalSettings: {language: "auto"},
   dataInventory: null,
   dataInventoryLoading: false,
+  dataLogsBusy: false,
   dataInventoryError: "",
   dataBackupPreview: null,
   dataBackupDialogOpen: false,
@@ -1532,6 +1520,7 @@ function resourcesForView(view: View): ResourceKey[] {
     case "advanced": return ["advanced"];
     case "data": return [];
     case "mcp": return [];
+    case "runtime":
     case "other": return ["advanced"];
     case "pet-settings": return ["advanced"];
     case "pet-workbench": return ["advanced"];
@@ -2350,7 +2339,9 @@ async function runWithFeedback(
 function viewFromName(value: unknown): View | null {
   if (value === "pet-diary" || value === "approvals" || value === "ideas") return "pet-workbench"; // Legacy bookmarks and saved navigation.
   if (value === "hardware") return "resources";
-  const views: View[] = ["projects", "channels", "models", "resources", "tasks", "knowledge", "prompts", "proxy", "sync", "advanced", "data", "other", "mcp", "pet-settings", "pet-workbench"];
+  if (value === "vault") return "knowledge";
+  if (isSettingsView(value)) return value;
+  const views: View[] = ["projects", "channels", "models", "resources", "tasks", "knowledge", "pet-settings", "pet-workbench"];
   return views.includes(value as View) ? value as View : null;
 }
 
@@ -2363,6 +2354,8 @@ function applyLocationHash(): boolean {
   const view = viewFromName(name);
   if (!view) return false;
   state.view = view;
+  openVaultSettingsOnBind = name === "vault";
+  if (openVaultSettingsOnBind) window.history.replaceState(null, "", "#knowledge");
   if (view === "pet-workbench") {
     const params = new URLSearchParams(query);
     const requested = params.get("tab") || (name === "approvals" || name === "ideas" ? name : "overview");
@@ -2411,6 +2404,7 @@ function switchView(nextView: View): void {
   // Leaving a task detail stops its live tool panels like closeTaskDetail.
   if (state.selectedTask) stopTaskToolPanels();
   state.view = nextView;
+  if (nextView !== "knowledge") openVaultSettingsOnBind = false;
   if (nextView === "models") {
     state.modelSearch = "";
     state.modelProviderFilter = "";
@@ -2426,6 +2420,7 @@ function switchView(nextView: View): void {
   state.dialogProjectID = "";
   closeEvents();
   render();
+  if (isSettingsView(nextView)) window.scrollTo(0, 0);
   void refreshOnboarding();
   void ensureViewData(state.view, nextView === "proxy").then(() => {
     // Entering the workbench already rendered its page and started exactly one
@@ -2535,6 +2530,8 @@ function commandPaletteAllItems(): CommandItem[] {
     page("channels", t("nav.channels"), "channels", ["channel", "channels", "bot", "渠道"]),
     page("mcp", "MCP", "mcp", ["mcp", "tool", "工具"]),
     page("advanced", t("nav.advancedSettings"), "advanced", ["settings", "advanced", "设置", "高级"]),
+    ...settingsSections.filter(([id]) => !["advanced", "mcp", "data"].includes(id)).map(([id, key]) =>
+      page(id, t(key), "advanced", [id, t("advanced.title"), ...(id === "other" ? ["password", "network", "密码", "安全", "Origin"] : [])])),
     page("data", t("advanced.data.title"), "data", ["data", "storage", "数据", "清理"]),
     action("new-task", t("palette.newTask"), t("palette.newTaskDetail"), ["new", "create", "task", "新建", "任务"], "new-task", openTaskCreateDialog),
     action("open-onboarding", t("onboarding.open"), t("onboarding.openDetail"), ["onboarding", "setup", "guide", "getting started", "首装", "引导"], "onboarding", openOnboardingChecklist, () => { onboarding?.focus(); return true; }),
@@ -2690,6 +2687,7 @@ async function bootstrap(): Promise<void> {
   const hashRouted = applyLocationHash();
   initialHashRoute = hashRouted;
   if (!hashRouted) {
+    openVaultSettingsOnBind = savedNavigation.view === "vault";
     const savedView = viewFromName(savedNavigation.view);
     if (savedView) state.view = savedView;
   }
@@ -2850,10 +2848,14 @@ function invalidateTaskSkills(): void {
   clearTaskSkills();
 }
 
-function resetVaultData(): void {
+function invalidateVaultConsumers(): void {
   knowledgeVaultProbe = null;
   projectKnowledgeCount = undefined;
   invalidateTaskSkills();
+}
+
+function resetVaultData(): void {
+  invalidateVaultConsumers();
   knowledgeVaultPage.loaded()?.resetKnowledgeVaultPage();
 }
 
@@ -3019,10 +3021,6 @@ async function ensureViewData(view: View, force = false, prefetch = false): Prom
     if (result.proxy) state.proxySettings = result.proxy;
     if (result.managed) state.managedProxy = result.managed;
   }));
-  // Agent API settings are rendered by the "other" settings page as well as
-  // the advanced page. Keying the load off resourcesForView keeps a direct
-  // refresh of #other from rendering the default (off) state before the real
-  // stored value is fetched.
   if (resourcesForView(view).includes("advanced")) jobs.push(loadResource("advanced", force, async () => {
     const [security, agentAPI, backend, network] = await Promise.all([api.securitySettings(), api.agentAPISettings(), api.backendSettings(), api.networkSettings()]);
     if (security.security) state.securitySettings = security.security;
@@ -3030,7 +3028,19 @@ async function ensureViewData(view: View, force = false, prefetch = false): Prom
     if (backend.backend) state.backendSettings = backend.backend;
     if (network.network) state.networkSettings = network.network;
   }));
-  if (view === "other") jobs.push(refreshKnowledgeVaultSettings());
+  // The overview only needs a status snapshot. Leave conflicts and proxy
+  // profiles to their own pages.
+  if (view === "advanced" && !prefetch && !resourceStates.sync.loading) {
+    const previous = state.syncState;
+    void api.syncStatus().then(status => {
+      if (state.view !== "advanced" || !status.state || state.syncState !== previous || resourceStates.sync.loading) return;
+      state.syncState = status.state;
+      state.syncPending = status.pending || 0;
+      state.syncNextRunAt = status.next_run_at || "";
+      state.syncRun = status.run || state.syncRun;
+      render();
+    }).catch(() => { /* Keep the last known badge on failure. */ });
+  }
   if (view === "data") jobs.push(loadDataInventory(force), loadDatabaseStats(force));
   if (view === "sync") jobs.push(loadResource("sync", force, async () => {
     const [settings, status, conflicts] = await Promise.all([api.syncSettings(), api.syncStatus(), api.syncConflicts()]);
@@ -3149,8 +3159,10 @@ function loadDataInventory(force = false): Promise<void> {
     state.dataInventoryLoading = true;
     state.dataInventoryError = "";
     try {
+      // A cleanup response already contains a newer inventory.
+      const previous = state.dataInventory;
       const result = await api.dataInventory();
-      state.dataInventory = result.inventory;
+      if (state.dataInventory === previous) state.dataInventory = result.inventory;
     } catch (error) {
       state.dataInventoryError = error instanceof Error ? error.message : String(error);
       // Rethrow so the loader does not mark a failed inventory as loaded; an
@@ -3178,6 +3190,7 @@ function loadDatabaseStats(force = false): Promise<void> {
   }).finally(() => {
     view.loading = false;
     databaseStatsRequest = null;
+    if (state.view === "data" && state.auth?.authenticated) render();
   });
   return databaseStatsRequest;
 }
@@ -4517,8 +4530,9 @@ function refreshPetApprovalState(): void {
 function navButton(view: View, glyph: string, label: Parameters<typeof t>[0]): string {
   const pending = view === "pet-workbench" ? petApprovalCounter.pending : 0;
   const description = view === "pet-workbench" ? petNavLabel(pending) : t(label);
+  const active = state.view === view || (view === "advanced" && isSettingsView(state.view));
   const shortcut = view === "pet-workbench" ? ` aria-keyshortcuts="Alt+P"` : "";
-  return `<button data-view="${view}" class="${state.view === view ? "active" : ""}${pending > 0 ? " has-pending" : ""}" title="${escapeHTML(description)}" aria-label="${escapeHTML(description)}"${shortcut}>${icon(glyph)}<span>${t(label)}</span>${petPendingApprovalBadge(pending)}</button>`;
+  return `<button data-view="${view}" class="${active ? "active" : ""}${pending > 0 ? " has-pending" : ""}" title="${escapeHTML(description)}" aria-label="${escapeHTML(description)}"${shortcut}>${icon(glyph)}<span>${t(label)}</span>${petPendingApprovalBadge(pending)}</button>`;
 }
 
 function shell(content: string, options: {taskShell?: boolean; taskBand?: string} = {}): string {
@@ -5148,34 +5162,42 @@ const fontScaleOptions = ["100", "110", "120", "130", "150", "175", "200"];
 
 function advancedSettingsView(): string {
   if (!systemUpdatePage.loaded()) void systemUpdatePage.load();
+  const perfPanelOn = isPerfPanelOn();
   const language = normalizeLanguagePreference(state.generalSettings.language);
-  return shell(`<section class="page advanced-settings-page advanced-settings-home">
-    <header class="page-head"><div><h1>${t("advanced.title")}</h1><p>${t("advanced.subtitle")}</p></div><button type="button" data-onboarding-return>${t("onboarding.open")}</button></header>
+  return advancedSubview(`<section class="page advanced-settings-page advanced-settings-home">
+    <header class="page-head"><div><h1>${t("settings.general")}</h1><p>${t("advanced.subtitle")}</p></div><button type="button" data-onboarding-return>${t("onboarding.open")}</button></header>
     <section id="system-update" class="panel system-update-panel">${systemUpdatePage.loaded() ? "" : lazyPageState(systemUpdatePage)}</section>
     <section class="panel language-settings-panel">
-      <div class="language-settings-copy">${icon("settings")}<div><strong>${t("language.title")}</strong><small>${t("language.desc")}</small></div></div>
-      <div class="language-settings-field"><label class="language-settings-control"><span>${t("language.select")}</span><select id="language-setting">
-        <option value="auto" ${language === "auto" ? "selected" : ""}>${t("language.auto")}</option>
-        <option value="zh-CN" ${language === "zh-CN" ? "selected" : ""}>${t("language.zh")}</option>
-        <option value="en-US" ${language === "en-US" ? "selected" : ""}>${t("language.en")}</option>
-      </select></label>
-      <p class="field-help">${t("language.note")}</p></div>
-      <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
-        ${uiScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.uiScalePreference || "auto") === value ? "selected" : ""}>${value === "auto" ? t("language.auto") : value + "%"}</option>`).join("")}
-      </select></label>
-      <p class="field-help">${t("uiScale.note")}</p></div>
-      <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("fontScale.title")}</span><select id="font-scale-setting">
-        ${fontScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.fontScalePreference || "100") === value ? "selected" : ""}>${t(`fontScale.${value}`)}</option>`).join("")}
-      </select></label>
-      <p class="field-help">${t("fontScale.note")}</p></div>
+      <div class="panel-head"><strong>${t("language.title")}</strong></div>
+      <div class="language-settings-body">
+        <p class="field-help">${t("language.desc")}</p>
+        <div class="language-settings-field"><label class="language-settings-control"><span>${t("language.select")}</span><select id="language-setting">
+          <option value="auto" ${language === "auto" ? "selected" : ""}>${t("language.auto")}</option>
+          <option value="zh-CN" ${language === "zh-CN" ? "selected" : ""}>${t("language.zh")}</option>
+          <option value="en-US" ${language === "en-US" ? "selected" : ""}>${t("language.en")}</option>
+        </select></label>
+        <p class="field-help">${t("language.note")}</p></div>
+      </div>
     </section>
-    <section class="advanced-tools-grid">
-      <article class="panel advanced-tool-card"><div>${icon("file")}<span><strong>${t("advanced.prompts.title")}</strong><small>${t("advanced.prompts.desc")}</small></span></div><button type="button" data-view="prompts">${t("advanced.prompts.action")}</button></article>
-      <article class="panel advanced-tool-card"><div>${icon("sync")}<span><strong>${t("advanced.sync.title")}</strong><small>${t("advanced.sync.desc")}</small></span></div><button type="button" data-view="sync">${t("advanced.sync.action")}</button></article>
-      <article class="panel advanced-tool-card"><div>${icon("proxy")}<span><strong>${t("advanced.proxy.title")}</strong><small>${t("advanced.proxy.desc")}</small></span></div><button type="button" data-view="proxy">${t("advanced.proxy.action")}</button></article>
-      <article class="panel advanced-tool-card"><div>${icon("server")}<span><strong>${t("advanced.data.title")}</strong><small>${t("advanced.data.desc")}</small></span></div><button type="button" data-view="data">${t("advanced.data.action")}</button></article>
-      <article class="panel advanced-tool-card"><div>${icon("link")}<span><strong>${t("advanced.mcp.title")}</strong><small>${t("advanced.mcp.desc")}</small></span></div><button type="button" data-view="mcp">${t("advanced.mcp.action")}</button></article>
-      <article class="panel advanced-tool-card"><div>${icon("shield")}<span><strong>${t("advanced.other.title")}</strong><small>${t("advanced.other.desc")}</small></span></div><button type="button" data-view="other">${t("advanced.other.action")}</button></article>
+    <section class="panel language-settings-panel desktop-scale">
+      <div class="panel-head"><strong>${t("settings.appearance")}</strong></div>
+      <div class="language-settings-body">
+        <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
+          ${uiScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.uiScalePreference || "auto") === value ? "selected" : ""}>${value === "auto" ? t("language.auto") : value + "%"}</option>`).join("")}
+        </select></label>
+        <p class="field-help">${t("uiScale.note")}</p></div>
+        <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("fontScale.title")}</span><select id="font-scale-setting">
+          ${fontScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.fontScalePreference || "100") === value ? "selected" : ""}>${t(`fontScale.${value}`)}</option>`).join("")}
+        </select></label>
+        <p class="field-help">${t("fontScale.note")}</p></div>
+      </div>
+    </section>
+    <section class="panel spaced account-security-panel perf-panel-settings-panel">
+      <div class="panel-head"><strong>${t("settings.debug")}</strong><span id="perf-panel-status">${perfPanelOn ? "已开启" : "已关闭"}</span></div>
+      <div class="perf-preference">
+        <label class="security-setting-toggle"><input id="perf-panel-setting" name="perf_panel" type="checkbox" ${perfPanelOn ? "checked" : ""}><span><strong>显示性能面板</strong><small>开启后显示 API/首屏耗时面板；关闭后立即隐藏。</small></span></label>
+        <p class="field-help">${t("settings.perfNote")}</p>
+      </div>
     </section>
   </section>`);
 }
@@ -5278,12 +5300,17 @@ function dataBackupDialogBody(): string {
 
 function dataManagementView(): string {
   const inventory = state.dataInventory;
+  const busy = state.dataInventoryLoading || state.dataRetention.loading;
+  const cleaning = state.dataBackupBusy || state.dataLogsBusy;
+  const directory = inventory?.data_dir || state.system.data_dir;
+  const placeholder = state.dataInventoryError || inventory
+    ? "—" : `<div class="data-scan" role="status">${t("settings.scanning")}</div>`;
   const rows = inventory
     ? inventory.categories.map(category => {
       const cleanup = category.id === "backups"
-        ? `<button type="button" data-data-cleanup="backups" ${category.bytes === 0 || (inventory?.backup_count ?? 0) <= 1 ? "disabled" : ""}>${t("data.cleanBackups")}</button>`
+        ? `<button type="button" data-data-cleanup="backups" ${cleaning || state.dataInventoryLoading || category.bytes === 0 || (inventory?.backup_count ?? 0) <= 1 ? "disabled" : ""}>${t("data.cleanBackups")}</button>`
         : category.id === "logs"
-          ? `<button type="button" data-data-cleanup="logs" ${category.bytes === 0 ? "disabled" : ""}>${t("data.cleanLogs")}</button>`
+          ? `<button type="button" data-data-cleanup="logs" ${cleaning || state.dataInventoryLoading || category.bytes === 0 ? "disabled" : ""}>${t(state.dataLogsBusy ? "data.cleaning" : "data.cleanLogs")}</button>`
           // Offline compaction belongs beside the other cleanup entries, not
           // on the database-details card below. The dialog only explains the
           // steps and prints the CLI command; it never starts a VACUUM.
@@ -5299,15 +5326,15 @@ function dataManagementView(): string {
     }).join("")
     : "";
   return advancedSubview(`<section class="page data-management-page">
-    <header class="page-head"><div><h1>${t("data.title")}</h1><p>${t("data.subtitle")}</p></div><button type="button" data-data-refresh ${state.dataInventoryLoading ? "disabled" : ""}>${state.dataInventoryLoading ? `${icon("spinner", true)}${t("common.loading")}` : t("common.refresh")}</button></header>
+    <header class="page-head"><div><h1>${t("data.title")}</h1><p>${t("data.subtitle")}</p></div><button type="button" data-data-refresh ${busy || cleaning ? "disabled" : ""}>${busy ? `${icon("spinner", true)}${t("common.loading")}` : t("common.refresh")}</button></header>
     ${state.dataInventoryError ? `<div class="security-warning active">${escapeHTML(state.dataInventoryError)}</div>` : ""}
     <section class="panel data-summary">
-      <div><span class="field-help">${t("data.dataDir")}</span><code>${escapeHTML(inventory?.data_dir || t("common.loading"))}</code></div>
+      <div><span class="field-help">${t("data.dataDir")}</span><code>${escapeHTML(directory || (state.dataInventoryError ? "—" : t("common.loading")))}</code></div>
       <strong>${inventory ? formatDataSize(inventory.total_bytes) : "—"}</strong>
     </section>
     <section class="panel spaced">
       <div class="panel-head"><strong>${t("data.details")}</strong><small class="field-help">${t("data.detailsNote")}</small></div>
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>${t("data.category")}</th><th>${t("data.size")}</th><th>${t("data.safeAction")}</th></tr></thead><tbody>${rows || `<tr><td colspan="3" class="field-help">${t("data.reading")}</td></tr>`}</tbody></table></div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>${t("data.category")}</th><th>${t("data.size")}</th><th>${t("data.safeAction")}</th></tr></thead><tbody>${rows || `<tr><td colspan="3" class="field-help">${placeholder}</td></tr>`}</tbody></table></div>
     </section>
     ${dataBackupDialog()}
     ${renderDatabasePanel(state.dataRetention)}
@@ -5342,6 +5369,7 @@ function bindLanguageSetting(): void {
       void api.updateGeneralSettings({[field]: value}).then(result => {
         // Only this size: the reply may predate a newer language choice.
         state.generalSettings = {...state.generalSettings, [field]: save.confirmed = result.general[field] || value};
+        if (save.target === value && state.view === "advanced") setMessage("notice", t("settings.scaleSaved"));
       }, (error: unknown) => {
         if (save.target !== value) return;
         apply(save.confirmed);
@@ -5364,6 +5392,7 @@ function bindLanguageSetting(): void {
     void api.updateGeneralSettings({language}).then(result => {
       state.generalSettings = result.general;
       applyLocale(result.general.language);
+      loadResource.invalidate("prompts");
       setMessage("notice", t("language.saved"));
       render();
     }).catch((error: unknown) => {
@@ -5376,11 +5405,6 @@ function bindLanguageSetting(): void {
 
 // The switch applies immediately: enabling installs the observer and starts the
 // panel in place, so the Owner can keep the page they are diagnosing.
-function bindOtherSettingsPage(): void {
-  bindPerfPanelSetting();
-  bindKnowledgeVaultSettingsPanel();
-}
-
 function bindPerfPanelSetting(): void {
   const toggle = document.querySelector<HTMLInputElement>("#perf-panel-setting");
   if (!toggle) return;
@@ -5416,12 +5440,17 @@ function bindDataManagementPage(): void {
       if (category === "logs") {
         const logs = state.dataInventory?.categories.find(item => item.id === "logs");
         if (!window.confirm(t("data.confirmLogs", {size: formatDataSize(logs?.bytes || 0)}))) return;
-        void runWithFeedback(button, t("data.cleaning"), async () => {
-          const result = await api.cleanupData({category, confirm: true});
+        state.dataLogsBusy = true;
+        render();
+        void api.cleanupData({category, confirm: true}).then(result => {
           state.dataInventory = result.result.inventory;
           const skipped = result.result.skipped ? t("data.skipped", {count: result.result.skipped}) : "";
           setMessage("notice", `${t("data.cleanedLogs", {count: result.result.removed, size: formatDataSize(result.result.freed_bytes)})}${skipped}`);
-          render();
+        }).catch((error: unknown) => {
+          setMessage("error", error instanceof Error ? error.message : String(error));
+        }).finally(() => {
+          state.dataLogsBusy = false;
+          if (state.view === "data") render();
         });
       }
     });
@@ -5864,24 +5893,14 @@ function renderWorkspaceTerminalSettings(): string {
   return module.renderWorkspaceTerminalSettings(state.securitySettings, escapeHTML);
 }
 
-function otherSettingsView(): string {
-  const origin = state.securitySettings;
+function runtimeSettingsView(): string {
   const backendSettings = state.backendSettings;
-  const network = state.networkSettings;
-  const accessScope = origin.access_scope === "local" ? "local" : "lan";
-  const restartRequired = Boolean(network.restart_required);
   const agentAPI = state.agentAPISettings;
   const agentAPIMigrationNote = String(agentAPI.migration_note || "");
-  const perfPanelOn = isPerfPanelOn();
-  return advancedSubview(`<section class="page advanced-settings-page"><header class="page-head"><div><h1>其他设置</h1><p>Backend、Owner 账号、访问范围与本机网络</p></div></header>
-    <section class="panel spaced account-security-panel perf-panel-settings-panel">
-      <div class="panel-head"><strong>性能面板</strong><span id="perf-panel-status">${perfPanelOn ? "已开启" : "已关闭"}</span></div>
-      <label class="security-setting-toggle"><input id="perf-panel-setting" name="perf_panel" type="checkbox" ${perfPanelOn ? "checked" : ""}><span><strong>显示性能面板</strong><small>开启后显示 API/首屏耗时面板；关闭后立即隐藏。</small></span></label>
-      <div class="field-help">偏好只保存在当前浏览器；带 <code>?perf=1</code> 打开页面也会自动开启，不会同步到服务端。</div>
-    </section>
-    ${renderKnowledgeVaultSettingsPanel()}
+  return advancedSubview(`<section class="page advanced-settings-page">
+    <header class="page-head"><div><h1>${t("settings.runtime")}</h1><p>${t("settings.runtimeSubtitle")}</p></div></header>
     <section class="panel spaced account-security-panel backend-timeout-settings-panel">
-      <div class="panel-head"><strong>Backend 超时</strong><span>Codex / Claude 统一生效</span></div>
+      <div class="panel-head"><strong>Backend 超时</strong><span>${t("settings.backends")}</span></div>
       <form id="backend-settings-form">
 			<div class="two">
 				<label>无活动超时（分钟）<input name="idle_timeout_minutes" type="number" min="1" max="1440" step="1" value="${Math.round(backendSettings.idle_timeout_seconds / 60)}" required></label>
@@ -5891,42 +5910,47 @@ function otherSettingsView(): string {
 			<div class="dialog-actions"><button class="primary" type="submit">保存 Backend 设置</button></div>
 		</form>
 	</section>
-    <section class="panel spaced account-security-panel">
-      <div class="panel-head"><strong>修改密码</strong><span>${escapeHTML(state.auth?.username || "Owner")}</span></div>
-      <form id="change-password-form">
-        <label>当前密码<input name="current_password" type="password" autocomplete="current-password" required></label>
-        <label>新密码<input name="new_password" type="password" autocomplete="new-password" minlength="10" required></label>
-        <label>确认新密码<input name="confirm_password" type="password" autocomplete="new-password" minlength="10" required></label>
-        <div class="dialog-actions"><button class="primary" type="submit">修改密码</button></div>
+    <section class="panel spaced account-security-panel agent-api-override-panel">
+      <div class="panel-head"><strong>${t("settings.apiOverride")}</strong><span>${t("settings.troubleshooting")}</span></div>
+      <form id="agent-api-override-form">
+        <label>${t("settings.apiAddress")}<input name="url" type="url" value="${escapeHTML(agentAPI.url)}" placeholder="https://aha.example.com"></label>
+        <div class="field-help">${t("settings.apiHelp")}</div>
+        <div class="field-help">${t("settings.apiLimit")}</div>
+        <div class="field-help">${t("settings.automatic")} <code>${escapeHTML(agentAPI.effective_url || "-")}</code>${agentAPI.startup_url ? ` · ${t("settings.startup")} <code>${escapeHTML(agentAPI.startup_url)}</code>` : ""}</div>
+        <div class="field-help">${t("settings.helper")} <code>.aha2-context/share/agent-proxy</code></div>
+        ${agentAPIMigrationNote ? `<div class="security-warning active">${t("settings.migration")} · ${escapeHTML(agentAPIMigrationNote)}</div>` : ""}
+        <div class="dialog-actions"><button class="primary" type="submit">${t("settings.saveOverride")}</button><button type="button" id="clear-agent-api-override">${t("settings.clearOverride")}</button></div>
       </form>
     </section>
+  </section>`);
+}
+
+function networkSettingsView(): string {
+  const origin = state.securitySettings;
+  const network = state.networkSettings;
+  const accessScope = origin.access_scope === "local" ? "local" : "lan";
+  const restartRequired = Boolean(network.restart_required);
+  const directory = state.system.data_dir || state.dataInventory?.data_dir || "";
+  return advancedSubview(`<section class="page advanced-settings-page">
+    <header class="page-head"><div><h1>${t("settings.network")}</h1><p>${t("settings.networkSubtitle")}</p></div></header>
     <section class="panel spaced account-security-panel access-scope-panel">
       <div class="panel-head"><strong>访问范围</strong><span>${accessScope === "local" ? "仅本机" : "本机与局域网"}</span></div>
       <form id="access-scope-form">
         <label>允许访问的来源<select name="access_scope"><option value="lan" ${accessScope === "lan" ? "selected" : ""}>本机与局域网</option><option value="local" ${accessScope === "local" ? "selected" : ""}>仅本机</option></select></label>
-        <div class="field-help">AHA2 监听所有网卡，此处决定哪些来源会被响应。改为“仅本机”后，局域网内其他设备的访问会立即被拒绝；保存即生效，无需重启。</div>
-        <div class="security-warning ${accessScope === "local" ? "active" : ""}">${accessScope === "local" ? `当前只响应本机地址的请求。其他设备上的浏览器、Agent 与同步都无法连接。工作区若通过局域网地址回连 AHA（Agent API 地址不是 127.0.0.1），也会一并失败。` : `局域网内可达的设备都能打开登录页，实际进入仍需 Owner 密码。`}</div>
+        <div class="field-help">${t("settings.scopeHelp")}</div>
+        <div class="security-warning ${accessScope === "local" ? "active" : ""}">${accessScope === "local" ? t("settings.scopeLocal") : `局域网内可达的设备都能打开登录页，实际进入仍需 Owner 密码。`}</div>
         <div class="dialog-actions"><button class="primary" type="submit">保存访问范围</button></div>
       </form>
     </section>
     ${renderWorkspaceTerminalSettings()}
-    <section class="panel spaced account-security-panel agent-api-override-panel">
-      <div class="panel-head"><strong>Agent API 高级覆盖</strong><span>仅用于排障</span></div>
-      <form id="agent-api-override-form">
-        <label>手动覆盖地址<input name="url" type="url" value="${escapeHTML(agentAPI.url)}" placeholder="https://aha.example.com"></label>
-        <div class="field-help">默认不需要填写。AHA 会自动选择：SSH 工作区优先 SSH stdio，失败后回退 SSH 反向隧道 → 局域网；WSL 工作区使用 localhost。只有这些都不可用时，才在这里指定地址；只接受 <code>https://</code> 或 loopback <code>http://</code>，非 loopback 明文地址不会被接受。</div>
-        <div class="field-help">当前自动地址：<code>${escapeHTML(agentAPI.effective_url || "-")}</code>${agentAPI.startup_url ? ` · 启动推导：<code>${escapeHTML(agentAPI.startup_url)}</code>` : ""}</div>
-        <div class="field-help">SSH 工作区默认通过会话自带的 stdio 承载 Agent API，不需要 sshd 端口转发；helper 放在工作区的 <code>.aha2-context/share/agent-proxy</code>。这里只保留排障用的手动覆盖。</div>
-        ${agentAPIMigrationNote ? `<div class="security-warning active">配置迁移：${escapeHTML(agentAPIMigrationNote)}</div>` : ""}
-        <div class="dialog-actions"><button class="primary" type="submit">保存覆盖</button><button type="button" id="clear-agent-api-override">清除覆盖</button></div>
-      </form>
-    </section>
     <section class="panel spaced account-security-panel listen-address-panel">
       <div class="panel-head"><strong>监听地址</strong><span>${restartRequired ? "需重启生效" : "已生效"}</span></div>
       <form id="listen-address-form">
         <label>监听地址<input name="listen_address" value="${escapeHTML(network.listen_address)}" placeholder="${escapeHTML(network.startup_listen_address || "0.0.0.0:8766")}"></label>
-        <div class="field-help">格式为 <code>IP:端口</code>，例如 <code>0.0.0.0:8766</code>（所有网卡）或 <code>127.0.0.1:8766</code>（仅本机）。留空则继续使用服务安装时选择的地址：<code>${escapeHTML(network.startup_listen_address || "-")}</code>。</div>
-        <div class="security-warning ${restartRequired ? "active" : ""}">${restartRequired ? `已保存 <code>${escapeHTML(network.listen_address)}</code>，当前进程仍监听 <code>${escapeHTML(network.startup_listen_address)}</code>，重启 AHA2 后生效。` : ""}</div>
+        <div class="field-help">${t("settings.listenFormat", {address: escapeHTML(network.startup_listen_address || "-")})}</div>
+        ${restartRequired
+          ? `<div class="security-warning active">${t("settings.listenPending", {saved: escapeHTML(network.listen_address), current: escapeHTML(network.startup_listen_address)})}</div>`
+          : `<div class="field-help">${t("settings.restart")}</div>`}
         <div class="dialog-actions"><button class="primary" type="submit">保存监听地址</button></div>
       </form>
     </section>
@@ -5938,12 +5962,31 @@ function otherSettingsView(): string {
         <div class="dialog-actions"><button class="primary" type="submit" ${origin.startup_override ? "disabled" : ""}>保存安全设置</button></div>
       </form>
     </section>
-    <section class="panel spaced recovery-note"><div class="panel-head"><strong>密码恢复</strong></div><div><p>忘记密码时，可在登录页使用 AHA2 数据目录中的 <code>setup-token</code> 重置；它不是程序安装目录中的同名文件。</p><p>默认位置：<code>C:\\ProgramData\\AHA2\\setup-token</code>。安装时自定义过数据目录时，以计划任务 <code>--data-dir</code> 的实际路径为准；修改或恢复该文件后需重启 AHA2。重置成功会撤销其他登录会话。</p></div></section>
+    <section class="panel spaced account-security-panel">
+      <div class="panel-head"><strong>修改密码</strong><span>${escapeHTML(state.auth?.username || "Owner")}</span></div>
+      <form id="change-password-form">
+        <label>当前密码<input name="current_password" type="password" autocomplete="current-password" required></label>
+        <label>新密码<input name="new_password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <label>确认新密码<input name="confirm_password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <div class="dialog-actions"><button class="primary" type="submit">修改密码</button></div>
+      </form>
+    </section>
+    <section class="panel spaced recovery-note">
+      <div class="panel-head"><strong>${t("login.recoveryTitle")}</strong></div>
+      <div><p>${t("login.recoveryIntro")}</p>
+        <p>${t("settings.recoveryFile")} <code>${escapeHTML(recoveryFile(directory))}</code></p>
+        <p>${t("settings.recoveryOverride")}</p>
+      </div>
+    </section>
   </section>`);
 }
 
 function advancedSubview(content: string): string {
-  return shell(`<div class="advanced-subview"><div class="advanced-subview-back"><button type="button" data-view="advanced">${t("common.backAdvanced")}</button></div>${content}</div>`);
+  return shell(settingsLayout(state.view, content, {
+    syncError: Boolean(state.syncState?.last_error || state.syncRun.error),
+    conflicts: state.syncConflicts.length,
+    proxyEnabled: Boolean(state.proxySettings.mode && state.proxySettings.mode !== "off"),
+  }));
 }
 
 function providerDialog(): string {
@@ -8293,6 +8336,7 @@ function render(): void {
   }
   if (state.view === "sync" && isSyncSettingsFormEditing(document.querySelector<HTMLFormElement>("#sync-settings-form"), document.activeElement)) {
     state.renderPending = true;
+    syncPage.loaded()?.updateScheduleDisplay(state.syncSettings, state.syncState, state.syncRun, state.syncNextRunAt);
     return;
   }
   if (appPointerActive) {
@@ -8376,7 +8420,8 @@ function render(): void {
       sync: () => advancedSubview(renderSyncSettings(state.syncSettings, state.syncState, state.syncPending, state.syncConflicts, state.syncRun, state.syncSettingsReady, state.syncNextRunAt)),
       advanced: advancedSettingsView,
       data: dataManagementView,
-      other: otherSettingsView,
+      other: networkSettingsView,
+      runtime: runtimeSettingsView,
       mcp: mcpView,
       "pet-settings": () => advancedSubview(`<section class="page pet-settings-page"><div id="pet-settings-host"><div class="field-help">正在打开宠物设置…</div></div></section>`),
       "pet-workbench": () => shell(petWorkbenchView()),
@@ -8866,10 +8911,26 @@ function bindCommon(): void {
     setMessage,
   });
   if (state.view === "sync") bindSyncSettings({
-    settings: state.syncSettings,
-    refresh: async () => {
-      const [settings, status, conflicts] = await Promise.all([api.syncSettings(), api.syncStatus(), api.syncConflicts()]);
-      state.syncSettings = settings.sync; state.syncSettingsReady = true; state.syncState = status.state; state.syncPending = status.pending || 0; state.syncRun = status.run || state.syncRun; state.syncConflicts = conflicts.conflicts || []; state.syncNextRunAt = status.next_run_at || "";
+    get settings() { return state.syncSettings; },
+    copyText,
+    render,
+    refresh: async saved => {
+      // The PUT already returned the normalized settings, including any new
+      // device id. Keep them even if the status refresh fails.
+      if (saved) {
+        state.syncSettings = saved;
+        state.syncNextRunAt = "";
+      }
+      const previous = state.syncSettings;
+      const [settings, status, conflicts] = await Promise.all([saved ? null : api.syncSettings(), api.syncStatus(), api.syncConflicts()]);
+      if (state.syncSettings !== previous) return;
+      if (settings) state.syncSettings = settings.sync;
+      state.syncSettingsReady = true;
+      state.syncState = status.state;
+      state.syncPending = status.pending || 0;
+      state.syncRun = status.run || state.syncRun;
+      state.syncConflicts = conflicts.conflicts || [];
+      state.syncNextRunAt = status.next_run_at || "";
       render();
     },
 	pollStatus: async () => {
@@ -8922,6 +8983,11 @@ function bindCommon(): void {
   document.querySelectorAll<HTMLElement>("[data-pet-settings]").forEach(button => button.addEventListener("click", () => {
     window.dispatchEvent(new CustomEvent("aha:pet-settings"));
   }));
+  const currentTab = document.querySelector<HTMLElement>('.settings-nav [aria-current="page"]');
+  const settingsNav = currentTab?.parentElement;
+  if (currentTab && settingsNav && settingsNav.scrollWidth > settingsNav.clientWidth) {
+    settingsNav.scrollLeft = currentTab.offsetLeft - (settingsNav.clientWidth - currentTab.offsetWidth) / 2;
+  }
   document.querySelectorAll<HTMLElement>("[data-view]").forEach(button => button.addEventListener("click", () => {
     switchView(button.dataset.view as View);
   }));
@@ -9650,7 +9716,7 @@ function bindCommon(): void {
     const url = String(form.get("url") || "").trim();
     const response = await api.updateAgentAPISettings({url});
     state.agentAPISettings = response.agent_api;
-    setMessage("notice", url ? "Agent API 手动覆盖已保存" : "Agent API 手动覆盖已清除");
+    setMessage("notice", t(url ? "settings.savedOverride" : "settings.clearedOverride"));
   }, "保存中");
   document.querySelector("#clear-agent-api-override")?.addEventListener("click", () => {
     const form = document.querySelector<HTMLFormElement>("#agent-api-override-form");
@@ -9663,10 +9729,10 @@ function bindCommon(): void {
     const listenAddress = String(form.get("listen_address") || "").trim();
     if (listenAddress && state.networkSettings.startup_listen_address &&
       listenAddress !== state.networkSettings.startup_listen_address &&
-      !window.confirm(`监听地址将改为 ${listenAddress}，需要重启 AHA2 才生效。确定保存？`)) return;
+      !window.confirm(t("settings.listenConfirm", {address: listenAddress}))) return;
     const response = await api.updateNetworkSettings(listenAddress);
     state.networkSettings = response.network;
-    setMessage("notice", response.network.restart_required ? "监听地址已保存，重启 AHA2 后生效" : "监听地址已保存");
+    setMessage("notice", t("settings.listenSaved") + (response.network.restart_required ? ` · ${t("settings.restart")}` : ""));
   }, "保存中");
 	bindForm("#backend-settings-form", async form => {
 		const idleTimeoutSeconds = Math.round(Number(form.get("idle_timeout_minutes") || 0) * 60);
@@ -10035,13 +10101,15 @@ function bindTaskToolsAndPanels(): void {
   }
   if (state.taskTool === "channel" && state.selectedTask) bindTaskChannelPanel();
   if (state.view === "knowledge" && !state.selectedProject && !state.selectedTask) {
-    bindKnowledgeVaultPage({render, setMessage, announce: announceStatus, openDraft: openKnowledgeTriageDraft, onSkillsChanged: invalidateTaskSkills});
+    bindKnowledgeVaultPage({render, setMessage, announce: announceStatus, openDraft: openKnowledgeTriageDraft, onSkillsChanged: invalidateTaskSkills, onVaultChanged: invalidateVaultConsumers});
   }
   if (state.view === "mcp") bindMCPView();
-  if (state.view === "advanced") bindLanguageSetting();
+  if (state.view === "advanced") {
+    bindLanguageSetting();
+    bindPerfPanelSetting();
+  }
   systemUpdatePage.loaded()?.bindSystemUpdate();
   if (state.view === "data") bindDataManagementPage();
-  if (state.view === "other") bindOtherSettingsPage();
   if (state.view === "pet-workbench") void bindPetWorkbenchPage().catch(showPetWorkbenchBindFailure);
   if (state.view === "prompts") bindPromptAdmin(render, setMessage);
   if (state.view === "resources") bindResourcesPage({
@@ -10892,24 +10960,8 @@ window.visualViewport?.addEventListener("scroll", () => {
 });
 window.setInterval(updateSystemUptime, 30_000);
 window.addEventListener("aha:open-vault-settings", () => {
-  // The blocked vault page sends the Owner here. The settings panel is lazy, so
-  // wait for its first render before scrolling it into view.
-  switchView("other");
-  void ensureViewData("other").then(() => {
-    const deadline = Date.now() + 5000;
-    const reveal = () => {
-      const panel = document.querySelector<HTMLElement>(".knowledge-vault-settings-panel");
-      if (panel) {
-        panel.scrollIntoView({block: "start", behavior: "smooth"});
-        // Move keyboard/reader focus to the panel heading, not just the scroll
-        // position, so the destination is announced after the CTA jump.
-        panel.querySelector<HTMLElement>("#knowledge-vault-settings-title")?.focus({preventScroll: true});
-        return;
-      }
-      if (Date.now() < deadline) requestAnimationFrame(reveal);
-    };
-    requestAnimationFrame(reveal);
-  });
+  openVaultSettingsOnBind = true;
+  switchView("knowledge");
 });
 window.addEventListener("aha:open-pet-settings", () => {
   cancelTaskOpen();

@@ -223,7 +223,7 @@ window.__vaultSettings = ${JSON.stringify(SETTINGS)};
 if (OFF) {
   window.__vaultSettings.settings = {
     ...window.__vaultSettings.settings,
-    enabled: false, configured: false,
+    enabled: false, configured: false, vault_initialized: false, vault_ready: false, index_ready: false, entry_count: 0,
     readiness: {
       status: "needs_migration", can_enable: false, default_enabled: false,
       switch_visible: true, rollback_allowed: true,
@@ -275,7 +275,7 @@ window.fetch = async (input, init = {}) => {
   if (path === "/api/v1/projects") return json({projects: [{id: "p1", name: "Demo", project_type: "folder"}], has_more: false});
   if (path === "/api/v1/workspaces") return json({workspaces: []});
   if (path === "/api/v1/events") return json({events: [], cursor: 0});
-  if (path === "/api/v1/knowledge-vault/libraries") return OFF ? json({ok: false, error: "knowledge_vault_disabled"}, 404) : json(LIBS);
+  if (path === "/api/v1/knowledge-vault/libraries") return OFF && !window.__vaultSettings.settings.enabled ? json({ok: false, error: "knowledge_vault_disabled"}, 404) : json(LIBS);
   if (path === "/api/v1/knowledge-vault/open-info") return json({ok: true, open_available: !REMOTE, vault_path: LIBS.vault_path});
   if (path === "/api/v1/knowledge-vault/tree") {
     const library = url.searchParams.get("library") || "all";
@@ -383,7 +383,15 @@ if (id === "g-other") return json({ok: true, doc: G_OTHER_DOC});
     }
     return json(window.__vaultSettings);
   }
+  if (path === "/api/v1/settings/knowledge-vault/import" || path === "/api/v1/settings/knowledge-vault/migrate") {
+    const importing = path.endsWith("/import");
+    if (importing) window.__importInput = JSON.parse(init.body);
+    window.__vaultSettings = ${JSON.stringify(SETTINGS)};
+    return json({...window.__vaultSettings, import: {indexed_entries: 5, project_count: 1},
+      migration: {verified_entries: 3, verified_skills: 0, backup_path: "/srv/backup"}});
+  }
   if (path === "/api/v1/settings/knowledge-vault/init") {
+    window.__vaultSettings = ${JSON.stringify(SETTINGS)};
     return json({ok: true, settings: window.__vaultSettings.settings, created: [], skipped: [], samples: 0, rebuild: {entries: 5, rebuilt_at: "${now}"}});
   }
   if (path === "/api/v1/settings/knowledge-vault/rebuild") {
@@ -767,7 +775,9 @@ try {
   }
   // Squeeze the row itself to stand in for copy that is too long for it: the
   // controls then drop below the tabs as one right-aligned group.
-  await page.evaluate(() => { document.querySelector(".kv-topbar-main").style.maxWidth = "300px"; });
+  // The two tabs plus the controls can fit in 300px with compact fonts.
+  const squeezed = Math.floor(layout.tabRight - layout.tabLeft + layout.controls.width - 1);
+  await page.evaluate(width => { document.querySelector(".kv-topbar-main").style.maxWidth = width + "px"; }, squeezed);
   layout = await topbarLayout(page);
   assert.ok(layout.tabTopSpread < 1, "a row too narrow for the controls keeps both tabs on one row");
   assert.ok(layout.controls.top >= layout.tabBottom - 1, "a row too narrow for the controls wraps them below the tabs as a group");
@@ -1521,7 +1531,11 @@ try {
   await page.waitForSelector(".kv-settings-section.kv-git", {timeout: 5000});
   await page.waitForFunction(() => document.querySelector("#kv-settings-dialog")?.innerText.includes("一个很长的目录名称"));
   const settingsText = await page.locator("#kv-settings-dialog").innerText();
-  assert.match(settingsText, /索引操作/);
+  assert.doesNotMatch(settingsText, /索引操作/);
+  const indexRow = page.locator("#kv-settings-dialog dt").filter({hasText: /^索引$/});
+  assert.equal(await indexRow.count(), 1);
+  assert.equal(await indexRow.locator("..").locator("dd").innerText(), "已就绪");
+  assert.equal(await page.locator("#kv-settings-dialog .knowledge-vault-import").count(), 0);
   assert.equal(await page.locator("#kv-settings-rebuild").count(), 0, "index maintenance is automatic; no rebuild button");
   assert.equal(await page.locator("#knowledge-vault-rebuild").count(), 0, "advanced settings duplicate rebuild is out of this page");
   assert.doesNotMatch(settingsText, /远程主机|Remote host/);
@@ -2124,6 +2138,9 @@ try {
     await triagePage.getByRole("button", {name: label, exact: true}).click();
     const composer = triagePage.locator("#message-form textarea");
     await composer.waitFor();
+    // A previous pet draft can be visible while openTask is still resolving.
+    await triagePage.waitForFunction(pattern =>
+      new RegExp(pattern).test(document.querySelector("#message-form textarea")?.value || ""), content.source);
     const draft = await composer.inputValue();
     assert.match(draft, content);
     assert.deepEqual(await triagePage.evaluate(() => window.__draftWrites), []);
@@ -2265,16 +2282,62 @@ try {
   await off.getByRole("heading", {name: GUIDE.title, exact: true}).waitFor();
   await off.getByRole("button", {name: "返回知识库"}).click();
   await off.waitForSelector("[data-kv-blocked=needs_migration]");
-  // The CTA navigates to the vault settings panel that owns migration/import.
+  // Stay on the blocked knowledge page while opening its own settings dialog.
   await off.locator("[data-kv-open-vault-settings]").click();
-  await off.waitForSelector(".knowledge-vault-settings-panel", {timeout: 15000});
-  assert.doesNotMatch(await off.evaluate(() => location.hash), /^#knowledge/, "the CTA leaves the knowledge hash");
-  assert.equal(await off.locator("#knowledge-vault-settings-title").count(), 1, "the CTA opens the vault settings panel");
-  assert.match(await off.locator(".knowledge-vault-settings-panel").innerText(), /文件知识库/);
-  assert.equal(await off.evaluate(() => document.activeElement?.id), "knowledge-vault-settings-title", "the CTA moves focus to the panel heading");
-  assert.equal(await off.locator(".knowledge-vault-blocked").count(), 0, "the blocked landing is replaced by the settings view");
-  assert.equal(await off.locator("[data-knowledge-scope=global]").count(), 0, "settings navigation leaves the legacy UI gone");
+  const dialog = off.locator("#kv-settings-dialog[open]");
+  await dialog.locator("#knowledge-vault-migrate").waitFor();
+  assert.equal(await off.locator(".knowledge-vault-blocked").count(), 1);
+  assert.equal(await off.locator(".settings-nav").count(), 0);
+  assert.equal(await dialog.locator("#knowledge-vault-init").count(), 0);
+  assert.ok(await dialog.evaluate(node => node.contains(document.activeElement)));
+  await dialog.locator("summary").click();
+  assert.ok(await dialog.locator(".kv-import-modes input").evaluateAll(inputs =>
+    inputs.length === 2 && inputs.every(input => input.offsetWidth === 16 && input.offsetHeight === 16)));
+  await dialog.locator("#knowledge-vault-import-path").fill("/srv/existing");
+  await dialog.locator('input[value="git"]').check();
+  assert.equal(await dialog.locator("#knowledge-vault-import-path").isVisible(), false);
+  await dialog.locator("#knowledge-vault-import-remote").fill("git@example.com:owner/vault.git");
+  await dialog.locator("#knowledge-vault-import-branch").fill("docs");
   await off.screenshot({path: resolve(screenshots, "knowledge-vault-switch-off.png"), fullPage: false});
+  await dialog.locator("#knowledge-vault-import").click();
+  await off.locator(".knowledge-vault .kv-tab").first().waitFor();
+  assert.deepEqual(await off.evaluate(() => window.__importInput), {kind: "git", remote: "git@example.com:owner/vault.git", branch: "docs"});
+  assert.equal(await off.locator(".knowledge-vault-blocked").count(), 0);
+  assert.equal(await dialog.count(), 0);
+
+  // Old bookmarks and old navigation snapshots both open the gear directly.
+  const legacy = await browser.newPage({viewport: {width: 390, height: 820}, locale: "en-US"});
+  legacy.on("pageerror", error => errors.push(error.message));
+  await legacy.goto(`${url}/off?language=en-US#vault`);
+  const storage = legacy.locator("#kv-settings-dialog[open]");
+  await storage.locator("#knowledge-vault-migrate").waitFor();
+  assert.equal(await legacy.evaluate(() => location.hash), "#knowledge");
+  assert.match(await storage.innerText(), /Migrate and verify legacy knowledge/);
+  await storage.locator("summary").click();
+  await storage.locator("#knowledge-vault-import-path").fill("/srv/incoming");
+  assert.ok(await storage.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await storage.locator("#knowledge-vault-migrate").click();
+  await legacy.locator(".knowledge-vault .kv-tab").first().waitFor();
+  await legacy.evaluate(() => sessionStorage.setItem("aha2.navigation", JSON.stringify({view: "vault"})));
+  await legacy.goto(`${url}/?legacy-snapshot=1`);
+  await storage.getByText("/srv/build/users/owner/aha2/knowledge-vault-index.db", {exact: true}).waitFor();
+  assert.equal(await storage.locator(".knowledge-vault-import").count(), 0);
+  assert.equal(await storage.locator("#knowledge-vault-enabled, #knowledge-vault-migrate, #knowledge-vault-init, #knowledge-vault-import").count(), 0);
+  await legacy.keyboard.press("Escape");
+  await storage.waitFor({state: "detached"});
+  await legacy.evaluate(() => {
+    const settings = window.__vaultSettings.settings;
+    settings.vault_initialized = false;
+    settings.entry_count = 0;
+    settings.readiness = {status: "needs_rebuild", checks: []};
+  });
+  await legacy.locator(".kv-settings-trigger").click();
+  await storage.locator("#knowledge-vault-init").click();
+  await storage.waitFor({state: "detached"});
+  await legacy.locator(".kv-settings-trigger").click();
+  await storage.getByText("/srv/build/users/owner/aha2/knowledge-vault-index.db", {exact: true}).waitFor();
+  assert.equal(await storage.locator(".knowledge-vault-import").count(), 0);
+  assert.equal(await storage.locator("#knowledge-vault-init").count(), 0);
   assert.deepEqual(errors, []);
   console.log("knowledge vault browser checks passed");
 } finally {

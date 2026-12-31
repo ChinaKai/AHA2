@@ -43,17 +43,17 @@ const phaseLabels: Record<string, string> = {
 // completion detail visible for scheduled runs as well as manual ones.
 function syncCompletionDetail(run: SyncRunProgress): string {
   if (run.running || run.phase !== "complete" || run.detail === phaseLabels.complete) return "";
+  if (run.detail === "本轮同步完成，下轮继续扫描本地变更") return t("settings.nextScan");
   return run.detail || "";
 }
 
 function syncStatusHeadline(settings: SyncSettings, state: SyncState, run: SyncRunProgress): {text: string; level: string} {
-  if (run.running) return {text: "正在同步", level: "running"};
-  if (!settings.endpoint) return {text: "未配置", level: "off"};
-  if (!settings.token_configured) return {text: "设备未注册", level: "off"};
-  if (state.last_error) return {text: "上次同步失败", level: "error"};
-  if (!settings.enabled) return {text: "定时同步已关闭", level: "off"};
-  if (!state.last_push_at && !state.last_pull_at) return {text: "尚未同步", level: "off"};
-  return {text: "已同步", level: "ok"};
+  if (run.running) return {text: t("settings.syncRunning"), level: "running"};
+  if (!settings.endpoint) return {text: t("sync.notConfigured"), level: "off"};
+  if (!registeredDevice(settings)) return {text: t("settings.notRegistered"), level: "off"};
+  if (state.last_error || run.error) return {text: t("settings.syncFailed"), level: "error"};
+  if (!state.last_push_at && !state.last_pull_at) return {text: t("sync.never"), level: "off"};
+  return {text: t("settings.synced"), level: "ok"};
 }
 
 interface SyncPayloadSummary {
@@ -170,52 +170,175 @@ function updateSyncProgress(run: SyncRunProgress): void {
   }
 }
 
+// Keep the commands in sync with docs/sync-center.md. Copy the same text
+// that is displayed so command placeholders are never interpreted as HTML.
+const guideCommands = {
+  deb: "sudo apt install ./aha2-sync_<version>_amd64.deb",
+  rpm: "sudo dnf install ./aha2-sync-<version>-1.x86_64.rpm",
+  register: [
+    "sudo -u aha2-sync /usr/bin/aha-sync --db /var/lib/aha2-sync/sync.db --generate-registration-code /var/lib/aha2-sync/registration-code",
+    "sudo cat /var/lib/aha2-sync/registration-code",
+    "sudo rm /var/lib/aha2-sync/registration-code",
+  ].join("\n"),
+};
+
+function commandBlock(label: string, command: string): string {
+  return `<div class="sync-command">
+    <div><strong>${label}</strong><button type="button" data-sync-copy aria-label="${t("sync.copy")} · ${label}">${icon("copy")}<span aria-live="polite">${t("sync.copy")}</span></button></div>
+    <pre><code>${escapeHTML(command)}</code></pre>
+  </div>`;
+}
+
+function syncGuide(registered: boolean): string {
+  const releases = '<a href="https://github.com/ChinaKai/AHA2/releases" target="_blank" rel="noopener noreferrer">AHA2 GitHub Releases</a>';
+  return `<details class="panel sync-guide" data-ui-key="sync-guide-${registered ? "registered" : "new"}"${registered ? "" : " open"}>
+    <summary>${t("sync.guide")}</summary>
+    <ol>
+      <li><strong>${t("sync.install")}</strong>
+        <p>${escapeHTML(t("sync.download")).replace("{releases}", releases)}</p>
+        ${commandBlock("Debian / Ubuntu", guideCommands.deb)}
+        ${commandBlock("Fedora / RHEL", guideCommands.rpm)}
+        <p>${t("sync.service")}</p>
+      </li>
+      <li><strong>${t("sync.https")}</strong><p>${t("sync.proxy")}</p></li>
+      <li><strong>${t("sync.register")}</strong>
+        <p>${t("sync.generate")}</p>
+        ${commandBlock(t("sync.commands"), guideCommands.register)}
+        <p>${t("sync.connect")}</p>
+      </li>
+    </ol>
+  </details>`;
+}
+
+function registeredDevice(settings: SyncSettings): boolean {
+  return Boolean(settings.device_id?.trim() && settings.token_configured);
+}
+
+function canSchedule(settings: SyncSettings): boolean {
+  return Boolean(settings.endpoint?.trim() && registeredDevice(settings));
+}
+
+function nextSyncTime(settings: SyncSettings, nextRunAt: string): string {
+  return settings.enabled ? (nextRunAt ? time(nextRunAt) : t("settings.waitingSchedule")) : t("sync.off");
+}
+
+// The shell defers full renders while the connection form has a draft.
+// Update the status controls without replacing unsaved password fields.
+export function updateScheduleDisplay(settings: SyncSettings, state: SyncState, run: SyncRunProgress, nextRunAt: string): void {
+  const toggle = document.querySelector<HTMLButtonElement>("#sync-schedule");
+  if (!toggle) return;
+  toggle.setAttribute("aria-checked", String(settings.enabled));
+  toggle.disabled = savingSettings || !canSchedule(settings);
+  const label = toggle.querySelector<HTMLElement>("[data-schedule-state]");
+  if (label) label.textContent = t(settings.enabled ? "sync.on" : "sync.off");
+  const next = document.querySelector<HTMLElement>("[data-sync-next]");
+  if (next) next.textContent = nextSyncTime(settings, nextRunAt);
+  const pill = document.querySelector<HTMLElement>(".sync-status-pill");
+  if (pill) {
+    const headline = syncStatusHeadline(settings, state, run);
+    pill.className = `sync-status-pill ${headline.level}`;
+    pill.textContent = headline.text;
+  }
+}
+
+function registrationField(disabled = false): string {
+  return `<label>${t("sync.registrationCode")}<input name="registration_code" type="password" autocomplete="one-time-code" placeholder="${t("sync.registrationHint")}" pattern=".*\\S.*" required${disabled ? " disabled" : ""}></label>`;
+}
+
 export function renderSyncSettings(settings: SyncSettings, state: SyncState, pending: number, conflicts: SyncConflict[], run: SyncRunProgress, settingsReady = true, nextRunAt = ""): string {
   const settingsDisabled = settingsReady ? "" : "disabled";
   const headline = syncStatusHeadline(settings, state, run);
   const lastSuccess = latestTime(state.last_push_at, state.last_pull_at);
-  const errorHint = state.last_error ? syncErrorHint(state.last_error) : "";
-  const completion = syncCompletionDetail(run);
-  const statusPanel = `<section class="panel sync-status-panel"><div class="panel-head"><strong>同步状态</strong><span class="sync-status-pill ${headline.level}">${headline.text}</span></div><div class="sync-summary-grid">
+  const errorHint = syncErrorHint(run.error || state.last_error || "");
+  const completion = errorHint ? "" : syncCompletionDetail(run);
+  const registered = registeredDevice(settings);
+  const scheduleReady = settingsReady && canSchedule(settings);
+  const statusPanel = `<section class="panel sync-status-panel">
+      <div class="panel-head">
+        <div class="sync-headline"><strong>同步状态</strong><span class="sync-status-pill ${headline.level}">${headline.text}</span></div>
+        <button type="button" id="sync-schedule" role="switch" aria-label="${t("sync.schedule")}" aria-checked="${Boolean(settings.enabled)}"${scheduleReady && !savingSettings ? "" : " disabled"}${settingsReady && !scheduleReady ? ' aria-describedby="sync-schedule-help"' : ""}>
+          <span class="sync-switch-track" aria-hidden="true"></span>${t("sync.schedule")}<span data-schedule-state>${t(settings.enabled ? "sync.on" : "sync.off")}</span>
+        </button>
+      </div>
+      ${settingsReady && !scheduleReady ? `<p id="sync-schedule-help" class="field-help">${t("sync.needsSetup")}</p>` : ""}
+      <div id="sync-schedule-feedback" role="status"></div>
+      <div class="sync-summary-grid">
         <div><small>上次成功</small><strong>${time(lastSuccess)}</strong></div>
-        <div><small>下次自动同步</small><strong>${settings.enabled ? (nextRunAt ? time(nextRunAt) : "等待计划") : "已关闭"}</strong></div>
+        <div><small>下次自动同步</small><strong data-sync-next>${nextSyncTime(settings, nextRunAt)}</strong></div>
         <div><small>待推送</small><strong>${pending}</strong></div>
         <div><small>待处理冲突</small><strong>${conflicts.length}</strong></div>
-      </div>${syncProgressHTML(run)}${state.last_error ? `<div class="sync-error-hint"><strong>上次失败</strong><span>${escapeHTML(errorHint)}</span></div>` : ""}
-      ${completion ? `<div class="sync-error-hint" role="status"><strong>上次同步</strong><span>${escapeHTML(completion)}</span></div>` : ""}
-      <details class="sync-advanced"><summary>高级详情</summary><dl class="sync-status-grid">
-        <div><dt>游标</dt><dd>${escapeHTML(state.cursor || "—")}</dd></div><div><dt>最近推送</dt><dd>${time(state.last_push_at)}</dd></div><div><dt>最近拉取</dt><dd>${time(state.last_pull_at)}</dd></div>
-      </dl></details></section>`;
+      </div>${syncProgressHTML(run)}${errorHint ? `<div class="sync-error-hint" role="alert"><strong>上次失败</strong><span>${escapeHTML(errorHint)}</span></div>` : ""}
+      ${completion ? `<div class="sync-completion" role="status"><strong>${t("settings.lastSync")}</strong> <span>${escapeHTML(completion)}</span></div>` : ""}
+    </section>`;
   return `<section class="page sync-page">
     <header class="page-head"><div><h1>同步</h1><p>本机与 AHA 中心的对象同步。认证口令只保存在本机 Secret Store。</p></div><div class="actions"><button id="preview-sync" ${run.running ? "disabled" : ""}>${icon("filter")}查看差异</button><button id="run-sync" class="primary" ${run.running ? "disabled" : ""}>${run.running ? `${icon("spinner", true)}同步中…` : `${icon("refresh")}立即同步`}</button></div></header>
     ${statusPanel}
+    ${settingsReady ? syncGuide(registered) : ""}
       <form id="sync-settings-form" class="panel sync-settings-panel">
-        <div class="panel-head"><strong>连接设置</strong><span>${settingsReady ? (settings.token_configured ? "设备已注册" : "设备尚未注册") : "正在读取本地设置"}</span></div>
-        <div class="sync-settings-body">
-          <label class="proxy-toggle"><input name="enabled" type="checkbox" ${settings.enabled ? "checked" : ""} ${settingsDisabled}>启用定时同步</label>
-          <label>中心地址<input name="endpoint" type="url" value="${escapeHTML(settings.endpoint)}" placeholder="https://sync.example.com" required ${settingsDisabled}></label>
-          <label>设备名称<input name="device_name" value="${escapeHTML(settings.device_name?.trim() || settings.device_id)}" required ${settingsDisabled}></label>
-          ${settings.device_id ? `<label>设备 ID<input value="${escapeHTML(settings.device_id)}" readonly></label>` : ""}
-          <label>同步间隔（秒）<input name="interval_seconds" type="number" min="10" max="86400" value="${settings.interval_seconds || 300}" required ${settingsDisabled}></label>
-          ${settings.token_configured ? "" : `<label>一次性注册码<input name="registration_code" type="password" autocomplete="one-time-code" placeholder="首次设备注册时填写" ${settingsDisabled}></label>`}
-          <label>同步加密口令<input name="passphrase" type="password" minlength="12" autocomplete="new-password" placeholder="${settings.passphrase_configured ? "留空以保留现有加密口令" : "至少 12 位，各设备必须一致"}" ${settingsDisabled}></label>
-          ${settings.passphrase_configured ? `<label class="proxy-toggle"><input name="clear_passphrase" type="checkbox" ${settingsDisabled}>清除已保存加密口令</label>` : ""}
-          <div class="field-help">知识库和 Skill 内容由 Knowledge Vault Git 同步。设置共同口令后，自动加密同步 Provider、Env Secret 和 AHA2 托管的 Codex、AGY、Claude 账号凭据。本机 CLI 登录和配额缓存留在本机。SSH/硬件凭据仅作为远端只读镜像加密保存，显式接管后才能启用；本机路径、串口需重新绑定，设备 Sync Token 永不跨设备。</div>
+        <div class="panel-head"><strong>连接设置</strong>
+          ${settingsReady && registered
+            ? `<button type="button" id="sync-reregister" class="secondary" aria-expanded="false"${savingSettings ? " disabled" : ""}>${t("sync.reregister")}</button>`
+            : `<span>${settingsReady ? t("settings.notRegistered") : "正在读取本地设置"}</span>`}
         </div>
-        <div class="dialog-actions sync-actions"><button class="primary" type="submit" ${settingsDisabled}>${icon("save")}保存设置</button></div>
+        <div class="sync-settings-body">
+          <div class="sync-connection-fields">
+            <label>中心地址<input name="endpoint" type="url" value="${escapeHTML(settings.endpoint)}" placeholder="https://sync.example.com" required ${settingsDisabled}></label>
+            <label>同步间隔（秒）<input name="interval_seconds" type="number" min="10" max="86400" value="${settings.interval_seconds || 300}" required ${settingsDisabled}></label>
+            <label class="${registered ? "sync-device-wide" : ""}">设备名称<input name="device_name" value="${escapeHTML(settings.device_name || "")}" required ${settingsDisabled}></label>
+            ${registered ? "" : registrationField(!settingsReady)}
+          </div>
+          <label>${t("sync.passphrase")}<input name="passphrase" type="password" minlength="12" autocomplete="new-password" aria-describedby="sync-passphrase-help" placeholder="${settings.passphrase_configured ? "留空以保留现有加密口令" : "至少 12 位，各设备必须一致"}" ${settingsDisabled}>
+            <small class="field-help" id="sync-passphrase-help">${t("sync.passphraseHelp")} ${t(settings.passphrase_configured ? "sync.keep" : "sync.blank")}</small>
+          </label>
+          <div class="field-help">${t("sync.scope")}</div>
+        </div>
+        <div class="dialog-actions sync-actions">
+          <span class="sync-registration-error" role="alert"></span>
+          <button class="primary" type="submit" ${savingSettings ? "disabled" : settingsDisabled}>${icon("save")}<span data-sync-save-label>${t("sync.save")}</span></button>
+        </div>
       </form>
-    <section class="panel sync-conflicts"><div class="panel-head"><strong>待处理冲突</strong><span>${conflicts.length} 项</span></div>${conflicts.length ? `<div class="sync-conflict-list">${conflicts.map(item => {
+    ${conflicts.length ? `<section class="panel sync-conflicts"><div class="panel-head"><strong>待处理冲突</strong><span>${conflicts.length} 项</span></div><div class="sync-conflict-list">${conflicts.map(item => {
       const remote = syncPayloadSummary(item.object_type, item.remote_payload);
       const local = syncPayloadSummary(item.object_type, item.local_payload);
       const title = !remote.empty ? remote.title : !local.empty ? local.title : item.object_id;
       return `<article class="sync-conflict-card"><header><span class="sync-domain-badge">${syncDomainForType(item.object_type)}</span><strong>${escapeHTML(item.object_type)}</strong><small>${time(item.created_at)}</small></header><div class="sync-conflict-title">${escapeHTML(title)}</div><div class="sync-conflict-meta"><span>本机 ${escapeHTML(item.local_version || "—")}</span><span>远端 ${escapeHTML(item.remote_version || "—")}</span><span class="sync-conflict-id">${escapeHTML(item.object_id)}</span></div><button type="button" data-sync-conflict="${escapeHTML(item.id)}">查看并处理</button></article>`;
-    }).join("")}</div>` : '<div class="empty-state">当前没有同步冲突</div>'}</section>
+    }).join("")}</div></section>` : ""}
     <dialog id="sync-conflict-dialog"><div class="dialog-head"><h2>处理同步冲突</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><div id="sync-conflict-detail"></div><div class="dialog-actions"><button type="button" data-sync-resolution="local">保留本机</button><button type="button" data-sync-resolution="remote">采用远端</button><button type="button" data-sync-resolution="ignore">忽略</button><button type="button" data-close>取消</button></div></div></dialog>
   </section>`;
 }
 
 export function syncSettingsPayload(settings: SyncSettings, form: Pick<FormData, "get" | "getAll">): Record<string, unknown> {
-  return {enabled: form.get("enabled") === "on", endpoint: String(form.get("endpoint") || ""), device_id: settings.device_id, device_name: String(form.get("device_name") || ""), interval_seconds: Number(form.get("interval_seconds") || 300), registration_code: String(form.get("registration_code") || ""), passphrase: String(form.get("passphrase") || ""), clear_passphrase: form.get("clear_passphrase") === "on"};
+  const code = String(form.get("registration_code") || "").trim();
+  return {
+    enabled: settings.enabled,
+    endpoint: String(form.get("endpoint") || ""),
+    device_id: settings.device_id,
+    device_name: String(form.get("device_name") || ""),
+    interval_seconds: Number(form.get("interval_seconds") || 300),
+    ...(code ? {registration_code: code} : {}),
+    passphrase: String(form.get("passphrase") || ""),
+  };
+}
+
+// Keep the live connection fields in place. A full render would discard
+// unsaved password inputs, which the shell deliberately never snapshots.
+function setReregisterMode(form: HTMLFormElement, button: HTMLButtonElement, active: boolean): void {
+  const device = form.querySelector<HTMLInputElement>('[name="device_name"]')!.closest("label")!;
+  device.classList.toggle("sync-device-wide", !active);
+  button.setAttribute("aria-expanded", String(active));
+  button.textContent = t(active ? "sync.cancelReregister" : "sync.reregister");
+  form.querySelector<HTMLElement>("[data-sync-save-label]")!.textContent = t(active ? "sync.reregisterSave" : "sync.save");
+  form.querySelector<HTMLElement>(".sync-registration-error")!.textContent = "";
+  if (active) {
+    form.dataset.syncDirty = "true";
+    device.insertAdjacentHTML("afterend", registrationField());
+    form.querySelector<HTMLInputElement>('[name="registration_code"]')!.focus();
+  } else {
+    const code = form.querySelector<HTMLInputElement>('[name="registration_code"]')!;
+    code.value = "";
+    code.closest("label")!.remove();
+    form.dataset.syncDirty = String([...form.querySelectorAll("input")].some(input => input.value !== input.defaultValue));
+  }
 }
 
 export function syncPreviewMessage(preview: SyncPreview, completed = false): string {
@@ -245,7 +368,43 @@ export function isSyncSettingsFormEditing(form: SyncSettingsFormState | null, ac
 let syncPollTimer = 0;
 let syncConflictBusy = false;
 
-export function bindSyncSettings(options: {settings: SyncSettings; refresh: () => Promise<void>; pollStatus?: () => Promise<SyncRunProgress>; setMessage: (kind: "error" | "notice", message: string) => void; updateSettings?: (payload: Record<string, unknown>) => Promise<unknown>; flushDeferredRender?: () => void; initialRun?: SyncRunProgress; conflicts?: SyncConflict[]}): void {
+let savingSettings = false;
+
+interface SyncSettingsOptions {
+  settings: SyncSettings;
+  refresh: (saved?: SyncSettings) => Promise<void>;
+  pollStatus?: () => Promise<SyncRunProgress>;
+  setMessage: (kind: "error" | "notice", message: string) => void;
+  updateSettings?: (payload: Record<string, unknown>) => Promise<{sync: SyncSettings}>;
+  copyText: (text: string) => Promise<void>;
+  render: () => void;
+  flushDeferredRender?: () => void;
+  initialRun?: SyncRunProgress;
+  conflicts?: SyncConflict[];
+}
+
+// This is a full settings PUT. Send only the saved connection fields, never
+// registration codes, secret-management flags or unsaved form values.
+export function schedulePayload(settings: SyncSettings) {
+  const {enabled, endpoint, device_id, device_name, interval_seconds} = settings;
+  return {enabled: !enabled, endpoint, device_id, device_name, interval_seconds};
+}
+
+export function bindSyncSettings(options: SyncSettingsOptions): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-sync-copy]").forEach(button => {
+    button.addEventListener("click", async () => {
+      const code = button.closest(".sync-command")?.querySelector("code")?.textContent;
+      const label = button.querySelector("span");
+      if (!code || !label) return;
+      try {
+        await options.copyText(code);
+        label.textContent = t("sync.copied");
+      } catch {
+        label.textContent = t("sync.copyFailed");
+      }
+      window.setTimeout(() => { label.textContent = t("sync.copy"); }, 3000);
+    });
+  });
   const stopPolling = () => {
     if (syncPollTimer) window.clearInterval(syncPollTimer);
     syncPollTimer = 0;
@@ -283,20 +442,82 @@ export function bindSyncSettings(options: {settings: SyncSettings; refresh: () =
       if (!isSyncSettingsFormEditing(settingsForm, document.activeElement)) options.flushDeferredRender?.();
     }, 0);
   });
+  const toggle = document.querySelector<HTMLButtonElement>("#sync-schedule");
+  const submit = settingsForm?.querySelector<HTMLButtonElement>('button[type="submit"]');
+  const reregister = document.querySelector<HTMLButtonElement>("#sync-reregister");
+  reregister?.addEventListener("click", () => {
+    if (savingSettings || !settingsForm) return;
+    setReregisterMode(settingsForm, reregister, reregister.getAttribute("aria-expanded") !== "true");
+  });
+  const save = async (connection?: FormData) => {
+    if (savingSettings || !settingsForm) return;
+    const settings = options.settings;
+    if (!connection && (!canSchedule(settings) || toggle?.disabled)) return;
+    if (connection && submit?.disabled) return;
+    const renewing = Boolean(connection && reregister?.getAttribute("aria-expanded") === "true");
+    const payload = connection ? syncSettingsPayload(settings, connection) : schedulePayload(settings);
+    if (renewing && !("registration_code" in payload)) {
+      settingsForm.querySelector<HTMLInputElement>('[name="registration_code"]')?.focus();
+      return;
+    }
+    const update = options.updateSettings || (value => api.updateSyncSettings(value));
+    savingSettings = true;
+    if (submit) submit.disabled = true;
+    if (reregister) reregister.disabled = true;
+    if (toggle) toggle.disabled = true;
+    const label = toggle?.querySelector<HTMLElement>("[data-schedule-state]");
+    if (!connection && label) label.textContent = t("sync.saving");
+    let saved: SyncSettings | undefined;
+    let message: string;
+    let failed = false;
+    try {
+      saved = (await update(payload)).sync;
+      if (connection) {
+        if (renewing && reregister) setReregisterMode(settingsForm, reregister, false);
+        settingsForm.dataset.syncDirty = "false";
+        const active = document.activeElement as HTMLElement | null;
+        if (active && settingsForm.contains(active)) active.blur();
+      }
+      await options.refresh(saved);
+      message = connection ? t(renewing ? "sync.reregisterDone" : "sync.saved") : t(saved.enabled ? "sync.enabled" : "sync.disabled");
+    } catch (error) {
+      failed = true;
+      if (saved) {
+        message = t("sync.refreshFailed");
+      } else if (renewing) {
+        message = t("sync.reregisterFailed");
+        // A pending request can outlive its form. Only offer an inline retry
+        // on the original page, otherwise let the shell report the failure.
+        if (settingsForm.isConnected) {
+          settingsForm.querySelector<HTMLElement>(".sync-registration-error")!.textContent = message;
+          settingsForm.querySelector<HTMLInputElement>('[name="registration_code"]')?.focus();
+          return;
+        }
+      } else {
+        message = error instanceof Error ? error.message : t("sync.saveFailed");
+      }
+    } finally {
+      savingSettings = false;
+      if (submit) submit.disabled = false;
+      if (reregister) reregister.disabled = false;
+      if (toggle) toggle.disabled = !canSchedule(saved || settings);
+    }
+    // A dirty form defers the shell banner. Give immediate feedback locally
+    // and leave the registration and passphrase inputs untouched.
+    const feedback = document.querySelector<HTMLElement>("#sync-schedule-feedback");
+    if (feedback && settingsForm.isConnected && isSyncSettingsFormEditing(settingsForm, document.activeElement)) {
+      feedback.classList.toggle("error", failed);
+      feedback.textContent = message;
+      window.setTimeout(() => { if (feedback.textContent === message) feedback.textContent = ""; }, 4000);
+      options.render();
+    } else {
+      options.setMessage(failed ? "error" : "notice", message);
+    }
+  };
+  toggle?.addEventListener("click", () => { void save(); });
   settingsForm?.addEventListener("submit", event => {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const button = event.currentTarget.querySelector<HTMLButtonElement>('button[type="submit"]');
-    if (button) button.disabled = true;
-    const payload = syncSettingsPayload(options.settings, form);
-    const updateSettings = options.updateSettings || (value => api.updateSyncSettings(value));
-    void updateSettings(payload).then(async () => {
-      settingsForm.dataset.syncDirty = "false";
-      const activeElement = document.activeElement as HTMLElement | null;
-      if (activeElement && settingsForm.contains(activeElement)) activeElement.blur();
-      options.setMessage("notice", "同步设置已保存");
-      await options.refresh();
-    }).catch(error => options.setMessage("error", error instanceof Error ? error.message : String(error))).finally(() => { if (button) button.disabled = false; });
+    void save(new FormData(event.currentTarget));
   });
   document.querySelector<HTMLButtonElement>("#preview-sync")?.addEventListener("click", async event => {
     const button = event.currentTarget;

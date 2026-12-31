@@ -146,7 +146,16 @@ test("only categories with an executable cleanup show a cleanup button, but ever
   const readOnlyD = dialog(html, "D");
   assert.match(readOnlyD, /D\. 同步与远端镜像/);
   assert.match(readOnlyD, /不提供批量删除/);
-  assert.match(html, /data-db-badge-retire">可 retire/);
+  assert.match(html, /data-db-badge-retire">暂不开放清理/);
+  assert.match(html, /当前仅开放 B（对话）和 C（硬件 I\/O）的清理/);
+  assert.doesNotMatch(html, /可 retire|第一版只开放/);
+  i18n.applyLocale("en-US");
+  try {
+    const english = panel.renderDatabasePanel(viewState());
+    assert.match(english, /data-db-badge-retire">Cleanup unavailable/);
+    assert.match(english, /Cleanup is currently available only for B/);
+    assert.doesNotMatch(english, /Version one only opens cleanup|Retire only/);
+  } finally { i18n.applyLocale("zh-CN"); }
 });
 
 test("B dialog defaults to tool events, makes update optional and guards the purge", () => {

@@ -42,6 +42,7 @@ export interface GeneralSettings {
   updated_at?: string;
 }
 export interface SystemInfo {
+  data_dir?: string;
   os: string;
   arch: string;
   wsl_available: boolean;

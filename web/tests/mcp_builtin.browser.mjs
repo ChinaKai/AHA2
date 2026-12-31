@@ -101,9 +101,21 @@ try {
   await page.evaluate(() => document.querySelector("[data-view=mcp]")?.click());
   await page.waitForSelector("#mcp-add", {timeout: 15000});
 
-  const channelRow = page.locator("article.mcp-row", {hasText: "渠道（内置）"});
+  const channelRow = page.locator('article[data-mcp-row="mcp_channel"]');
   await channelRow.waitFor({timeout: 15000});
-  assert.match(await channelRow.textContent(), /内置/);
+  const headings = await page.evaluate(() => {
+    const metrics = item => {
+      const style = getComputedStyle(item);
+      return [parseFloat(style.fontSize), Number(style.fontWeight)];
+    };
+    return {card: metrics(document.querySelector(".mcp-panel .panel-head strong")),
+      groups: [...document.querySelectorAll(".mcp-group > h2")].map(metrics)};
+  });
+  assert.equal(headings.groups.length, 2);
+  for (const [size, weight] of headings.groups) {
+    assert.ok(size < headings.card[0] && weight < headings.card[1], JSON.stringify(headings));
+  }
+  assert.equal((await channelRow.textContent()).match(/内置/g)?.length, 1);
   assert.match(await channelRow.textContent(), /自动注入/);
   assert.equal(await channelRow.locator("[data-mcp-detail]").count(), 1);
   assert.equal(await channelRow.locator("[data-mcp-edit]").count(), 0);

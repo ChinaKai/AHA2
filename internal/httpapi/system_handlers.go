@@ -29,6 +29,9 @@ func (s *Server) systemInfo(writer http.ResponseWriter, request *http.Request) {
 		"wsl_available": available, "wsl_distros": distros,
 		"version": s.version, "web_version": s.webVersion, "started_at": s.startedAt,
 	}
+	if s.store != nil {
+		snapshot["data_dir"] = s.store.DataDir()
+	}
 	s.systemMu.Lock()
 	s.systemCache = snapshot
 	s.systemCachedAt = time.Now()

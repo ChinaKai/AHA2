@@ -1,3 +1,4 @@
+import {t} from "./i18n.js";
 import {api} from "./api.js";
 import type {PromptScenarioPreview, PromptTemplate} from "./types.js";
 
@@ -214,8 +215,9 @@ function activeTemplate(view: PromptAdminView): PromptTemplate | undefined {
   return view.templates.find(item => item.id === view.selectedTemplateID) || view.templates[0];
 }
 
-export async function loadPromptCatalog(): Promise<void> {
+export async function loadPromptCatalog(isCurrent = () => true): Promise<void> {
   const response = await api.promptTemplates();
+  if (!isCurrent()) return;
   state.templates = response.templates || [];
   state.selectedTemplateID ||= state.templates[0]?.id || "";
   if (!state.templates.some(item => item.id === state.selectedTemplateID)) {
@@ -224,11 +226,22 @@ export async function loadPromptCatalog(): Promise<void> {
   state.loaded = true;
 }
 
+function layerLabel(layer: string): string {
+  const key = `settings.layer.${layer}`;
+  const label = t(key);
+  return escapeHTML(label === key ? layer : label);
+}
+
+function sourceLabel(source: string): string {
+  if (source === "builtin" || source === "override") return t(`settings.${source}`);
+  return escapeHTML(source);
+}
+
 function templateList(view: PromptAdminView, selected?: PromptTemplate): string {
   return view.templates.map(item => `<button type="button" data-prompt-template="${escapeHTML(item.id)}" class="prompt-template-item ${item.id === selected?.id ? "active" : ""}">
-    <span><strong>${escapeHTML(item.name)}</strong><small>${escapeHTML(item.layer)} · v${item.version}</small></span>
-    <span class="prompt-source ${escapeHTML(item.source)}">${escapeHTML(item.source)}</span>
-    ${item.required ? '<b title="必需模板">Required</b>' : ""}
+    <span><strong>${escapeHTML(item.name)}</strong><small>${layerLabel(item.layer)} · v${item.version}</small></span>
+    <span class="prompt-source ${escapeHTML(item.source)}">${sourceLabel(item.source)}</span>
+    ${item.required ? `<b>${t("settings.required")}</b>` : ""}
   </button>`).join("");
 }
 
@@ -317,19 +330,19 @@ export function renderPromptAdmin(fixture?: PromptAdminView): string {
   const selected = activeTemplate(view);
   if (!selected) return '<section class="page"><div class="empty">暂无提示词模板</div></section>';
   const content = editorContent(view, selected);
-  const previewHint = view.editing ? '<span class="prompt-preview-hint" data-prompt-preview-hint>先保存或取消编辑再预览</span>' : "";
+  const previewHint = view.editing ? `<span class="prompt-preview-hint" data-prompt-preview-hint>${t("settings.previewHint")}</span>` : "";
   return `<section class="page prompt-page">
-    <header class="page-head"><div><h1>提示词</h1><p>按旧模板 ID 查看和维护当前 AHA2 使用的全部提示词模板。</p></div>
-      <div class="actions">${previewHint}<button type="button" id="preview-prompt-scenario" data-prompt-preview-open ${view.editing ? "disabled" : ""} title="${view.editing ? "先保存或取消编辑再预览" : "预览完整场景 Prompt Snapshot"}">预览</button></div>
+    <header class="page-head"><div><h1>提示词</h1><p>${t("settings.prompts")}</p></div>
+      <div class="actions">${previewHint}<button type="button" id="preview-prompt-scenario" data-prompt-preview-open ${view.editing ? "disabled" : ""} title="${view.editing ? t("settings.previewHint") : t("settings.previewTitle")}">${t("settings.preview")}</button></div>
     </header>
     <div class="prompt-template-layout">
       <aside class="prompt-template-list">${templateList(view, selected)}</aside>
       <section class="prompt-editor">
         <header><div><h2>${escapeHTML(selected.name)}</h2><p>${escapeHTML(selected.description)}</p></div><code>${escapeHTML(selected.id)}</code></header>
-        <div class="prompt-editor-meta"><span>${escapeHTML(selected.layer)}</span><span>${escapeHTML(selected.source)}</span><span>v${selected.version}</span>${selected.required ? "<span>required</span>" : ""}${view.editing ? "<span>编辑中</span>" : "<span>只读</span>"}</div>
+        <div class="prompt-editor-meta"><span>${layerLabel(selected.layer)}</span><span>${sourceLabel(selected.source)}</span><span>v${selected.version}</span>${selected.required ? `<span>${t("settings.required")}</span>` : ""}${view.editing ? `<span>${t("settings.editing")}</span>` : "<span>只读</span>"}</div>
         <textarea data-prompt-template-content data-ui-key="prompt-template-content:${escapeHTML(selected.id)}" ${!view.editing || !selected.editable ? "readonly" : ""}>${escapeHTML(content)}</textarea>
         <footer>
-          <span data-prompt-char-count>${charCount(content)} chars</span>
+          <span data-prompt-char-count>${t("settings.chars", {count: charCount(content)})}</span>
           ${editorActions(view, selected)}
         </footer>
       </section>
@@ -458,7 +471,7 @@ export function bindPromptAdmin(
     if (!state.editing) return;
     updatePromptDraft(state, (event.currentTarget as HTMLTextAreaElement).value);
     const count = document.querySelector<HTMLElement>("[data-prompt-char-count]");
-    if (count) count.textContent = `${charCount(state.editContent)} chars`;
+    if (count) count.textContent = t("settings.chars", {count: charCount(state.editContent)});
   });
 
   document.querySelector("#save-prompt-template")?.addEventListener("click", async () => {
@@ -551,7 +564,7 @@ export function bindPromptAdmin(
   const previewDialog = document.querySelector<HTMLDialogElement>("[data-prompt-scenario-dialog]");
   document.querySelector("[data-prompt-preview-open]")?.addEventListener("click", () => {
     if (state.editing) {
-      notify("error", "先保存或取消编辑再预览");
+      notify("error", t("settings.previewHint"));
       return;
     }
     if (!previewDialog) return;

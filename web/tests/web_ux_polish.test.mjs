@@ -159,7 +159,10 @@ test("pet progress lines widen step/blocker columns and settings aligns width + 
   assert.ok(widths[2] > widths[4], "走到哪 column must be wider than 怎么解");
   assert.ok(widths[3] > widths[4], "卡点 column must be wider than 怎么解");
 
-  assert.match(css, /\.advanced-settings-home\s*\{\s*width:\s*min\(1050px,\s*100%\)/);
+  assert.match(css, /\.settings-layout\s*\{[^}]*width:\s*100%;\s*margin:\s*0;\s*padding:\s*30px;/);
+  assert.match(css, /\.settings-content\s*\{\s*width:\s*100%;\s*margin:\s*0;/);
+  assert.doesNotMatch(css, /\.settings-wide/);
+  assert.match(css, /:root:has\(\.settings-layout\)\s*\{\s*scrollbar-gutter:\s*stable/);
   assert.match(css, /#system-update a,\s*\.system-update-link\s*\{[^}]*color:\s*var\(--color-accent-ink\)/);
   const systemUpdate = await readFile(resolve(root, "src", "system_update.ts"), "utf8");
   assert.match(systemUpdate, /class="system-update-link"/);

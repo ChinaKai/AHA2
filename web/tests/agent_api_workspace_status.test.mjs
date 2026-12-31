@@ -47,13 +47,13 @@ test("the settings page renders no stdio switch and saves only the override", as
   assert.match(app, /updateAgentAPISettings\(\{\s*url\s*\}\)/, "the settings save no longer sends just the override");
 });
 
-test("a direct load of the other settings view fetches the agent api settings", async () => {
+test("a direct load of the runtime settings view fetches the agent api settings", async () => {
   const app = await readFile(resolve(root, "build", "app.js"), "utf8");
-  // The Agent API panel lives on "other", but only the "advanced" view used to
+  // The Agent API panel lives on "runtime", but only the "advanced" view used to
   // load its data. A refresh straight into #other therefore rendered defaults
   // and never asked the server.
-  assert.match(app, /case "other":\s*return \[\s*"advanced"\s*\];/,
-    "the other settings view no longer maps to the advanced resource");
+  assert.match(app, /case "runtime":\s*case "other":\s*return \[\s*"advanced"\s*\];/,
+    "the runtime settings view no longer maps to the advanced resource");
   assert.match(app, /if \(resourcesForView\(view\)\.includes\("advanced"\)\) jobs\.push\(loadResource\("advanced"/,
     "ensureViewData no longer loads advanced settings for every view that renders them");
   assert.match(app, /state\.agentAPISettings = agentAPI\.agent_api/,

@@ -48,6 +48,7 @@ const STATS = {
     {id: "A", key: "tasks", safety: "keep", rows: 159, rows_exact: true, estimated_bytes: 1000, tables: []},
     {id: "B", key: "conversation", safety: "preview_purge", cleanup: "conversation", rows: 400, rows_exact: true, estimated_bytes: 8000, tables: []},
     {id: "C", key: "hardware", safety: "preview_purge", cleanup: "hardware_io", rows: 12_000_000, rows_exact: false, estimated_bytes: 2_000_000_000, tables: []},
+    {id: "D", key: "sync", safety: "retire", rows: 5, rows_exact: true, estimated_bytes: 200, tables: []},
     {id: "J", key: "attachments", safety: "read_only", rows: 0, rows_exact: true, estimated_bytes: 0, tables: []},
   ],
   hardware_io: {min_sequence: 1, max_sequence: 12_000_000, estimated_rows: 12_000_000},
@@ -85,6 +86,7 @@ window.__resolvePurge = (kind, body, status = 200) => {
 };
 window.__offlineResolvers = [];
 window.__hardwareCalls = [];
+window.__scans = 0;
 window.__backupMode = "ok";
 const json = (value, status = 200) => new Response(JSON.stringify(value), {status, headers: {"Content-Type": "application/json"}});
 window.fetch = async (input, init = {}) => {
@@ -92,13 +94,20 @@ window.fetch = async (input, init = {}) => {
   const path = url.pathname;
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
   if (path === "/api/v1/settings/general") return json({ok: true, general: {language: "zh-CN"}});
-  if (path === "/api/v1/system") return json({system: {web_version: "v0.0.0.test", version: "v0.0.0.test", started_at: "${NOW}"}});
+  if (path === "/api/v1/system") return json({system: {data_dir: INVENTORY.data_dir, web_version: "v0.0.0.test", version: "v0.0.0.test", started_at: "${NOW}"}});
   if (path === "/api/v1/assistant") return json({assistant: {character: "gugugaga", name: "AHA", nickname: "AHA", enabled: false}, messages: [], models: [], tools: []});
   if (path === "/api/v1/tasks") return json({tasks: [], has_more: false, counts: {status: {}, project: {}, device: {}}});
   if (path === "/api/v1/projects") return json({projects: [], has_more: false});
   if (path === "/api/v1/workspaces") return json({workspaces: []});
   if (path === "/api/v1/events") return json({events: [], cursor: 0});
-  if (path === "/api/v1/system/data") return json({ok: true, inventory: INVENTORY});
+  if (path === "/api/v1/system/data") {
+    if (++window.__scans === 1) await new Promise(resolve => { window.__finishScan = resolve; });
+    return json({ok: true, inventory: INVENTORY});
+  }
+  if (path === "/api/v1/system/data/cleanup") {
+    await new Promise(resolve => { window.__finishCleanup = resolve; });
+    return json({ok: true, result: {removed: 1, freed_bytes: 20, inventory: INVENTORY}});
+  }
   if (path === "/api/v1/system/data/database") return json({ok: true, database: STATS});
   if (path === "/api/v1/system/data/hardware-io/retention") {
     const body = JSON.parse(init.body || "{}");
@@ -181,9 +190,36 @@ try {
   await page.goto(url, {waitUntil: "networkidle"});
   await page.evaluate(() => document.querySelector("[data-view=advanced]")?.click());
   await page.waitForSelector('[data-view="data"]', {timeout: 15000});
-  await page.locator('[data-view="data"]').click();
+  await page.locator('.settings-nav [data-view="other"]').click();
+  await page.locator(".recovery-note code").waitFor();
+  assert.equal(await page.locator(".recovery-note code").innerText(), "/srv/aha2/data/setup-token");
+  assert.equal(await page.evaluate(() => window.__scans), 0);
+  await page.locator('.settings-nav [data-view="data"]').click();
   await page.waitForSelector(".data-management-page", {timeout: 15000});
   await page.waitForSelector('[data-db-cleanup="B"]', {timeout: 15000});
+  // The database finished while the directory walk is deliberately held.
+  assert.equal(await page.locator(".data-summary code").innerText(), "/srv/aha2/data");
+  assert.equal(await page.locator(".data-scan").isVisible(), true);
+  assert.ok(await page.locator("[data-data-refresh]").isDisabled());
+  await page.evaluate(() => window.__finishScan());
+  await page.locator("[data-data-refresh]:enabled").click();
+  await page.waitForFunction(() => window.__scans === 2);
+  await page.locator('[data-data-cleanup="logs"]').click();
+  await page.waitForFunction(() => Boolean(window.__finishCleanup));
+  assert.ok(await page.locator("[data-data-refresh]").isDisabled());
+  assert.ok(await page.locator('[data-data-cleanup="backups"]').isDisabled());
+  await page.evaluate(() => window.__finishCleanup());
+  await page.locator("[data-data-refresh]:enabled").waitFor();
+  assert.equal(await page.locator(".data-db-badge-retire").innerText(), "暂不开放清理");
+  for (const width of [1280, 1920, 390]) {
+    await page.setViewportSize({width, height: 844});
+    const edges = await page.locator(".data-db-cleanup-button").evaluateAll(nodes => nodes.map(button => {
+      const summary = button.closest("summary");
+      const end = summary.getBoundingClientRect().right - parseFloat(getComputedStyle(summary).paddingRight);
+      return end - button.getBoundingClientRect().right;
+    }));
+    assert.deepEqual(edges, [0, 0], `${width}px cleanup buttons meet the right edge`);
+  }
   await page.locator('[data-db-cleanup="B"]').click();
   await page.waitForSelector('dialog[data-db-dialog="B"][open]', {timeout: 15000});
 

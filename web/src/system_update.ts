@@ -1,7 +1,7 @@
 import {api} from "./api.js";
-import {currentLocale, formatLocaleDateTime, type Locale} from "./i18n.js";
+import {t, currentLocale, formatLocaleDateTime, type Locale} from "./i18n.js";
 import {renderMarkdown} from "./markdown.js";
-import {applyUpdateView, setUpdateAvailable} from "./update_badge.js";
+import {applyUpdateView} from "./update_badge.js";
 
 type Phase = "idle" | "checking" | "downloading" | "verifying" | "installing" | "restarting" | "succeeded" | "failed";
 type UpdateStatus = {
@@ -198,10 +198,18 @@ function bytes(value: number): string {
   }).format(value / 1_000_000);
 }
 
+let dismissedVersion = "";
+const dismissalKey = "aha2.dismissedUpdate";
+try { dismissedVersion = localStorage.getItem(dismissalKey) || ""; } catch { /* Storage may be disabled. */ }
+
 function statusMarkup(status: UpdateStatus | undefined): string {
   if (!status) return "";
   if (reconnecting || status.state === "restarting") return escape(label("restarting"));
-  if (status.state === "succeeded") return escape(label("succeeded", {version: view?.current_version || ""}));
+  if (status.state === "succeeded") {
+    const version = view?.current_version || "";
+    if (version === dismissedVersion || view?.has_update) return "";
+    return `<span>${escape(label("succeeded", {version}))}</span> <button type="button" data-dismiss-update>${t("settings.dismissUpdate")}</button>`;
+  }
   if (status.state === "failed") return `<strong>${escape(label("failed"))}</strong><div>${escape(status.error)}</div>`;
   if (status.state === "verifying" || status.state === "installing") return escape(label(status.state));
   if (status.state !== "downloading") return "";
@@ -245,6 +253,12 @@ function render(): void {
       ${log ? `<small>${escape(log)}</small>` : ""}
     </div>`;
   container.querySelector<HTMLButtonElement>("[data-update-check]")!.onclick = () => { void check(true); };
+  const dismiss = container.querySelector<HTMLButtonElement>("[data-dismiss-update]");
+  if (dismiss) dismiss.onclick = () => {
+    dismissedVersion = view?.current_version || "";
+    try { localStorage.setItem(dismissalKey, dismissedVersion); } catch { /* Keep the in-memory dismissal. */ }
+    render();
+  };
   const upgrade = container.querySelector<HTMLButtonElement>("[data-update-apply]");
   if (upgrade) upgrade.onclick = () => { void apply(); };
 }
@@ -260,9 +274,8 @@ function rememberTarget(target: string): void {
 function accept(next: UpdateView): void {
   if (!next?.status || typeof next.current_version !== "string") throw new Error(label("checkFailed"));
   view = next;
-  // A finished upgrade means the new version is running; the badge must go.
-  if (next.status.state === "succeeded") setUpdateAvailable(false);
-  else applyUpdateView(next);
+  // A previous successful upgrade can coexist with a newer release.
+  applyUpdateView(next);
   reconnecting = false;
   if (active() && next.status.target_version) rememberTarget(next.status.target_version);
   if (next.status.state === "succeeded" && pendingTarget && next.status.target_version === pendingTarget &&

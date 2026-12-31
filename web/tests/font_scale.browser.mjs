@@ -153,9 +153,9 @@ try {
       heading: px(".page-head h1", "fontSize"),
       headingLine: px(".page-head h1", "lineHeight"),
       label: px(".language-settings-control > span", "fontSize"),
-      token: px(".language-settings-copy strong", "fontSize"),
+      token: px(".language-settings-panel .panel-head strong", "fontSize"),
       sidebar: document.querySelector(".sidebar").getBoundingClientRect().width,
-      padding: px(".language-settings-panel", "paddingTop"),
+      padding: px(".language-settings-body", "paddingTop"),
       scale: root.style.getPropertyValue("--font-scale"),
       zoom: root.style.zoom,
       uiScale: root.style.getPropertyValue("--ui-scale"),
@@ -317,7 +317,7 @@ try {
   releaseHeld(200);
   assert.equal(JSON.parse(await (await next).text()).general.language, "zh-CN", "the held reply is the old snapshot");
   await page.locator('button[data-view="other"]').click();
-  await page.locator('.advanced-subview-back button[data-view="advanced"]').click();
+  await page.locator('.settings-nav button[data-view="advanced"]').click();
   await page.locator("#language-setting").waitFor();
   assert.equal(await page.locator("#language-setting").inputValue(), "en-US", "a late size reply brought the old language back");
   assert.equal(await select.inputValue(), "175");
@@ -391,7 +391,7 @@ try {
   close(state.heading, (await measure(phone.page)).heading, "phone heading stays at 100%");
   Object.assign(general, {ui_scale: "200", font_scale: "200"});
   await open(phone.page);
-  assert.equal(await phone.page.locator(".desktop-scale").count(), 2);
+  assert.equal(await phone.page.locator(".language-settings-field.desktop-scale").count(), 2);
   assert.equal(await visible(phone.page, "#font-scale-setting"), false);
   assert.equal(await visible(phone.page, "#ui-scale-setting"), false);
   assert.equal(await visible(phone.page, "#language-setting"), true);

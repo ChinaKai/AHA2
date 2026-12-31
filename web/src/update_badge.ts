@@ -52,6 +52,8 @@ export function updateBadgeVisible(): boolean {
 // which render cycle created the button.
 export function syncUpdateBadge(): void {
   if (typeof document === "undefined") return;
+  const indicator = document.getElementById("settings-update");
+  if (indicator) indicator.hidden = !available;
   const button = document.getElementById("advanced-settings");
   if (!button) return;
   let badge = button.querySelector<HTMLElement>(".update-badge");
