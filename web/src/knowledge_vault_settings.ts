@@ -4,7 +4,7 @@ import {currentLocale, t} from "./i18n.js";
 import type {KnowledgeVaultImportResponse, KnowledgeVaultMigrationResponse, KnowledgeVaultReadinessCheck, KnowledgeVaultReadinessStatus, KnowledgeVaultSettings} from "./types.js";
 
 // Single-switch settings panel. Kept in its own lazy chunk so the first-screen
-// bundle does not pay for copy and markup the Owner only sees in 高级设置 → 其他设置.
+// bundle does not pay for copy and markup the Owner only sees in 高级设置 → 知识库存储.
 // The owner-visible control is one switch; readiness, migration and import are
 // rendered as backend-reported facts, never as extra switches.
 
@@ -35,7 +35,7 @@ let state: SettingsPanelState = {
   importKind: "local", importOpen: false, importDraft: {path: "", remote: "", branch: ""},
 };
 
-// Copy for this lazy chunk. The settings panel is only loaded from 其他设置, so
+// Copy for this lazy chunk. The settings panel is only loaded from 知识库存储, so
 // its bilingual strings stay here instead of growing the first-screen catalog.
 // Keys are looked up with currentLocale() and fall back to the global t(key).
 const localText: Record<string, [zhCN: string, enUS: string]> = {
@@ -177,7 +177,7 @@ function kt(key: string, values: Record<string, string | number> = {}): string {
   return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values[name] ?? `{${name}}`));
 }
 
-// The panel is lazy-loaded from 其他设置, so its layout lives here instead of
+// The panel is lazy-loaded from 知识库存储, so its layout lives here instead of
 // growing the first-screen stylesheet. The generic input rules stretch radios
 // into full-width 38px blocks; scope the reset to this form so existing toggle
 // and checkbox components keep their own sizes.
@@ -207,7 +207,7 @@ const IMPORT_STYLES = `
 .knowledge-vault-attention p { margin: 0; }
 .knowledge-vault-attention p + p { margin-top: 4px; }
 .knowledge-vault-facts { display: grid; gap: 6px; margin: 0; }
-.knowledge-vault-facts > div { display: grid; grid-template-columns: 104px minmax(0,1fr); gap: 2px 12px; align-items: start; }
+.knowledge-vault-facts > div { display: grid; grid-template-columns: 104px minmax(0,1fr); gap: 2px 12px; align-items: baseline; }
 .knowledge-vault-facts dt { color: var(--color-text-muted); font-size: var(--font-size-11); line-height: 1.5; }
 .knowledge-vault-facts dd { min-width: 0; margin: 0; font-size: var(--font-size-12); line-height: 1.5; overflow-wrap: anywhere; }
 .knowledge-vault-facts code { font-family: var(--font-mono); font-size: var(--font-size-11); overflow-wrap: anywhere; word-break: break-word; }
@@ -536,6 +536,14 @@ function checkLabel(settings: KnowledgeVaultSettings, check: KnowledgeVaultReadi
     case "index_fresh":
       if (ok) return kt("kvs.check.indexFreshOk");
       return settings.index_stale ? kt("kvs.check.indexStale") : kt("kvs.check.indexMissing");
+    case "manifest_binding": {
+      const count = settings.readiness.unbound_projects?.length;
+      return count ? kt(count === 1 ? "kvs.health.unboundOne" : "kvs.health.unbound", {count}) : escapeHTML(check.message || check.id);
+    }
+    case "migration":
+      return kt("kvs.status.needsMigration");
+    case "index_entries":
+      return kt("kvs.health.emptyEntries");
     case "index_warnings": {
       const count = settings.index_warnings ?? 0;
       return kt(count === 1 ? "kvs.check.indexWarningsOne" : "kvs.check.indexWarnings", {count});
@@ -596,25 +604,33 @@ function healthHTML(settings: KnowledgeVaultSettings, busy: string): string {
     ? formatDateTime(rebuiltAt)
     : settings.rebuilt_at || "";
   const indexBroken = readiness.checks.some(check => check.id === "index_schema" && check.status === "fail");
-  // The migration and binding checks carry copy that now lives in the legacy
-  // section and the single unbound line below; keeping them here duplicated the
-  // same sentence up to five times.
+  // Omit redundant successes only. Binding warnings also belong here when
+  // the retained legacy database has its own section below.
   const checks = readiness.checks
-    .filter(check => check.id !== "migration" && check.id !== "manifest_binding" && check.id !== "index_entries")
-    .filter(check => !(indexBroken && check.id === "index_fresh"))
-    .map(check => ({...check, label: checkLabel(settings, check)}));
-  const problems = checks.filter(check => check.status !== "ok");
-  const passed = checks.filter(check => check.status === "ok").map(check => check.label);
-  const problemRows = problems.map(check => `<li class="is-${check.status}"><span class="knowledge-vault-check-mark" aria-hidden="true">${check.status === "warn" ? "!" : "×"}</span><span>${check.label}</span></li>`).join("");
+    .filter(check => check.status !== "ok" || !["migration", "manifest_binding", "index_entries"].includes(check.id))
+    .filter(check => !(indexBroken && check.id === "index_fresh"));
+  const problems = checks.filter(check => check.status !== "ok").map(check => ({
+    warning: check.status === "warn", label: checkLabel(settings, check),
+  }));
+  const reported = (id: string) => checks.some(check => check.id === id && check.status !== "ok");
+  if (!reported("manifest_binding") && readiness.unbound_projects?.length) {
+    const count = readiness.unbound_projects.length;
+    problems.push({warning: true, label: kt(count === 1 ? "kvs.health.unboundOne" : "kvs.health.unbound", {count})});
+  }
+  if (!reported("index_entries") && settings.index_ready && settings.entry_count === 0) {
+    problems.push({warning: true, label: kt("kvs.health.emptyEntries")});
+  }
+  if (!reported("index_warnings") && settings.index_warnings) {
+    const count = settings.index_warnings;
+    problems.push({warning: true, label: kt(count === 1 ? "kvs.check.indexWarningsOne" : "kvs.check.indexWarnings", {count})});
+  }
+  if (readiness.status === "degraded" && !problems.length) {
+    problems.push({warning: true, label: escapeHTML(readiness.message || t("settings.checkDetails"))});
+  }
+  const passed = checks.filter(check => check.status === "ok").map(check => checkLabel(settings, check));
+  const problemRows = problems.map(check => `<li class="is-${check.warning ? "warn" : "fail"}"><span class="knowledge-vault-check-mark" aria-hidden="true">${check.warning ? "!" : "×"}</span><span>${check.label}</span></li>`).join("");
   const passedRow = passed.length
-    ? `<div class="knowledge-vault-checks-passed"><span class="knowledge-vault-check-mark" aria-hidden="true">✓</span><span>${kt("kvs.checks.passed", {items: passed.join(" · ")})}</span></div>`
-    : "";
-  const unbound = readiness.unbound_projects ?? [];
-  const unboundNote = !hasLegacy(settings) && unbound.length
-    ? `<p class="knowledge-vault-health-note is-warn">${kt(unbound.length === 1 ? "kvs.health.unboundOne" : "kvs.health.unbound", {count: unbound.length})}</p>`
-    : "";
-  const emptyNote = settings.index_ready && settings.entry_count === 0
-    ? `<p class="knowledge-vault-health-note">${kt("kvs.health.emptyEntries")}</p>`
+    ? `<div class="knowledge-vault-checks-passed"><span class="knowledge-vault-check-mark" aria-hidden="true">✓</span><span>${kt(problems.length ? "kvs.checks.passed" : "settings.passed", {items: passed.join(" · ")})}</span></div>`
     : "";
   const canInit = !hasLegacy(settings) && !settings.vault_initialized;
   const initAction = canInit
@@ -631,8 +647,6 @@ function healthHTML(settings: KnowledgeVaultSettings, busy: string): string {
     </dl>
     ${problemRows ? `<ul class="knowledge-vault-checks">${problemRows}</ul>` : ""}
     ${passedRow}
-    ${emptyNote}
-    ${unboundNote}
     ${initAction}
   </div>`;
 }

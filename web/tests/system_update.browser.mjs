@@ -122,6 +122,7 @@ try {
   checks.length = 0;
   await page.evaluate(() => document.querySelector("[data-view=advanced]")?.click());
   const panel = page.locator("#system-update");
+  await page.locator("#settings-update").waitFor();
   await panel.getByText("发现新版本 v0.5.100").waitFor();
   assert.equal(await panel.evaluate(el => el.previousElementSibling.matches("header.page-head") &&
     el.nextElementSibling.matches(".language-settings-panel")), true);
@@ -168,7 +169,13 @@ try {
   healthOnline = true;
   await navigation;
   await panel.getByText("升级成功，当前运行 0.5.100。").waitFor();
+  await panel.locator("[data-dismiss-update]").click();
+  assert.equal(await panel.getByText("升级成功，当前运行 0.5.100。").count(), 0);
+  assert.equal(await page.locator("#settings-update").isVisible(), false);
+  await page.locator('.settings-nav [data-view="other"]').click();
+  await page.locator('.settings-nav [data-view="advanced"]').click();
   await panel.getByText("当前已是最新版本").waitFor();
+  assert.equal(await panel.locator("[data-dismiss-update]").count(), 0);
   await page.locator("#advanced-settings .update-badge").waitFor({state: "detached"});
   assert.equal(healthCalls >= 2, true);
   assert.equal(await upgrade.count(), 0);

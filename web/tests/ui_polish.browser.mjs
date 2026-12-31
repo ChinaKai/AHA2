@@ -41,6 +41,16 @@ const server = createServer(async (request, response) => {
     }
     if (path === "/api/v1/auth/status") return body(response, {authenticated: true, csrf_token: "fixture", owner: {username: "owner"}});
     if (path === "/api/v1/settings/general") return body(response, {general: {language: "en-US"}});
+    if (path === "/api/v1/settings/knowledge-vault") return body(response, {settings: {
+      enabled: true, configured: true, entry_count: 10, index_ready: true, vault_initialized: true,
+      vault_path: "/srv/knowledge", index_path: "/srv/index.db", rebuilt_at: at,
+      readiness: {status: "degraded", can_enable: true, unbound_projects: ["p1"],
+        checks: [{id: "manifest_binding", status: "warn"}, {id: "index_schema", status: "ok"}]},
+      legacy: {entries: 4, skills: 1},
+    }});
+    if (path === "/api/v1/settings/proxy") return body(response, {proxy: {mode: "off", no_proxy: "localhost"}, managed: {profiles: []}});
+    if (path === "/api/v1/settings/sync/status") return body(response, {state: {last_error: "timeout"}, run: {running: false}});
+    if (path === "/api/v1/settings/security") return body(response, {security: {validate_origin: false, access_scope: "lan"}});
     if (path === "/api/v1/assistant") return body(response, {assistant: {character: "none", enabled: false}, messages: []});
     if (path === "/api/v1/system") return body(response, {system: {web_version: "fixture", started_at: at}});
     if (path === "/api/v1/projects") return body(response, {projects: url.searchParams.has("limit") ? projects.slice(0, 1) : projects,
@@ -182,9 +192,54 @@ try {
       assert.equal(await page.locator("#ui-scale-setting").isVisible(), false);
       assert.equal(await page.locator("#font-scale-setting").isVisible(), false);
     }
-    const svg = view => page.locator('.advanced-tool-card [data-view="' + view + '"]').locator("..").locator("svg").innerHTML();
+    const svg = view => page.locator('.settings-nav [data-view="' + view + '"]').locator("svg").innerHTML();
     assert.notEqual(await svg("prompts"), await svg("mcp"));
     await noOverflow(".advanced-settings-page");
+    const nav = page.locator(".settings-nav");
+    assert.equal(await nav.evaluate(element => getComputedStyle(element).display), viewport.width > 760 ? "grid" : "flex");
+    await nav.locator('[data-view="sync"] .warning').waitFor();
+    await nav.locator('[data-view="other"] .warning').waitFor();
+    assert.ok(await page.locator(".perf-preference .field-help").evaluate(help =>
+      help.getBoundingClientRect().left - help.closest(".panel").getBoundingClientRect().left >= 16));
+    await nav.locator('[data-view="proxy"]').click();
+    await page.locator("#proxy-bypass").waitFor();
+    assert.equal(await nav.locator('[aria-current="page"]').getAttribute("data-view"), "proxy");
+    assert.equal(await page.locator("#proxy-test-status").isVisible(), false);
+    const gap = await page.evaluate(() => document.querySelector(".proxy-actions button").getBoundingClientRect().top
+      - document.querySelector("#proxy-bypass").getBoundingClientRect().bottom);
+    assert.ok(gap >= 8 && gap <= 32, `proxy actions gap = ${gap}`);
+    await noOverflow(".proxy-page");
+    await nav.locator('[data-view="other"]').click();
+    await page.locator("#listen-address-form").waitFor();
+    await noOverflow(".settings-content");
+    await page.keyboard.press("Control+k");
+    await page.locator("#command-palette-input").fill("Agent runtime");
+    await page.keyboard.press("Enter");
+    await page.locator("#agent-api-override-form").waitFor();
+    assert.match(await page.locator(".agent-api-override-panel").innerText(), /Troubleshooting only/);
+    await page.evaluate(() => window.dispatchEvent(new Event("aha:open-vault-settings")));
+    const warning = page.locator(".knowledge-vault-health .is-warn").last();
+    await warning.waitFor();
+    assert.match(await warning.innerText(), /1 project is unbound/);
+    if (viewport.width > 760) {
+      const deltas = await page.locator(".knowledge-vault-health .knowledge-vault-facts > div").evaluateAll(rows =>
+        rows.map(row => {
+          const [label, value] = Array.from(row.children, cell => {
+            const probe = document.createElement("span");
+            probe.style.display = "inline-block";
+            cell.prepend(probe);
+            const baseline = probe.getBoundingClientRect().top;
+            probe.remove();
+            return baseline;
+          });
+          return Math.abs(label - value);
+        }));
+      assert.equal(deltas.length, 4);
+      assert.ok(deltas.every(delta => delta <= 1), deltas.join(", "));
+    }
+    await goto("other");
+    await page.locator("#listen-address-form").waitFor();
+    assert.equal(await nav.locator('[aria-current="page"]').getAttribute("data-view"), "other");
     await page.close();
   }
   console.log("Web UI polish passed on desktop and narrow Chromium viewports");

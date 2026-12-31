@@ -43,17 +43,18 @@ const phaseLabels: Record<string, string> = {
 // completion detail visible for scheduled runs as well as manual ones.
 function syncCompletionDetail(run: SyncRunProgress): string {
   if (run.running || run.phase !== "complete" || run.detail === phaseLabels.complete) return "";
+  if (run.detail === "本轮同步完成，下轮继续扫描本地变更") return t("settings.nextScan");
   return run.detail || "";
 }
 
 function syncStatusHeadline(settings: SyncSettings, state: SyncState, run: SyncRunProgress): {text: string; level: string} {
-  if (run.running) return {text: "正在同步", level: "running"};
+  if (run.running) return {text: t("settings.syncRunning"), level: "running"};
   if (!settings.endpoint) return {text: "未配置", level: "off"};
-  if (!settings.token_configured) return {text: "设备未注册", level: "off"};
-  if (state.last_error) return {text: "上次同步失败", level: "error"};
-  if (!settings.enabled) return {text: "定时同步已关闭", level: "off"};
+  if (!settings.token_configured) return {text: t("settings.notRegistered"), level: "off"};
+  if (state.last_error || run.error) return {text: t("settings.syncFailed"), level: "error"};
+  if (!settings.enabled) return {text: t("settings.syncOff"), level: "off"};
   if (!state.last_push_at && !state.last_pull_at) return {text: "尚未同步", level: "off"};
-  return {text: "已同步", level: "ok"};
+  return {text: t("settings.synced"), level: "ok"};
 }
 
 interface SyncPayloadSummary {
@@ -174,15 +175,15 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
   const settingsDisabled = settingsReady ? "" : "disabled";
   const headline = syncStatusHeadline(settings, state, run);
   const lastSuccess = latestTime(state.last_push_at, state.last_pull_at);
-  const errorHint = state.last_error ? syncErrorHint(state.last_error) : "";
-  const completion = syncCompletionDetail(run);
+  const errorHint = syncErrorHint(run.error || state.last_error || "");
+  const completion = errorHint ? "" : syncCompletionDetail(run);
   const statusPanel = `<section class="panel sync-status-panel"><div class="panel-head"><strong>同步状态</strong><span class="sync-status-pill ${headline.level}">${headline.text}</span></div><div class="sync-summary-grid">
         <div><small>上次成功</small><strong>${time(lastSuccess)}</strong></div>
-        <div><small>下次自动同步</small><strong>${settings.enabled ? (nextRunAt ? time(nextRunAt) : "等待计划") : "已关闭"}</strong></div>
+        <div><small>下次自动同步</small><strong>${settings.enabled ? (nextRunAt ? time(nextRunAt) : t("settings.waitingSchedule")) : "已关闭"}</strong></div>
         <div><small>待推送</small><strong>${pending}</strong></div>
         <div><small>待处理冲突</small><strong>${conflicts.length}</strong></div>
-      </div>${syncProgressHTML(run)}${state.last_error ? `<div class="sync-error-hint"><strong>上次失败</strong><span>${escapeHTML(errorHint)}</span></div>` : ""}
-      ${completion ? `<div class="sync-error-hint" role="status"><strong>上次同步</strong><span>${escapeHTML(completion)}</span></div>` : ""}
+      </div>${syncProgressHTML(run)}${errorHint ? `<div class="sync-error-hint" role="alert"><strong>上次失败</strong><span>${escapeHTML(errorHint)}</span></div>` : ""}
+      ${completion ? `<div class="sync-completion" role="status"><strong>${t("settings.lastSync")}</strong> <span>${escapeHTML(completion)}</span></div>` : ""}
       <details class="sync-advanced"><summary>高级详情</summary><dl class="sync-status-grid">
         <div><dt>游标</dt><dd>${escapeHTML(state.cursor || "—")}</dd></div><div><dt>最近推送</dt><dd>${time(state.last_push_at)}</dd></div><div><dt>最近拉取</dt><dd>${time(state.last_pull_at)}</dd></div>
       </dl></details></section>`;
@@ -190,7 +191,7 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
     <header class="page-head"><div><h1>同步</h1><p>本机与 AHA 中心的对象同步。认证口令只保存在本机 Secret Store。</p></div><div class="actions"><button id="preview-sync" ${run.running ? "disabled" : ""}>${icon("filter")}查看差异</button><button id="run-sync" class="primary" ${run.running ? "disabled" : ""}>${run.running ? `${icon("spinner", true)}同步中…` : `${icon("refresh")}立即同步`}</button></div></header>
     ${statusPanel}
       <form id="sync-settings-form" class="panel sync-settings-panel">
-        <div class="panel-head"><strong>连接设置</strong><span>${settingsReady ? (settings.token_configured ? "设备已注册" : "设备尚未注册") : "正在读取本地设置"}</span></div>
+        <div class="panel-head"><strong>连接设置</strong><span>${settingsReady ? (settings.token_configured ? t("settings.registered") : t("settings.notRegistered")) : "正在读取本地设置"}</span></div>
         <div class="sync-settings-body">
           <label class="proxy-toggle"><input name="enabled" type="checkbox" ${settings.enabled ? "checked" : ""} ${settingsDisabled}>启用定时同步</label>
           <label>中心地址<input name="endpoint" type="url" value="${escapeHTML(settings.endpoint)}" placeholder="https://sync.example.com" required ${settingsDisabled}></label>

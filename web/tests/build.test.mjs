@@ -533,14 +533,16 @@ test("Agent API is automatic and read-only in the normal Workspace UI", async ()
 
   // Help text follows the SSH-stdio-first order; the retired direct -> tunnel
   // -> WSL sequence must not survive in the Workspace or override copy.
-  assert.match(script, /SSH 工作区优先 SSH stdio/);
+  const copy = await readFile(resolve(root, "src", "i18n.ts"), "utf8");
+  assert.match(script, /settings\.apiHelp/);
+  assert.match(copy, /SSH 工作区默认通过会话自带的 stdio.*SSH 反向隧道和局域网/);
   assert.doesNotMatch(script, /本机直连 → SSH 反向隧道 → WSL localhost/);
   assert.doesNotMatch(script, /本机直连 → SSH stdio/);
 
   // The hidden manual override lives in advanced settings and is explicitly a
   // troubleshooting path. It accepts only https/loopback (enforced server-side).
   assert.match(script, /agent-api-override-form/);
-  assert.match(script, /Agent API 高级覆盖/);
+  assert.match(script, /settings\.apiOverride/);
   assert.match(script, /api\.updateAgentAPISettings/);
   assert.doesNotMatch(script, /allow_insecure/);
   assert.doesNotMatch(script, /agent-api-security-form/);
@@ -556,7 +558,7 @@ test("advanced settings expose independent Backend idle and turn timeouts", asyn
   const root = resolve(import.meta.dirname, "..");
   const script = await readFile(resolve(root, "build", "app.js"), "utf8");
   const api = await readFile(resolve(root, "build", "api.js"), "utf8");
-  for (const marker of ["backend-settings-form", "idle_timeout_minutes", "turn_timeout_hours", "Codex / Claude 统一生效"]) {
+  for (const marker of ["backend-settings-form", "idle_timeout_minutes", "turn_timeout_hours", "settings.backends"]) {
     assert.match(script, new RegExp(marker));
   }
   assert.match(script, /api\.backendSettings\(\)/);
@@ -991,9 +993,9 @@ test("perf panel starts, closes, and toggles through advanced settings", async (
   // stops the timers, and removes the panel DOM.
   assert.match(script, /function disablePerfPanel\(\) \{[\s\S]{0,500}writePerfPanelPreference\(false\);[\s\S]{0,200}setAPIRequestObserver\(null\);[\s\S]{0,200}perfMetrics\.apiSamples = null;[\s\S]{0,300}window\.clearInterval\(perfPanelTimer\);[\s\S]{0,300}document\.getElementById\("perf-panel"\)\?\.remove\(\);/);
   assert.match(script, /hideButton\.addEventListener\("click", \(\)=>disablePerfPanel\(\)\)/);
-  // The advanced → other settings switch applies immediately by reusing the
+  // The local debugging switch applies immediately by reusing the
   // same enable path instead of reloading and losing the page under diagnosis.
-  assert.match(script, /if \(state\.view === "other"\) bindOtherSettingsPage\(\)/);
+  assert.match(script, /if \(state\.view === "advanced"\) \{\s*bindLanguageSetting\(\);\s*bindPerfPanelSetting\(\)/);
   assert.match(script, /id="perf-panel-setting" name="perf_panel" type="checkbox"/);
   assert.match(script, /<strong>显示性能面板<\/strong><small>开启后显示 API\/首屏耗时面板；关闭后立即隐藏。<\/small>/);
   assert.match(script, /function enablePerfPanel\(\) \{[\s\S]{0,400}writePerfPanelPreference\(true\);[\s\S]{0,200}setAPIRequestObserver\(recordAPIRequest\);[\s\S]{0,200}startPerfPanel\(\);/);
@@ -1308,7 +1310,7 @@ test("built web contains responsive application", async () => {
   assert.match(script, /id="password-recovery-form"/);
   assert.match(i18n, /不是程序安装目录/);
   assert.match(i18n, /修改或恢复该文件后需重启 AHA2/);
-  assert.match(script, /以计划任务 <code>--data-dir<\/code> 的实际路径为准/);
+  assert.match(script, /escapeHTML\(recoveryFile\(directory\)\)/);
   assert.match(i18n, /请使用实际数据目录中的 setup-token/);
   assert.match(script, /id="owner-avatar"/);
   assert.match(script, /id="advanced-settings"[^>]*data-view="advanced"[^>]*aria-label="\$\{escapeHTML\(settingsButtonTitle\(\)\)\}"/);
@@ -1643,12 +1645,10 @@ test("built web contains responsive application", async () => {
   assert.doesNotMatch(promptAdmin, /prompt-route-list|Effective Prompt|Context Manifest/);
   assert.doesNotMatch(api, /prompts\/routes|prompts\/preview|context\/resources/);
   assert.match(script, /advancedSubview\(renderPromptAdmin\(\)\)/);
-  assert.match(script, /data-view="prompts"/);
-  assert.match(script, /data-view="sync"/);
-  assert.match(script, /data-view="advanced">\$\{t\("common\.backAdvanced"\)\}/);
+  assert.match(script, /settingsLayout\(state\.view, content,/);
+  assert.doesNotMatch(script, /advanced-subview-back/);
   assert.match(script, /const mobileNav = \[[\s\S]{0,160}\.\.\.nav,[\s\S]{0,160}"advanced",[\s\S]{0,80}"nav\.advanced"/);
   assert.match(script, /<nav class="bottom-nav">\$\{mobileNav\.map/);
-  assert.match(script, /data-view="proxy">\$\{t\("advanced\.proxy\.action"\)\}/);
   assert.doesNotMatch(script, /\["prompts",\s*"bot",\s*"提示词"\]/);
   assert.doesNotMatch(script, /\["sync",\s*"sync",/);
   assert.match(css, /\.bottom-nav \{[^}]*grid-template-columns:\s*repeat\(8,1fr\)/);
@@ -3443,25 +3443,17 @@ test("advanced settings expose access scope and listen address", async () => {
   // A stored listen address does not take effect until the process restarts, and
   // the UI must say so instead of implying the change is live.
   assert.match(main, /restart_required/);
-  assert.match(main, /重启 AHA2 后生效/);
+  assert.match(main, /settings\.restart/);
   assert.match(api, /\/api\/v1\/settings\/network/);
   assert.match(types, /access_scope: string/);
   assert.match(types, /NetworkSettings/);
 });
 
-test("advanced settings cards use the same details action label", async () => {
-  const root = resolve(import.meta.dirname, "..");
-  const i18n = await readFile(resolve(root, "src", "i18n.ts"), "utf8");
-  const actions = [...i18n.matchAll(/"advanced\.(prompts|sync|proxy|data|mcp|other)\.action": "([^"]+)"/g)].map(match => match[2]);
-  assert.equal(actions.length, 12);
-  assert.deepEqual([...new Set(actions)].sort(), ["View details", "查看详情"]);
-});
-
 test("sidebar pages are not duplicated as advanced settings entries", async () => {
   const root = resolve(import.meta.dirname, "..");
   const main = await readFile(resolve(root, "src", "main.ts"), "utf8");
-  const cards = [...main.matchAll(/<article class="panel advanced-tool-card">[^\n]*?data-view="([^"]+)"/g)].map(match => match[1]);
-  assert.deepEqual(cards.sort(), ["data", "mcp", "other", "prompts", "proxy", "sync"]);
+  const {settingsSections} = await import("../build/settings_nav.js");
+  assert.deepEqual(settingsSections.map(([id]) => id).sort(), ["advanced", "data", "mcp", "other", "prompts", "proxy", "runtime", "sync", "vault"]);
   assert.match(main, /resources: \(\) => shell\(renderResourcesPage\(\{/);
   assert.match(main, /"pet-workbench": \(\) => shell\(petWorkbenchView\(\)\)/);
   assert.doesNotMatch(main, /(?:hardware|"pet-workbench"): \(\) => advancedSubview/);

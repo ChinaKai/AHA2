@@ -45,3 +45,28 @@ func TestSystemInfoFallsBackToCoreVersion(t *testing.T) {
 		t.Fatalf("web version fallback = %q", payload.System.WebVersion)
 	}
 }
+
+func TestSystemInfoReportsOwnerDataDir(t *testing.T) {
+	t.Parallel()
+	server, database, _, _ := newDataManagementTestServer(t)
+	client := newCookieClient(t)
+	url := server.URL + "/api/v1/system"
+	response := requestJSON(t, client, http.MethodGet, url, nil, "")
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status=%d", response.StatusCode)
+	}
+	registerOwner(t, client, server.URL)
+	for range 2 { // Include the cached snapshot.
+		response = requestJSON(t, client, http.MethodGet, url, nil, "")
+		var payload struct {
+			System struct {
+				DataDir string `json:"data_dir"`
+			} `json:"system"`
+		}
+		decodeResponse(t, response, &payload)
+		if got := payload.System.DataDir; got == "" || got != database.DataDir() {
+			t.Fatalf("system data_dir=%q, want %q", got, database.DataDir())
+		}
+	}
+}

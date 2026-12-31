@@ -39,6 +39,7 @@ window.fetch = async (input, init = {}) => {
   const path = url.pathname;
   const method = (init.method || "GET").toUpperCase();
   if (path === "/api/v1/auth/status") return json({authenticated: true, csrf_token: "csrf", owner: {id: "owner-1", username: "owner"}});
+  if (path === "/api/v1/settings/general") return json({general: {language: "zh-CN"}});
   if (path === "/api/v1/settings/security" ) return json({security: {validate_origin: true, access_scope: "lan", startup_override: false}});
   if (path === "/api/v1/settings/network") return json({network: {listen_address: "", startup_listen_address: "0.0.0.0:8766", restart_required: false}});
   if (path === "/api/v1/settings/backend") return json({backend: {idle_timeout_seconds: 300, turn_timeout_seconds: 3600}});
@@ -101,10 +102,10 @@ try {
     if (!entry) throw new Error("advanced settings entry not found");
     entry.click();
   });
-  await page.waitForSelector('[data-view="other"]', {timeout: 15000});
+  await page.waitForSelector('[data-view="runtime"]', {timeout: 15000});
   await page.evaluate(() => {
-    const entry = document.querySelector('[data-view="other"]');
-    if (!entry) throw new Error("other settings entry not found");
+    const entry = document.querySelector('[data-view="runtime"]');
+    if (!entry) throw new Error("runtime settings entry not found");
     entry.click();
   });
   await page.waitForSelector("#agent-api-override-form", {timeout: 15000});
@@ -134,9 +135,9 @@ try {
 
   // Reload at the same view: the fresh page must fetch the saved override and
   // still render no stdio switch. This is the regression where a direct load of
-  // #other never fetched the advanced settings resource, so the panel rendered
+  // #runtime never fetched the advanced settings resource, so the panel rendered
   // defaults without asking the server.
-  await page.evaluate(() => { window.location.hash = "#other"; });
+  await page.evaluate(() => { window.location.hash = "#runtime"; });
   await page.reload({waitUntil: "networkidle"});
   await page.waitForSelector("#agent-api-override-form", {timeout: 15000});
   assert.equal(await input.inputValue(), "https://troubleshoot.example.test",
@@ -147,14 +148,14 @@ try {
   await page.screenshot({path: resolve(output, "agent-api-override.png")});
 
   // The echo above must not come at the cost of the user's typing: a same-view
-  // re-render still has to keep an edited field. The perf switch re-renders in
+  // re-render still has to keep an edited field. Saving the timeouts re-renders in
   // place, and the marker proves that render really happened rather than the
   // typed value simply never being touched.
   await input.fill("https://draft.example.test");
   await page.evaluate(() => {
     document.querySelector("#agent-api-override-form")?.setAttribute("data-probe", "old");
   });
-  await page.locator("#perf-panel-setting").click();
+  await page.locator("#backend-settings-form button[type=submit]").click();
   await page.waitForFunction(() => !document.querySelector('#agent-api-override-form[data-probe="old"]'),
     null, {timeout: 10000});
   assert.equal(await input.inputValue(), "https://draft.example.test",

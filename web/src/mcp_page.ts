@@ -123,13 +123,13 @@ function badgeHTML(text: string): string {
 
 export function renderMCPRow(server: MCPServer): string {
   const builtin = Boolean(server.builtin);
-  const badges = [
-    builtin ? badgeHTML(t("mcp.badge.builtin")) : "",
-    server.auto_inject ? badgeHTML(t("mcp.badge.autoInject")) : "",
-  ].join("");
+  const name = builtin ? server.name.replace(/\s*[（(](?:内置|built-?in)[）)]$/i, "") : server.name;
+  const nameKey = `mcp.name.${server.id.replace(/^(?:mcp|aha2)_/, "")}`;
+  const displayName = escapeHTML(builtin && t(nameKey) !== nameKey ? t(nameKey) : name);
+  const badges = server.auto_inject ? badgeHTML(t("mcp.badge.autoInject")) : "";
   const id = escapeHTML(server.id);
   return `<article class="mcp-row${builtin ? " mcp-row-builtin" : ""}" data-mcp-row="${id}" role="listitem">
-    <div class="mcp-name"><strong title="${escapeHTML(server.name)}">${escapeHTML(server.name)}</strong>${badges ? `<span class="mcp-badges">${badges}</span>` : ""}</div>
+    <div class="mcp-name"><strong title="${displayName}">${displayName}</strong>${badges ? `<span class="mcp-badges">${badges}</span>` : ""}</div>
     <div class="mcp-conn"><span class="mcp-mobile-label">${t("mcp.col.transport")}</span><span class="mcp-conn-value">${escapeHTML(transportLabel(server))}</span></div>
     <div class="mcp-status"><span class="mcp-status-dot mcp-status-dot-${healthClass(server)}" aria-hidden="true"></span><span class="mcp-status-text">${server.enabled ? t("mcp.enabled") : t("mcp.disabled")}</span><span class="mcp-tool-count">${t("mcp.toolCount", {count: toolCount(server)})}</span></div>
     <div class="mcp-actions">
@@ -140,14 +140,19 @@ export function renderMCPRow(server: MCPServer): string {
 }
 
 export function renderMCPPage(servers: MCPServer[]): string {
-  const rows = servers.map(renderMCPRow).join("");
+  const group = (builtin: boolean) => {
+    const members = servers.filter(server => Boolean(server.builtin) === builtin);
+    if (!members.length) return "";
+    const label = t(builtin ? "settings.mcpBuiltin" : "settings.mcpExternal");
+    return `<section class="mcp-group"><h2>${label} · ${members.length}</h2>
+      <div class="mcp-list" role="list" aria-label="${label}">${members.map(renderMCPRow).join("")}</div>
+    </section>`;
+  };
   return `<section class="page mcp-page">
     <header class="page-head"><div><h1>${t("mcp.title")}</h1><p>${t("mcp.description")}</p></div><div class="actions"><button type="button" id="mcp-add" class="primary">${icon("plus")}${t("mcp.add")}</button><button type="button" id="mcp-refresh" class="icon-button" title="${t("mcp.refresh")}" aria-label="${t("mcp.refresh")}">${icon("refresh")}</button></div></header>
     <section class="panel mcp-panel"><div class="panel-head"><strong>${t("mcp.listTitle")}</strong><span>${t("mcp.count", {count: servers.length})}</span></div>
-      <div class="mcp-list" role="list">
-        <div class="mcp-list-head" aria-hidden="true"><span>${t("mcp.col.name")}</span><span>${t("mcp.col.transport")}</span><span>${t("mcp.col.status")}</span><span>${t("mcp.col.actions")}</span></div>
-        ${rows || `<div class="mcp-empty">${t("mcp.empty")}</div>`}
-      </div>
+      <div class="mcp-list-head" aria-hidden="true"><span>${t("mcp.col.name")}</span><span>${t("mcp.col.transport")}</span><span>${t("mcp.col.status")}</span><span>${t("mcp.col.actions")}</span></div>
+      ${servers.length ? group(true) + group(false) : `<div class="mcp-empty">${t("mcp.empty")}</div>`}
     </section>
     ${mcpEditDialogHTML()}${mcpDetailDialogHTML()}${mcpDeleteDialogHTML()}
   </section>`;

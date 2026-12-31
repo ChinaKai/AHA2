@@ -317,7 +317,7 @@ try {
   releaseHeld(200);
   assert.equal(JSON.parse(await (await next).text()).general.language, "zh-CN", "the held reply is the old snapshot");
   await page.locator('button[data-view="other"]').click();
-  await page.locator('.advanced-subview-back button[data-view="advanced"]').click();
+  await page.locator('.settings-nav button[data-view="advanced"]').click();
   await page.locator("#language-setting").waitFor();
   assert.equal(await page.locator("#language-setting").inputValue(), "en-US", "a late size reply brought the old language back");
   assert.equal(await select.inputValue(), "175");
@@ -391,7 +391,7 @@ try {
   close(state.heading, (await measure(phone.page)).heading, "phone heading stays at 100%");
   Object.assign(general, {ui_scale: "200", font_scale: "200"});
   await open(phone.page);
-  assert.equal(await phone.page.locator(".desktop-scale").count(), 2);
+  assert.equal(await phone.page.locator(".language-settings-field.desktop-scale").count(), 2);
   assert.equal(await visible(phone.page, "#font-scale-setting"), false);
   assert.equal(await visible(phone.page, "#ui-scale-setting"), false);
   assert.equal(await visible(phone.page, "#language-setting"), true);

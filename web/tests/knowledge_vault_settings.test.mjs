@@ -185,6 +185,7 @@ test("settings panel shows vault, index and source for an enabled vault", async 
     assert.match(html, /type="checkbox" checked/);
     // The health checks are one compact list instead of 16px block rows.
     assert.match(html, /knowledge-vault-checks-passed/);
+    assert.doesNotMatch(html, /其余通过/);
     assert.doesNotMatch(html, /class="knowledge-vault-status"/);
     // No legacy data means no legacy section and no legacy counts.
     assert.doesNotMatch(html, /knowledge-vault-legacy/);
@@ -380,8 +381,9 @@ test("an enabled degraded upgrade warns about unbound projects without offering 
     const html = panel.renderKnowledgeVaultSettingsPanel(ctx);
     assert.match(html, /class="knowledge-vault-badge is-warn">需关注</);
     assert.match(html, /未绑定项目<\/dt><dd>1 个，继续使用旧库/);
-    // The degraded explanation is now carried by the badge, the unbound row and
-    // the legacy note; it must not also render as a second amber paragraph.
+    const health = html.slice(html.indexOf("knowledge-vault-health"), html.indexOf("knowledge-vault-legacy"));
+    assert.match(health, /class="is-warn".*1 个项目未绑定，继续使用旧库/);
+    // Keep the concrete warning in health without repeating the generic notice.
     assert.doesNotMatch(html, /文件知识库已启用，但部分项目仍回退旧知识库/);
     assert.doesNotMatch(html, /knowledge-vault-attention/);
     assert.equal((html.match(/1 个，继续使用旧库/g) ?? []).length, 1);
@@ -840,6 +842,31 @@ test("the advanced settings panel has no second auto-sync entry", async () => {
     // The gear dialog on the knowledge page is the single auto-sync entry.
     assert.doesNotMatch(html, /knowledge-vault-auto-sync/);
     assert.doesNotMatch(html, /<h3>自动同步<\/h3>/);
+  } finally {
+    restore();
+  }
+});
+
+test("degraded health keeps simultaneous warnings and falls back to escaped server details", async () => {
+  const settings = {...ready, entry_count: 0, index_warnings: 2, readiness: {
+    ...ready.readiness, status: "degraded", checks: [
+      ...ready.readiness.checks, {id: "index_entries", status: "warn"}, {id: "index_warnings", status: "warn"},
+    ],
+  }};
+  const restore = stub("knowledgeVaultSettings", async () => ({ok: true, settings}));
+  try {
+    const ctx = context();
+    await panel.refreshKnowledgeVaultSettingsPanel(ctx);
+    const html = panel.renderKnowledgeVaultSettingsPanel(ctx);
+    assert.equal(html.match(/索引为空/g)?.length, 1);
+    assert.equal(html.match(/2 条索引警告/g)?.length, 1);
+    assert.match(html, /其余通过/);
+    settings.entry_count = 4;
+    settings.index_warnings = 0;
+    settings.readiness.checks = ready.readiness.checks;
+    settings.readiness.message = "diagnostic <test>";
+    await panel.refreshKnowledgeVaultSettingsPanel(ctx);
+    assert.match(panel.renderKnowledgeVaultSettingsPanel(ctx), /diagnostic &lt;test&gt;/);
   } finally {
     restore();
   }
