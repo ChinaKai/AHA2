@@ -780,6 +780,9 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .sync-command pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .sync-command code { font-family: var(--font-mono); }
 #sync-passphrase-help { font-weight: 400; line-height: 1.5; margin: 0; }
+#sync-reregister { min-height: 30px; padding: 4px 10px; font-size: var(--font-size-12); font-weight: 500; }
+.sync-registration-error { color: var(--color-danger-ink); font-size: var(--font-size-12); margin-right: auto; align-self: center; }
+.sync-registration-error:empty { display: none; }
 .sync-device-wide { grid-column: 1 / -1; }
 .sync-status-pill { padding: 3px 9px; border-radius: var(--radius-pill); background: var(--color-surface-muted); color: var(--color-text-muted); font-size: var(--font-size-11); font-weight: 800; }
 .sync-status-pill.running { background: var(--color-info-soft); color: var(--color-info-ink); }

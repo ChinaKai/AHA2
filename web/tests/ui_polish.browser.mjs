@@ -102,6 +102,7 @@ async function verifySyncSettings(page, width) {
     token_configured: false, passphrase_configured: false};
   const writes = [];
   let rejectToggle = false;
+  let rejectRegistration = false;
   let hold = null;
   let reads = 0;
   await page.route("**/api/v1/settings/sync**", async route => {
@@ -117,9 +118,14 @@ async function verifySyncSettings(page, width) {
       writes.push({keys: Object.keys(data).sort(), enabled: data.enabled, endpoint: data.endpoint, name: data.device_name,
         id: data.device_id, interval: data.interval_seconds});
       if (hold) await hold;
+      const renewing = stored.token_configured && Boolean(data.registration_code);
+      if (renewing) {
+        assert.equal(data.registration_code === "fixture-renew", true);
+        if (rejectRegistration) return route.fulfill({status: 502, json: {error: "sync_registration_failed"}});
+      }
       if (rejectToggle) return route.fulfill({status: 500, json: {error: "update_failed", message: "Save rejected"}});
       stored = {...stored, enabled: data.enabled, endpoint: data.endpoint, device_name: data.device_name,
-        interval_seconds: data.interval_seconds, device_id: "device-42", token_configured: true, passphrase_configured: true};
+        interval_seconds: data.interval_seconds, device_id: renewing ? "device-43" : stored.device_id || "device-42", token_configured: true, passphrase_configured: true};
     }
     return route.fulfill({json: {sync: stored}});
   });
@@ -159,7 +165,7 @@ async function verifySyncSettings(page, width) {
   await form.locator("[name=interval_seconds]").fill("600");
   const secret = form.locator("[name=passphrase]");
   await secret.fill("x".repeat(14));
-  await form.locator("[name=clear_passphrase]").check();
+  assert.equal(await form.locator("[name=clear_passphrase]").count(), 0);
   const before = reads;
   const pending = Promise.withResolvers();
   hold = pending.promise;
@@ -175,7 +181,7 @@ async function verifySyncSettings(page, width) {
   assert.ok(reads > before);
   assert.equal(await form.locator("[name=device_name]").inputValue(), "Edited");
   assert.equal(await secret.evaluate(el => el.value.length), 14);
-  assert.ok(await form.locator("[name=clear_passphrase]").isChecked());
+  assert.ok(!writes[1].keys.includes("clear_passphrase"));
   assert.match(await page.locator("#sync-schedule-feedback").innerText(), /enabled/);
 
   rejectToggle = true;
@@ -185,7 +191,6 @@ async function verifySyncSettings(page, width) {
   assert.ok(await toggle.isEnabled());
   rejectToggle = false;
   await secret.fill("");
-  await form.locator("[name=clear_passphrase]").uncheck();
   await save.click();
   await page.locator(".banner.success", {hasText: "Sync settings saved"}).waitFor();
   assert.equal(writes[3].enabled, true);
@@ -196,7 +201,106 @@ async function verifySyncSettings(page, width) {
   assert.equal(writes[4].name, "Edited");
   assert.equal(writes[4].enabled, false);
   assert.equal(await page.locator("[data-sync-next]").innerText(), "Off");
-  console.log(`${width}px sync setup, three clipboard copies, schedule, failed save and preserved connection draft passed`);
+  // Exercise the same registered state in English on desktop and Chinese on mobile.
+  const zh = width === 390;
+  if (zh) {
+    await page.route("**/api/v1/settings/general", route => route.fulfill({json: {general: {language: "zh-CN"}}}));
+    await page.goto(base + "/?reregister=1#sync");
+  }
+  const renew = form.locator(".panel-head #sync-reregister");
+  const code = form.locator("[name=registration_code]");
+  const device = form.locator("[name=device_name]");
+  const normal = async () => {
+    await form.locator("#sync-reregister:enabled").waitFor();
+    assert.equal(await renew.innerText(), zh ? "重新注册" : "Re-register");
+    assert.equal(await save.innerText(), zh ? "保存设置" : "Save settings");
+    assert.equal(await form.locator("details, [name=clear_passphrase]").count(), 0);
+    assert.ok(await device.isVisible());
+    assert.ok(await form.locator(".sync-device-wide").isVisible());
+    assert.equal(await code.count(), 0);
+  };
+  await normal();
+  await renew.click();
+  assert.equal(await renew.innerText(), zh ? "取消重新注册" : "Cancel re-registration");
+  assert.equal(await save.innerText(), zh ? "重新注册并保存" : "Re-register and save");
+  assert.equal(await code.evaluate(el => el.required && el === document.activeElement), true);
+  assert.equal(await form.locator(".sync-device-wide").count(), 0);
+  await save.click();
+  assert.equal(writes.length, 5, "empty registration must not use ordinary save");
+  await code.fill("   ");
+  assert.equal(await code.evaluate(el => el.checkValidity()), false);
+  await code.fill("discard");
+  const discarded = await code.elementHandle();
+  await renew.click();
+  await normal();
+  assert.ok(await discarded.evaluate(el => !el.isConnected && !el.value));
+  assert.notEqual(await form.getAttribute("data-sync-dirty"), "true");
+
+  await device.fill("Reconnected");
+  await secret.fill("y".repeat(14));
+  await renew.click();
+  assert.equal(await code.inputValue(), "");
+  await code.fill("discard");
+  await renew.click();
+  await normal();
+  assert.equal(await device.inputValue(), "Reconnected");
+  assert.equal(await secret.evaluate(el => el.value.length), 14);
+  assert.equal(await form.getAttribute("data-sync-dirty"), "true");
+  assert.equal(writes.length, 5, "entering and canceling registration do not write");
+
+  await secret.fill("");
+  await renew.click();
+  await form.locator("[name=endpoint]").fill("https://other.example.test");
+  await form.locator("[name=interval_seconds]").fill("180");
+  await code.fill("fixture-renew");
+  rejectRegistration = true;
+  await save.click();
+  await form.locator(".sync-registration-error:not(:empty)").waitFor();
+  assert.equal(stored.device_id, "device-42");
+  assert.equal(stored.endpoint, "https://draft.example.test");
+  assert.ok(await code.isVisible());
+  assert.equal(await device.inputValue(), "Reconnected");
+  assert.equal(writes[5].id, "device-42");
+  assert.ok(writes[5].keys.includes("registration_code"));
+
+  rejectRegistration = false;
+  await save.click();
+  await normal();
+  assert.equal(stored.device_id, "device-43");
+  assert.equal(stored.endpoint, "https://other.example.test");
+  assert.equal(stored.interval_seconds, 180);
+  assert.equal(stored.device_name, "Reconnected");
+  assert.equal(writes[6].enabled, false);
+  await toggle.click();
+  await page.locator('#sync-schedule[aria-checked="true"]:enabled').waitFor();
+  assert.equal(writes[7].id, "device-43");
+  // If the page was remounted while the PUT was pending, a failure must
+  // unlock the new controls without restoring the old registration code.
+  if (!zh) {
+    await renew.click();
+    await code.fill("fixture-renew");
+    const delayed = Promise.withResolvers();
+    hold = delayed.promise;
+    rejectRegistration = true;
+    await save.click();
+    try {
+      assert.ok(await renew.isDisabled());
+      await page.locator('.settings-nav [data-view="other"]').click();
+      await page.locator("#listen-address-form").waitFor();
+      await page.locator('.settings-nav [data-view="sync"]').click();
+      await renew.waitFor();
+      assert.ok(await renew.isDisabled());
+    } finally {
+      delayed.resolve();
+      hold = null;
+    }
+    await page.locator(".banner.error", {hasText: "Re-registration failed"}).waitFor();
+    await normal();
+    assert.equal(stored.device_id, "device-43");
+    assert.ok(await toggle.isEnabled());
+  }
+  assert.ok(writes.every(write => !write.keys.includes("clear_passphrase") && !write.keys.includes("clear_token")));
+  console.log(`${width}px sync setup, schedule, re-registration cancel, failure, retry and credential preservation passed`);
 }
 
 const browser = await chromium.launch({ignoreDefaultArgs: ["--hide-scrollbars"], executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});

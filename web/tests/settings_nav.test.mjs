@@ -128,7 +128,9 @@ test("scheduled sync sends only the saved public connection fields, and the form
     assert.equal(form.enabled, enabled);
     assert.equal(form.endpoint, "https://edited.example.test");
     assert.equal(form.device_id, "device-123");
-    assert.equal(form.clear_passphrase, false);
+    assert.ok(!("clear_passphrase" in form));
+    assert.ok(!("clear_token" in form));
+    assert.ok(!("registration_code" in form));
   }
 });
 
@@ -173,4 +175,46 @@ test("both locales show the three documented setup steps with exact copyable com
       }
     } finally { applyLocale("zh-CN"); }
   }
+});
+
+test("registered devices have a re-registration button and an open connection form in both languages", () => {
+  for (const [locale, action, save, hint] of [
+    ["zh-CN", "重新注册", "保存设置", "输入新口令并保存即可替换"],
+    ["en-US", "Re-register", "Save settings", "Enter a new one and save to replace it"],
+  ]) {
+    applyLocale(locale);
+    try {
+      const html = syncHTML(connection);
+      const form = html.match(/<form id="sync-settings-form"[\s\S]*?<\/form>/)[0];
+      assert.match(form, /class="panel-head"[\s\S]*id="sync-reregister" class="secondary" aria-expanded="false"/);
+      assert.ok(form.includes(`>${action}</button>`));
+      assert.ok(form.includes(`>${save}</span>`));
+      assert.ok(form.includes(hint));
+      assert.match(form, /sync-device-wide/);
+      assert.doesNotMatch(form, /<details|clear_passphrase|clear_token|清除已保存加密口令|Clear saved passphrase|设备已注册|Device registered|name="registration_code"/);
+      assert.doesNotMatch(syncHTML(connection, false), /id="sync-reregister"/);
+      assert.doesNotMatch(syncHTML({...connection, token_configured: false}), /id="sync-reregister"/);
+    } finally { applyLocale("zh-CN"); }
+  }
+  assert.match(syncHTML(connection, false), /正在读取本地设置/);
+  assert.match(syncHTML({...connection, device_id: ""}), /未注册设备/);
+});
+
+test("registration forwards a new code and preserves the device and schedule without any clearing flags", () => {
+  const fields = new FormData();
+  fields.set("endpoint", "https://new.example.test");
+  fields.set("device_name", "New laptop");
+  fields.set("interval_seconds", "120");
+  fields.set("registration_code", "  fixture  ");
+  fields.set("clear_passphrase", "on");
+  fields.set("clear_token", "on");
+  const payload = syncSettingsPayload(connection, fields);
+  assert.deepEqual(payload, {endpoint: "https://new.example.test", enabled: true, device_id: "device-123",
+    device_name: "New laptop", interval_seconds: 120, registration_code: "fixture", passphrase: ""});
+  fields.delete("registration_code");
+  fields.set("passphrase", "x".repeat(14));
+  const saved = syncSettingsPayload(connection, fields);
+  assert.equal(saved.passphrase.length, 14);
+  assert.ok(!("registration_code" in saved));
+  assert.ok(!("clear_passphrase" in saved));
 });

@@ -3286,7 +3286,7 @@ test("sync settings put status first and omit the static domain explainer", asyn
     {scope: "default", enabled: false, endpoint: "", device_id: "dev_existing", device_name: "", interval_seconds: 300, token_configured: true, passphrase_configured: true},
     {get: name => values.get(name) ?? null, getAll: () => []},
   );
-  assert.deepEqual(payload, {enabled: false, endpoint: "https://sync.example.com", device_id: "dev_existing", device_name: "Laptop", interval_seconds: 60, registration_code: "one-time-code", passphrase: "long-passphrase", clear_passphrase: false});
+  assert.deepEqual(payload, {enabled: false, endpoint: "https://sync.example.com", device_id: "dev_existing", device_name: "Laptop", interval_seconds: 60, registration_code: "one-time-code", passphrase: "long-passphrase"});
   const renewal = renderSyncSettings({}, {}, 0, [], {running: false, phase: "complete", detail: "同步完成。部分 AGY 账号未同步。请重试同步或重新授权。<test>"});
   assert.match(renewal, /role="status".*AGY 账号未同步.*重新授权.*&lt;test&gt;/);
   assert.doesNotMatch(renewal, /<test>/);

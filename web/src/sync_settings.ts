@@ -241,6 +241,10 @@ export function updateScheduleDisplay(settings: SyncSettings, state: SyncState, 
   }
 }
 
+function registrationField(disabled = false): string {
+  return `<label>${t("sync.registrationCode")}<input name="registration_code" type="password" autocomplete="one-time-code" placeholder="${t("sync.registrationHint")}" pattern=".*\\S.*" required${disabled ? " disabled" : ""}></label>`;
+}
+
 export function renderSyncSettings(settings: SyncSettings, state: SyncState, pending: number, conflicts: SyncConflict[], run: SyncRunProgress, settingsReady = true, nextRunAt = ""): string {
   const settingsDisabled = settingsReady ? "" : "disabled";
   const headline = syncStatusHeadline(settings, state, run);
@@ -271,21 +275,27 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
     ${statusPanel}
     ${settingsReady ? syncGuide(registered) : ""}
       <form id="sync-settings-form" class="panel sync-settings-panel">
-        <div class="panel-head"><strong>连接设置</strong><span>${settingsReady ? (registered ? t("settings.registered") : t("settings.notRegistered")) : "正在读取本地设置"}</span></div>
+        <div class="panel-head"><strong>连接设置</strong>
+          ${settingsReady && registered
+            ? `<button type="button" id="sync-reregister" class="secondary" aria-expanded="false"${savingSettings ? " disabled" : ""}>${t("sync.reregister")}</button>`
+            : `<span>${settingsReady ? t("settings.notRegistered") : "正在读取本地设置"}</span>`}
+        </div>
         <div class="sync-settings-body">
           <div class="sync-connection-fields">
             <label>中心地址<input name="endpoint" type="url" value="${escapeHTML(settings.endpoint)}" placeholder="https://sync.example.com" required ${settingsDisabled}></label>
             <label>同步间隔（秒）<input name="interval_seconds" type="number" min="10" max="86400" value="${settings.interval_seconds || 300}" required ${settingsDisabled}></label>
             <label class="${registered ? "sync-device-wide" : ""}">设备名称<input name="device_name" value="${escapeHTML(settings.device_name || "")}" required ${settingsDisabled}></label>
-            ${registered ? "" : `<label>一次性注册码<input name="registration_code" type="password" autocomplete="one-time-code" placeholder="${t("sync.registrationHint")}" ${settingsDisabled}></label>`}
+            ${registered ? "" : registrationField(!settingsReady)}
           </div>
           <label>${t("sync.passphrase")}<input name="passphrase" type="password" minlength="12" autocomplete="new-password" aria-describedby="sync-passphrase-help" placeholder="${settings.passphrase_configured ? "留空以保留现有加密口令" : "至少 12 位，各设备必须一致"}" ${settingsDisabled}>
             <small class="field-help" id="sync-passphrase-help">${t("sync.passphraseHelp")} ${t(settings.passphrase_configured ? "sync.keep" : "sync.blank")}</small>
           </label>
-          ${settings.passphrase_configured ? `<label class="proxy-toggle"><input name="clear_passphrase" type="checkbox" ${settingsDisabled}>清除已保存加密口令</label>` : ""}
           <div class="field-help">${t("sync.scope")}</div>
         </div>
-        <div class="dialog-actions sync-actions"><button class="primary" type="submit" ${savingSettings ? "disabled" : settingsDisabled}>${icon("save")}保存设置</button></div>
+        <div class="dialog-actions sync-actions">
+          <span class="sync-registration-error" role="alert"></span>
+          <button class="primary" type="submit" ${savingSettings ? "disabled" : settingsDisabled}>${icon("save")}<span data-sync-save-label>${t("sync.save")}</span></button>
+        </div>
       </form>
     ${conflicts.length ? `<section class="panel sync-conflicts"><div class="panel-head"><strong>待处理冲突</strong><span>${conflicts.length} 项</span></div><div class="sync-conflict-list">${conflicts.map(item => {
       const remote = syncPayloadSummary(item.object_type, item.remote_payload);
@@ -298,7 +308,37 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
 }
 
 export function syncSettingsPayload(settings: SyncSettings, form: Pick<FormData, "get" | "getAll">): Record<string, unknown> {
-  return {enabled: settings.enabled, endpoint: String(form.get("endpoint") || ""), device_id: settings.device_id, device_name: String(form.get("device_name") || ""), interval_seconds: Number(form.get("interval_seconds") || 300), registration_code: String(form.get("registration_code") || ""), passphrase: String(form.get("passphrase") || ""), clear_passphrase: form.get("clear_passphrase") === "on"};
+  const code = String(form.get("registration_code") || "").trim();
+  return {
+    enabled: settings.enabled,
+    endpoint: String(form.get("endpoint") || ""),
+    device_id: settings.device_id,
+    device_name: String(form.get("device_name") || ""),
+    interval_seconds: Number(form.get("interval_seconds") || 300),
+    ...(code ? {registration_code: code} : {}),
+    passphrase: String(form.get("passphrase") || ""),
+  };
+}
+
+// Keep the live connection fields in place. A full render would discard
+// unsaved password inputs, which the shell deliberately never snapshots.
+function setReregisterMode(form: HTMLFormElement, button: HTMLButtonElement, active: boolean): void {
+  const device = form.querySelector<HTMLInputElement>('[name="device_name"]')!.closest("label")!;
+  device.classList.toggle("sync-device-wide", !active);
+  button.setAttribute("aria-expanded", String(active));
+  button.textContent = t(active ? "sync.cancelReregister" : "sync.reregister");
+  form.querySelector<HTMLElement>("[data-sync-save-label]")!.textContent = t(active ? "sync.reregisterSave" : "sync.save");
+  form.querySelector<HTMLElement>(".sync-registration-error")!.textContent = "";
+  if (active) {
+    form.dataset.syncDirty = "true";
+    device.insertAdjacentHTML("afterend", registrationField());
+    form.querySelector<HTMLInputElement>('[name="registration_code"]')!.focus();
+  } else {
+    const code = form.querySelector<HTMLInputElement>('[name="registration_code"]')!;
+    code.value = "";
+    code.closest("label")!.remove();
+    form.dataset.syncDirty = String([...form.querySelectorAll("input")].some(input => input.value !== input.defaultValue));
+  }
 }
 
 export function syncPreviewMessage(preview: SyncPreview, completed = false): string {
@@ -404,15 +444,26 @@ export function bindSyncSettings(options: SyncSettingsOptions): void {
   });
   const toggle = document.querySelector<HTMLButtonElement>("#sync-schedule");
   const submit = settingsForm?.querySelector<HTMLButtonElement>('button[type="submit"]');
+  const reregister = document.querySelector<HTMLButtonElement>("#sync-reregister");
+  reregister?.addEventListener("click", () => {
+    if (savingSettings || !settingsForm) return;
+    setReregisterMode(settingsForm, reregister, reregister.getAttribute("aria-expanded") !== "true");
+  });
   const save = async (connection?: FormData) => {
     if (savingSettings || !settingsForm) return;
     const settings = options.settings;
     if (!connection && (!canSchedule(settings) || toggle?.disabled)) return;
     if (connection && submit?.disabled) return;
+    const renewing = Boolean(connection && reregister?.getAttribute("aria-expanded") === "true");
     const payload = connection ? syncSettingsPayload(settings, connection) : schedulePayload(settings);
+    if (renewing && !("registration_code" in payload)) {
+      settingsForm.querySelector<HTMLInputElement>('[name="registration_code"]')?.focus();
+      return;
+    }
     const update = options.updateSettings || (value => api.updateSyncSettings(value));
     savingSettings = true;
     if (submit) submit.disabled = true;
+    if (reregister) reregister.disabled = true;
     if (toggle) toggle.disabled = true;
     const label = toggle?.querySelector<HTMLElement>("[data-schedule-state]");
     if (!connection && label) label.textContent = t("sync.saving");
@@ -422,24 +473,39 @@ export function bindSyncSettings(options: SyncSettingsOptions): void {
     try {
       saved = (await update(payload)).sync;
       if (connection) {
+        if (renewing && reregister) setReregisterMode(settingsForm, reregister, false);
         settingsForm.dataset.syncDirty = "false";
         const active = document.activeElement as HTMLElement | null;
         if (active && settingsForm.contains(active)) active.blur();
       }
       await options.refresh(saved);
-      message = connection ? t("sync.saved") : t(saved.enabled ? "sync.enabled" : "sync.disabled");
+      message = connection ? t(renewing ? "sync.reregisterDone" : "sync.saved") : t(saved.enabled ? "sync.enabled" : "sync.disabled");
     } catch (error) {
       failed = true;
-      message = saved ? t("sync.refreshFailed") : error instanceof Error ? error.message : t("sync.saveFailed");
+      if (saved) {
+        message = t("sync.refreshFailed");
+      } else if (renewing) {
+        message = t("sync.reregisterFailed");
+        // A pending request can outlive its form. Only offer an inline retry
+        // on the original page, otherwise let the shell report the failure.
+        if (settingsForm.isConnected) {
+          settingsForm.querySelector<HTMLElement>(".sync-registration-error")!.textContent = message;
+          settingsForm.querySelector<HTMLInputElement>('[name="registration_code"]')?.focus();
+          return;
+        }
+      } else {
+        message = error instanceof Error ? error.message : t("sync.saveFailed");
+      }
     } finally {
       savingSettings = false;
       if (submit) submit.disabled = false;
+      if (reregister) reregister.disabled = false;
       if (toggle) toggle.disabled = !canSchedule(saved || settings);
     }
     // A dirty form defers the shell banner. Give immediate feedback locally
-    // and leave both password inputs and any pending clear choice untouched.
+    // and leave the registration and passphrase inputs untouched.
     const feedback = document.querySelector<HTMLElement>("#sync-schedule-feedback");
-    if (feedback && isSyncSettingsFormEditing(settingsForm, document.activeElement)) {
+    if (feedback && settingsForm.isConnected && isSyncSettingsFormEditing(settingsForm, document.activeElement)) {
       feedback.classList.toggle("error", failed);
       feedback.textContent = message;
       window.setTimeout(() => { if (feedback.textContent === message) feedback.textContent = ""; }, 4000);
