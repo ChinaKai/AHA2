@@ -8336,6 +8336,7 @@ function render(): void {
   }
   if (state.view === "sync" && isSyncSettingsFormEditing(document.querySelector<HTMLFormElement>("#sync-settings-form"), document.activeElement)) {
     state.renderPending = true;
+    syncPage.loaded()?.updateScheduleDisplay(state.syncSettings, state.syncState, state.syncRun, state.syncNextRunAt);
     return;
   }
   if (appPointerActive) {
@@ -8910,10 +8911,26 @@ function bindCommon(): void {
     setMessage,
   });
   if (state.view === "sync") bindSyncSettings({
-    settings: state.syncSettings,
-    refresh: async () => {
-      const [settings, status, conflicts] = await Promise.all([api.syncSettings(), api.syncStatus(), api.syncConflicts()]);
-      state.syncSettings = settings.sync; state.syncSettingsReady = true; state.syncState = status.state; state.syncPending = status.pending || 0; state.syncRun = status.run || state.syncRun; state.syncConflicts = conflicts.conflicts || []; state.syncNextRunAt = status.next_run_at || "";
+    get settings() { return state.syncSettings; },
+    copyText,
+    render,
+    refresh: async saved => {
+      // The PUT already returned the normalized settings, including any new
+      // device id. Keep them even if the status refresh fails.
+      if (saved) {
+        state.syncSettings = saved;
+        state.syncNextRunAt = "";
+      }
+      const previous = state.syncSettings;
+      const [settings, status, conflicts] = await Promise.all([saved ? null : api.syncSettings(), api.syncStatus(), api.syncConflicts()]);
+      if (state.syncSettings !== previous) return;
+      if (settings) state.syncSettings = settings.sync;
+      state.syncSettingsReady = true;
+      state.syncState = status.state;
+      state.syncPending = status.pending || 0;
+      state.syncRun = status.run || state.syncRun;
+      state.syncConflicts = conflicts.conflicts || [];
+      state.syncNextRunAt = status.next_run_at || "";
       render();
     },
 	pollStatus: async () => {

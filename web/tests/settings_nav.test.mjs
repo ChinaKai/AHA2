@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {isSettingsView, settingsLayout, settingsSections, recoveryFile} from "../build/settings_nav.js";
-import {renderSyncSettings} from "../build/sync_settings.js";
+import {renderSyncSettings, schedulePayload, syncSettingsPayload} from "../build/sync_settings.js";
 import {renderPromptAdmin} from "../build/prompt_admin.js";
 import {renderProxySettings} from "../build/proxy_settings.js";
 import {renderMCPPage, renderMCPRow} from "../build/mcp_page.js";
@@ -51,7 +51,7 @@ test("recovery uses the host's data directory with Windows or Unix separators", 
 test("completed sync detail is a status, only failures render an alert", () => {
   const run = {phase: "complete", detail: "本轮同步完成，下轮继续扫描本地变更"};
   const render = (last_error, progress = run) => renderSyncSettings(
-    {endpoint: "https://example.com", enabled: true, token_configured: true},
+    {endpoint: "https://example.com", enabled: true, token_configured: true, device_id: "d"},
     {last_error, last_push_at: "2026-11-01T00:00:00Z"}, 0, [], progress);
   assert.match(render(""), /sync-status-pill ok/);
   assert.match(render(""), /sync-completion" role="status".*本轮同步完成/);
@@ -106,8 +106,71 @@ test("the sync summary is permanent, the conflict card only appears for actionab
   const clean = render([]);
   assert.match(clean, /sync-summary-grid[\s\S]*待处理冲突<\/small><strong>0/);
   assert.doesNotMatch(clean, /class="panel sync-conflicts"|当前没有同步冲突/);
-  assert.match(clean, /sync-connection-fields[\s\S]*name="endpoint"[\s\S]*name="interval_seconds"[\s\S]*name="device_name"[\s\S]*value="d" readonly/);
+  assert.match(clean, /sync-connection-fields[\s\S]*name="endpoint"[\s\S]*name="interval_seconds"[\s\S]*name="device_name"/);
+  assert.doesNotMatch(clean, /value="d" readonly|name="device_id"/);
   const pending = render([{id: "conflict-1", object_type: "project", object_id: "p1"}]);
   assert.match(pending, /class="panel sync-conflicts"/);
   assert.match(pending, /data-sync-conflict="conflict-1"/);
+});
+
+const connection = {enabled: true, endpoint: "https://sync.example.test", device_id: "device-123",
+  device_name: "Desktop", interval_seconds: 600, token_configured: true, passphrase_configured: true};
+const syncHTML = (settings, ready = true) => renderSyncSettings(settings, {cursor: "internal-marker"}, 0, [], {running: false}, ready);
+
+test("scheduled sync sends only the saved public connection fields, and the form preserves enabled", () => {
+  const fields = new FormData();
+  fields.set("endpoint", "https://edited.example.test");
+  for (const enabled of [false, true]) {
+    const settings = {...connection, enabled};
+    assert.deepEqual(schedulePayload(settings), {enabled: !enabled, endpoint: connection.endpoint,
+      device_id: "device-123", device_name: "Desktop", interval_seconds: 600});
+    const form = syncSettingsPayload(settings, fields);
+    assert.equal(form.enabled, enabled);
+    assert.equal(form.endpoint, "https://edited.example.test");
+    assert.equal(form.device_id, "device-123");
+    assert.equal(form.clear_passphrase, false);
+  }
+});
+
+test("the status switch is gated by loaded settings, a server address and device registration", () => {
+  for (const settings of [{...connection, endpoint: ""}, {...connection, device_id: ""}, {...connection, token_configured: false}]) {
+    const html = syncHTML(settings);
+    assert.match(html, /id="sync-schedule"[^>]*disabled/);
+    assert.match(html, /id="sync-schedule-help"/);
+  }
+  assert.match(syncHTML(connection, false), /id="sync-schedule"[^>]*disabled/);
+  const html = syncHTML(connection);
+  assert.match(html, /sync-status-panel[\s\S]*panel-head[\s\S]*id="sync-schedule" role="switch"[^>]*aria-checked="true">/);
+  assert.doesNotMatch(html, /internal-marker|device-123|name="enabled"|name="registration_code"|高级详情/);
+  assert.match(html, /name="passphrase"[^>]*minlength="12"[^>]*aria-describedby="sync-passphrase-help"/);
+  assert.match(html, /留空会保留已保存的口令/);
+});
+
+test("both locales show the three documented setup steps with exact copyable commands", async () => {
+  const docs = await readFile(new URL("../../docs/sync-center.md", import.meta.url), "utf8");
+  const commands = [...docs.matchAll(/```bash\n([\s\S]*?)\n```/g)].map(match =>
+    match[1].replace(/\\\n\s*/g, "").replace(/\n#.*/g, ""));
+  const expected = commands.filter(cmd => /^(sudo apt install|sudo dnf install|sudo -u aha2-sync)/.test(cmd));
+  assert.equal(expected.length, 3);
+  for (const locale of ["zh-CN", "en-US"]) {
+    applyLocale(locale);
+    try {
+      const html = syncHTML({...connection, enabled: false, device_id: "", token_configured: false, passphrase_configured: false});
+      const guide = html.match(/<details class="panel sync-guide"[^>]* open>([\s\S]*?)<\/details>/)?.[1];
+      assert.ok(guide);
+      assert.equal(guide.match(/<li>/g)?.length, 3);
+      assert.equal(guide.match(/data-sync-copy/g)?.length, 3);
+      assert.match(guide, /github\.com\/ChinaKai\/AHA2\/releases/);
+      assert.match(guide, /aha2-sync\.service.*127\.0\.0\.1:8770/);
+      assert.match(guide, /Nginx.*Caddy.*http:\/\/127\.0\.0\.1:8770/);
+      assert.deepEqual([...guide.matchAll(/<code>(.*?)<\/code>/gs)].map(match =>
+        match[1].replaceAll("&lt;", "<").replaceAll("&gt;", ">")), expected);
+      assert.doesNotMatch(syncHTML(connection), /<details class="panel sync-guide"[^>]* open/);
+      assert.match(html, /name="registration_code"/);
+      if (locale === "en-US") {
+        assert.doesNotMatch(guide, /\p{Script=Han}|sync\.guide/u);
+        assert.match(html, /Choose your own passphrase.*12 characters.*same passphrase.*non-secret data only/);
+      }
+    } finally { applyLocale("zh-CN"); }
+  }
 });

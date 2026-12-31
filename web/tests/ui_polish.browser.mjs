@@ -48,7 +48,7 @@ const server = createServer(async (request, response) => {
         checks: [{id: "manifest_binding", status: "warn"}, {id: "index_schema", status: "ok"}]},
       legacy: {entries: 4, skills: 1},
     }});
-    if (path === "/api/v1/settings/sync") return body(response, {sync: {enabled: true, endpoint: "https://sync.example.test", token_configured: true, device_name: "Laptop", device_id: "device-1"}});
+    if (path === "/api/v1/settings/sync") return body(response, {sync: {enabled: true, endpoint: "https://sync.example.test", token_configured: true, device_name: "Laptop", device_id: "device-1", interval_seconds: 300}});
     if (path === "/api/v1/settings/sync/conflicts") return body(response, {conflicts: []});
     if (path === "/api/v1/prompts/templates") return body(response, {templates: Array.from({length: 30}, (_, i) => ({
       id: `context.${i}`, name: `Template ${i}`, source: "builtin", content: "Demo\n".repeat(150), layer: "context", version: 1,
@@ -97,6 +97,108 @@ const server = createServer(async (request, response) => {
 
 await new Promise(done => server.listen(0, "127.0.0.1", done));
 const base = "http://127.0.0.1:" + server.address().port;
+async function verifySyncSettings(page, width) {
+  let stored = {enabled: false, endpoint: "", device_id: "", device_name: "", interval_seconds: 300,
+    token_configured: false, passphrase_configured: false};
+  const writes = [];
+  let rejectToggle = false;
+  let hold = null;
+  let reads = 0;
+  await page.route("**/api/v1/settings/sync**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith("/conflicts")) return route.fulfill({json: {conflicts: []}});
+    if (path.endsWith("/status")) {
+      reads++;
+      return route.fulfill({json: {state: {last_push_at: at}, next_run_at: stored.enabled ? at : "", run: {running: false}}});
+    }
+    if (request.method() === "PUT") {
+      const data = request.postDataJSON();
+      writes.push({keys: Object.keys(data).sort(), enabled: data.enabled, endpoint: data.endpoint, name: data.device_name,
+        id: data.device_id, interval: data.interval_seconds});
+      if (hold) await hold;
+      if (rejectToggle) return route.fulfill({status: 500, json: {error: "update_failed", message: "Save rejected"}});
+      stored = {...stored, enabled: data.enabled, endpoint: data.endpoint, device_name: data.device_name,
+        interval_seconds: data.interval_seconds, device_id: "device-42", token_configured: true, passphrase_configured: true};
+    }
+    return route.fulfill({json: {sync: stored}});
+  });
+  await page.goto(base + "/?sync-test=1#sync");
+  const form = page.locator("#sync-settings-form");
+  const save = form.locator("button[type=submit]");
+  const toggle = page.locator("#sync-schedule");
+  const guide = page.locator(".sync-guide");
+  await form.locator("[name=registration_code]:enabled").waitFor();
+  assert.ok(await toggle.isDisabled());
+  assert.equal(await guide.evaluate(el => el.open), true);
+  assert.equal(await guide.locator("li").count(), 3);
+  assert.ok(await guide.evaluate(el => el.scrollWidth <= el.clientWidth));
+  assert.ok(await page.locator(".sync-status-panel").evaluate(el => el.scrollWidth <= el.clientWidth));
+  assert.equal(await page.locator(".sync-connection-fields input").count(), 4);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  const blocks = guide.locator(".sync-command");
+  assert.equal(await blocks.count(), 3);
+  for (const block of await blocks.all()) {
+    await block.locator("button").click();
+    await block.getByText("Copied", {exact: true}).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await block.locator("code").textContent());
+  }
+  await form.locator("[name=endpoint]").fill("https://sync.example.test");
+  await form.locator("[name=device_name]").fill("Laptop");
+  await form.locator("[name=registration_code]").fill("fixture");
+  await save.click();
+  await page.locator("#sync-schedule:enabled").waitFor();
+  assert.equal(await guide.evaluate(el => el.open), false);
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  assert.match(await page.locator("#sync-passphrase-help").innerText(), /keep the saved passphrase/);
+  assert.equal(writes.length, 1);
+
+  // While editing, all these pending changes must stay local on a schedule PUT.
+  await form.locator("[name=endpoint]").fill("https://draft.example.test");
+  await form.locator("[name=device_name]").fill("Edited");
+  await form.locator("[name=interval_seconds]").fill("600");
+  const secret = form.locator("[name=passphrase]");
+  await secret.fill("x".repeat(14));
+  await form.locator("[name=clear_passphrase]").check();
+  const before = reads;
+  const pending = Promise.withResolvers();
+  hold = pending.promise;
+  await toggle.click();
+  assert.ok(await toggle.isDisabled());
+  assert.ok(await save.isDisabled());
+  pending.resolve();
+  hold = null;
+  await page.locator('#sync-schedule[aria-checked="true"]:enabled').waitFor();
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1], {keys: ["device_id", "device_name", "enabled", "endpoint", "interval_seconds"],
+    enabled: true, endpoint: "https://sync.example.test", name: "Laptop", id: "device-42", interval: 300});
+  assert.ok(reads > before);
+  assert.equal(await form.locator("[name=device_name]").inputValue(), "Edited");
+  assert.equal(await secret.evaluate(el => el.value.length), 14);
+  assert.ok(await form.locator("[name=clear_passphrase]").isChecked());
+  assert.match(await page.locator("#sync-schedule-feedback").innerText(), /enabled/);
+
+  rejectToggle = true;
+  await toggle.click();
+  await page.locator("#sync-schedule-feedback.error").waitFor();
+  assert.equal(await toggle.getAttribute("aria-checked"), "true");
+  assert.ok(await toggle.isEnabled());
+  rejectToggle = false;
+  await secret.fill("");
+  await form.locator("[name=clear_passphrase]").uncheck();
+  await save.click();
+  await page.locator(".banner.success", {hasText: "Sync settings saved"}).waitFor();
+  assert.equal(writes[3].enabled, true);
+  assert.equal(writes[3].id, "device-42");
+  assert.equal(writes[3].interval, 600);
+  await toggle.click();
+  await page.locator('#sync-schedule[aria-checked="false"]:enabled').waitFor();
+  assert.equal(writes[4].name, "Edited");
+  assert.equal(writes[4].enabled, false);
+  assert.equal(await page.locator("[data-sync-next]").innerText(), "Off");
+  console.log(`${width}px sync setup, three clipboard copies, schedule, failed save and preserved connection draft passed`);
+}
+
 const browser = await chromium.launch({ignoreDefaultArgs: ["--hide-scrollbars"], executablePath: process.env.AHA_BROWSER_EXECUTABLE, args: ["--no-sandbox"]});
 try {
   for (const viewport of [{width: 1280, height: 900}, {width: 390, height: 640}]) {
@@ -209,15 +311,18 @@ try {
       const fields = page.locator(".sync-connection-fields input");
       await fields.last().waitFor();
       assert.equal(await cards.count(), 0);
-      assert.equal(await fields.last().locator("..").innerText(), "Device ID");
+      assert.equal(await page.locator("#sync-settings-form [name=enabled], #sync-settings-form [readonly], .sync-advanced").count(), 0);
+      assert.equal(await page.locator(".sync-status-panel .panel-head #sync-schedule").getAttribute("aria-checked"), "true");
+      assert.equal(await page.locator(".sync-guide").evaluate(el => el.open), false);
+      assert.match(await page.locator("#sync-passphrase-help").innerText(), /Choose your own passphrase.*12 characters/);
       assert.equal(await page.locator(".sync-summary-grid strong").last().innerText(), "0");
       const positions = await fields.evaluateAll(nodes => nodes.map(input => {
         const {x, y} = input.getBoundingClientRect();
         return {x, y};
       }));
-      assert.equal(positions.length, 4);
+      assert.equal(positions.length, 3);
       assert.equal(new Set(positions.map(p => p.x)).size, columns);
-      assert.equal(new Set(positions.map(p => p.y)).size, 4 / columns);
+      assert.equal(new Set(positions.map(p => p.y)).size, Math.ceil(3 / columns));
     };
     await page.locator("#system-update .panel-head").waitFor();
     assert.equal(await page.locator(".advanced-settings-home > .panel > .panel-head").count(), 4);
@@ -269,6 +374,8 @@ try {
           }
           if (id === "sync") {
             await checkSync(2);
+            // The compact registered form can now fit in a short desktop viewport.
+            await page.locator(".sync-guide summary").click();
             await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
             assert.ok(await page.evaluate(() => window.scrollY > 0), "long sync page was scrolled before switching");
           }
@@ -286,8 +393,13 @@ try {
       await checkSync(1);
       await nav.locator('[data-view="advanced"]').click();
     }
-    assert.ok(await page.locator(".perf-preference .field-help").evaluate(help =>
-      help.getBoundingClientRect().left - help.closest(".panel").getBoundingClientRect().left >= 16));
+    // Read both rects from the same live render after the update panel loads.
+    await page.locator("#system-update .panel-head").waitFor();
+    const inset = await page.evaluate(() => {
+      const help = document.querySelector(".perf-preference .field-help");
+      return help.getBoundingClientRect().left - help.closest(".panel").getBoundingClientRect().left;
+    });
+    assert.ok(inset >= 16, `performance panel inset = ${inset}px`);
     await nav.locator('[data-view="proxy"]').click();
     const mode = page.locator("#proxy-mode");
     await mode.waitFor();
@@ -348,6 +460,7 @@ try {
     await goto("other");
     await page.locator("#listen-address-form").waitFor();
     assert.equal(await nav.locator('[aria-current="page"]').getAttribute("data-view"), "other");
+    await verifySyncSettings(page, viewport.width);
     await page.close();
   }
   console.log("Web UI polish passed on desktop and narrow Chromium viewports");

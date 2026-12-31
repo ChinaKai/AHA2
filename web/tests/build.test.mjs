@@ -3269,7 +3269,10 @@ test("sync settings put status first and omit the static domain explainer", asyn
   assert.match(html, /上次成功/);
   assert.match(html, /下次自动同步/);
   assert.match(html, /待处理冲突/);
-  assert.match(html, /高级详情/);
+  assert.doesNotMatch(html, /高级详情|sync-advanced|sync-status-grid|游标|最近推送|最近拉取/);
+  assert.match(html, /id="sync-schedule"[^>]*disabled/);
+  assert.match(html, /name="registration_code"/);
+  assert.doesNotMatch(html, /name="enabled"|设备 ID/);
   assert.match(html, /sync-status-pill running/);
   assert.match(html, /data-sync-detail>第 3 页 · 收到 20 项/);
   assert.match(html, /id="sync-conflict-dialog"/);
@@ -3278,20 +3281,20 @@ test("sync settings put status first and omit the static domain explainer", asyn
   assert.match(html, /data-sync-resolution="ignore"/);
   assert.doesNotMatch(html, /sync-conflicts-table/);
 
-  const values = new Map([["enabled", "on"], ["endpoint", "https://sync.example.com"], ["device_name", "Laptop"], ["interval_seconds", "60"], ["registration_code", "one-time-code"], ["passphrase", "long-passphrase"]]);
+  const values = new Map([["endpoint", "https://sync.example.com"], ["device_name", "Laptop"], ["interval_seconds", "60"], ["registration_code", "one-time-code"], ["passphrase", "long-passphrase"]]);
   const payload = syncSettingsPayload(
     {scope: "default", enabled: false, endpoint: "", device_id: "dev_existing", device_name: "", interval_seconds: 300, token_configured: true, passphrase_configured: true},
     {get: name => values.get(name) ?? null, getAll: () => []},
   );
-  assert.deepEqual(payload, {enabled: true, endpoint: "https://sync.example.com", device_id: "dev_existing", device_name: "Laptop", interval_seconds: 60, registration_code: "one-time-code", passphrase: "long-passphrase", clear_passphrase: false});
+  assert.deepEqual(payload, {enabled: false, endpoint: "https://sync.example.com", device_id: "dev_existing", device_name: "Laptop", interval_seconds: 60, registration_code: "one-time-code", passphrase: "long-passphrase", clear_passphrase: false});
   const renewal = renderSyncSettings({}, {}, 0, [], {running: false, phase: "complete", detail: "同步完成。部分 AGY 账号未同步。请重试同步或重新授权。<test>"});
   assert.match(renewal, /role="status".*AGY 账号未同步.*重新授权.*&lt;test&gt;/);
   assert.doesNotMatch(renewal, /<test>/);
   const opaqueConflict = renderSyncSettings({}, {}, 0, [{object_type: "secret_bundle", object_id: "native-account-test", remote_payload: {name: "synthetic-sensitive"}}], {running: false}, true);
   assert.match(opaqueConflict, /加密凭据包/);
   assert.doesNotMatch(opaqueConflict, /synthetic-sensitive/);
-  assert.match(html, /知识库和 Skill 内容由 Knowledge Vault Git 同步/);
-  assert.match(html, /共同口令.*Codex、AGY、Claude 账号凭据/);
+  assert.match(html, /知识库和技能内容通过 Git 同步/);
+  assert.match(html, /请自己设定至少 12 位的口令.*无需向服务器获取.*同一口令.*仅同步非凭据数据/);
   assert.doesNotMatch(html, /provider_ids|env_group_ids|codex_account_ids|agy_account_ids|claude_account_ids/);
   assert.match(html, /data-sync-progress[\s\S]*?value="5"/);
   assert.match(syncPreviewMessage({upserts: 3, deletes: 2, remote_upserts: 4, remote_deletes: 1, pending: 1, conflicts: 4}), /远端将更新本机 4 项、删除 1 项/);
@@ -3315,7 +3318,7 @@ test("sync settings put status first and omit the static domain explainer", asyn
   try {
     bindSyncSettings({
       settings: {scope: "default", enabled: false, endpoint: "", device_id: "dev_bound", device_name: "", interval_seconds: 300, token_configured: true, passphrase_configured: true},
-      updateSettings: async value => { saved = value; },
+      updateSettings: async value => { saved = value; return {sync: value}; },
       refresh: async () => { refreshed = true; },
       setMessage: () => {},
     });
@@ -3345,7 +3348,7 @@ test("sync view loads local state without blocking on a remote preview", async (
   assert.match(main, /syncSettingsReady: false/);
   const settingsReady = main.indexOf("state.syncSettingsReady = true;", coreLoad);
   assert.ok(settingsReady > coreLoad && coreRendered > settingsReady);
-  assert.match(sync, /settings\.device_name\?\.trim\(\) \|\| settings\.device_id/);
+  assert.doesNotMatch(sync, /value="\$\{escapeHTML\(settings\.device_id\)/);
   assert.match(sync, /settingsReady \? "" : "disabled"/);
   assert.match(sync, /正在读取本地设置/);
   assert.match(sync, /#preview-sync/);
