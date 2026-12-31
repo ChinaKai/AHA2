@@ -86,7 +86,6 @@ const localText: Record<string, [zhCN: string, enUS: string]> = {
   "kv.blocked.uninitialized": ["文件知识库还没有初始化，或索引尚未就绪。可以创建示例知识库、迁移或导入已有知识库。", "The file knowledge vault is not initialized or its index is not ready. Create the sample vault, migrate, or import an existing vault."],
   "kv.blocked.disabled": ["文件知识库当前已关闭。可以重新启用，或迁移/导入已有知识库。", "The file knowledge vault is off. Re-enable it, or migrate/import an existing vault."],
   "kv.blocked.note": ["旧知识库只作为迁移来源，不再在知识库页展示。", "The legacy knowledge base is only a migration source and is no longer shown on this page."],
-  "kv.settingsIndexAction": ["索引操作", "Index action"],
   "kv.settingsIndexStale": ["索引待自动修复", "Index will be repaired automatically"],
   "kv.gitTitle": ["Git 同步", "Git sync"],
   "kv.gitRepo": ["仓库", "Repository"],
@@ -2266,11 +2265,7 @@ function settingsDialogHTML(): string {
   // Index maintenance is automatic (write path, file watcher, startup
   // reconciliation). The gear panel only reports health; there is deliberately
   // no owner-facing rebuild switch or button.
-  const health = !settings
-    ? t("kv.settingsNotReady")
-    : indexReady
-      ? (settings.index_stale ? kt("kv.settingsIndexStale") : t("kv.settingsReady"))
-      : t("kv.settingsNotReady");
+  const health = indexReady && settings?.index_stale ? kt("kv.settingsIndexStale") : ready(indexReady);
   const issues = settings ? vaultIssues(settings) : [];
   const settingsError = state.settingsError
     ? `<p class="kv-settings-notice error" role="alert">${escapeVaultHTML(state.settingsError)}</p><button type="button" class="secondary" data-kv-settings-retry>${t("kv.retry")}</button>`
@@ -2282,9 +2277,8 @@ function settingsDialogHTML(): string {
       <div><dt>${t("kv.settingsVault")}</dt><dd class="kv-settings-value kv-settings-copy"><span>${escapeVaultHTML(vaultPath || t("kv.none"))}</span>${settingsCopyHTML(vaultPath, "kv.copyVaultPath")}</dd></div>
       ${settings?.index_path ? `<div><dt>${t("kv.indexPath")}</dt><dd class="kv-settings-value">${escapeVaultHTML(settings.index_path)}</dd></div>` : ""}
       ${settings?.entry_count != null ? `<div><dt>${t("kv.entryCount")}</dt><dd class="kv-settings-value">${settings.entry_count}</dd></div>` : ""}
-      <div><dt>${t("kv.settingsIndex")}</dt><dd class="kv-settings-value">${escapeVaultHTML(indexReady ? t("kv.settingsReady") : t("kv.settingsNotReady"))}</dd></div>
+      <div><dt>${t("kv.settingsIndex")}</dt><dd class="kv-settings-value">${escapeVaultHTML(health)}</dd></div>
       <div><dt>${t("kv.settingsRebuilt")}</dt><dd class="kv-settings-value">${escapeVaultHTML(rebuiltAt ? safeDateTime(rebuiltAt) : t("kv.none"))}</dd></div>
-      <div><dt>${kt("kv.settingsIndexAction")}</dt><dd class="kv-settings-value">${escapeVaultHTML(health)}</dd></div>
       <div><dt>${t("kv.settingsObsidian")}</dt><dd class="kv-settings-value">${escapeVaultHTML(state.obsidianVault || t("kv.none"))} · ${escapeVaultHTML(ready(state.obsidianReady))}</dd></div>
     </dl>
     ${issues.length ? `<ul class="kv-storage-issues">${issues.map(issue => `<li>${escapeVaultHTML(issue)}</li>`).join("")}</ul>` : ""}

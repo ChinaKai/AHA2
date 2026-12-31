@@ -1531,7 +1531,11 @@ try {
   await page.waitForSelector(".kv-settings-section.kv-git", {timeout: 5000});
   await page.waitForFunction(() => document.querySelector("#kv-settings-dialog")?.innerText.includes("一个很长的目录名称"));
   const settingsText = await page.locator("#kv-settings-dialog").innerText();
-  assert.match(settingsText, /索引操作/);
+  assert.doesNotMatch(settingsText, /索引操作/);
+  const indexRow = page.locator("#kv-settings-dialog dt").filter({hasText: /^索引$/});
+  assert.equal(await indexRow.count(), 1);
+  assert.equal(await indexRow.locator("..").locator("dd").innerText(), "已就绪");
+  assert.equal(await page.locator("#kv-settings-dialog .knowledge-vault-import").count(), 0);
   assert.equal(await page.locator("#kv-settings-rebuild").count(), 0, "index maintenance is automatic; no rebuild button");
   assert.equal(await page.locator("#knowledge-vault-rebuild").count(), 0, "advanced settings duplicate rebuild is out of this page");
   assert.doesNotMatch(settingsText, /远程主机|Remote host/);
@@ -2316,7 +2320,8 @@ try {
   await legacy.locator(".knowledge-vault .kv-tab").first().waitFor();
   await legacy.evaluate(() => sessionStorage.setItem("aha2.navigation", JSON.stringify({view: "vault"})));
   await legacy.goto(`${url}/?legacy-snapshot=1`);
-  await storage.locator(".knowledge-vault-import").waitFor();
+  await storage.getByText("/srv/build/users/owner/aha2/knowledge-vault-index.db", {exact: true}).waitFor();
+  assert.equal(await storage.locator(".knowledge-vault-import").count(), 0);
   assert.equal(await storage.locator("#knowledge-vault-enabled, #knowledge-vault-migrate, #knowledge-vault-init, #knowledge-vault-import").count(), 0);
   await legacy.keyboard.press("Escape");
   await storage.waitFor({state: "detached"});
@@ -2330,7 +2335,8 @@ try {
   await storage.locator("#knowledge-vault-init").click();
   await storage.waitFor({state: "detached"});
   await legacy.locator(".kv-settings-trigger").click();
-  await storage.locator(".knowledge-vault-import").waitFor();
+  await storage.getByText("/srv/build/users/owner/aha2/knowledge-vault-index.db", {exact: true}).waitFor();
+  assert.equal(await storage.locator(".knowledge-vault-import").count(), 0);
   assert.equal(await storage.locator("#knowledge-vault-init").count(), 0);
   assert.deepEqual(errors, []);
   console.log("knowledge vault browser checks passed");

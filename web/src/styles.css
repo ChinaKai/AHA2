@@ -411,13 +411,21 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 .perf-preference .field-help { margin: 8px 0 0; }
 .data-scan { padding-block: 8px; white-space: normal; }
 .data-scan::after { content: ""; display: block; height: 32px; margin-top: 12px; background: linear-gradient(var(--color-surface-muted) 10px, transparent 10px) 0 0 / 100% 20px; }
+/* Size the editor from the space left after the settings padding, tabs
+   and optional banners. Long templates scroll inside the two panes. */
+@container ui-viewport (min-width: 761px) {
+  .workspace:has(.settings-content .prompt-page) { display: flex; flex-direction: column; height: calc(100 * var(--layout-dvh)); }
+  .settings-layout:has(.prompt-page) { flex: 1 1 0; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+  .settings-content:has(.prompt-page) { min-height: 0; align-self: stretch; }
+  .settings-content .prompt-page { height: 100%; }
+}
 .settings-content .prompt-editor { overflow-y: auto; }
 .settings-content .prompt-editor-meta, .settings-content .prompt-editor footer { flex-wrap: wrap; }
 @container settings (max-width: 960px) {
   .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 16px 14px 28px; }
   .settings-nav { display: flex; position: relative; top: auto; overflow-x: auto; max-height: none; }
   .settings-nav button { display: flex; flex: none; white-space: nowrap; }
-  .settings-content .prompt-page { height: calc(var(--visual-viewport-height) - var(--mobile-bottom-nav-height, 0px) - 120px); min-height: 520px; }
+  .settings-layout:has(.prompt-page) { grid-template-rows: auto minmax(0, 1fr); }
 }
 @container settings (max-width: 740px) {
   .settings-content .prompt-template-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: 116px minmax(0,1fr); }
@@ -430,12 +438,10 @@ body.task-view-active .banner { border: 1px solid var(--color-border); border-ra
 #system-update a, .system-update-link { color: var(--color-accent-ink); font-weight: 600; text-decoration: none; text-underline-offset: 2px; }
 #system-update a:hover, .system-update-link:hover { color: var(--color-accent-hover); text-decoration: underline; }
 #system-update a:visited, .system-update-link:visited { color: var(--color-accent-ink); }
-.language-settings-panel { display: grid; gap: 12px; margin-bottom: 16px; padding: 14px 16px; }
-.language-settings-copy { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.language-settings-copy > .icon { flex: 0 0 auto; color: var(--muted); }
-.language-settings-copy strong, .language-settings-copy small { display: block; }
-.language-settings-copy small { margin-top: 4px; color: var(--muted); font-size: 10px; }
-.language-settings-field { border-top: 1px solid var(--line); padding-top: 12px; }
+.language-settings-panel { margin-bottom: 16px; }
+.language-settings-body { display: grid; gap: 12px; padding: 14px 16px; }
+.language-settings-body > .field-help { margin: 0; }
+.language-settings-field + .language-settings-field { border-top: 1px solid var(--line); padding-top: 12px; }
 .language-settings-control { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,220px); align-items: center; gap: 8px; margin: 0; }
 .language-settings-control > span { color: var(--muted); font-size: 10px; }
 .language-settings-control select { width: 100%; min-width: 0; }
@@ -747,6 +753,7 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .managed-profile-card-actions button { flex: 0 0 auto; white-space: nowrap; }
 .proxy-add-body { display: grid; gap: 12px; }
 .proxy-settings-body .detect-status:empty { display: none; }
+.proxy-settings-panel [data-proxy-enabled][hidden] { display: none; }
 .proxy-settings-panel { margin-bottom: 16px; }
 .proxy-settings-panel .proxy-actions { margin-top: 0; }
 .proxy-actions { padding: 0 18px 18px; }
@@ -766,6 +773,11 @@ dialog.project-task-drawer { width: min(480px, calc(100 * var(--layout-vw))); ma
 .sync-advanced { margin: 8px 18px 16px; padding-top: 10px; border-top: 1px solid var(--line); }
 .sync-advanced > summary { cursor: pointer; color: var(--muted); font-size: 11px; font-weight: 700; }
 .sync-settings-body { display: grid; gap: 12px; padding: 18px; }
+.sync-settings-body label { min-width: 0; margin: 0; }
+.sync-connection-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+@container settings (max-width: 740px) {
+  .sync-connection-fields { grid-template-columns: minmax(0, 1fr); }
+}
 .sync-actions { padding: 0 18px 18px; }
 .sync-status-grid { display: grid; gap: 0; margin: 0; padding: 8px 18px 18px; }
 .sync-diff-summary { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; padding: 12px 18px 0; }
@@ -834,7 +846,7 @@ td strong, td small { display: block; }
 td small { margin-top: 3px; color: var(--muted); }
 .models-grid .list-row { grid-template-columns: minmax(0,1fr) auto; }
 
-.prompt-page { display: grid; grid-template-rows: auto minmax(0,1fr); width: min(1480px,100%); height: calc(calc(100 * var(--layout-vh)) - 52px); overflow: hidden; box-sizing: border-box; }
+.prompt-page { display: grid; grid-template-rows: auto minmax(0,1fr); min-height: 0; overflow: hidden; box-sizing: border-box; }
 .prompt-template-layout { display: grid; grid-template-columns: 270px minmax(0,1fr); min-height: 0; height: 100%; overflow: hidden; border: 1px solid var(--line); background: #fff; }
 .prompt-template-list { min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; border-right: 1px solid var(--line); background: #fafbfc; }
 .prompt-template-item { display: grid; grid-template-columns: minmax(0,1fr) auto; justify-content: stretch; width: 100%; min-height: 64px; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; text-align: left; }
@@ -2857,7 +2869,7 @@ label.model-add-override { margin-block: 10px 4px; }
   .provider-layout .provider-row > .row-actions { grid-column: 2; justify-self: end; }
   .model-search { flex: 1 1 100%; }
   .list-footer { flex-wrap: wrap; }
-  .prompt-page { height: calc(var(--visual-viewport-height) - var(--mobile-bottom-nav-height) - 46px); }
+  .settings-content .prompt-page { height: calc(var(--visual-viewport-height) - var(--mobile-bottom-nav-height) - 120px); min-height: 520px; }
   .prompt-template-layout { grid-template-columns: 1fr; grid-template-rows: 116px minmax(0,1fr); }
   .prompt-template-list { display: flex; max-width: 100%; overflow-x: auto; overflow-y: hidden; border-right: 0; border-bottom: 1px solid var(--line); }
   .prompt-template-item { flex: 0 0 210px; border-right: 1px solid var(--line); }
@@ -3492,6 +3504,7 @@ label.model-add-override { margin-block: 10px 4px; }
    <=640px turns the same .mcp-row article into a three-line card. Nothing here
    reuses .models-table, so the model page responsive contract stays intact. */
 .mcp-page { min-width: 0; }
+.mcp-group > h2 { margin: 0; padding: 8px 12px; font-size: var(--font-size-12); font-weight: 600; line-height: 1.4; color: var(--color-text-muted); background: var(--color-surface-muted); }
 .mcp-page .page-head .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .mcp-page .page-head .actions .primary { display: inline-flex; align-items: center; gap: 5px; }
 .mcp-list { display: grid; min-width: 0; }
@@ -3917,7 +3930,7 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .data-db-files strong { font-variant-numeric: tabular-nums; }
 .data-db-files > .data-db-file-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .data-db-file-row > div { display: grid; gap: 4px; min-width: 0; }
-.data-db-cleanup-button { margin-left: 4px; }
+.data-db-cleanup-button { margin-left: auto; }
 .data-db-checks { display: grid; gap: 6px; padding: 0 16px 8px; }
 /* The global input rule makes every control 100% wide and 38px tall. Reset the
    checkboxes explicitly or the phone dialog stretches them across the row and
@@ -3948,7 +3961,6 @@ dialog.pet-approval-detail-dialog::backdrop, dialog.pet-approval-filter-dialog::
 .data-db-category-stats { margin-left: auto; font-variant-numeric: tabular-nums; }
 .data-db-badge { padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); color: var(--muted); }
 .data-db-badge-preview_purge { color: var(--danger, #c0392b); border-color: currentColor; }
-.data-db-badge-retire { color: var(--warning, #b7791f); border-color: currentColor; }
 .data-db-retention { border-top: 1px solid var(--line); }
 .data-db-form { padding: 0 16px; }
 /* Hardware IO keeps the retention input on its own row and the save/preview/

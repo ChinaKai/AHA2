@@ -62,6 +62,9 @@ function escape(value: string): string {
 
 export function vaultSetupHTML(settings: KnowledgeVaultSettings, draft: VaultSetup, disabled: boolean): string {
   const actions = vaultActions(settings);
+  // A zero-length index alone does not authorize replacing an existing directory.
+  const showImport = actions.import || settings.entry_count === 0;
+  if (!showImport && !actions.enable && !actions.migrate && !actions.init) return "";
   const button = (action: VaultAction) => `<button type="button" id="knowledge-vault-${action}" data-vault-action="${action}" ${disabled || draft.busy ? "disabled" : ""}>${t(`kvs.action.${draft.busy === action ? "busy" : action}`)}</button>`;
   const git = draft.kind === "git";
   const fields = actions.import ? `<fieldset ${disabled || draft.busy ? "disabled" : ""}>
@@ -84,10 +87,10 @@ export function vaultSetupHTML(settings: KnowledgeVaultSettings, draft: VaultSet
     ${actions.migrate ? button("migrate") : ""}
     ${actions.init ? button("init") : ""}
     ${actions.enable ? button("enable") : ""}
-    <details class="knowledge-vault-import"${draft.open ? " open" : ""}>
+    ${showImport ? `<details class="knowledge-vault-import"${draft.open ? " open" : ""}>
       <summary>${t("kvs.import.title")}</summary>
       ${fields}
-    </details>
+    </details>` : ""}
     ${draft.error ? `<p class="kv-settings-notice error" role="alert">${escape(draft.error)}</p>` : ""}
   </section>`;
 }

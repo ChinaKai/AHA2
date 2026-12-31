@@ -194,10 +194,12 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
         <div class="panel-head"><strong>连接设置</strong><span>${settingsReady ? (settings.token_configured ? t("settings.registered") : t("settings.notRegistered")) : "正在读取本地设置"}</span></div>
         <div class="sync-settings-body">
           <label class="proxy-toggle"><input name="enabled" type="checkbox" ${settings.enabled ? "checked" : ""} ${settingsDisabled}>启用定时同步</label>
-          <label>中心地址<input name="endpoint" type="url" value="${escapeHTML(settings.endpoint)}" placeholder="https://sync.example.com" required ${settingsDisabled}></label>
-          <label>设备名称<input name="device_name" value="${escapeHTML(settings.device_name?.trim() || settings.device_id)}" required ${settingsDisabled}></label>
-          ${settings.device_id ? `<label>设备 ID<input value="${escapeHTML(settings.device_id)}" readonly></label>` : ""}
-          <label>同步间隔（秒）<input name="interval_seconds" type="number" min="10" max="86400" value="${settings.interval_seconds || 300}" required ${settingsDisabled}></label>
+          <div class="sync-connection-fields">
+            <label>中心地址<input name="endpoint" type="url" value="${escapeHTML(settings.endpoint)}" placeholder="https://sync.example.com" required ${settingsDisabled}></label>
+            <label>同步间隔（秒）<input name="interval_seconds" type="number" min="10" max="86400" value="${settings.interval_seconds || 300}" required ${settingsDisabled}></label>
+            <label>设备名称<input name="device_name" value="${escapeHTML(settings.device_name?.trim() || settings.device_id)}" required ${settingsDisabled}></label>
+            ${settings.device_id ? `<label>${t("settings.deviceID")}<input value="${escapeHTML(settings.device_id)}" readonly></label>` : ""}
+          </div>
           ${settings.token_configured ? "" : `<label>一次性注册码<input name="registration_code" type="password" autocomplete="one-time-code" placeholder="首次设备注册时填写" ${settingsDisabled}></label>`}
           <label>同步加密口令<input name="passphrase" type="password" minlength="12" autocomplete="new-password" placeholder="${settings.passphrase_configured ? "留空以保留现有加密口令" : "至少 12 位，各设备必须一致"}" ${settingsDisabled}></label>
           ${settings.passphrase_configured ? `<label class="proxy-toggle"><input name="clear_passphrase" type="checkbox" ${settingsDisabled}>清除已保存加密口令</label>` : ""}
@@ -205,12 +207,12 @@ export function renderSyncSettings(settings: SyncSettings, state: SyncState, pen
         </div>
         <div class="dialog-actions sync-actions"><button class="primary" type="submit" ${settingsDisabled}>${icon("save")}保存设置</button></div>
       </form>
-    <section class="panel sync-conflicts"><div class="panel-head"><strong>待处理冲突</strong><span>${conflicts.length} 项</span></div>${conflicts.length ? `<div class="sync-conflict-list">${conflicts.map(item => {
+    ${conflicts.length ? `<section class="panel sync-conflicts"><div class="panel-head"><strong>待处理冲突</strong><span>${conflicts.length} 项</span></div><div class="sync-conflict-list">${conflicts.map(item => {
       const remote = syncPayloadSummary(item.object_type, item.remote_payload);
       const local = syncPayloadSummary(item.object_type, item.local_payload);
       const title = !remote.empty ? remote.title : !local.empty ? local.title : item.object_id;
       return `<article class="sync-conflict-card"><header><span class="sync-domain-badge">${syncDomainForType(item.object_type)}</span><strong>${escapeHTML(item.object_type)}</strong><small>${time(item.created_at)}</small></header><div class="sync-conflict-title">${escapeHTML(title)}</div><div class="sync-conflict-meta"><span>本机 ${escapeHTML(item.local_version || "—")}</span><span>远端 ${escapeHTML(item.remote_version || "—")}</span><span class="sync-conflict-id">${escapeHTML(item.object_id)}</span></div><button type="button" data-sync-conflict="${escapeHTML(item.id)}">查看并处理</button></article>`;
-    }).join("")}</div>` : '<div class="empty-state">当前没有同步冲突</div>'}</section>
+    }).join("")}</div></section>` : ""}
     <dialog id="sync-conflict-dialog"><div class="dialog-head"><h2>处理同步冲突</h2><button type="button" data-close class="icon-button" aria-label="${t("common.closeDialog")}">${icon("close")}</button></div><div class="dialog-body"><div id="sync-conflict-detail"></div><div class="dialog-actions"><button type="button" data-sync-resolution="local">保留本机</button><button type="button" data-sync-resolution="remote">采用远端</button><button type="button" data-sync-resolution="ignore">忽略</button><button type="button" data-close>取消</button></div></div></dialog>
   </section>`;
 }

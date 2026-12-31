@@ -1301,7 +1301,8 @@ test("built web contains responsive application", async () => {
   assert.match(promptAdmin, /data-ui-key="prompt-template-content:\$\{escapeHTML\(selected\.id\)\}"/);
   assert.match(promptAdmin, /data-prompt-edit/);
   assert.match(promptAdmin, /editContent/);
-  assert.match(css, /\.prompt-page \{[^}]*height: calc\(calc\(100 \* var\(--layout-vh\)\) - 52px\);[^}]*overflow: hidden;/);
+  assert.match(css, /\.settings-content \.prompt-page \{ height: 100%;/);
+  assert.match(css, /\.prompt-page \{[^}]*min-height: 0;[^}]*overflow: hidden;/);
   assert.match(css, /\.prompt-template-list \{[^}]*overflow-y: auto;/);
   assert.match(css, /\.prompt-editor textarea \{[^}]*height: 100%;[^}]*overflow: auto;/);
   assert.match(api, /auth\/recover/);

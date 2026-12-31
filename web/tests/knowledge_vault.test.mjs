@@ -793,7 +793,8 @@ test("the settings dialog drops the remote host row and the manual index rebuild
   assert.doesNotMatch(html, /Remote host/);
   assert.doesNotMatch(html, /remoteHost|remote_host/);
   assert.doesNotMatch(html, /id="kv-settings-rebuild"/);
-  assert.match(html, /索引操作/);
+  assert.doesNotMatch(html, /索引操作/);
+  assert.equal(html.match(/<dt>索引<\/dt>/g)?.length, 1);
   assert.match(html, /已就绪/);
 });
 
@@ -801,7 +802,8 @@ test("the gear dialog shows read-only index health instead of a rebuild control"
   reset({settingsState: "loading", settings: null});
   let html = vault.renderKnowledgeVaultPage(context());
   assert.doesNotMatch(html, /id="kv-settings-rebuild"/);
-  assert.match(html, /索引操作/);
+  assert.doesNotMatch(html, /索引操作/);
+  assert.equal(html.match(/<dt>索引<\/dt>/g)?.length, 1);
 
   reset({
     settingsState: "ready",
@@ -824,12 +826,13 @@ test("the gear dialog reports automatic index health without a rebuild action", 
   reset({settingsState: "ready", settings});
   let html = vault.renderKnowledgeVaultPage(context());
   assert.doesNotMatch(html, /id="kv-settings-rebuild"/);
-  assert.match(html, /索引操作/);
+  assert.doesNotMatch(html, /索引操作/);
+  assert.equal(html.match(/<dt>索引<\/dt>/g)?.length, 1);
   assert.match(html, /已就绪/);
 
   reset({settingsState: "ready", settings: {...settings, index_stale: true}});
   html = vault.renderKnowledgeVaultPage(context());
-  assert.match(html, /索引待自动修复/);
+  assert.match(html, /<dt>索引<\/dt><dd class="kv-settings-value">索引待自动修复<\/dd>/);
   assert.doesNotMatch(html, /id="kv-settings-rebuild"/);
 });
 

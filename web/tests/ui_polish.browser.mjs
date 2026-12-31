@@ -48,9 +48,11 @@ const server = createServer(async (request, response) => {
         checks: [{id: "manifest_binding", status: "warn"}, {id: "index_schema", status: "ok"}]},
       legacy: {entries: 4, skills: 1},
     }});
-    if (path === "/api/v1/settings/sync") return body(response, {sync: {enabled: true, endpoint: "https://sync.example.test", token_configured: true}});
+    if (path === "/api/v1/settings/sync") return body(response, {sync: {enabled: true, endpoint: "https://sync.example.test", token_configured: true, device_name: "Laptop", device_id: "device-1"}});
     if (path === "/api/v1/settings/sync/conflicts") return body(response, {conflicts: []});
-    if (path === "/api/v1/prompts/templates") return body(response, {templates: [{id: "context.mail", name: "Mail", source: "builtin", content: "Demo", layer: "context", version: 1}]});
+    if (path === "/api/v1/prompts/templates") return body(response, {templates: Array.from({length: 30}, (_, i) => ({
+      id: `context.${i}`, name: `Template ${i}`, source: "builtin", content: "Demo\n".repeat(150), layer: "context", version: 1,
+    }))});
     if (path === "/api/v1/mcp-servers") return body(response, {servers: []});
     if (path === "/api/v1/system/data") return body(response, {inventory: {data_dir: "/srv/custom", total_bytes: 1, categories: []}});
     if (path === "/api/v1/system/update" || path === "/api/v1/system/update/check") return body(response, {current_version: "1", latest_version: "2", has_update: true, status: {state: "idle"}});
@@ -202,6 +204,23 @@ try {
     assert.notEqual(await svg("prompts"), await svg("mcp"));
     await noOverflow(".advanced-settings-page");
     const nav = page.locator(".settings-nav");
+    const checkSync = async columns => {
+      const cards = page.locator(".sync-conflicts");
+      const fields = page.locator(".sync-connection-fields input");
+      await fields.last().waitFor();
+      assert.equal(await cards.count(), 0);
+      assert.equal(await fields.last().locator("..").innerText(), "Device ID");
+      assert.equal(await page.locator(".sync-summary-grid strong").last().innerText(), "0");
+      const positions = await fields.evaluateAll(nodes => nodes.map(input => {
+        const {x, y} = input.getBoundingClientRect();
+        return {x, y};
+      }));
+      assert.equal(positions.length, 4);
+      assert.equal(new Set(positions.map(p => p.x)).size, columns);
+      assert.equal(new Set(positions.map(p => p.y)).size, 4 / columns);
+    };
+    await page.locator("#system-update .panel-head").waitFor();
+    assert.equal(await page.locator(".advanced-settings-home > .panel > .panel-head").count(), 4);
     assert.equal(await nav.evaluate(element => getComputedStyle(element).display), viewport.width > 760 ? "grid" : "flex");
     await nav.locator('[data-view="sync"] .warning').waitFor();
     assert.equal(await nav.locator('[data-view="other"] small').count(), 0);
@@ -231,7 +250,25 @@ try {
           assert.equal(result.scrollY, 0, id);
           if (measurements.length) assert.deepEqual(result, measurements[0], id);
           measurements.push(result);
+          if (id === "other" || id === "runtime") {
+            const subtitle = await page.locator(".settings-content .page-head h1 + p").innerText();
+            assert.ok(subtitle.length > 15 && !/settings\.|\p{Script=Han}/u.test(subtitle), subtitle);
+          }
+          if (id === "prompts") {
+            const sizes = await page.evaluate(() => {
+              const overflow = element => element.scrollHeight - element.clientHeight;
+              return {
+                outer: overflow(document.scrollingElement),
+                list: overflow(document.querySelector(".prompt-template-list")),
+                editor: overflow(document.querySelector(".prompt-editor textarea")),
+              };
+            });
+            console.log(`${width}px prompt overflow: outer=${sizes.outer}px, list=${sizes.list}px, editor=${sizes.editor}px`);
+            assert.equal(sizes.outer, 0);
+            assert.ok(sizes.list > 0 && sizes.editor > 0);
+          }
           if (id === "sync") {
+            await checkSync(2);
             await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
             assert.ok(await page.evaluate(() => window.scrollY > 0), "long sync page was scrolled before switching");
           }
@@ -244,16 +281,39 @@ try {
         }
       }
       await page.setViewportSize(viewport);
+    } else {
+      await nav.locator('[data-view="sync"]').click();
+      await checkSync(1);
+      await nav.locator('[data-view="advanced"]').click();
     }
     assert.ok(await page.locator(".perf-preference .field-help").evaluate(help =>
       help.getBoundingClientRect().left - help.closest(".panel").getBoundingClientRect().left >= 16));
     await nav.locator('[data-view="proxy"]').click();
-    await page.locator("#proxy-bypass").waitFor();
+    const mode = page.locator("#proxy-mode");
+    await mode.waitFor();
     assert.equal(await nav.locator('[aria-current="page"]').getAttribute("data-view"), "proxy");
     assert.equal(await page.locator("#proxy-test-status").isVisible(), false);
-    const gap = await page.evaluate(() => document.querySelector(".proxy-actions button").getBoundingClientRect().top
-      - document.querySelector("#proxy-bypass").getBoundingClientRect().bottom);
-    assert.ok(gap >= 8 && gap <= 32, `proxy actions gap = ${gap}`);
+    for (const value of ["off", "external", "managed_hysteria2", "off", "external"]) {
+      if (await mode.inputValue() !== value) await mode.selectOption(value);
+      const enabled = value !== "off";
+      assert.equal(await page.locator("#proxy-bypass").isVisible(), enabled);
+      assert.equal(await page.locator("#test-proxy").isVisible(), enabled);
+      assert.equal(await page.locator("#proxy-bypass").inputValue(), "localhost");
+      assert.equal(await page.locator(".proxy-actions button:visible").count(), enabled ? 2 : 1);
+      const gap = await page.evaluate(enabled => document.querySelector(".proxy-actions").getBoundingClientRect().top
+        - document.querySelector(enabled ? "#proxy-bypass" : "#proxy-mode").getBoundingClientRect().bottom, enabled);
+      assert.ok(gap >= 8 && gap <= 32, `${value} proxy actions gap = ${gap}`);
+    }
+    // The shell restores edited selects after mounting the page again.
+    await mode.evaluate(select => {
+      select.dataset.beforeRestore = "true";
+      window.location.hash = "#proxy";
+    });
+    await page.locator("#proxy-mode:not([data-before-restore])").waitFor();
+    assert.equal(await mode.inputValue(), "external");
+    assert.equal(await page.locator("#proxy-http").isVisible(), true);
+    assert.equal(await page.locator("#proxy-bypass").isVisible(), true);
+    assert.equal(await page.locator("#test-proxy").isVisible(), true);
     await noOverflow(".proxy-page");
     await nav.locator('[data-view="other"]').click();
     await page.locator("#listen-address-form").waitFor();
@@ -267,6 +327,8 @@ try {
     const warning = page.locator("#kv-settings-dialog[open] .kv-storage-issues");
     await warning.waitFor();
     assert.match(await warning.innerText(), /1 project is unbound/);
+    assert.equal(await page.locator("#kv-settings-dialog .knowledge-vault-import").count(), 0);
+    assert.equal(await page.locator("#kv-settings-dialog dt").filter({hasText: /^Index$/}).count(), 1);
     if (viewport.width > 760) {
       const deltas = await page.locator("#kv-settings-dialog .kv-settings-body > dl > div").evaluateAll(rows =>
         rows.map(row => {
@@ -280,7 +342,7 @@ try {
           });
           return Math.abs(label - value);
         }));
-      assert.equal(deltas.length, 7);
+      assert.equal(deltas.length, 6);
       assert.ok(deltas.every(delta => delta <= 1), deltas.join(", "));
     }
     await goto("other");

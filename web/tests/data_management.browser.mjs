@@ -48,6 +48,7 @@ const STATS = {
     {id: "A", key: "tasks", safety: "keep", rows: 159, rows_exact: true, estimated_bytes: 1000, tables: []},
     {id: "B", key: "conversation", safety: "preview_purge", cleanup: "conversation", rows: 400, rows_exact: true, estimated_bytes: 8000, tables: []},
     {id: "C", key: "hardware", safety: "preview_purge", cleanup: "hardware_io", rows: 12_000_000, rows_exact: false, estimated_bytes: 2_000_000_000, tables: []},
+    {id: "D", key: "sync", safety: "retire", rows: 5, rows_exact: true, estimated_bytes: 200, tables: []},
     {id: "J", key: "attachments", safety: "read_only", rows: 0, rows_exact: true, estimated_bytes: 0, tables: []},
   ],
   hardware_io: {min_sequence: 1, max_sequence: 12_000_000, estimated_rows: 12_000_000},
@@ -209,6 +210,16 @@ try {
   assert.ok(await page.locator('[data-data-cleanup="backups"]').isDisabled());
   await page.evaluate(() => window.__finishCleanup());
   await page.locator("[data-data-refresh]:enabled").waitFor();
+  assert.equal(await page.locator(".data-db-badge-retire").innerText(), "暂不开放清理");
+  for (const width of [1280, 1920, 390]) {
+    await page.setViewportSize({width, height: 844});
+    const edges = await page.locator(".data-db-cleanup-button").evaluateAll(nodes => nodes.map(button => {
+      const summary = button.closest("summary");
+      const end = summary.getBoundingClientRect().right - parseFloat(getComputedStyle(summary).paddingRight);
+      return end - button.getBoundingClientRect().right;
+    }));
+    assert.deepEqual(edges, [0, 0], `${width}px cleanup buttons meet the right edge`);
+  }
   await page.locator('[data-db-cleanup="B"]').click();
   await page.waitForSelector('dialog[data-db-dialog="B"][open]', {timeout: 15000});
 

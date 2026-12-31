@@ -5168,24 +5168,29 @@ function advancedSettingsView(): string {
     <header class="page-head"><div><h1>${t("settings.general")}</h1><p>${t("advanced.subtitle")}</p></div><button type="button" data-onboarding-return>${t("onboarding.open")}</button></header>
     <section id="system-update" class="panel system-update-panel">${systemUpdatePage.loaded() ? "" : lazyPageState(systemUpdatePage)}</section>
     <section class="panel language-settings-panel">
-      <div class="language-settings-copy">${icon("settings")}<div><strong>${t("language.title")}</strong><small>${t("language.desc")}</small></div></div>
-      <div class="language-settings-field"><label class="language-settings-control"><span>${t("language.select")}</span><select id="language-setting">
-        <option value="auto" ${language === "auto" ? "selected" : ""}>${t("language.auto")}</option>
-        <option value="zh-CN" ${language === "zh-CN" ? "selected" : ""}>${t("language.zh")}</option>
-        <option value="en-US" ${language === "en-US" ? "selected" : ""}>${t("language.en")}</option>
-      </select></label>
-      <p class="field-help">${t("language.note")}</p></div>
+      <div class="panel-head"><strong>${t("language.title")}</strong></div>
+      <div class="language-settings-body">
+        <p class="field-help">${t("language.desc")}</p>
+        <div class="language-settings-field"><label class="language-settings-control"><span>${t("language.select")}</span><select id="language-setting">
+          <option value="auto" ${language === "auto" ? "selected" : ""}>${t("language.auto")}</option>
+          <option value="zh-CN" ${language === "zh-CN" ? "selected" : ""}>${t("language.zh")}</option>
+          <option value="en-US" ${language === "en-US" ? "selected" : ""}>${t("language.en")}</option>
+        </select></label>
+        <p class="field-help">${t("language.note")}</p></div>
+      </div>
     </section>
     <section class="panel language-settings-panel desktop-scale">
-      <div class="language-settings-copy">${icon("monitor")}<strong>${t("settings.appearance")}</strong></div>
-      <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
-        ${uiScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.uiScalePreference || "auto") === value ? "selected" : ""}>${value === "auto" ? t("language.auto") : value + "%"}</option>`).join("")}
-      </select></label>
-      <p class="field-help">${t("uiScale.note")}</p></div>
-      <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("fontScale.title")}</span><select id="font-scale-setting">
-        ${fontScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.fontScalePreference || "100") === value ? "selected" : ""}>${t(`fontScale.${value}`)}</option>`).join("")}
-      </select></label>
-      <p class="field-help">${t("fontScale.note")}</p></div>
+      <div class="panel-head"><strong>${t("settings.appearance")}</strong></div>
+      <div class="language-settings-body">
+        <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("uiScale.title")}</span><select id="ui-scale-setting">
+          ${uiScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.uiScalePreference || "auto") === value ? "selected" : ""}>${value === "auto" ? t("language.auto") : value + "%"}</option>`).join("")}
+        </select></label>
+        <p class="field-help">${t("uiScale.note")}</p></div>
+        <div class="language-settings-field desktop-scale"><label class="language-settings-control"><span>${t("fontScale.title")}</span><select id="font-scale-setting">
+          ${fontScaleOptions.map(value => `<option value="${value}" ${(document.documentElement.dataset.fontScalePreference || "100") === value ? "selected" : ""}>${t(`fontScale.${value}`)}</option>`).join("")}
+        </select></label>
+        <p class="field-help">${t("fontScale.note")}</p></div>
+      </div>
     </section>
     <section class="panel spaced account-security-panel perf-panel-settings-panel">
       <div class="panel-head"><strong>${t("settings.debug")}</strong><span id="perf-panel-status">${perfPanelOn ? "已开启" : "已关闭"}</span></div>
@@ -5893,7 +5898,7 @@ function runtimeSettingsView(): string {
   const agentAPI = state.agentAPISettings;
   const agentAPIMigrationNote = String(agentAPI.migration_note || "");
   return advancedSubview(`<section class="page advanced-settings-page">
-    <header class="page-head"><h1>${t("settings.runtime")}</h1></header>
+    <header class="page-head"><div><h1>${t("settings.runtime")}</h1><p>${t("settings.runtimeSubtitle")}</p></div></header>
     <section class="panel spaced account-security-panel backend-timeout-settings-panel">
       <div class="panel-head"><strong>Backend 超时</strong><span>${t("settings.backends")}</span></div>
       <form id="backend-settings-form">
@@ -5927,7 +5932,7 @@ function networkSettingsView(): string {
   const restartRequired = Boolean(network.restart_required);
   const directory = state.system.data_dir || state.dataInventory?.data_dir || "";
   return advancedSubview(`<section class="page advanced-settings-page">
-    <header class="page-head"><h1>${t("settings.network")}</h1></header>
+    <header class="page-head"><div><h1>${t("settings.network")}</h1><p>${t("settings.networkSubtitle")}</p></div></header>
     <section class="panel spaced account-security-panel access-scope-panel">
       <div class="panel-head"><strong>访问范围</strong><span>${accessScope === "local" ? "仅本机" : "本机与局域网"}</span></div>
       <form id="access-scope-form">

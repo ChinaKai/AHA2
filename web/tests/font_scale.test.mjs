@@ -173,7 +173,7 @@ test("every shipped px font size follows --font-scale", async () => {
   assert.match(app, /\.hardware-xterm \.xterm-rows>div\{[^}]*line-height:15px!important/);
   assert.match(app, /font:600 calc\(9px \* var\(--font-scale\)\)\/1 /);
   // Spacing and layout sizes are not text and stay as written.
-  assert.match(app, /\.language-settings-panel\{[^}]*padding:14px 16px/);
+  assert.match(app, /\.language-settings-body\{[^}]*padding:14px 16px/);
   // Lazy modules that inject their own rules use the same factor.
   for (const name of ["knowledge_vault.ts", "knowledge_vault_settings.ts"]) {
     const source = await readFile(resolve(root, "src", name), "utf8");

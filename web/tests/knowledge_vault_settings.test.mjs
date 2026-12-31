@@ -33,8 +33,8 @@ function dialog(settings, patch = {}) {
 
 test("an enabled and locked vault has no switch, legacy card or destructive import", () => {
   const html = dialog(ready);
-  assert.match(html, /导入已有知识库/);
-  assert.match(html, /当前目录已有知识库/);
+  assert.doesNotMatch(html, /导入已有知识库|knowledge-vault-import|kv-storage"/);
+  assert.match(dialog({...ready, entry_count: 0}), /当前目录已有知识库/);
   assert.doesNotMatch(html, /knowledge-vault-(enabled|legacy)|data-vault-action|旧库保留|已锁定/);
   assert.match(html, /kv-git/);
   assert.match(html, /kv-autosync/);
@@ -110,7 +110,8 @@ test("English copy covers actions, import fields, diagnostics and a non-empty de
   try {
     for (const settings of [empty, upgrade, ready, {...ready, can_import_over_bootstrap: true}]) {
       const html = vaultSetupHTML(settings, newVaultSetup(), false);
-      assert.match(html, /Import an existing vault/);
+      if (settings === ready) assert.equal(html, "");
+      else assert.match(html, /Import an existing vault/);
       assert.doesNotMatch(html, /\p{Script=Han}|kvs\./u);
     }
     assert.match(dialog(empty), /Initialize sample vault/);

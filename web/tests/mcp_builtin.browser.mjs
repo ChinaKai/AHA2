@@ -103,6 +103,18 @@ try {
 
   const channelRow = page.locator('article[data-mcp-row="mcp_channel"]');
   await channelRow.waitFor({timeout: 15000});
+  const headings = await page.evaluate(() => {
+    const metrics = item => {
+      const style = getComputedStyle(item);
+      return [parseFloat(style.fontSize), Number(style.fontWeight)];
+    };
+    return {card: metrics(document.querySelector(".mcp-panel .panel-head strong")),
+      groups: [...document.querySelectorAll(".mcp-group > h2")].map(metrics)};
+  });
+  assert.equal(headings.groups.length, 2);
+  for (const [size, weight] of headings.groups) {
+    assert.ok(size < headings.card[0] && weight < headings.card[1], JSON.stringify(headings));
+  }
   assert.equal((await channelRow.textContent()).match(/内置/g)?.length, 1);
   assert.match(await channelRow.textContent(), /自动注入/);
   assert.equal(await channelRow.locator("[data-mcp-detail]").count(), 1);

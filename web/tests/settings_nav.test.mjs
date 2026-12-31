@@ -90,3 +90,24 @@ test("localized prompt labels match in both panes and MCP groups keep custom nam
   }
   applyLocale("zh-CN");
 });
+
+test("proxy off hides both conditional controls and preserves the bypass list", () => {
+  for (const mode of ["off", "external", "managed_hysteria2"]) {
+    const html = renderProxySettings({mode, no_proxy: "localhost"}, {profiles: []});
+    assert.equal(html.match(/data-proxy-enabled hidden/g)?.length || 0, mode === "off" ? 2 : 0);
+    assert.match(html, /id="proxy-bypass" value="localhost"/);
+    assert.match(html, /id="test-proxy" data-proxy-enabled/);
+    assert.match(html, /class="primary" type="submit"/);
+  }
+});
+
+test("the sync summary is permanent, the conflict card only appears for actionable items", () => {
+  const render = conflicts => renderSyncSettings({device_id: "d"}, {}, 0, conflicts, {running: false});
+  const clean = render([]);
+  assert.match(clean, /sync-summary-grid[\s\S]*待处理冲突<\/small><strong>0/);
+  assert.doesNotMatch(clean, /class="panel sync-conflicts"|当前没有同步冲突/);
+  assert.match(clean, /sync-connection-fields[\s\S]*name="endpoint"[\s\S]*name="interval_seconds"[\s\S]*name="device_name"[\s\S]*value="d" readonly/);
+  const pending = render([{id: "conflict-1", object_type: "project", object_id: "p1"}]);
+  assert.match(pending, /class="panel sync-conflicts"/);
+  assert.match(pending, /data-sync-conflict="conflict-1"/);
+});
