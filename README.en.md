@@ -135,7 +135,7 @@ If in doubt, keep the directory: it only takes up disk space and does not affect
 
 ## Documentation
 
-[Documentation index](docs/README.md) · [Release notes](docs/releases/) · [Review archive](docs/review/README.md)
+[Documentation index](docs/README.md) · [Release notes](docs/releases/)
 
 The documents below are written in Chinese.
 

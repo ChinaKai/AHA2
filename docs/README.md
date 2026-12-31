@@ -40,8 +40,8 @@
 | 产品与交互 | [产品优化集成报告](integration-product-2-5-20261119.md) · [宠物工作台方案](pet-workbench-desk-design.md) · [邮件资源草案](email-resource-v1-design.md) |
 | 提示词与群聊 | [提示词四块结构方案](prompt-four-block-structure.md) · [群聊与联调意图](group-request-intent.md) |
 | 桌面控制探索 | [独立输入可行性](desktop-input-feasibility.md) · [捕获与跨桌面窗口](desktop-access-fix-280.md) · [协同控制](shared-cooperative-control-288.md) · [跨桌面后台操作](background-cross-desktop-305.md) · [Edge 后台适配](background-browser-adapter.md) |
-| Web 决策 | [列表虚拟化取舍](web-phase4-milestone2b-decision.md) · [阶段五审计](web-phase5-audit.md) · [早期界面演示](../design/web-demo/README.md) |
+| Web 决策 | [列表虚拟化取舍](web-phase4-milestone2b-decision.md) · [阶段五审计](web-phase5-audit.md) |
 
 ## 评审材料
 
-[按任务号找评审包、截图和验证记录](review/README.md)。[宠物 MCP 专项评审](pet-mcp/review/)与生成账本保留在同一模块下。[运行中收件箱截图](../artifacts/live-inbox/README.md)另有独立说明。
+评审包、截图和验证记录随任务附件交付。历史评审材料和早期界面演示可从 Git 历史中查找。[宠物 MCP 账本](pet-mcp/README.md)仍保留在仓库中。

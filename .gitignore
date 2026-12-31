@@ -1,3 +1,6 @@
+__pycache__/
+*.py[cod]
+
 .data/
 .data-integration/
 .tools/
@@ -22,6 +25,8 @@ web/build/
 # Keep local runs and loose review packets out of the repository root.
 # Git globs have no digit-only repetition. Allow nonnumeric task names back.
 /tmp/
+/artifacts/
+/output/
 /task-[0-9]*-review/
 !/task-[0-9]*[!0-9]*-review/
 /review-packet.md
